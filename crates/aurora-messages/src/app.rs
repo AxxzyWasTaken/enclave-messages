@@ -1,0 +1,922 @@
+//! Top-level [`AuroraMessagesApp`] implementing [`rust_glass::App`] for macOS 26 Tahoe Liquid Glass
+//! layout, keyboard shortcuts, drag-and-drop staging, preferences persistence, and backend wiring.
+
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use messages_backend::{LiveImsgBackend, PersistedUiPrefs, load_ui_prefs, save_ui_prefs};
+use messages_sidebar_modals::{
+    SidebarModalsState, commit_recipient_tokens, paint_group_info_sheet, paint_header_capsule,
+    paint_lightbox, paint_settings_modal, paint_setup_wizard, paint_sidebar,
+};
+use messages_theme::{BubblePainter, FontBootstrap, ScreenEffectsEngine, TextureCache};
+use messages_timeline_composer::{
+    ComposerState, TapbackOverlayState, TimelineState, is_screen_effect, paint_composer_capsule,
+    paint_tapback_overlay, paint_timeline,
+};
+use messages_types::{
+    AppearanceMode, BackendCommand, BackendEvent, BackendHandle, ConnectionState, MockBackend,
+    QualityPreset, UiState,
+};
+use rust_glass::App;
+use rust_glass::app::FrameInfo;
+use rust_glass::input::Key;
+use rust_glass::prelude::{Context, Icon, Id, Order, Quality, Ui, rect, vec2};
+
+const COMPACT_BREAKPOINT_PT: f32 = 740.0;
+const SIDEBAR_INSET_PT: f32 = 10.0;
+const STAGE_GAP_PT: f32 = 12.0;
+const PREFS_DEBOUNCE_S: f64 = 0.75;
+
+enum BackendSlot {
+    PendingLive(Option<PathBuf>),
+    Ready(Box<dyn BackendHandle>),
+}
+
+/// Root application state owning all UI controllers, media caches, effects engine, and backend handle.
+pub struct AuroraMessagesApp {
+    backend: BackendSlot,
+    pub state: UiState,
+    pub sidebar_modals: SidebarModalsState,
+    pub timeline: TimelineState,
+    pub composer: ComposerState,
+    pub tapback_overlay: TapbackOverlayState,
+    pub bubbles: BubblePainter,
+    pub textures: TextureCache,
+    pub effects: ScreenEffectsEngine,
+    pub state_dir: Option<PathBuf>,
+    pub is_mock: bool,
+    pub is_headless: bool,
+    pub system_dark: bool,
+    pub compact_sidebar_open: bool,
+    setup_wizard_dismissed: bool,
+    seen_effect_guids: HashSet<String>,
+    last_window_size: Option<(f32, f32)>,
+    last_prefs_fingerprint: u64,
+    prefs_dirty_since: Option<f64>,
+    last_selected_chat: Option<String>,
+    last_window_focused: Option<bool>,
+    last_user_typing: bool,
+    last_header_inset: f32,
+}
+
+impl AuroraMessagesApp {
+    /// Construct a live-mode application that starts [`LiveImsgBackend`] during [`App::setup`]
+    /// with the real window [`rust_glass::Waker`] attached.
+    pub fn new_live(state_dir: Option<PathBuf>) -> Self {
+        Self::build(BackendSlot::PendingLive(state_dir), None, false, false)
+    }
+
+    /// Construct an application backed by an already-instantiated [`BackendHandle`] (e.g. [`MockBackend`]).
+    pub fn with_backend(
+        backend: Box<dyn BackendHandle>,
+        state_dir: Option<PathBuf>,
+        is_mock: bool,
+        is_headless: bool,
+    ) -> Self {
+        Self::build(BackendSlot::Ready(backend), state_dir, is_mock, is_headless)
+    }
+
+    fn build(
+        backend: BackendSlot,
+        state_dir: Option<PathBuf>,
+        is_mock: bool,
+        is_headless: bool,
+    ) -> Self {
+        let state = UiState::new();
+        let fp = prefs_fingerprint(&state);
+        Self {
+            backend,
+            state,
+            sidebar_modals: SidebarModalsState::new(),
+            timeline: TimelineState::new(),
+            composer: ComposerState::new(),
+            tapback_overlay: TapbackOverlayState::new(),
+            bubbles: BubblePainter::new(),
+            textures: TextureCache::new(None),
+            effects: ScreenEffectsEngine::new(),
+            state_dir,
+            is_mock,
+            is_headless,
+            system_dark: true,
+            compact_sidebar_open: false,
+            setup_wizard_dismissed: false,
+            seen_effect_guids: HashSet::new(),
+            last_window_size: None,
+            last_prefs_fingerprint: fp,
+            prefs_dirty_since: None,
+            last_selected_chat: None,
+            last_window_focused: None,
+            last_user_typing: false,
+            last_header_inset: 80.0,
+        }
+    }
+
+    /// Borrow the active backend once initialized.
+    pub fn backend(&self) -> Option<&dyn BackendHandle> {
+        match &self.backend {
+            BackendSlot::Ready(b) => Some(b.as_ref()),
+            BackendSlot::PendingLive(_) => None,
+        }
+    }
+
+    /// Commit recipient tokens into `state.new_chat_recipients` and trigger IDS reachability queries.
+    pub fn commit_new_chat_recipients(&mut self, raw: &str) -> usize {
+        let BackendSlot::Ready(backend) = &self.backend else {
+            return 0;
+        };
+        commit_recipient_tokens(&mut self.state, backend.as_ref(), raw)
+    }
+
+    /// Drain all pending [`BackendEvent`]s immediately (useful during setup and headless QA).
+    pub fn drain_backend_events(&mut self, ctx: &mut Context) -> usize {
+        let mut events = Vec::new();
+        if let Some(backend) = self.backend() {
+            while let Some(ev) = backend.try_recv() {
+                events.push(ev);
+            }
+        }
+        if events.is_empty() {
+            return 0;
+        }
+        let drained = events.len();
+        let now_s = ctx.time;
+        let mut history_requests: Vec<String> = Vec::new();
+
+        for ev in events {
+            match &ev {
+                BackendEvent::InitialSnapshot {
+                    connection,
+                    active_chat_messages,
+                    ..
+                } => {
+                    if let Some((_, msgs)) = active_chat_messages {
+                        for m in msgs {
+                            if m.effect.is_some() {
+                                self.seen_effect_guids.insert(m.guid.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                    if matches!(connection, ConnectionState::NeedsSetup(_))
+                        && !self.is_mock
+                        && !self.setup_wizard_dismissed
+                    {
+                        self.state.setup_wizard_open = true;
+                    }
+                }
+                BackendEvent::ChatMessagesLoaded { messages, .. } => {
+                    for m in messages {
+                        if m.effect.is_some() {
+                            self.seen_effect_guids.insert(m.guid.to_ascii_lowercase());
+                        }
+                    }
+                }
+                BackendEvent::ConnectionChanged(conn) => {
+                    if !matches!(conn, ConnectionState::NeedsSetup(_)) {
+                        self.setup_wizard_dismissed = false;
+                    }
+                }
+                BackendEvent::MessageUpserted {
+                    chat_id,
+                    message,
+                    is_new_incoming: _,
+                } => {
+                    if let Some(fx) = &message.effect {
+                        let key = message.guid.to_ascii_lowercase();
+                        let is_fresh = self.seen_effect_guids.insert(key);
+                        let is_active =
+                            self.state.selected_chat_id.as_deref() == Some(chat_id.as_str());
+                        if is_fresh && is_active {
+                            if is_screen_effect(fx) {
+                                self.effects.trigger(fx.clone(), now_s);
+                                self.state.active_screen_effect = Some((fx.clone(), now_s));
+                            } else {
+                                self.timeline
+                                    .trigger_bubble_effect(message.guid.clone(), now_s);
+                            }
+                        }
+                    }
+                }
+                BackendEvent::Toast {
+                    is_warning,
+                    message,
+                } => {
+                    let icon = if *is_warning {
+                        Icon::Warning
+                    } else {
+                        Icon::Info
+                    };
+                    ctx.toast(Some(icon), message.clone());
+                }
+                BackendEvent::FocusChatFromNotification { chat_id } => {
+                    self.compact_sidebar_open = false;
+                    if !self.state.messages_by_chat.contains_key(chat_id) {
+                        history_requests.push(chat_id.clone());
+                    }
+                }
+                _ => {}
+            }
+
+            let was_wizard_open = self.state.setup_wizard_open;
+            let suppress_auto_wizard = self.is_mock || self.setup_wizard_dismissed;
+            self.state.apply_backend_event(ev);
+            if suppress_auto_wizard && !was_wizard_open && self.state.setup_wizard_open {
+                self.state.setup_wizard_open = false;
+            }
+        }
+
+        if let Some(backend) = self.backend() {
+            for cid in history_requests {
+                backend.request_chat_history(&cid);
+            }
+        }
+        ctx.request_repaint();
+        drained
+    }
+
+    /// Flush `ui_state.json` synchronously when in live mode with a valid `state_dir`.
+    pub fn flush_prefs_now(&mut self) {
+        if self.is_mock {
+            return;
+        }
+        let Some(dir) = &self.state_dir else {
+            return;
+        };
+        let prefs = PersistedUiPrefs::from_ui_state(&self.state, self.last_window_size);
+        if let Err(err) = save_ui_prefs(dir, &prefs) {
+            log::warn!("Failed to save ui_state.json to {}: {err}", dir.display());
+        }
+        self.prefs_dirty_since = None;
+        self.last_prefs_fingerprint = prefs_fingerprint(&self.state);
+    }
+
+    fn check_and_debounce_prefs(&mut self, ctx: &mut Context) {
+        if self.is_mock || self.state_dir.is_none() {
+            return;
+        }
+        let fp = prefs_fingerprint(&self.state);
+        if fp != self.last_prefs_fingerprint {
+            self.last_prefs_fingerprint = fp;
+            self.prefs_dirty_since = Some(ctx.time);
+        }
+        if let Some(since) = self.prefs_dirty_since {
+            let elapsed = ctx.time - since;
+            if elapsed >= PREFS_DEBOUNCE_S {
+                self.flush_prefs_now();
+            } else {
+                let rem = (PREFS_DEBOUNCE_S - elapsed).max(0.05);
+                ctx.request_repaint_after(Duration::from_secs_f64(rem));
+            }
+        }
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &mut Context, compact: bool) {
+        // 1. Escape priority stack (handled before widgets so only the topmost layer closes).
+        if ctx.input.key(Key::Escape) {
+            let mut handled = false;
+            if self.state.lightbox_target.take().is_some() {
+                handled = true;
+            } else if self.state.active_tapback_target.take().is_some() {
+                self.tapback_overlay.reset();
+                handled = true;
+            } else if self.composer.close_popovers() {
+                handled = true;
+            } else if self.state.setup_wizard_open {
+                self.state.setup_wizard_open = false;
+                self.setup_wizard_dismissed = true;
+                handled = true;
+            } else if self.state.settings_open {
+                self.state.settings_open = false;
+                handled = true;
+            } else if self.state.group_info_open {
+                self.state.group_info_open = false;
+                handled = true;
+            } else if self.state.in_chat_search_query.take().is_some() {
+                handled = true;
+            } else {
+                let has_banner = self
+                    .state
+                    .active_draft()
+                    .is_some_and(|d| d.reply_to_guid.is_some() || d.editing_guid.is_some());
+                if has_banner {
+                    let draft = self.state.active_draft_mut();
+                    draft.reply_to_guid = None;
+                    if draft.editing_guid.take().is_some() {
+                        draft.text.clear();
+                    }
+                    handled = true;
+                } else if self.state.composing_new_chat {
+                    self.state.composing_new_chat = false;
+                    self.state.new_chat_recipients.clear();
+                    self.state.new_chat_input.clear();
+                    handled = true;
+                }
+            }
+            if handled {
+                ctx.input.take_key(Key::Escape);
+                ctx.request_repaint();
+            }
+        }
+
+        // 2. Command/Ctrl modifier shortcuts (never interfere with plain typing).
+        let mut consumed_indices = Vec::new();
+        let mut select_slot: Option<usize> = None;
+
+        for (idx, &(key, mods)) in ctx.input.keys.iter().enumerate() {
+            if !(mods.command || mods.ctrl) || mods.alt {
+                continue;
+            }
+            match key {
+                Key::Char('n') => {
+                    self.state.composing_new_chat = true;
+                    self.state.group_info_open = false;
+                    self.state.active_tapback_target = None;
+                    self.tapback_overlay.reset();
+                    self.sidebar_modals.header.focus_to_input_req = true;
+                    self.compact_sidebar_open = false;
+                    consumed_indices.push(idx);
+                }
+                Key::Char('k') => {
+                    self.sidebar_modals.sidebar.focus_search_req = true;
+                    if compact {
+                        self.compact_sidebar_open = true;
+                    }
+                    consumed_indices.push(idx);
+                }
+                Key::Char('f') => {
+                    if !self.state.composing_new_chat && self.state.selected_chat_id.is_some() {
+                        if self.state.in_chat_search_query.is_some() {
+                            self.state.in_chat_search_query = None;
+                        } else {
+                            self.state.in_chat_search_query = Some(String::new());
+                            self.sidebar_modals.header.focus_in_chat_search_req = true;
+                        }
+                    }
+                    consumed_indices.push(idx);
+                }
+                Key::Char(',') => {
+                    self.state.settings_open = !self.state.settings_open;
+                    consumed_indices.push(idx);
+                }
+                Key::Char(d @ '1'..='9') => {
+                    select_slot = Some((d as u8 - b'1') as usize);
+                    consumed_indices.push(idx);
+                }
+                _ => {}
+            }
+        }
+
+        if !consumed_indices.is_empty() {
+            for idx in consumed_indices.into_iter().rev() {
+                ctx.input.keys.remove(idx);
+            }
+            ctx.request_repaint();
+        }
+
+        if let Some(slot) = select_slot {
+            self.select_conversation_by_slot(slot);
+            if compact {
+                self.compact_sidebar_open = false;
+            }
+        }
+    }
+
+    fn select_conversation_by_slot(&mut self, slot: usize) {
+        let mut ordered_ids: Vec<String> = Vec::with_capacity(self.state.chats.len());
+        for pid in &self.state.pinned_chat_ids {
+            if self.state.chats.iter().any(|c| &c.id == pid)
+                && !ordered_ids.iter().any(|id| id == pid)
+            {
+                ordered_ids.push(pid.clone());
+            }
+        }
+        for chat in &self.state.chats {
+            if !ordered_ids.iter().any(|id| id == &chat.id) {
+                ordered_ids.push(chat.id.clone());
+            }
+        }
+        if let Some(chat_id) = ordered_ids.get(slot).cloned() {
+            self.state.composing_new_chat = false;
+            self.state.selected_chat_id = Some(chat_id.clone());
+            self.state.active_tapback_target = None;
+            self.tapback_overlay.reset();
+            if !self.state.messages_by_chat.contains_key(&chat_id)
+                && let Some(backend) = self.backend()
+            {
+                backend.request_chat_history(&chat_id);
+            }
+        }
+    }
+
+    fn sync_theme_and_quality(&self, ctx: &mut Context) -> (bool, messages_types::ThemeTokens, messages_types::GlassPresets) {
+        let dark = match self.state.appearance {
+            AppearanceMode::Light => false,
+            AppearanceMode::Dark => true,
+            AppearanceMode::Auto => self.system_dark,
+        };
+        let tokens = messages_theme::tokens(dark);
+        let glass =
+            messages_theme::glass_presets(dark, self.state.quality_preset, self.state.glass_tint);
+
+        ctx.clear_color = tokens.canvas_backdrop;
+        ctx.theme.dark = dark;
+        ctx.theme.accent = tokens.imessage_blue_solid;
+        ctx.theme.glass_tint = self.state.glass_tint;
+        ctx.theme.reduce_transparency =
+            matches!(self.state.quality_preset, QualityPreset::ReducedTransparency);
+        ctx.theme.regular = glass.header_capsule;
+        ctx.theme.thick = glass.modal_sheet;
+        ctx.quality = match self.state.quality_preset {
+            QualityPreset::Ultra => Quality::Full,
+            QualityPreset::Balanced => {
+                if self.is_headless {
+                    Quality::Full
+                } else {
+                    Quality::Auto
+                }
+            }
+            QualityPreset::ReducedTransparency => Quality::Low,
+        };
+
+        (dark, tokens, glass)
+    }
+
+    fn sync_activity_hint(&mut self, ctx: &Context) {
+        let focused = ctx.input.focused;
+        let typing = self
+            .state
+            .active_draft()
+            .is_some_and(|d| !d.text.trim().is_empty());
+        if self.last_window_focused != Some(focused) || self.last_user_typing != typing {
+            self.last_window_focused = Some(focused);
+            self.last_user_typing = typing;
+            if let Some(backend) = self.backend() {
+                backend.send(BackendCommand::SetActivityHint {
+                    window_focused: focused,
+                    user_typing: typing,
+                });
+            }
+        }
+    }
+}
+
+impl App for AuroraMessagesApp {
+    fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
+        window.set_title("Aurora Messages");
+        if let Some(theme) = window.theme() {
+            self.system_dark = matches!(theme, rust_glass::winit::window::Theme::Dark);
+        }
+    }
+
+    fn setup(&mut self, ctx: &mut Context) {
+        FontBootstrap::install_fonts(ctx);
+        let waker = ctx.waker();
+        self.textures.set_waker(waker.clone());
+
+        if matches!(self.backend, BackendSlot::PendingLive(_)) {
+            if let BackendSlot::PendingLive(dir_override) =
+                std::mem::replace(&mut self.backend, BackendSlot::PendingLive(None))
+            {
+                let live = LiveImsgBackend::start(dir_override, waker);
+                let dir = live.state_dir().to_path_buf();
+                let prefs = load_ui_prefs(&dir);
+                prefs.apply_to_ui_state(&mut self.state);
+                self.state_dir = Some(dir);
+                self.backend = BackendSlot::Ready(Box::new(live));
+            }
+        } else if let Some(dir) = self.state_dir.clone() {
+            let prefs = load_ui_prefs(&dir);
+            prefs.apply_to_ui_state(&mut self.state);
+        }
+
+        if self.is_mock && self.state.pinned_chat_ids.is_empty() {
+            self.state.pinned_chat_ids = MockBackend::default_pinned_chat_ids();
+        }
+
+        self.drain_backend_events(ctx);
+        self.last_prefs_fingerprint = prefs_fingerprint(&self.state);
+        self.last_selected_chat = self.state.selected_chat_id.clone();
+    }
+
+    fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+        // 1. Drain backend events & upload decoded images (max 2/frame).
+        self.drain_backend_events(ctx);
+        if self.textures.pump_uploads(ctx) > 0 {
+            ctx.request_repaint();
+        }
+
+        let viewport = ctx.screen;
+        if viewport.width() > 1.0 && viewport.height() > 1.0 {
+            self.last_window_size = Some((viewport.width(), viewport.height()));
+        }
+
+        // 2. Sync theme tokens, glass presets, and quality settings.
+        let (_dark, tokens, glass) = self.sync_theme_and_quality(ctx);
+        let compact = viewport.width() < COMPACT_BREAKPOINT_PT;
+
+        // 3. Handle global shortcuts & Escape priority stack.
+        self.handle_global_shortcuts(ctx, compact);
+        self.sync_activity_hint(ctx);
+
+        // 4. Full-window ambient backdrop (`Order::Background`) so floating Liquid Glass
+        // refracts rich dimensional color across both sidebar and conversation stage.
+        {
+            let full = viewport.expand(64.0);
+            let mut bg = ctx.background();
+            bg.fill(full, 0.0, tokens.canvas_backdrop);
+            bg.gradient(
+                viewport,
+                0.0,
+                tokens.stage_ambient_top,
+                tokens.stage_ambient_bottom,
+                vec2(0.0, 1.0),
+            );
+        }
+
+        // 5. Compute Tahoe split / compact geometry.
+        let sidebar_w = self.state.sidebar_width.clamp(240.0, 380.0);
+        let (sidebar_rect, stage_rect) = if compact {
+            let drawer_w = (viewport.width() - SIDEBAR_INSET_PT * 2.0).clamp(240.0, 320.0);
+            let srect = rect(
+                SIDEBAR_INSET_PT,
+                SIDEBAR_INSET_PT,
+                drawer_w,
+                (viewport.height() - SIDEBAR_INSET_PT * 2.0).max(160.0),
+            );
+            (srect, viewport)
+        } else {
+            let srect = rect(
+                SIDEBAR_INSET_PT,
+                SIDEBAR_INSET_PT,
+                sidebar_w,
+                (viewport.height() - SIDEBAR_INSET_PT * 2.0).max(160.0),
+            );
+            let stage_x = srect.max.x + STAGE_GAP_PT;
+            let st_rect = rect(
+                stage_x,
+                0.0,
+                (viewport.width() - stage_x).max(260.0),
+                viewport.height(),
+            );
+            (srect, st_rect)
+        };
+
+        self.sidebar_modals.header.compact_show_back = compact;
+
+        // Track wizard dismissal if user clicks the wizard's close button directly.
+        let wizard_was_open = self.state.setup_wizard_open;
+
+        // Borrow backend via split fields on `self`.
+        let BackendSlot::Ready(backend_box) = &self.backend else {
+            return;
+        };
+        let backend: &dyn BackendHandle = backend_box.as_ref();
+
+        // 6. Floating Sidebar (`Order::Bar`, always shown in split view or when compact drawer is open).
+        let show_sidebar = !compact || self.compact_sidebar_open;
+        if show_sidebar {
+            paint_sidebar(
+                ctx,
+                &mut self.sidebar_modals.sidebar,
+                &mut self.state,
+                backend,
+                &mut self.textures,
+                &tokens,
+                &glass,
+                sidebar_rect,
+            );
+        }
+
+        // Route Doctor status pill click -> Settings modal on the Doctor tab.
+        if let Some(tab) = self.sidebar_modals.sidebar.take_requested_settings_tab() {
+            self.sidebar_modals.settings.active_tab = tab;
+            self.state.settings_open = true;
+            ctx.request_repaint();
+        }
+
+        // 7. Floating Header Capsule (`Order::Bar`, returns actual rect for exact timeline top inset).
+        let header_rect = paint_header_capsule(
+            ctx,
+            &mut self.sidebar_modals.header,
+            &mut self.state,
+            backend,
+            &mut self.textures,
+            &tokens,
+            &glass,
+            stage_rect,
+        );
+        if compact && self.sidebar_modals.header.compact_back_clicked {
+            self.compact_sidebar_open = true;
+            ctx.request_repaint();
+        }
+        let header_inset = (header_rect.max.y - stage_rect.min.y + 12.0).max(80.0);
+        self.last_header_inset = header_inset;
+
+        // 8. Conversation Stage: Composer (`Order::Bar`), Virtualized Timeline + Screen Effects (`Order::Content`),
+        //    and Tapback Overlay (`Order::Popup`).
+        let stage_layer = ctx.layer(Id::new("aurora_stage_content"), Order::Content);
+        {
+            let mut ui = Ui::new(ctx, stage_layer, Id::new("aurora_stage_ui"), stage_rect);
+
+            let compose_h = paint_composer_capsule(
+                &mut ui,
+                &mut self.composer,
+                &mut self.state,
+                backend,
+                &mut self.textures,
+                &tokens,
+                &glass,
+                stage_rect,
+            );
+
+            paint_timeline(
+                &mut ui,
+                &mut self.timeline,
+                &mut self.state,
+                backend,
+                &mut self.textures,
+                &mut self.bubbles,
+                &mut self.effects,
+                &tokens,
+                &glass,
+                stage_rect,
+                header_inset,
+                compose_h + 24.0,
+            );
+
+            paint_tapback_overlay(
+                &mut ui,
+                &mut self.tapback_overlay,
+                &mut self.state,
+                backend,
+                &tokens,
+                &glass,
+                viewport,
+            );
+        }
+
+        // Wire Tapback context-menu "Replay Effect" request into ScreenEffectsEngine or TimelineState.
+        if let Some(guid) = self.tapback_overlay.replay_effect_req.take() {
+            let effect = self
+                .state
+                .selected_chat_id
+                .as_deref()
+                .and_then(|cid| self.state.message_by_guid(cid, &guid))
+                .and_then(|m| m.effect.clone());
+            if let Some(fx) = effect {
+                if is_screen_effect(&fx) {
+                    self.effects.trigger(fx.clone(), ctx.time);
+                    self.state.active_screen_effect = Some((fx, ctx.time));
+                } else {
+                    self.timeline.trigger_bubble_effect(guid, ctx.time);
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        // 9. Modal Overlays (`Order::Modal`): Group Info, Lightbox, Settings, Setup Wizard.
+        paint_group_info_sheet(
+            ctx,
+            &mut self.sidebar_modals.group_info,
+            &mut self.state,
+            backend,
+            &mut self.textures,
+            &tokens,
+            &glass,
+            viewport,
+        );
+        paint_lightbox(
+            ctx,
+            &mut self.sidebar_modals.lightbox,
+            &mut self.state,
+            &mut self.textures,
+            &tokens,
+            &glass,
+            viewport,
+        );
+        paint_settings_modal(
+            ctx,
+            &mut self.sidebar_modals.settings,
+            &mut self.state,
+            backend,
+            &mut self.textures,
+            &tokens,
+            &glass,
+            viewport,
+        );
+        paint_setup_wizard(
+            ctx,
+            &mut self.sidebar_modals.setup_wizard,
+            &mut self.state,
+            backend,
+            &tokens,
+            &glass,
+            viewport,
+        );
+
+        if wizard_was_open
+            && !self.state.setup_wizard_open
+            && matches!(self.state.connection, ConnectionState::NeedsSetup(_))
+        {
+            self.setup_wizard_dismissed = true;
+        }
+
+        // Auto-close compact sidebar drawer after picking a conversation or starting a new chat.
+        if compact && (self.state.selected_chat_id != self.last_selected_chat || self.state.composing_new_chat) {
+            self.compact_sidebar_open = false;
+        }
+        self.last_selected_chat = self.state.selected_chat_id.clone();
+
+        // 10. Debounced `ui_state.json` persistence (0% idle CPU once flushed).
+        self.check_and_debounce_prefs(ctx);
+    }
+
+    fn file_dropped(&mut self, ctx: &mut Context, path: &Path) {
+        let p = path.to_path_buf();
+        let filename = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment")
+            .to_owned();
+        let is_img = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic"
+                )
+            });
+
+        let draft = self.state.active_draft_mut();
+        if !draft.staged_files.contains(&p) {
+            draft.staged_files.push(p);
+        }
+        let icon = if is_img { Icon::Photo } else { Icon::Folder };
+        ctx.toast(Some(icon), format!("Attached {filename}"));
+        ctx.request_repaint();
+    }
+
+    fn close_requested(&mut self, _ctx: &mut Context) -> bool {
+        self.flush_prefs_now();
+        if let Some(backend) = self.backend() {
+            backend.send(BackendCommand::Shutdown);
+        }
+        true
+    }
+}
+
+/// Fast zero-allocation fingerprint of persisted UI preferences to debounce `ui_state.json` writes.
+fn prefs_fingerprint(state: &UiState) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    state.sidebar_width.to_bits().hash(&mut h);
+    state.pinned_chat_ids.hash(&mut h);
+    let mut muted: Vec<&String> = state.muted_chat_ids.iter().collect();
+    muted.sort();
+    muted.hash(&mut h);
+    (state.appearance as u8).hash(&mut h);
+    (state.quality_preset as u8).hash(&mut h);
+    state.glass_tint.to_bits().hash(&mut h);
+    state.send_read_receipts.hash(&mut h);
+    state.notifications_enabled.hash(&mut h);
+    state.show_notification_previews.hash(&mut h);
+    let mut draft_keys: Vec<&String> = state.drafts.keys().collect();
+    draft_keys.sort();
+    for k in draft_keys {
+        let d = &state.drafts[k];
+        if d.is_empty() && d.reply_to_guid.is_none() && d.editing_guid.is_none() {
+            continue;
+        }
+        k.hash(&mut h);
+        d.text.hash(&mut h);
+        d.subject.hash(&mut h);
+        d.show_subject.hash(&mut h);
+        d.reply_to_guid.hash(&mut h);
+        d.editing_guid.hash(&mut h);
+        d.staged_files.hash(&mut h);
+        d.pending_effect.hash(&mut h);
+    }
+    h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use messages_types::{MOCK_ALICE_CHAT, MOCK_GROUP_CHAT};
+    use rust_glass::input::{Event, Modifiers};
+
+    fn run_frame(app: &mut AuroraMessagesApp, ctx: &mut Context, size: (f32, f32), t: f64, ev: &[Event]) {
+        ctx.begin_frame(vec2(size.0, size.1), 2.0, t, ev);
+        app.update(ctx, &FrameInfo::default());
+        ctx.end_frame();
+    }
+
+    #[test]
+    fn global_shortcuts_escape_stack_and_file_drop_work() {
+        let mock = MockBackend::with_base_unix_s(1_798_062_120);
+        let photo = mock.alice_photo_path();
+        let mut app = AuroraMessagesApp::with_backend(Box::new(mock), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        let mut t = 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert_eq!(app.state.selected_chat_id.as_deref(), Some(MOCK_ALICE_CHAT));
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+
+        // Ctrl+2 switches to 2nd pinned chat (Aurora Kernel Team)
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Modifiers(ctrl), Event::Key(Key::Char('2'))]);
+        assert_eq!(app.state.selected_chat_id.as_deref(), Some(MOCK_GROUP_CHAT));
+
+        // Ctrl+F toggles in-chat search on, then Escape closes it
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Modifiers(ctrl), Event::Key(Key::Char('f'))]);
+        assert!(app.state.in_chat_search_query.is_some());
+
+        // Drain group chat history so we have a real message GUID for Tapback overlay test
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        let real_guid = app
+            .state
+            .active_messages()
+            .first()
+            .map(|m| m.guid.clone())
+            .expect("group chat messages should be loaded");
+
+        // Stack every modal/overlay and verify strict Escape priority unwinding!
+        app.state.composing_new_chat = true;
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        app.state.active_draft_mut().reply_to_guid = Some(real_guid.clone());
+        app.state.group_info_open = true;
+        app.state.settings_open = true;
+        app.state.setup_wizard_open = true;
+        app.composer.plus_menu_open = true;
+        app.state.active_tapback_target = Some((real_guid, rect(100.0, 100.0, 100.0, 40.0)));
+        app.state.lightbox_target = Some(("MSG-1".to_owned(), "ATT-1".to_owned(), photo.clone()));
+
+        let esc = [Event::Modifiers(Modifiers::default()), Event::Key(Key::Escape)];
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &esc);
+        assert!(app.state.lightbox_target.is_none());
+        assert!(app.state.active_tapback_target.is_some());
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &esc);
+        assert!(app.state.active_tapback_target.is_none());
+        assert!(app.composer.plus_menu_open);
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &esc);
+        assert!(!app.composer.plus_menu_open);
+        assert!(app.state.setup_wizard_open);
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &esc);
+        assert!(!app.state.setup_wizard_open);
+        assert!(app.state.settings_open);
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &esc);
+        assert!(!app.state.settings_open);
+        assert!(app.state.group_info_open);
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &esc);
+        assert!(!app.state.group_info_open);
+        assert!(app.state.in_chat_search_query.is_some());
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &esc);
+        assert!(app.state.in_chat_search_query.is_none());
+        assert!(app.state.active_draft().unwrap().reply_to_guid.is_some());
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &esc);
+        assert!(app.state.active_draft().unwrap().reply_to_guid.is_none());
+        assert!(app.state.composing_new_chat);
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &esc);
+        assert!(!app.state.composing_new_chat);
+
+        // File drop stages and deduplicates cleanly
+        app.file_dropped(&mut ctx, &photo);
+        app.file_dropped(&mut ctx, &photo);
+        assert_eq!(app.state.active_draft().unwrap().staged_files.len(), 1);
+
+        // Compact narrow viewport enables back button
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (640.0, 720.0), t, &[]);
+        assert!(app.sidebar_modals.header.compact_show_back);
+    }
+}
+

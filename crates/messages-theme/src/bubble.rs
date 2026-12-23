@@ -1,7 +1,65 @@
-//! Bubble, typing indicator, jumbo emoji, and contact avatar painting contracts.
+//! Bubble, typing indicator, jumbo emoji, and contact avatar painting.
 
 use messages_types::{ClusterPos, ThemeTokens};
-use rust_glass::prelude::{Color, Corner, ImageId, Rect, TextStyle, Ui, Weight, vec2};
+use rust_glass::prelude::{Color, Corner, Icon, ImageId, Rect, TextStyle, Ui, Weight, rect, vec2};
+use zeno::{Fill, Mask, Transform};
+
+/// Logical point size of the cached Bezier tail sprite (`20 × 20 pt`).
+const TAIL_SIZE_PT: f32 = 20.0;
+
+/// Horizontal anchor inside the `20 × 20 pt` outgoing tail sprite where the bubble's right edge sits.
+const TAIL_EDGE_X_PT: f32 = 14.0;
+
+/// Vertical anchor inside the `20 × 20 pt` tail sprite where the bubble's bottom edge sits
+/// (leaving `0.5 pt` bottom anti-aliasing clearance inside the `20 pt` texture).
+const TAIL_BOTTOM_Y_PT: f32 = 19.5;
+
+/// Primary outer corner radius of iMessage bubbles (`18.0 pt`).
+pub const BUBBLE_RADIUS_OUTER: f32 = 18.0;
+
+/// Tightened inner-spine corner radius on consecutive clustered bubbles (`5.0 pt`).
+pub const BUBBLE_RADIUS_INNER: f32 = 5.0;
+
+/// Authentic macOS/iOS Messages right-facing cubic-Bezier tail on a `20 × 20 pt` local grid.
+///
+/// The bubble's right wall sits at `x = 14.0` and its bottom baseline sits at `y = 19.5`.
+/// The tail descends tangentially from the right wall, flares outward to `(19.4, 19.1)`,
+/// and sweeps smoothly underneath into the bottom edge with zero clipping against `[0, 20]`.
+pub const TAIL_RIGHT_SVG: &str = "M 4.0 4.5 \
+     L 13.8 4.5 \
+     C 14.0 6.5, 14.0 9.0, 14.0 11.0 \
+     C 14.0 15.0, 16.0 17.9, 19.4 19.1 \
+     C 19.7 19.2, 19.6 19.6, 19.2 19.65 \
+     C 15.8 19.8, 12.4 19.0, 9.8 16.9 \
+     C 8.2 18.6, 5.8 19.5, 3.0 19.5 \
+     L 3.0 13.0 \
+     Z";
+
+/// Rasterize the cubic-Bezier iMessage tail into a white + coverage RGBA8 buffer of `px × px`.
+///
+/// When `outgoing` is `true`, the tail faces right (bottom-right of outgoing blue bubbles).
+/// When `outgoing` is `false`, the exact same Bezier curve is mirrored horizontally to face left.
+pub fn rasterize_tail_rgba(px: u32, outgoing: bool) -> Vec<u8> {
+    let n = px.max(8);
+    let mut alpha = vec![0u8; (n * n) as usize];
+    let scale = n as f32 / TAIL_SIZE_PT;
+    let xform = if outgoing {
+        Transform::scale(scale, scale)
+    } else {
+        Transform::new(-scale, 0.0, 0.0, scale, n as f32, 0.0)
+    };
+    Mask::new(TAIL_RIGHT_SVG)
+        .size(n, n)
+        .transform(Some(xform))
+        .style(Fill::NonZero)
+        .render_into(&mut alpha, None);
+
+    let mut rgba = Vec::with_capacity(alpha.len() * 4);
+    for a in alpha {
+        rgba.extend_from_slice(&[255, 255, 255, a]);
+    }
+    rgba
+}
 
 /// Viewport-anchored vertical linear gradient shared across outgoing iMessage bubbles.
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +86,9 @@ impl ViewportGradient {
 /// Stateful painter for clustered iMessage bubbles, curved Bezier tails, typing bubbles, and jumbo emoji.
 #[derive(Default)]
 pub struct BubblePainter {
-    _cached_ppp_x100: u32,
+    cached_ppp_x100: u32,
+    tail_out: Option<ImageId>,
+    tail_in: Option<ImageId>,
 }
 
 impl BubblePainter {
@@ -47,68 +107,259 @@ impl BubblePainter {
         }
     }
 
+    /// Ensure the HiDPI `zeno` Bezier tail GPU sprites match the current `pixels_per_point`.
+    fn ensure_tail_sprites(&mut self, ui: &mut Ui) -> (ImageId, ImageId) {
+        let ppp = ui.ctx.pixels_per_point.clamp(0.5, 4.0);
+        let ppp_x100 = (ppp * 100.0).round() as u32;
+        if self.cached_ppp_x100 == ppp_x100
+            && let (Some(out_id), Some(in_id)) = (self.tail_out, self.tail_in)
+        {
+            return (out_id, in_id);
+        }
+
+        if let Some(old) = self.tail_out.take() {
+            ui.ctx.remove_image(old);
+        }
+        if let Some(old) = self.tail_in.take() {
+            ui.ctx.remove_image(old);
+        }
+
+        let px = (TAIL_SIZE_PT * ppp).round().max(16.0) as u32;
+        let out_rgba = rasterize_tail_rgba(px, true);
+        let in_rgba = rasterize_tail_rgba(px, false);
+        let out_id = ui.ctx.add_image(px, px, out_rgba);
+        let in_id = ui.ctx.add_image(px, px, in_rgba);
+        self.cached_ppp_x100 = ppp_x100;
+        self.tail_out = Some(out_id);
+        self.tail_in = Some(in_id);
+        (out_id, in_id)
+    }
+
+    /// Paint an outgoing or incoming curved tail sprite aligned cleanly to the bottom-outer corner of `bubble_rect`.
+    fn paint_tail(&mut self, ui: &mut Ui, bubble_rect: Rect, is_from_me: bool, tint: Color) {
+        let (tail_out, tail_in) = self.ensure_tail_sprites(ui);
+        let (tail_id, tail_origin) = if is_from_me {
+            (
+                tail_out,
+                vec2(
+                    bubble_rect.max.x - TAIL_EDGE_X_PT,
+                    bubble_rect.max.y - TAIL_BOTTOM_Y_PT,
+                ),
+            )
+        } else {
+            (
+                tail_in,
+                vec2(
+                    bubble_rect.min.x - (TAIL_SIZE_PT - TAIL_EDGE_X_PT),
+                    bubble_rect.max.y - TAIL_BOTTOM_Y_PT,
+                ),
+            )
+        };
+        let tail_rect = Rect::from_min_size(tail_origin, vec2(TAIL_SIZE_PT, TAIL_SIZE_PT));
+        ui.painter()
+            .image(tail_rect, 0.0, tail_id, rect(0.0, 0.0, 1.0, 1.0), tint);
+    }
+
+    /// Paint a `5.0 pt` asymmetric inner-spine corner patch sampled from the exact same fill/gradient.
+    fn paint_inner_corner_patch(
+        ui: &mut Ui,
+        bubble_rect: Rect,
+        right_edge: bool,
+        bottom_edge: bool,
+        is_from_me: bool,
+        hovered: bool,
+        incoming_fill: Color,
+        gradient: &ViewportGradient,
+    ) {
+        let pw = (bubble_rect.width() * 0.5).min(25.0);
+        let ph = (bubble_rect.height() * 0.5).min(25.0);
+        if pw < 4.0 || ph < 4.0 {
+            return;
+        }
+        let min_x = if right_edge {
+            bubble_rect.max.x - pw
+        } else {
+            bubble_rect.min.x
+        };
+        let min_y = if bottom_edge {
+            bubble_rect.max.y - ph
+        } else {
+            bubble_rect.min.y
+        };
+        let patch = Rect::from_min_size(vec2(min_x, min_y), vec2(pw, ph));
+        if is_from_me {
+            let (mut top, mut bot) = gradient.bubble_stops(patch);
+            if hovered {
+                top = top.lerp(Color::WHITE, 0.055);
+                bot = bot.lerp(Color::WHITE, 0.055);
+            }
+            ui.painter().gradient(
+                patch,
+                Corner::Radius(BUBBLE_RADIUS_INNER),
+                top,
+                bot,
+                vec2(0.0, 1.0),
+            );
+        } else {
+            ui.painter()
+                .fill(patch, Corner::Radius(BUBBLE_RADIUS_INNER), incoming_fill);
+        }
+    }
+
     /// Paint a single outgoing or incoming iMessage bubble with asymmetric cluster radii and optional tail.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_bubble(
         &mut self,
         ui: &mut Ui,
-        rect: Rect,
+        bubble_rect: Rect,
         is_from_me: bool,
-        _cluster: ClusterPos,
+        cluster: ClusterPos,
         hovered: bool,
         tokens: &ThemeTokens,
         gradient: &ViewportGradient,
     ) {
-        if is_from_me {
-            let (top, bot) = gradient.bubble_stops(rect);
-            ui.painter()
-                .gradient(rect, Corner::Radius(18.0), top, bot, vec2(0.0, 1.0));
-        } else {
-            let fill = if hovered {
-                tokens.incoming_bubble_hover
-            } else {
-                tokens.incoming_bubble_fill
-            };
-            ui.painter().fill(rect, Corner::Radius(18.0), fill);
-        }
-    }
+        let has_tail = matches!(cluster, ClusterPos::Solo | ClusterPos::Last);
+        let tight_top = matches!(cluster, ClusterPos::Middle | ClusterPos::Last);
+        let tight_bottom = matches!(cluster, ClusterPos::First | ClusterPos::Middle);
 
-    /// Paint an animated 3-dot incoming typing indicator bubble.
-    pub fn paint_typing_bubble(
-        &mut self,
-        ui: &mut Ui,
-        rect: Rect,
-        time_s: f64,
-        tokens: &ThemeTokens,
-    ) {
-        ui.painter()
-            .fill(rect, Corner::Radius(17.0), tokens.incoming_bubble_fill);
-        let cy = rect.center().y;
-        let cx = rect.center().x;
-        for i in 0..3 {
-            let offset_x = (i as f32 - 1.0) * 12.0;
-            let phase = ((time_s as f32 * 5.2 - i as f32 * 0.9).sin()).max(0.0);
-            let dot = Rect::from_center_size(vec2(cx + offset_x, cy - 3.0 * phase), vec2(7.5, 7.5));
+        let incoming_fill = if hovered {
+            tokens.incoming_bubble_hover
+        } else {
+            tokens.incoming_bubble_fill
+        };
+
+        // Paint the Bezier tail underneath the primary body so the interior overlap is covered
+        // cleanly by the bubble's exact gradient squircle (zero seam or double-alpha edge).
+        if has_tail {
+            let tail_tint = if is_from_me {
+                let c = gradient.sample_y(bubble_rect.max.y - 5.0);
+                if hovered {
+                    c.lerp(Color::WHITE, 0.055)
+                } else {
+                    c
+                }
+            } else {
+                incoming_fill
+            };
+            self.paint_tail(ui, bubble_rect, is_from_me, tail_tint);
+        }
+
+        // Paint primary rounded bubble body (`18.0 pt` continuous squircle).
+        if is_from_me {
+            let (mut top, mut bot) = gradient.bubble_stops(bubble_rect);
+            if hovered {
+                top = top.lerp(Color::WHITE, 0.055);
+                bot = bot.lerp(Color::WHITE, 0.055);
+            }
+            ui.painter().gradient(
+                bubble_rect,
+                Corner::Radius(BUBBLE_RADIUS_OUTER),
+                top,
+                bot,
+                vec2(0.0, 1.0),
+            );
+        } else {
             ui.painter().fill(
-                dot,
-                Corner::Capsule,
-                tokens.incoming_text_secondary.alpha(0.45 + 0.55 * phase),
+                bubble_rect,
+                Corner::Radius(BUBBLE_RADIUS_OUTER),
+                incoming_fill,
+            );
+        }
+
+        // Patch clustered spine corners to `5.0 pt` using the exact same vertical gradient function.
+        if tight_top {
+            Self::paint_inner_corner_patch(
+                ui,
+                bubble_rect,
+                is_from_me,
+                false,
+                is_from_me,
+                hovered,
+                incoming_fill,
+                gradient,
+            );
+        }
+        if tight_bottom {
+            Self::paint_inner_corner_patch(
+                ui,
+                bubble_rect,
+                is_from_me,
+                true,
+                is_from_me,
+                hovered,
+                incoming_fill,
+                gradient,
             );
         }
     }
 
-    /// Paint borderless jumbo emoji (`count == 1` at `38 pt`, `2..=3` at `26 pt`).
+    /// Paint an animated 3-dot incoming Liquid Glass typing indicator bubble with curved tail.
+    pub fn paint_typing_bubble(
+        &mut self,
+        ui: &mut Ui,
+        bubble_rect: Rect,
+        time_s: f64,
+        tokens: &ThemeTokens,
+    ) {
+        let reduce_motion = ui.ctx.theme.reduce_motion;
+        let t = if reduce_motion { 0.0 } else { time_s as f32 };
+        let pulse = if reduce_motion {
+            1.0
+        } else {
+            1.0 + 0.014 * (t * 3.1).sin()
+        };
+        let animated_rect = bubble_rect.scale_from_center(pulse, pulse);
+
+        // Curved bottom-left incoming tail + crisp pill body.
+        self.paint_tail(ui, animated_rect, false, tokens.incoming_bubble_fill);
+        ui.painter().fill(
+            animated_rect,
+            Corner::Radius(17.0),
+            tokens.incoming_bubble_fill,
+        );
+
+        let cy = animated_rect.center().y;
+        let cx = animated_rect.center().x;
+        for i in 0..3 {
+            let offset_x = (i as f32 - 1.0) * 11.5;
+            let wave = if reduce_motion {
+                0.55
+            } else {
+                ((t * 5.2 - i as f32 * 0.85).sin()).max(0.0)
+            };
+            let dot_diam = 7.2 + 0.9 * wave;
+            let dot = Rect::from_center_size(
+                vec2(cx + offset_x, cy - 3.4 * wave),
+                vec2(dot_diam, dot_diam),
+            );
+            let alpha = 0.36 + 0.64 * wave;
+            ui.painter()
+                .fill(dot, Corner::Capsule, tokens.incoming_text_secondary.alpha(alpha));
+        }
+
+        if !reduce_motion {
+            ui.ctx.request_repaint();
+        }
+    }
+
+    /// Paint borderless jumbo emoji (`1..=3` emoji at `38 pt`, `4..=5` emoji at `26 pt`).
     pub fn paint_jumbo_emoji(
         &mut self,
         ui: &mut Ui,
-        rect: Rect,
+        bubble_rect: Rect,
         emoji: &str,
         count: usize,
-        _is_from_me: bool,
+        is_from_me: bool,
     ) {
-        let size = if count <= 1 { 38.0 } else { 26.0 };
+        let size = if count <= 3 { 38.0 } else { 26.0 };
         let layout = ui.layout_text(emoji, &TextStyle::new(size));
-        ui.painter().text(rect.min, &layout, Color::WHITE);
+        let y = bubble_rect.center().y - layout.size.y * 0.5;
+        let x = if is_from_me {
+            (bubble_rect.max.x - layout.size.x).max(bubble_rect.min.x)
+        } else {
+            bubble_rect.min.x
+        };
+        ui.painter().text(vec2(x, y), &layout, Color::WHITE);
     }
 }
 
@@ -154,55 +405,136 @@ impl AvatarPainter {
         }
     }
 
-    /// Paint a circular contact avatar (uploaded photo or deterministic monogram gradient).
+    /// Paint a circular contact avatar (uploaded photo or deterministic monogram gradient)
+    /// with a crisp `1.0 pt` specular rim.
     pub fn paint_avatar(
         ui: &mut Ui,
-        rect: Rect,
+        avatar_rect: Rect,
         display_name: &str,
         handle_uri: &str,
         photo: Option<ImageId>,
-        _tokens: &ThemeTokens,
+        tokens: &ThemeTokens,
     ) {
+        let rim = if tokens.dark {
+            Color::white(0.20)
+        } else {
+            Color::black(0.08)
+        };
         if let Some(img) = photo {
             ui.painter().image(
-                rect,
+                avatar_rect,
                 Corner::Capsule,
                 img,
-                rust_glass::prelude::rect(0.0, 0.0, 1.0, 1.0),
+                rect(0.0, 0.0, 1.0, 1.0),
                 Color::WHITE,
             );
+            ui.painter()
+                .stroke(avatar_rect.shrink(0.5), Corner::Capsule, 1.0, rim);
             return;
         }
         let (top, bot) = Self::monogram_gradient(handle_uri);
         ui.painter()
-            .gradient(rect, Corner::Capsule, top, bot, vec2(0.0, 1.0));
+            .gradient(avatar_rect, Corner::Capsule, top, bot, vec2(0.0, 1.0));
+        ui.painter().stroke(
+            avatar_rect.shrink(0.5),
+            Corner::Capsule,
+            1.0,
+            Color::white(if tokens.dark { 0.22 } else { 0.30 }),
+        );
+
         let text = Self::initials(display_name);
-        let font_size = (rect.height() * 0.40).clamp(10.0, 28.0);
-        let layout = ui.layout_text(&text, &TextStyle::new(font_size).weight(Weight::Semibold));
-        ui.painter()
-            .text_centered(rect, &layout, Color::WHITE, 1.0);
+        if text == "#" {
+            let icon_sz = (avatar_rect.height() * 0.48).clamp(11.0, 28.0);
+            ui.painter()
+                .icon(avatar_rect.center(), icon_sz, Icon::Phone, Color::WHITE);
+        } else {
+            let font_size = (avatar_rect.height() * 0.40).clamp(9.0, 28.0);
+            let layout = ui.layout_text(&text, &TextStyle::new(font_size).weight(Weight::Semibold));
+            ui.painter()
+                .text_centered(avatar_rect, &layout, Color::WHITE, 1.0);
+        }
     }
 
-    /// Paint an overlapped 2-member or 2×2 group avatar collage inside `rect`.
+    fn paint_collage_member(
+        ui: &mut Ui,
+        slot: Rect,
+        member: &(String, String, Option<ImageId>),
+        cutout_px: f32,
+        tokens: &ThemeTokens,
+    ) {
+        if cutout_px > 0.0 {
+            ui.painter().fill(
+                slot.expand(cutout_px),
+                Corner::Capsule,
+                tokens.canvas_backdrop,
+            );
+        }
+        Self::paint_avatar(ui, slot, &member.0, &member.1, member.2, tokens);
+    }
+
+    /// Paint an overlapped 2-member, 3-circle cluster, or 2×2 group avatar collage inside `rect`.
     pub fn paint_group_collage(
         ui: &mut Ui,
-        rect: Rect,
+        collage_rect: Rect,
         members: &[(String, String, Option<ImageId>)],
         tokens: &ThemeTokens,
     ) {
-        if members.is_empty() {
-            Self::paint_avatar(ui, rect, "G", "group", None, tokens);
-            return;
+        match members.len() {
+            0 => Self::paint_avatar(ui, collage_rect, "G", "group", None, tokens),
+            1 => {
+                let (name, uri, img) = &members[0];
+                Self::paint_avatar(ui, collage_rect, name, uri, *img, tokens);
+            }
+            2 => {
+                let d = collage_rect.width().min(collage_rect.height());
+                let sub = d * 0.62;
+                let first = Rect::from_min_size(collage_rect.min, vec2(sub, sub));
+                let second = Rect::from_min_size(collage_rect.max - vec2(sub, sub), vec2(sub, sub));
+                Self::paint_collage_member(ui, first, &members[0], 0.0, tokens);
+                Self::paint_collage_member(ui, second, &members[1], 1.8, tokens);
+            }
+            3 => {
+                let d = collage_rect.width().min(collage_rect.height());
+                let top_d = d * 0.54;
+                let bot_d = d * 0.48;
+                let top = Rect::from_center_size(
+                    vec2(collage_rect.center().x, collage_rect.min.y + top_d * 0.52),
+                    vec2(top_d, top_d),
+                );
+                let bl = Rect::from_min_size(
+                    vec2(collage_rect.min.x + d * 0.02, collage_rect.max.y - bot_d),
+                    vec2(bot_d, bot_d),
+                );
+                let br = Rect::from_min_size(
+                    vec2(collage_rect.max.x - bot_d - d * 0.02, collage_rect.max.y - bot_d),
+                    vec2(bot_d, bot_d),
+                );
+                Self::paint_collage_member(ui, bl, &members[1], 0.0, tokens);
+                Self::paint_collage_member(ui, br, &members[2], 1.5, tokens);
+                Self::paint_collage_member(ui, top, &members[0], 1.6, tokens);
+            }
+            _ => {
+                let d = collage_rect.width().min(collage_rect.height());
+                let sub = d * 0.49;
+                let inset = d * 0.01;
+                let tl = Rect::from_min_size(collage_rect.min + vec2(inset, inset), vec2(sub, sub));
+                let tr = Rect::from_min_size(
+                    vec2(collage_rect.max.x - sub - inset, collage_rect.min.y + inset),
+                    vec2(sub, sub),
+                );
+                let bl = Rect::from_min_size(
+                    vec2(collage_rect.min.x + inset, collage_rect.max.y - sub - inset),
+                    vec2(sub, sub),
+                );
+                let br = Rect::from_min_size(
+                    collage_rect.max - vec2(sub + inset, sub + inset),
+                    vec2(sub, sub),
+                );
+                Self::paint_collage_member(ui, tl, &members[0], 0.0, tokens);
+                Self::paint_collage_member(ui, tr, &members[1], 1.3, tokens);
+                Self::paint_collage_member(ui, bl, &members[2], 1.3, tokens);
+                Self::paint_collage_member(ui, br, &members[3], 1.3, tokens);
+            }
         }
-        if members.len() == 1 {
-            let (name, uri, img) = &members[0];
-            Self::paint_avatar(ui, rect, name, uri, *img, tokens);
-            return;
-        }
-        let sub = rect.width() * 0.56;
-        let first = Rect::from_min_size(rect.min, vec2(sub, sub));
-        let second = Rect::from_min_size(rect.max - vec2(sub, sub), vec2(sub, sub));
-        Self::paint_avatar(ui, first, &members[0].0, &members[0].1, members[0].2, tokens);
-        Self::paint_avatar(ui, second, &members[1].0, &members[1].1, members[1].2, tokens);
     }
 }

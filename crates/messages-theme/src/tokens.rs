@@ -84,65 +84,206 @@ pub fn tokens(dark: bool) -> ThemeTokens {
     }
 }
 
+/// Solid sidebar fallback surface used when reduced transparency is enabled.
+pub fn sidebar_solid_bg(dark: bool) -> Color {
+    if dark {
+        Color::hex(0x1C1C1E)
+    } else {
+        Color::hex(0xF5F5F7)
+    }
+}
+
+fn scale_tint(base: Color, factor: f32) -> Color {
+    base.alpha((base.a * factor).clamp(0.0, 0.96))
+}
+
 /// Return tuned [`GlassPresets`] matching the requested polarity, quality tier, and frost tint (`0.0..=1.0`).
 pub fn glass_presets(dark: bool, quality: QualityPreset, tint: f32) -> GlassPresets {
     let t = tokens(dark);
-    let tint_scale = (0.65 + tint.clamp(0.0, 1.0)).clamp(0.5, 1.65);
-    let disp_scale = match quality {
-        QualityPreset::Ultra => 1.0,
-        QualityPreset::Balanced => 0.85,
-        QualityPreset::ReducedTransparency => 0.0,
+    let clamped_tint = tint.clamp(0.0, 1.0);
+    // Centered around Theme::DEFAULT_GLASS_TINT (0.35 -> ~1.0x), spanning clear (0.60x) to frosted (1.75x).
+    let tint_scale = (0.60 + clamped_tint * 1.15).clamp(0.55, 1.75);
+
+    if matches!(quality, QualityPreset::ReducedTransparency) {
+        let solid = sidebar_solid_bg(dark).alpha(0.95);
+        let bar_solid = if dark {
+            Color::hex(0x222327).alpha(0.94)
+        } else {
+            Color::hex(0xF8F9FC).alpha(0.94)
+        };
+        let popup_solid = if dark {
+            Color::hex(0x2A2B30).alpha(0.96)
+        } else {
+            Color::hex(0xFFFFFF).alpha(0.96)
+        };
+        let reduced_base = Material {
+            refraction: 0.0,
+            depth: 1.0,
+            outer_refraction: 0.0,
+            outer_depth: 1.0,
+            pinch: 0.0,
+            dispersion: 0.0,
+            corner_dispersion: 0.0,
+            blur: 22.0,
+            magnify: 1.0,
+            light_range: (0.94, 1.0),
+            dark_range: (0.10, 0.16),
+            saturation: 1.0,
+            rim: if dark { 0.42 } else { 0.55 },
+            rim_width: 0.9,
+            rim_base: 0.45,
+            dark_edge: if dark { 0.28 } else { 0.18 },
+            light_spill: 0.0,
+            inner_glow: 0.04,
+            inner_shadow: 0.0,
+            tint_follow: 0.0,
+            ..Material::THICK
+        };
+        return GlassPresets {
+            sidebar: Material {
+                shadow: 0.18,
+                shadow_radius: 22.0,
+                shadow_y: 8.0,
+                tint: Some(solid),
+                ..reduced_base
+            },
+            header_capsule: Material {
+                shadow: 0.14,
+                shadow_radius: 16.0,
+                shadow_y: 5.0,
+                tint: Some(bar_solid),
+                ..reduced_base
+            },
+            compose_capsule: Material {
+                shadow: 0.14,
+                shadow_radius: 16.0,
+                shadow_y: 5.0,
+                tint: Some(bar_solid),
+                ..reduced_base
+            },
+            tapback_bar: Material {
+                shadow: 0.20,
+                shadow_radius: 18.0,
+                shadow_y: 6.0,
+                tint: Some(popup_solid),
+                ..reduced_base
+            },
+            modal_sheet: Material {
+                shadow: 0.26,
+                shadow_radius: 28.0,
+                shadow_y: 12.0,
+                tint: Some(popup_solid),
+                ..reduced_base
+            },
+        };
+    }
+
+    let (disp_scale, refract_scale, blur_scale, sat_boost) = match quality {
+        QualityPreset::Ultra => (1.0, 1.0, 1.0, 1.0),
+        QualityPreset::Balanced => (0.85, 0.94, 0.96, 0.97),
+        QualityPreset::ReducedTransparency => unreachable!(),
     };
 
+    // Slightly lift dark-mode rim visibility and keep light-mode text contrast crisp over vibrant bubbles.
+    let bar_light_range = (0.64, 1.0);
+    let bar_dark_range = (0.07, 0.46);
+    let panel_light_range = (0.70, 1.0);
+    let panel_dark_range = (0.09, 0.40);
+    let rim_polarity = if dark { 0.88 } else { 1.0 };
+
     let sidebar = Material {
-        blur: 14.0,
-        refraction: 26.0,
+        blur: 14.0 * blur_scale,
+        refraction: 26.0 * refract_scale,
         depth: 22.0,
+        outer_refraction: 3.6 * refract_scale,
+        outer_depth: 4.5,
         dispersion: 0.08 * disp_scale,
-        saturation: 1.55,
-        shadow: 0.22,
+        saturation: 1.55 * sat_boost,
+        light_range: panel_light_range,
+        dark_range: panel_dark_range,
+        rim: 0.78 * rim_polarity,
+        rim_width: 0.85,
+        rim_base: 0.34,
+        dark_edge: if dark { 0.24 } else { 0.18 },
+        light_spill: 0.22,
+        inner_glow: 0.12,
+        shadow: if dark { 0.28 } else { 0.20 },
         shadow_radius: 28.0,
         shadow_y: 10.0,
-        tint: Some(t.sidebar_glass_tint.fade(tint_scale)),
+        tint: Some(scale_tint(t.sidebar_glass_tint, tint_scale)),
         ..Material::THICK
     };
 
     let header_capsule = Material {
-        blur: 9.5,
-        refraction: 20.0,
+        blur: 9.5 * blur_scale,
+        refraction: 20.0 * refract_scale,
         depth: 14.0,
-        outer_refraction: 3.2,
+        outer_refraction: 3.2 * refract_scale,
+        outer_depth: 4.0,
         dispersion: 0.11 * disp_scale,
-        saturation: 1.60,
-        rim: 0.80,
-        shadow: 0.16,
+        saturation: 1.60 * sat_boost,
+        light_range: bar_light_range,
+        dark_range: bar_dark_range,
+        rim: 0.82 * rim_polarity,
+        rim_width: 0.85,
+        rim_base: 0.36,
+        dark_edge: if dark { 0.24 } else { 0.18 },
+        light_spill: 0.20,
+        inner_glow: 0.16,
+        shadow: if dark { 0.22 } else { 0.15 },
         shadow_radius: 18.0,
         shadow_y: 6.0,
-        tint: Some(t.header_glass_tint.fade(tint_scale)),
+        tint: Some(scale_tint(t.header_glass_tint, tint_scale)),
         ..Material::REGULAR
     };
 
     let compose_capsule = Material {
-        tint: Some(t.compose_glass_tint.fade(tint_scale)),
+        blur: 10.0 * blur_scale,
+        tint: Some(scale_tint(t.compose_glass_tint, tint_scale)),
         ..header_capsule
     };
 
     let tapback_bar = Material {
-        blur: 7.5,
-        refraction: 23.0,
+        blur: 7.5 * blur_scale,
+        refraction: 23.0 * refract_scale,
         depth: 12.0,
+        outer_refraction: 3.4 * refract_scale,
+        outer_depth: 3.8,
         dispersion: 0.16 * disp_scale,
         magnify: 1.03,
-        saturation: 1.50,
-        rim: 0.88,
-        shadow: 0.22,
+        saturation: 1.50 * sat_boost,
+        light_range: (0.60, 1.0),
+        dark_range: (0.06, 0.48),
+        rim: 0.88 * rim_polarity,
+        rim_width: 0.85,
+        rim_base: 0.38,
+        dark_edge: if dark { 0.24 } else { 0.20 },
+        light_spill: 0.20,
+        inner_glow: 0.18,
+        shadow: if dark { 0.28 } else { 0.20 },
         shadow_radius: 20.0,
         shadow_y: 7.0,
+        tint: None,
         ..Material::REGULAR
     };
 
     let modal_sheet = Material {
-        blur: 16.0,
+        blur: 16.0 * blur_scale,
+        refraction: 30.0 * refract_scale,
+        depth: 24.0,
+        outer_refraction: 3.8 * refract_scale,
+        outer_depth: 5.0,
+        dispersion: 0.09 * disp_scale,
+        saturation: 1.55 * sat_boost,
+        light_range: panel_light_range,
+        dark_range: panel_dark_range,
+        rim: 0.80 * rim_polarity,
+        rim_width: 0.9,
+        rim_base: 0.34,
+        shadow: if dark { 0.34 } else { 0.24 },
+        shadow_radius: 34.0,
+        shadow_y: 14.0,
+        tint: Some(scale_tint(t.sidebar_glass_tint, tint_scale * 1.05)),
         ..Material::THICK
     };
 

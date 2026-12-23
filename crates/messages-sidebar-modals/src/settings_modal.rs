@@ -1,0 +1,775 @@
+//! Liquid Glass Settings Modal with 4 segmented tabs: General, Contacts, iCloud & Sync,
+//! and Account & Doctor diagnostics.
+
+use std::path::PathBuf;
+
+use messages_theme::{AvatarPainter, ImageRole, MsgIcon, TextureCache, paint_icon};
+use messages_types::{
+    AppearanceMode, BackendCommand, BackendHandle, ContactEntry, GlassPresets, QualityPreset,
+    ThemeTokens, UiState, normalize_handle, pretty_handle,
+};
+use rust_glass::context::Cursor;
+use rust_glass::input::Key;
+use rust_glass::prelude::{
+    Button, Color, Context, Corner, Glass, Icon, Id, Order, ProgressBar, Rect, ScrollArea,
+    Segmented, Sense, SettingsRow, Slider, Spinner, TextEdit, TextStyle, Toggle, Ui, Vec2, Weight,
+    vec2,
+};
+
+use crate::helpers::{
+    color_seed_for, modal_card_fill, modal_card_stroke, truncate_chars, try_texture,
+};
+
+/// Persistent UI controller state for the Liquid Glass Settings Modal.
+#[derive(Clone, Debug, Default)]
+pub struct SettingsModalState {
+    /// Active tab index (`0 = General`, `1 = Contacts`, `2 = iCloud & Sync`, `3 = Account & Doctor`).
+    pub active_tab: usize,
+    /// Filter query on the Contacts tab.
+    pub contact_search: String,
+    /// Whether the inline Add/Edit Contact form is expanded.
+    pub show_contact_form: bool,
+    /// Contact form fields.
+    pub form_uri: String,
+    pub form_display_name: String,
+    pub form_nickname: String,
+    pub form_avatar_path: Option<PathBuf>,
+}
+
+impl SettingsModalState {
+    /// Create a fresh [`SettingsModalState`] starting on the General tab.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Open directly on the Account & Doctor diagnostics tab.
+    pub fn select_doctor_tab(&mut self) {
+        self.active_tab = 3;
+    }
+
+    fn reset_contact_form(&mut self) {
+        self.form_uri.clear();
+        self.form_display_name.clear();
+        self.form_nickname.clear();
+        self.form_avatar_path = None;
+    }
+}
+
+/// Paint the centered Liquid Glass Settings Modal in `Order::Modal`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_settings_modal(
+    ctx: &mut Context,
+    modal_state: &mut SettingsModalState,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    textures: &mut TextureCache,
+    tokens: &ThemeTokens,
+    glass: &GlassPresets,
+    viewport: Rect,
+) {
+    if !state.settings_open {
+        return;
+    }
+
+    let id = Id::new("messages_settings_modal");
+    let layer = ctx.layer(id, Order::Modal);
+    let modal_w = 590.0_f32.min((viewport.width() - 32.0).max(380.0));
+    let modal_h = 560.0_f32.min((viewport.height() - 48.0).max(360.0));
+    let modal_rect = Rect::from_center_size(viewport.center(), vec2(modal_w, modal_h))
+        .snap(ctx.pixels_per_point);
+
+    let dim_resp = ctx.interact(id.with("dim"), viewport, Rect::EVERYTHING, layer, Sense::Click);
+    ctx.interact(id.with("block"), modal_rect, Rect::EVERYTHING, layer, Sense::Hover);
+
+    let mut g = Glass::new(modal_rect, Corner::Radius(30.0), glass.modal_sheet);
+    let backdrop = ctx.prepare_glass(id, &mut g, false);
+    {
+        let mut p = ctx.painter(layer, viewport.expand(64.0));
+        p.fill(viewport.expand(64.0), 0.0, Color::black(0.32));
+        p.glass(&g);
+    }
+
+    state.marks.set("settings_modal", modal_rect);
+
+    let mut close_now = dim_resp.clicked || ctx.input.take_key(Key::Escape);
+    let mut open_wizard = false;
+    let mut trigger_cloudkit = false;
+    let mut trigger_doctor = false;
+    let mut import_vcard = false;
+    let mut pick_contact_avatar = false;
+    let mut save_contact_entry: Option<ContactEntry> = None;
+    let mut delete_contact_uri: Option<String> = None;
+
+    let inner = modal_rect.shrink(20.0);
+    let mut ui = Ui::new(ctx, layer, id, inner);
+    ui.surface = backdrop.surface();
+    ui.clip = modal_rect.shrink(2.0);
+    ui.spacing = 12.0;
+
+    // ---- Top Title Bar ----
+    let bar_w = ui.available_width();
+    let bar_r = ui.allocate(vec2(bar_w, 30.0));
+    let tl = ui.layout_text("Settings", &TextStyle::new(18.0).weight(Weight::Bold));
+    let tc = ui.surface.text_color();
+    ui.painter()
+        .text(vec2(bar_r.min.x + 2.0, bar_r.center().y - tl.size.y * 0.5), &tl, tc);
+
+    let close_r = Rect::from_min_size(vec2(bar_r.max.x - 28.0, bar_r.min.y + 1.0), Vec2::splat(28.0));
+    let close_resp = ui.interact(id.with("close_btn"), close_r, Sense::Click);
+    if close_resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    let close_bg = ui
+        .surface
+        .fill_color()
+        .fade(if close_resp.hovered { 1.1 } else { 0.7 });
+    let close_fg = ui.surface.text_color();
+    ui.painter().fill(close_r, Corner::Capsule, close_bg);
+    ui.painter().icon(close_r.center(), 13.0, Icon::Close, close_fg);
+    if close_resp.clicked {
+        close_now = true;
+    }
+
+    // ---- Tahoe Pill Tab Bar (surface fill on glass, avoiding Glass-on-Glass extra GPU pass) ----
+    let tab_w = ui.available_width();
+    let tab_bar_r = ui.allocate(vec2(tab_w, 34.0));
+    let track_bg = ui.surface.fill_color();
+    ui.painter().fill(tab_bar_r, Corner::Capsule, track_bg);
+    let tab_labels = ["General", "Contacts", "iCloud & Sync", "Account & Doctor"];
+    let seg_w = (tab_w - 6.0) / tab_labels.len() as f32;
+    for (idx, label) in tab_labels.iter().enumerate() {
+        let seg_r = Rect::from_min_size(
+            vec2(tab_bar_r.min.x + 3.0 + idx as f32 * seg_w, tab_bar_r.min.y + 3.0),
+            vec2(seg_w, 28.0),
+        );
+        let seg_resp = ui.interact(id.with(("tab", idx)), seg_r, Sense::Click);
+        if seg_resp.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        let active = modal_state.active_tab == idx;
+        if active {
+            let pill_bg = if tokens.dark {
+                Color::white(0.22)
+            } else {
+                Color::WHITE
+            };
+            ui.painter().fill(seg_r, Corner::Capsule, pill_bg);
+        } else if seg_resp.hovered {
+            let hover_bg = ui.surface.fill_color().fade(0.65);
+            ui.painter().fill(seg_r, Corner::Capsule, hover_bg);
+        }
+        let fg = if active {
+            ui.surface.text_color()
+        } else {
+            ui.surface.secondary_color()
+        };
+        let tl = ui.layout_text(
+            label,
+            &TextStyle::new(12.5).weight(if active { Weight::Semibold } else { Weight::Medium }),
+        );
+        ui.painter().text_centered(seg_r, &tl, fg, 1.0);
+        if seg_resp.clicked {
+            modal_state.active_tab = idx;
+            ui.ctx.request_repaint();
+        }
+    }
+
+    let body_h = ui.available_height().max(120.0);
+    ScrollArea::new()
+        .id("settings_modal_body")
+        .height(body_h)
+        .fade(8.0, 14.0)
+        .show(&mut ui, |ui| {
+            ui.spacing = 12.0;
+            match modal_state.active_tab {
+                0 => paint_general_tab(ui, state, tokens),
+                1 => paint_contacts_tab(
+                    ui,
+                    modal_state,
+                    state,
+                    textures,
+                    tokens,
+                    &mut import_vcard,
+                    &mut pick_contact_avatar,
+                    &mut save_contact_entry,
+                    &mut delete_contact_uri,
+                ),
+                2 => paint_icloud_tab(ui, state, tokens, &mut trigger_cloudkit),
+                _ => paint_doctor_tab(ui, state, tokens, &mut trigger_doctor, &mut open_wizard),
+            }
+        });
+
+    // Apply side effects cleanly
+    if trigger_cloudkit {
+        backend.send(BackendCommand::TriggerCloudKitSync);
+    }
+    if trigger_doctor {
+        backend.send(BackendCommand::RunDoctorCheck {
+            verify_live_ids: true,
+        });
+    }
+    if open_wizard {
+        state.settings_open = false;
+        state.setup_wizard_open = true;
+        return;
+    }
+    if import_vcard {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Import Contacts vCard (.vcf)")
+            .add_filter("vCard", &["vcf"])
+            .pick_file()
+        {
+            backend.send(BackendCommand::ImportVCard { path });
+            ctx.toast(Some(Icon::Check), "Importing vCard contacts…");
+        }
+    }
+    if pick_contact_avatar {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose Contact Avatar")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+        {
+            modal_state.form_avatar_path = Some(path);
+        }
+    }
+    if let Some(entry) = save_contact_entry {
+        let uri = entry.uri.clone();
+        state.contacts.insert(uri.clone(), entry.clone());
+        let new_title = state.display_name_for(&uri);
+        if let Some(chat) = state
+            .chats
+            .iter_mut()
+            .find(|c| !c.is_group && c.participants.iter().any(|p| p == &uri))
+        {
+            chat.display_title = new_title;
+        }
+        backend.send(BackendCommand::UpsertContact(entry));
+        modal_state.show_contact_form = false;
+        modal_state.reset_contact_form();
+        ctx.toast(Some(Icon::Check), "Contact saved");
+    }
+    if let Some(uri) = delete_contact_uri {
+        state.contacts.remove(&uri);
+        backend.send(BackendCommand::DeleteContact { uri });
+    }
+    if close_now {
+        state.settings_open = false;
+    }
+}
+
+fn paint_general_tab(ui: &mut Ui, state: &mut UiState, tokens: &ThemeTokens) {
+    // Appearance & Liquid Glass Card
+    settings_card(ui, tokens, "Appearance & Liquid Glass", |ui| {
+        let mut app_idx = match state.appearance {
+            AppearanceMode::Auto => 0,
+            AppearanceMode::Light => 1,
+            AppearanceMode::Dark => 2,
+        };
+        SettingsRow::new("Appearance")
+            .icon(Icon::Palette, tokens.imessage_blue_solid)
+            .show(ui, |ui| {
+                if ui
+                    .add(Segmented::new(&mut app_idx, &["Auto", "Light", "Dark"]).width(210.0))
+                    .changed
+                {
+                    state.appearance = match app_idx {
+                        1 => AppearanceMode::Light,
+                        2 => AppearanceMode::Dark,
+                        _ => AppearanceMode::Auto,
+                    };
+                }
+            });
+
+        let mut qual_idx = match state.quality_preset {
+            QualityPreset::Ultra => 0,
+            QualityPreset::Balanced => 1,
+            QualityPreset::ReducedTransparency => 2,
+        };
+        SettingsRow::new("Glass Quality")
+            .icon(Icon::Layers, Color::PURPLE)
+            .show(ui, |ui| {
+                if ui
+                    .add(
+                        Segmented::new(&mut qual_idx, &["Ultra", "Balanced", "Reduced"])
+                            .width(236.0),
+                    )
+                    .changed
+                {
+                    state.quality_preset = match qual_idx {
+                        0 => QualityPreset::Ultra,
+                        2 => QualityPreset::ReducedTransparency,
+                        _ => QualityPreset::Balanced,
+                    };
+                }
+            });
+
+        let tint_pct = (state.glass_tint * 100.0).round() as u32;
+        SettingsRow::new(&format!("Glass Frost Tint ({tint_pct}%)"))
+            .icon(Icon::Drop, Color::TEAL)
+            .show(ui, |ui| {
+                ui.add(
+                    Slider::new(&mut state.glass_tint, 0.0..=1.0)
+                        .width(180.0)
+                        .tint(tokens.imessage_blue_solid),
+                );
+            });
+    });
+
+    // Messaging & Notifications Card
+    settings_card(ui, tokens, "Messaging & Privacy", |ui| {
+        SettingsRow::new("Send Read Receipts")
+            .icon(Icon::Check, tokens.pq3_verified_pill_fg)
+            .show(ui, |ui| {
+                ui.add(Toggle::new(&mut state.send_read_receipts));
+            });
+
+        SettingsRow::new("Desktop Notifications")
+            .icon(Icon::Bell, tokens.status_warning)
+            .show(ui, |ui| {
+                ui.add(Toggle::new(&mut state.notifications_enabled));
+            });
+
+        SettingsRow::new("Show Notification Previews")
+            .icon(Icon::Eye, Color::INDIGO)
+            .show(ui, |ui| {
+                ui.add_enabled(state.notifications_enabled, |ui| {
+                    ui.add(Toggle::new(&mut state.show_notification_previews));
+                });
+            });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_contacts_tab(
+    ui: &mut Ui,
+    modal_state: &mut SettingsModalState,
+    state: &UiState,
+    textures: &mut TextureCache,
+    tokens: &ThemeTokens,
+    import_vcard: &mut bool,
+    pick_avatar: &mut bool,
+    save_contact: &mut Option<ContactEntry>,
+    delete_contact: &mut Option<String>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing = 8.0;
+        let search_w = (ui.available_width() - 224.0).max(120.0);
+        ui.add(
+            TextEdit::new(&mut modal_state.contact_search)
+                .hint("Search contacts…")
+                .search()
+                .width(search_w),
+        );
+        if ui
+            .add(Button::new("Add").icon(Icon::Plus).small().width(76.0))
+            .clicked
+        {
+            modal_state.reset_contact_form();
+            modal_state.show_contact_form = !modal_state.show_contact_form;
+        }
+        if ui
+            .add(Button::new("Import .vcf").icon(Icon::Download).small().width(132.0))
+            .clicked
+        {
+            *import_vcard = true;
+        }
+    });
+
+    if modal_state.show_contact_form {
+        settings_card(ui, tokens, "Add / Edit Contact", |ui| {
+            ui.add(
+                TextEdit::new(&mut modal_state.form_uri)
+                    .hint("Handle (alice@example.com or +14085550199)")
+                    .width(ui.available_width()),
+            );
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                let half = (ui.available_width() - 8.0) * 0.5;
+                ui.add(
+                    TextEdit::new(&mut modal_state.form_display_name)
+                        .hint("Display Name")
+                        .width(half),
+                );
+                ui.add(
+                    TextEdit::new(&mut modal_state.form_nickname)
+                        .hint("Nickname (optional)")
+                        .width(half),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                let av_lbl = modal_state
+                    .form_avatar_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(|n| format!("Avatar: {}", truncate_chars(n, 16)))
+                    .unwrap_or_else(|| "Choose Avatar…".to_owned());
+                if ui.add(Button::new(&av_lbl).icon(Icon::Photo).small()).clicked {
+                    *pick_avatar = true;
+                }
+                if ui.add(Button::new("Cancel").small().plain()).clicked {
+                    modal_state.show_contact_form = false;
+                }
+                let can_save = !modal_state.form_uri.trim().is_empty()
+                    && !modal_state.form_display_name.trim().is_empty();
+                ui.add_enabled(can_save, |ui| {
+                    if ui.add(Button::new("Save").small().prominent()).clicked {
+                        let uri = normalize_handle(&modal_state.form_uri);
+                        let nick = modal_state.form_nickname.trim();
+                        *save_contact = Some(ContactEntry {
+                            color_seed: color_seed_for(&uri),
+                            uri,
+                            display_name: modal_state.form_display_name.trim().to_owned(),
+                            nickname: (!nick.is_empty()).then(|| nick.to_owned()),
+                            avatar_path: modal_state.form_avatar_path.clone(),
+                        });
+                    }
+                });
+            });
+        });
+    }
+
+    let q = modal_state.contact_search.trim().to_ascii_lowercase();
+    let mut contacts: Vec<&ContactEntry> = state
+        .contacts
+        .values()
+        .filter(|c| {
+            q.is_empty()
+                || c.display_name.to_ascii_lowercase().contains(&q)
+                || c.nickname
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+                || c.uri.to_ascii_lowercase().contains(&q)
+                || pretty_handle(&c.uri).to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+    contacts.sort_by(|a, b| a.display_name.cmp(&b.display_name).then_with(|| a.uri.cmp(&b.uri)));
+
+    if contacts.is_empty() {
+        ui.caption("No contacts match your filter. Click Add or Import .vcf to populate contacts.");
+    } else {
+        for c in contacts {
+            let row_w = ui.available_width();
+            let row_r = ui.allocate(vec2(row_w, 50.0));
+            ui.painter()
+                .fill(row_r, Corner::Radius(14.0), modal_card_fill(tokens));
+            ui.painter()
+                .stroke(row_r, Corner::Radius(14.0), 1.0, modal_card_stroke(tokens));
+
+            let av_r = Rect::from_min_size(
+                vec2(row_r.min.x + 10.0, row_r.center().y - 16.0),
+                Vec2::splat(32.0),
+            );
+            let av_img = try_texture(ui.ctx, textures, c.avatar_path.as_deref(), ImageRole::Avatar);
+            AvatarPainter::paint_avatar(ui, av_r, &c.display_name, &c.uri, av_img, tokens);
+
+            let tc = ui.surface.text_color();
+            let sc = ui.surface.secondary_color();
+            let name_txt = match c.nickname.as_deref().filter(|s| !s.is_empty()) {
+                Some(n) => format!("{} ({n})", c.display_name),
+                None => c.display_name.clone(),
+            };
+            let nl = ui.layout_text(
+                &truncate_chars(&name_txt, 32),
+                &TextStyle::new(13.5).weight(Weight::Semibold),
+            );
+            let ul = ui.layout_text(
+                &truncate_chars(&pretty_handle(&c.uri), 34),
+                &TextStyle::new(11.5),
+            );
+            ui.painter()
+                .text(vec2(av_r.max.x + 10.0, row_r.min.y + 7.0), &nl, tc);
+            ui.painter()
+                .text(vec2(av_r.max.x + 10.0, row_r.min.y + 26.0), &ul, sc);
+
+            let del_r = Rect::from_min_size(
+                vec2(row_r.max.x - 36.0, row_r.center().y - 14.0),
+                Vec2::splat(28.0),
+            );
+            let edit_r = Rect::from_min_size(
+                vec2(del_r.min.x - 34.0, row_r.center().y - 14.0),
+                Vec2::splat(28.0),
+            );
+            let edit_resp = ui.interact(Id::new(("edit_contact", &c.uri)), edit_r, Sense::Click);
+            if edit_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+                let bg = ui.surface.fill_color();
+                ui.painter().fill(edit_r, Corner::Capsule, bg);
+            }
+            ui.painter()
+                .icon(edit_r.center(), 14.0, Icon::Pencil, tokens.imessage_blue_solid);
+            if edit_resp.clicked {
+                modal_state.form_uri = c.uri.clone();
+                modal_state.form_display_name = c.display_name.clone();
+                modal_state.form_nickname = c.nickname.clone().unwrap_or_default();
+                modal_state.form_avatar_path = c.avatar_path.clone();
+                modal_state.show_contact_form = true;
+            }
+
+            let del_resp = ui.interact(Id::new(("del_contact", &c.uri)), del_r, Sense::Click);
+            if del_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+                ui.painter()
+                    .fill(del_r, Corner::Capsule, tokens.destructive_red.alpha(0.18));
+            }
+            ui.painter()
+                .icon(del_r.center(), 14.0, Icon::Trash, tokens.destructive_red);
+            if del_resp.clicked {
+                *delete_contact = Some(c.uri.clone());
+            }
+        }
+    }
+}
+
+fn paint_icloud_tab(
+    ui: &mut Ui,
+    state: &UiState,
+    tokens: &ThemeTokens,
+    trigger_cloudkit: &mut bool,
+) {
+    let (synced_count, running, status_text) = &state.cloudkit_sync_status;
+    settings_card(ui, tokens, "Messages in iCloud (CloudKit Manatee)", |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            if *running {
+                ui.add(Spinner::new().size(16.0));
+                ui.strong("Syncing messageManateeZone…");
+            } else {
+                let ic_pos = ui.next_pos() + vec2(8.0, 9.0);
+                ui.painter()
+                    .icon(ic_pos, 15.0, Icon::Check, tokens.pq3_verified_pill_fg);
+                ui.space(22.0);
+                ui.strong("CloudKit Sync Status");
+            }
+        });
+
+        ui.secondary(status_text);
+        ui.caption(&format!(
+            "Synchronized messages in local encrypted store: {synced_count}"
+        ));
+
+        let progress = if *running {
+            0.55
+        } else if *synced_count > 0 {
+            1.0
+        } else {
+            0.0
+        };
+        ui.add(
+            ProgressBar::new(progress)
+                .height(7.0)
+                .tint(tokens.imessage_blue_solid),
+        );
+
+        ui.space(4.0);
+        ui.add_enabled(!*running, |ui| {
+            if ui
+                .add(
+                    Button::new("Sync Messages from iCloud Now")
+                        .icon(Icon::Download)
+                        .prominent(),
+                )
+                .clicked
+            {
+                *trigger_cloudkit = true;
+            }
+        });
+    });
+}
+
+fn paint_doctor_tab(
+    ui: &mut Ui,
+    state: &mut UiState,
+    tokens: &ThemeTokens,
+    trigger_doctor: &mut bool,
+    open_wizard: &mut bool,
+) {
+    let doc = &state.doctor;
+
+    // Native Aurora SEP BAA Hardware Status hero banner
+    let banner_w = ui.available_width();
+    let banner_r = ui.allocate(vec2(banner_w, 46.0));
+    let (b_bg, b_fg, b_text) = if doc.aurora_sep_available {
+        (
+            tokens.pq3_verified_pill_bg,
+            tokens.pq3_verified_pill_fg,
+            "Native Aurora SEP BAA Hardware Attestation Active",
+        )
+    } else {
+        (
+            tokens.status_warning.alpha(0.18),
+            tokens.status_warning,
+            "Aurora SEP Socket Unavailable (Remote / Software BAA Mode)",
+        )
+    };
+    ui.painter().fill(banner_r, Corner::Radius(14.0), b_bg);
+    ui.painter()
+        .stroke(banner_r, Corner::Radius(14.0), 1.0, b_fg.alpha(0.35));
+    paint_icon(
+        ui,
+        vec2(banner_r.min.x + 22.0, banner_r.center().y),
+        18.0,
+        MsgIcon::ShieldCheckPq3,
+        b_fg,
+    );
+    let bl = ui.layout_text(b_text, &TextStyle::new(13.0).weight(Weight::Semibold));
+    ui.painter().text(
+        vec2(banner_r.min.x + 38.0, banner_r.center().y - bl.size.y * 0.5),
+        &bl,
+        b_fg,
+    );
+
+    // Full 8-subsystem Doctor Report card
+    settings_card(ui, tokens, "Account & Subsystem Doctor", |ui| {
+        doctor_row(
+            ui,
+            "ClearADI Provisioning",
+            if doc.adi_provisioned {
+                "Provisioned"
+            } else {
+                "Missing"
+            },
+            if doc.adi_provisioned {
+                tokens.pq3_verified_pill_fg
+            } else {
+                tokens.destructive_red
+            },
+        );
+        doctor_row(
+            ui,
+            "Apple ID DSID",
+            doc.login_dsid.as_deref().unwrap_or("Not signed in"),
+            if doc.login_dsid.is_some() {
+                tokens.pq3_verified_pill_fg
+            } else {
+                tokens.status_warning
+            },
+        );
+        doctor_row(
+            ui,
+            "IDS Auth Certificate",
+            &format_days_left(doc.ids_auth_valid_days),
+            days_color(doc.ids_auth_valid_days, tokens),
+        );
+        let push_label = match (doc.push_mode.as_deref(), doc.push_valid_days) {
+            (Some(mode), Some(days)) => format!("{mode} · {days}d left"),
+            (Some(mode), None) => mode.to_owned(),
+            (None, Some(days)) => format!("{days}d left"),
+            (None, None) => "Not enrolled".to_owned(),
+        };
+        doctor_row(
+            ui,
+            "APNs 3-Year BAA Token",
+            &push_label,
+            days_color(doc.push_valid_days, tokens),
+        );
+        doctor_row(
+            ui,
+            "IDS Registration Cert",
+            &format_days_left(doc.ids_cert_valid_days),
+            days_color(doc.ids_cert_valid_days, tokens),
+        );
+        doctor_row(
+            ui,
+            "PQ3 / NGM Fingerprint",
+            doc.pq3_fingerprint.as_deref().unwrap_or("Unavailable"),
+            if doc.pq3_fingerprint.is_some() {
+                tokens.pq3_verified_pill_fg
+            } else {
+                tokens.status_warning
+            },
+        );
+        let (live_txt, live_c) = match doc.live_ids_verified {
+            Some(true) => ("Verified (Self-Query OK)", tokens.pq3_verified_pill_fg),
+            Some(false) => ("Unreachable", tokens.destructive_red),
+            None => ("Not tested yet", ui.surface.secondary_color()),
+        };
+        doctor_row(ui, "Live IDS Verification", live_txt, live_c);
+    });
+
+    ui.horizontal(|ui| {
+        ui.spacing = 10.0;
+        let verify_resp = ui.add(Button::new("Run Live Verification").icon(Icon::Check).prominent());
+        state.marks.set("doctor_verify_btn", verify_resp.rect);
+        if verify_resp.clicked {
+            *trigger_doctor = true;
+        }
+        let wiz_resp = ui.add(Button::new("Open Setup Wizard").icon(Icon::Sliders));
+        state.marks.set("doctor_open_wizard_btn", wiz_resp.rect);
+        if wiz_resp.clicked {
+            *open_wizard = true;
+        }
+    });
+}
+
+fn settings_card(ui: &mut Ui, tokens: &ThemeTokens, title: &str, f: impl FnOnce(&mut Ui)) {
+    let w = ui.available_width();
+    let card_id = ui.next_id();
+    let est_h = ui
+        .ctx
+        .try_get::<CardMem>(card_id)
+        .map(|m| m.0)
+        .unwrap_or(140.0);
+    let start = ui.next_pos();
+    let bg_rect = Rect::from_min_size(start, vec2(w, est_h));
+    ui.painter()
+        .fill(bg_rect, Corner::Radius(18.0), modal_card_fill(tokens));
+    ui.painter()
+        .stroke(bg_rect, Corner::Radius(18.0), 1.0, modal_card_stroke(tokens));
+
+    let inner = Rect::from_min_size(start + vec2(14.0, 12.0), vec2((w - 28.0).max(80.0), 2000.0));
+    let (_, used) = ui.in_rect_sized(("settings_card_inner", card_id), inner, |ui| {
+        ui.spacing = 8.0;
+        let tl = TextStyle::new(13.5).weight(Weight::Semibold);
+        let tc = ui.surface.text_color();
+        ui.styled_text(title, tl, tc);
+        f(ui);
+    });
+    let actual_h = used.y + 24.0;
+    if (actual_h - est_h).abs() > 0.5 {
+        ui.ctx.set(card_id, CardMem(actual_h));
+        ui.ctx.request_relayout();
+    }
+    ui.allocate(vec2(w, actual_h));
+}
+
+#[derive(Clone, Copy, Default)]
+struct CardMem(f32);
+
+fn doctor_row(ui: &mut Ui, label: &str, value: &str, status_color: Color) {
+    let w = ui.available_width();
+    let r = ui.allocate(vec2(w, 26.0));
+    let dot = Rect::from_center_size(vec2(r.min.x + 6.0, r.center().y), Vec2::splat(7.5));
+    ui.painter().fill(dot, Corner::Capsule, status_color);
+
+    let ll = ui.layout_text(label, &TextStyle::new(13.0).weight(Weight::Medium));
+    let vl = ui.layout_text(
+        &truncate_chars(value, 32),
+        &TextStyle::new(12.0).mono(),
+    );
+    let tc = ui.surface.text_color();
+    ui.painter()
+        .text(vec2(r.min.x + 18.0, r.center().y - ll.size.y * 0.5), &ll, tc);
+    ui.painter().text(
+        vec2(r.max.x - vl.size.x, r.center().y - vl.size.y * 0.5),
+        &vl,
+        status_color,
+    );
+}
+
+fn format_days_left(days: Option<i64>) -> String {
+    match days {
+        Some(d) if d > 0 => format!("{d} days left"),
+        Some(_) => "Expired".to_owned(),
+        None => "Missing".to_owned(),
+    }
+}
+
+fn days_color(days: Option<i64>, tokens: &ThemeTokens) -> Color {
+    match days {
+        Some(d) if d > 14 => tokens.pq3_verified_pill_fg,
+        Some(d) if d > 0 => tokens.status_warning,
+        _ => tokens.destructive_red,
+    }
+}

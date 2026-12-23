@@ -1,0 +1,1040 @@
+//! Inline media, file attachment cards, scrubbable 36-bar audio waveform pill,
+//! Rich URL previews, and iOS 26 Ecosystem Balloon cards (`ParsedBalloon`).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use messages_theme::{ImageRole, MsgIcon, TextureCache, TextureState, paint_icon};
+use messages_types::{
+    BackendCommand, BackendHandle, MessageItem, ParsedBalloon, StoredAttachment, ThemeTokens,
+    UiState,
+};
+use rust_glass::context::{Cursor, HostCommand};
+use rust_glass::prelude::{
+    Color, Corner, Icon, Id, Rect, Sense, TextStyle, Ui, Vec2, Weight, rect, vec2,
+};
+
+/// Silent visual playback & scrub state for interactive Audio Message waveform pills.
+/// Never opens an audio sink or auto-plays; advances only while explicitly toggled by the user.
+#[derive(Clone, Debug, Default)]
+pub struct AudioPlaybackState {
+    pub playing_guid: Option<String>,
+    pub progress_by_guid: HashMap<String, f32>,
+    last_tick_s: f64,
+}
+
+impl AudioPlaybackState {
+    /// Current normalized playhead (`0.0..=1.0`) for `guid`.
+    pub fn progress(&self, guid: &str) -> f32 {
+        self.progress_by_guid.get(guid).copied().unwrap_or(0.0)
+    }
+
+    /// Returns `true` if `guid` is currently playing.
+    pub fn is_playing(&self, guid: &str) -> bool {
+        self.playing_guid.as_deref() == Some(guid)
+    }
+
+    /// Toggle play/pause on explicit user click.
+    pub fn toggle(&mut self, guid: &str, now_s: f64) {
+        if self.playing_guid.as_deref() == Some(guid) {
+            self.playing_guid = None;
+        } else {
+            self.playing_guid = Some(guid.to_owned());
+            self.last_tick_s = now_s;
+            let entry = self.progress_by_guid.entry(guid.to_owned()).or_insert(0.0);
+            if *entry >= 0.99 {
+                *entry = 0.0;
+            }
+        }
+    }
+
+    /// Set normalized playhead directly from scrubbing.
+    pub fn set_progress(&mut self, guid: &str, frac: f32) {
+        self.progress_by_guid
+            .insert(guid.to_owned(), frac.clamp(0.0, 1.0));
+    }
+
+    /// Advance active visual playhead for `guid` if playing, returning `true` while advancing.
+    pub fn advance(&mut self, guid: &str, now_s: f64, duration_s: f32) -> bool {
+        if self.playing_guid.as_deref() != Some(guid) {
+            return false;
+        }
+        let dt = (now_s - self.last_tick_s).clamp(0.0, 0.1) as f32;
+        self.last_tick_s = now_s;
+        let entry = self.progress_by_guid.entry(guid.to_owned()).or_insert(0.0);
+        *entry += dt / duration_s.max(1.0);
+        if *entry >= 1.0 {
+            *entry = 0.0;
+            self.playing_guid = None;
+            return false;
+        }
+        true
+    }
+}
+
+/// Returns `true` when `att` represents an inline renderable image attachment.
+pub fn is_image_attachment(att: &StoredAttachment) -> bool {
+    if let Some(mime) = att.mime_type.as_deref() {
+        if mime.starts_with("image/") {
+            return true;
+        }
+    }
+    if let Some(name) = att.filename.as_deref() {
+        let lower = name.to_ascii_lowercase();
+        return lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".heic");
+    }
+    false
+}
+
+/// Format a byte count into human-readable units (`"48 KB"`, `"2.4 MB"`).
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// Paint an inline photo attachment with aspect-fit rounding, pending shimmer, `Context::morph`
+/// handoff into the Lightbox, and deterministic QA marks (`inline_photo_1`, etc.).
+///
+/// Returns `(photo_rect, secondary_clicked)`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_inline_photo(
+    ui: &mut Ui,
+    msg: &MessageItem,
+    att: &StoredAttachment,
+    origin: Vec2,
+    max_width: f32,
+    photo_ordinal: usize,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    textures: &mut TextureCache,
+    tokens: &ThemeTokens,
+) -> (Rect, bool) {
+    let max_w = max_width.clamp(140.0, 280.0);
+    let max_h = 300.0f32;
+    let mut target_size = vec2(max_w.min(264.0), 186.0);
+
+    let local_path = att.local_path.as_deref().map(PathBuf::from);
+    let tex_state = match &local_path {
+        Some(p) => textures.get_or_request(ui.ctx, p, ImageRole::TimelineThumb),
+        None => TextureState::Pending,
+    };
+
+    if let TextureState::Ready(entry) = tex_state {
+        if entry.width > 0 && entry.height > 0 {
+            let aspect = entry.width as f32 / entry.height as f32;
+            let mut w = max_w;
+            let mut h = w / aspect;
+            if h > max_h {
+                h = max_h;
+                w = h * aspect;
+            }
+            target_size = vec2(w.clamp(110.0, max_w), h.clamp(90.0, max_h));
+        }
+    }
+
+    let photo_rect = Rect::from_min_size(origin, target_size);
+    state
+        .marks
+        .set(format!("inline_photo_{photo_ordinal}"), photo_rect);
+    state
+        .marks
+        .set(format!("inline_photo_{}", att.guid), photo_rect);
+
+    let id = ui.make_id(("inline_photo", &msg.guid, &att.guid));
+    let resp = ui.interact(id, photo_rect, Sense::Click);
+    if resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    let morph_key = Id::new(format!("media_photo_{}", att.guid));
+    let lightbox_owns_this = state
+        .lightbox_target
+        .as_ref()
+        .is_some_and(|(_, ag, _)| ag == &att.guid);
+    let drawn_rect = if lightbox_owns_this {
+        photo_rect
+    } else {
+        ui.ctx.morph(morph_key, Id::new("timeline"), photo_rect)
+    };
+
+    match tex_state {
+        TextureState::Ready(entry) => {
+            if !lightbox_owns_this {
+                ui.painter().image(
+                    drawn_rect,
+                    Corner::Radius(16.0),
+                    entry.image_id,
+                    rect(0.0, 0.0, 1.0, 1.0),
+                    Color::WHITE,
+                );
+                // Crisp subtle border around inline media for dark/light contrast.
+                ui.painter().stroke(
+                    drawn_rect,
+                    Corner::Radius(16.0),
+                    0.75,
+                    if tokens.dark {
+                        Color::white(0.10)
+                    } else {
+                        Color::black(0.07)
+                    },
+                );
+            } else {
+                // Soft resting placeholder while the image is lifted into the Lightbox.
+                ui.painter().fill(
+                    photo_rect,
+                    Corner::Radius(16.0),
+                    tokens.incoming_bubble_fill.fade(0.45),
+                );
+            }
+        }
+        TextureState::Pending => {
+            // Subtle static/tinted placeholder (does NOT spam request_repaint at idle when no download).
+            let bg = if tokens.dark {
+                Color::hex(0x222328)
+            } else {
+                Color::hex(0xE2E4EC)
+            };
+            ui.painter().fill(photo_rect, Corner::Radius(16.0), bg);
+            ui.painter().icon(
+                photo_rect.center() - vec2(0.0, 10.0),
+                28.0,
+                Icon::Photo,
+                tokens.incoming_text_secondary,
+            );
+            let caption = att
+                .filename
+                .as_deref()
+                .unwrap_or("Loading photo…");
+            let cl = ui.layout_text(caption, &TextStyle::new(11.5).weight(Weight::Medium));
+            ui.painter().text(
+                vec2(
+                    photo_rect.center().x - cl.size.x * 0.5,
+                    photo_rect.center().y + 12.0,
+                ),
+                &cl,
+                tokens.incoming_text_secondary,
+            );
+        }
+        TextureState::Failed => {
+            ui.painter().fill(
+                photo_rect,
+                Corner::Radius(16.0),
+                tokens.incoming_bubble_fill,
+            );
+            let cl = ui.layout_text("Unable to decode image", &TextStyle::new(12.0));
+            ui.painter()
+                .text_centered(photo_rect, &cl, tokens.incoming_text_secondary, 1.0);
+        }
+    }
+
+    if resp.clicked {
+        if let Some(path) = local_path {
+            state.lightbox_target = Some((msg.guid.clone(), att.guid.clone(), path));
+            ui.ctx.request_repaint();
+        } else {
+            backend.send(BackendCommand::DownloadAttachment {
+                chat_id: msg.chat_id.clone(),
+                msg_guid: msg.guid.clone(),
+                attachment_guid: att.guid.clone(),
+            });
+        }
+    }
+
+    (photo_rect, resp.secondary_clicked)
+}
+
+const FILE_CARD_CHROME_W: f32 = 108.0; // 10 left + 40 badge + 10 gap + 10 gap + 28 button + 10 right
+
+fn file_size_subtitle(att: &StoredAttachment) -> String {
+    match (att.size, att.local_path.is_some()) {
+        (Some(sz), true) => format!("{} · Ready", format_bytes(sz)),
+        (Some(sz), false) => format!("{} · Click to download", format_bytes(sz)),
+        (None, true) => "Ready to open".to_owned(),
+        (None, false) => "Click to download".to_owned(),
+    }
+}
+
+/// Measure the ideal width for a document/file attachment card so its filename and subtitle
+/// render cleanly without clipping, capped to `max_width`.
+pub fn measure_file_card_width(ui: &mut Ui, att: &StoredAttachment, max_width: f32) -> f32 {
+    let filename = att.filename.as_deref().unwrap_or("Attachment");
+    let subtitle = file_size_subtitle(att);
+    let name_w = ui
+        .layout_text(filename, &TextStyle::new(13.0).weight(Weight::Semibold))
+        .size
+        .x;
+    let sub_w = ui.layout_text(&subtitle, &TextStyle::new(11.0)).size.x;
+    let desired = name_w.max(sub_w) + FILE_CARD_CHROME_W;
+    desired.clamp(220.0, max_width.max(220.0))
+}
+
+/// Lay out a single line of text within `max_width`, applying trailing `"…"` only when the
+/// measured width genuinely exceeds `max_width` (never wrapping onto a second line).
+fn layout_single_line_ellipsis(
+    ui: &mut Ui,
+    text: &str,
+    style: &TextStyle,
+    max_width: f32,
+) -> std::rc::Rc<rust_glass::text::TextLayout> {
+    let full = ui.layout_text(text, style);
+    if full.size.x <= max_width {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = ui.layout_text("…", style);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let layout = ui.layout_text(&candidate, style);
+        if layout.size.x <= max_width {
+            best = layout;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+/// Paint a generic document/file attachment card (PDF, ZIP, code, binaries).
+/// Returns `(card_rect, secondary_clicked)`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_file_card(
+    ui: &mut Ui,
+    msg: &MessageItem,
+    att: &StoredAttachment,
+    origin: Vec2,
+    max_width: f32,
+    backend: &dyn BackendHandle,
+    tokens: &ThemeTokens,
+) -> (Rect, bool) {
+    let w = max_width.max(220.0);
+    let h = 60.0f32;
+    let card_rect = Rect::from_min_size(origin, vec2(w, h));
+
+    let id = ui.make_id(("file_card", &msg.guid, &att.guid));
+    let resp = ui.interact(id, card_rect, Sense::Click);
+    if resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    let bg = if msg.is_from_me {
+        Color::white(if resp.hovered { 0.20 } else { 0.14 })
+    } else if tokens.dark {
+        Color::hex(if resp.hovered { 0x323338 } else { 0x2B2C30 })
+    } else {
+        Color::hex(if resp.hovered { 0xDCDCE3 } else { 0xE6E6EC })
+    };
+    ui.painter().fill(card_rect, Corner::Radius(15.0), bg);
+
+    // Extension badge (`PDF` red, `ZIP` amber, `DOC` blue, `BIN` slate).
+    let filename = att.filename.as_deref().unwrap_or("Attachment");
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|e| e.len() <= 4 && !e.is_empty())
+        .unwrap_or("FILE")
+        .to_ascii_uppercase();
+    let badge_color = match ext.as_str() {
+        "PDF" => Color::hex(0xFF3B30),
+        "ZIP" | "TAR" | "GZ" | "XZ" => Color::hex(0xFF9500),
+        "DOC" | "DOCX" | "TXT" | "MD" | "RS" => Color::hex(0x007AFF),
+        _ => Color::hex(0x636366),
+    };
+    let badge_rect = Rect::from_min_size(card_rect.min + vec2(10.0, 10.0), vec2(40.0, 40.0));
+    ui.painter()
+        .fill(badge_rect, Corner::Radius(10.0), badge_color);
+    let ext_layout = ui.layout_text(&ext, &TextStyle::new(10.5).weight(Weight::Bold));
+    ui.painter()
+        .text_centered(badge_rect, &ext_layout, Color::WHITE, 1.0);
+
+    let primary_fg = if msg.is_from_me {
+        tokens.outgoing_text_primary
+    } else {
+        tokens.incoming_text_primary
+    };
+    let secondary_fg = if msg.is_from_me {
+        tokens.outgoing_text_secondary
+    } else {
+        tokens.incoming_text_secondary
+    };
+
+    // Trailing action icon button (Download vs Open).
+    let btn_center = vec2(card_rect.max.x - 24.0, card_rect.center().y);
+    let btn_rect = Rect::from_center_size(btn_center, vec2(28.0, 28.0));
+
+    // Filename & human byte size — single-line width-measured with clean ellipsis only on genuine overflow.
+    let text_x = badge_rect.max.x + 10.0;
+    let text_max_w = (btn_rect.min.x - 10.0 - text_x).max(60.0);
+    let name_layout = layout_single_line_ellipsis(
+        ui,
+        filename,
+        &TextStyle::new(13.0).weight(Weight::Semibold),
+        text_max_w,
+    );
+    ui.painter()
+        .text(vec2(text_x, card_rect.min.y + 12.0), &name_layout, primary_fg);
+
+    let size_label = file_size_subtitle(att);
+    let sz_layout = layout_single_line_ellipsis(
+        ui,
+        &size_label,
+        &TextStyle::new(11.0),
+        text_max_w,
+    );
+    ui.painter()
+        .text(vec2(text_x, card_rect.min.y + 33.0), &sz_layout, secondary_fg);
+
+    ui.painter().fill(
+        btn_rect,
+        Corner::Capsule,
+        if msg.is_from_me {
+            Color::white(0.22)
+        } else {
+            tokens.imessage_blue_solid.alpha(0.14)
+        },
+    );
+    let action_icon = if att.local_path.is_some() {
+        Icon::Folder
+    } else {
+        Icon::Download
+    };
+    let icon_fg = if msg.is_from_me {
+        Color::WHITE
+    } else {
+        tokens.imessage_blue_solid
+    };
+    ui.painter().icon(btn_center, 14.0, action_icon, icon_fg);
+
+    if resp.clicked {
+        if let Some(path) = att.local_path.as_deref() {
+            ui.ctx
+                .host_commands
+                .push(HostCommand::OpenUrl(format!("file://{path}")));
+        } else {
+            backend.send(BackendCommand::DownloadAttachment {
+                chat_id: msg.chat_id.clone(),
+                msg_guid: msg.guid.clone(),
+                attachment_guid: att.guid.clone(),
+            });
+        }
+    }
+
+    (card_rect, resp.secondary_clicked)
+}
+
+/// Paint an interactive 36-bar scrubbable Audio Message waveform pill (`248 × 48 pt`).
+/// Returns `(pill_rect, secondary_clicked)`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_audio_waveform_pill(
+    ui: &mut Ui,
+    msg: &MessageItem,
+    origin: Vec2,
+    audio: &mut AudioPlaybackState,
+    tokens: &ThemeTokens,
+) -> (Rect, bool) {
+    let w = 252.0f32;
+    let h = 48.0f32;
+    let pill_rect = Rect::from_min_size(origin, vec2(w, h));
+
+    let duration_label = msg
+        .text
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("0:14");
+    let duration_s = parse_duration_secs(duration_label).unwrap_or(14.0);
+
+    if audio.advance(&msg.guid, ui.ctx.time, duration_s) {
+        ui.ctx.request_repaint();
+    }
+    let playing = audio.is_playing(&msg.guid);
+    let progress = audio.progress(&msg.guid);
+
+    // Bubble shell.
+    let fill = if msg.is_from_me {
+        tokens.imessage_blue_solid
+    } else {
+        tokens.incoming_bubble_fill
+    };
+    ui.painter().fill(pill_rect, Corner::Capsule, fill);
+
+    // Leading 32×32 circular Play/Pause button.
+    let play_rect = Rect::from_center_size(
+        vec2(pill_rect.min.x + 24.0, pill_rect.center().y),
+        vec2(32.0, 32.0),
+    );
+    let play_id = ui.make_id(("audio_play", &msg.guid));
+    let play_resp = ui.interact(play_id, play_rect, Sense::Click);
+    if play_resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    let play_bg = if msg.is_from_me {
+        Color::white(if play_resp.hovered { 0.30 } else { 0.22 })
+    } else {
+        tokens.imessage_blue_solid
+    };
+    ui.painter().fill(play_rect, Corner::Capsule, play_bg);
+    ui.painter().icon(
+        play_rect.center() + vec2(if playing { 0.0 } else { 1.0 }, 0.0),
+        14.0,
+        if playing { Icon::Pause } else { Icon::Play },
+        Color::WHITE,
+    );
+    if play_resp.clicked {
+        audio.toggle(&msg.guid, ui.ctx.time);
+        ui.ctx.request_repaint();
+    }
+
+    // 36 normalized waveform bars (`width = 2.5 pt`, `gap = 2.0 pt`).
+    let wave_x0 = play_rect.max.x + 10.0;
+    let bar_count = 36usize;
+    let bar_w = 2.5f32;
+    let bar_gap = 2.0f32;
+    let wave_w = bar_count as f32 * (bar_w + bar_gap) - bar_gap;
+    let wave_rect = Rect::from_min_size(
+        vec2(wave_x0, pill_rect.min.y + 8.0),
+        vec2(wave_w, h - 16.0),
+    );
+    let scrub_id = ui.make_id(("audio_scrub", &msg.guid));
+    let scrub_resp = ui.interact(scrub_id, wave_rect, Sense::Drag);
+    if scrub_resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    if (scrub_resp.pressed || scrub_resp.held)
+        && let Some(ptr) = scrub_resp.pointer
+    {
+        let frac = ((ptr.x - wave_rect.min.x) / wave_rect.width().max(1.0)).clamp(0.0, 1.0);
+        audio.set_progress(&msg.guid, frac);
+    }
+
+    let fallback_peaks = fallback_waveform(&msg.guid, bar_count);
+    let peaks: &[f32] = msg
+        .audio_peaks
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .unwrap_or(&fallback_peaks);
+
+    let active_bar_color = if msg.is_from_me {
+        Color::WHITE
+    } else {
+        tokens.imessage_blue_solid
+    };
+    let idle_bar_color = if msg.is_from_me {
+        Color::white(0.45)
+    } else {
+        tokens.incoming_text_secondary.fade(0.55)
+    };
+
+    let cy = pill_rect.center().y;
+    for i in 0..bar_count {
+        let frac = i as f32 / bar_count as f32;
+        let peak = peaks[i % peaks.len()].clamp(0.15, 1.0);
+        let bh = (6.0 + peak * 20.0).min(26.0);
+        let bx = wave_x0 + i as f32 * (bar_w + bar_gap);
+        let br = Rect::from_min_size(vec2(bx, cy - bh * 0.5), vec2(bar_w, bh));
+        let col = if frac <= progress {
+            active_bar_color
+        } else {
+            idle_bar_color
+        };
+        ui.painter().fill(br, Corner::Capsule, col);
+    }
+
+    // Trailing duration label (`"0:14"`).
+    let dur_fg = if msg.is_from_me {
+        tokens.outgoing_text_secondary
+    } else {
+        tokens.incoming_text_secondary
+    };
+    let dur_layout = ui.layout_text(duration_label, &TextStyle::new(11.5).weight(Weight::Medium));
+    ui.painter().text(
+        vec2(
+            pill_rect.max.x - dur_layout.size.x - 12.0,
+            cy - dur_layout.size.y * 0.5,
+        ),
+        &dur_layout,
+        dur_fg,
+    );
+
+    let card_id = ui.make_id(("audio_pill", &msg.guid));
+    let card_resp = ui.interact(card_id, pill_rect, Sense::Hover);
+    (pill_rect, card_resp.secondary_clicked || scrub_resp.secondary_clicked)
+}
+
+/// Paint a Rich URL preview or iOS 26 Ecosystem Balloon (`ParsedBalloon`).
+/// Returns `(card_rect, secondary_clicked)`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_balloon_card(
+    ui: &mut Ui,
+    msg: &MessageItem,
+    balloon: &ParsedBalloon,
+    origin: Vec2,
+    max_width: f32,
+    local_poll_votes: &mut HashMap<String, String>,
+    tokens: &ThemeTokens,
+) -> (Rect, bool) {
+    let card_w = max_width.clamp(240.0, 296.0);
+    let card_bg = if tokens.dark {
+        Color::hex(0x28292E)
+    } else {
+        Color::hex(0xEAEAF0)
+    };
+    let border = if tokens.dark {
+        Color::white(0.09)
+    } else {
+        Color::black(0.07)
+    };
+
+    match balloon {
+        ParsedBalloon::UrlPreview(url) => {
+            let title = url
+                .title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&url.url);
+            let domain = url
+                .site_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Web Link");
+
+            let inner_w = card_w - 24.0;
+            let title_l = ui.layout_text(
+                &truncate_ellipsis(title, 72),
+                &TextStyle::new(13.5).weight(Weight::Semibold).wrap(inner_w),
+            );
+            let sum_l = url.summary.as_deref().filter(|s| !s.is_empty()).map(|s| {
+                ui.layout_text(
+                    &truncate_ellipsis(s, 110),
+                    &TextStyle::new(12.0).wrap(inner_w),
+                )
+            });
+            let dom_l = ui.layout_text(
+                &format!("{domain} ›"),
+                &TextStyle::new(11.5).weight(Weight::Medium),
+            );
+
+            let banner_h = 34.0;
+            let sum_h = sum_l.as_ref().map_or(0.0, |l| l.size.y + 4.0);
+            let total_h = banner_h + 10.0 + title_l.size.y + 4.0 + sum_h + dom_l.size.y + 12.0;
+            let card_rect = Rect::from_min_size(origin, vec2(card_w, total_h));
+
+            let id = ui.make_id(("url_card", &msg.guid));
+            let resp = ui.interact(id, card_rect, Sense::Click);
+            if resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+
+            ui.painter().fill(card_rect, Corner::Radius(16.0), card_bg);
+            // Subtle tinted header strip at top of URL card.
+            let banner = Rect::from_min_size(card_rect.min, vec2(card_w, banner_h));
+            ui.painter().gradient(
+                banner,
+                Corner::Radius(16.0),
+                tokens.imessage_blue_solid.alpha(0.22),
+                tokens.imessage_blue_solid.alpha(0.08),
+                vec2(1.0, 0.0),
+            );
+            ui.painter().icon(
+                vec2(banner.min.x + 18.0, banner.center().y),
+                14.0,
+                Icon::Link,
+                tokens.imessage_blue_solid,
+            );
+            let hdr_l = ui.layout_text(domain, &TextStyle::new(11.5).weight(Weight::Semibold));
+            ui.painter().text(
+                vec2(banner.min.x + 32.0, banner.center().y - hdr_l.size.y * 0.5),
+                &hdr_l,
+                tokens.imessage_blue_solid,
+            );
+
+            let mut y = banner.max.y + 8.0;
+            ui.painter()
+                .text(vec2(card_rect.min.x + 12.0, y), &title_l, tokens.incoming_text_primary);
+            y += title_l.size.y + 4.0;
+            if let Some(sl) = sum_l {
+                ui.painter()
+                    .text(vec2(card_rect.min.x + 12.0, y), &sl, tokens.incoming_text_secondary);
+                y += sl.size.y + 4.0;
+            }
+            ui.painter()
+                .text(vec2(card_rect.min.x + 12.0, y), &dom_l, tokens.imessage_blue_solid);
+            ui.painter()
+                .stroke(card_rect, Corner::Radius(16.0), 0.75, border);
+
+            if resp.clicked {
+                ui.ctx
+                    .host_commands
+                    .push(HostCommand::OpenUrl(url.url.clone()));
+            }
+            (card_rect, resp.secondary_clicked)
+        }
+
+        ParsedBalloon::Poll(poll) => {
+            let inner_w = card_w - 24.0;
+            let q_l = ui.layout_text(
+                &poll.question,
+                &TextStyle::new(14.0).weight(Weight::Semibold).wrap(inner_w),
+            );
+            let opt_h = 34.0f32;
+            let opt_gap = 6.0f32;
+            let opts_h = poll.options.len() as f32 * (opt_h + opt_gap);
+            let total_h = 32.0 + q_l.size.y + 10.0 + opts_h + 12.0;
+            let card_rect = Rect::from_min_size(origin, vec2(card_w, total_h));
+
+            ui.painter().fill(card_rect, Corner::Radius(16.0), card_bg);
+            ui.painter()
+                .stroke(card_rect, Corner::Radius(16.0), 0.75, border);
+
+            // Header badge ("POLL").
+            paint_icon(
+                ui,
+                vec2(card_rect.min.x + 18.0, card_rect.min.y + 16.0),
+                13.0,
+                MsgIcon::PollBars,
+                tokens.imessage_blue_solid,
+            );
+            let badge_l = ui.layout_text("POLL", &TextStyle::new(10.5).weight(Weight::Bold));
+            ui.painter().text(
+                vec2(card_rect.min.x + 29.0, card_rect.min.y + 10.0),
+                &badge_l,
+                tokens.imessage_blue_solid,
+            );
+
+            let mut y = card_rect.min.y + 28.0;
+            ui.painter()
+                .text(vec2(card_rect.min.x + 12.0, y), &q_l, tokens.incoming_text_primary);
+            y += q_l.size.y + 10.0;
+
+            let local_pick = local_poll_votes.get(&msg.guid).cloned();
+            let base_total: usize = poll.options.iter().map(|o| o.voters.len()).sum();
+            let total_votes = (base_total + usize::from(local_pick.is_some())).max(1);
+
+            for (i, opt) in poll.options.iter().enumerate() {
+                let orect = Rect::from_min_size(vec2(card_rect.min.x + 12.0, y), vec2(inner_w, opt_h));
+                let oid = ui.make_id(("poll_opt", &msg.guid, i));
+                let oresp = ui.interact(oid, orect, Sense::Click);
+                if oresp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+
+                let picked_locally = local_pick.as_deref() == Some(opt.id.as_str());
+                let votes = opt.voters.len() + usize::from(picked_locally);
+                let frac = (votes as f32 / total_votes as f32).clamp(0.0, 1.0);
+
+                // Track background.
+                ui.painter().fill(
+                    orect,
+                    Corner::Radius(10.0),
+                    if tokens.dark {
+                        Color::white(0.07)
+                    } else {
+                        Color::black(0.05)
+                    },
+                );
+                // Progress fill bar.
+                if frac > 0.01 {
+                    let fill_w = (orect.width() * frac).max(16.0);
+                    let frect = Rect::from_min_size(orect.min, vec2(fill_w, opt_h));
+                    ui.painter().fill(
+                        frect,
+                        Corner::Radius(10.0),
+                        tokens.imessage_blue_solid.alpha(if picked_locally { 0.34 } else { 0.20 }),
+                    );
+                }
+                if picked_locally {
+                    ui.painter().stroke(
+                        orect,
+                        Corner::Radius(10.0),
+                        1.2,
+                        tokens.imessage_blue_solid.alpha(0.75),
+                    );
+                }
+
+                let ol = ui.layout_text(&opt.label, &TextStyle::new(12.5).weight(Weight::Medium));
+                ui.painter().text(
+                    vec2(orect.min.x + 10.0, orect.center().y - ol.size.y * 0.5),
+                    &ol,
+                    tokens.incoming_text_primary,
+                );
+                let vl = ui.layout_text(
+                    &format!("{votes}"),
+                    &TextStyle::new(11.5).weight(Weight::Semibold),
+                );
+                ui.painter().text(
+                    vec2(orect.max.x - vl.size.x - 10.0, orect.center().y - vl.size.y * 0.5),
+                    &vl,
+                    tokens.imessage_blue_solid,
+                );
+
+                if oresp.clicked {
+                    if picked_locally {
+                        local_poll_votes.remove(&msg.guid);
+                    } else {
+                        local_poll_votes.insert(msg.guid.clone(), opt.id.clone());
+                    }
+                    ui.ctx.request_repaint();
+                }
+
+                y += opt_h + opt_gap;
+            }
+
+            let card_id = ui.make_id(("poll_card", &msg.guid));
+            let cresp = ui.interact(card_id, card_rect, Sense::Hover);
+            (card_rect, cresp.secondary_clicked)
+        }
+
+        ParsedBalloon::CheckIn(ci) => paint_generic_balloon(
+            ui,
+            &msg.guid,
+            origin,
+            card_w,
+            "CHECK IN",
+            &ci.caption,
+            &format!("Participant: {}", ci.receiver_handle),
+            tokens.pq3_verified_pill_fg,
+            card_bg,
+            border,
+            None,
+            tokens,
+        ),
+
+        ParsedBalloon::FindMy(fm) => {
+            let lat = fm.latitude_e6 as f64 / 1_000_000.0;
+            let lon = fm.longitude_e6 as f64 / 1_000_000.0;
+            let title = fm
+                .label
+                .as_deref()
+                .unwrap_or(if fm.is_live { "Live Location" } else { "Pinned Location" });
+            let sub = format!("{lat:.4}°, {lon:.4}° · Open in Maps ›");
+            let url = format!("https://maps.apple.com/?ll={lat:.6},{lon:.6}");
+            paint_generic_balloon(
+                ui,
+                &msg.guid,
+                origin,
+                card_w,
+                "FIND MY",
+                title,
+                &sub,
+                tokens.imessage_blue_solid,
+                card_bg,
+                border,
+                Some(&url),
+                tokens,
+            )
+        }
+
+        ParsedBalloon::Collaboration(c) => paint_generic_balloon(
+            ui,
+            &msg.guid,
+            origin,
+            card_w,
+            "COLLABORATION",
+            &c.title,
+            &c.share_url,
+            tokens.imessage_blue_solid,
+            card_bg,
+            border,
+            Some(&c.share_url),
+            tokens,
+        ),
+
+        ParsedBalloon::BusinessChat(b) => paint_generic_balloon(
+            ui,
+            &msg.guid,
+            origin,
+            card_w,
+            "BUSINESS CHAT",
+            &b.title,
+            &b.business_uri,
+            tokens.imessage_blue_solid,
+            card_bg,
+            border,
+            None,
+            tokens,
+        ),
+
+        ParsedBalloon::AskToBuy(a) => paint_generic_balloon(
+            ui,
+            &msg.guid,
+            origin,
+            card_w,
+            "ASK TO BUY",
+            &a.title,
+            a.subtitle.as_deref().unwrap_or(&a.status),
+            tokens.status_warning,
+            card_bg,
+            border,
+            None,
+            tokens,
+        ),
+
+        ParsedBalloon::AppleCash(cash) => {
+            let amt = cash.amount.as_deref().unwrap_or("Apple Cash");
+            let sub = cash
+                .memo
+                .as_deref()
+                .unwrap_or("View-only on Linux (Apple Pay SEP required)");
+            paint_generic_balloon(
+                ui,
+                &msg.guid,
+                origin,
+                card_w,
+                "APPLE CASH",
+                amt,
+                sub,
+                Color::hex(0x34C759),
+                Color::hex(0x1C1C1E),
+                Color::white(0.14),
+                None,
+                tokens,
+            )
+        }
+
+        ParsedBalloon::Drawing(d) => paint_generic_balloon(
+            ui,
+            &msg.guid,
+            origin,
+            card_w,
+            if d.is_digital_touch { "DIGITAL TOUCH" } else { "HANDWRITING" },
+            &d.caption,
+            &format!("{} bytes stroke data", d.stroke_data.len()),
+            tokens.imessage_blue_solid,
+            card_bg,
+            border,
+            None,
+            tokens,
+        ),
+
+        ParsedBalloon::Unknown(b) => paint_generic_balloon(
+            ui,
+            &msg.guid,
+            origin,
+            card_w,
+            if b.app.name.is_empty() { "APP" } else { &b.app.name },
+            if b.text.is_empty() { &b.app.bundle_id } else { &b.text },
+            &b.app.bundle_id,
+            tokens.incoming_text_secondary,
+            card_bg,
+            border,
+            None,
+            tokens,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_generic_balloon(
+    ui: &mut Ui,
+    guid: &str,
+    origin: Vec2,
+    card_w: f32,
+    badge: &str,
+    title: &str,
+    subtitle: &str,
+    accent: Color,
+    bg: Color,
+    border: Color,
+    open_url: Option<&str>,
+    tokens: &ThemeTokens,
+) -> (Rect, bool) {
+    let inner_w = card_w - 24.0;
+    let badge_l = ui.layout_text(badge, &TextStyle::new(10.5).weight(Weight::Bold));
+    let title_l = ui.layout_text(
+        &truncate_ellipsis(title, 64),
+        &TextStyle::new(14.0).weight(Weight::Semibold).wrap(inner_w),
+    );
+    let sub_l = ui.layout_text(
+        &truncate_ellipsis(subtitle, 96),
+        &TextStyle::new(12.0).wrap(inner_w),
+    );
+    let total_h = 12.0 + badge_l.size.y + 4.0 + title_l.size.y + 4.0 + sub_l.size.y + 12.0;
+    let card_rect = Rect::from_min_size(origin, vec2(card_w, total_h));
+
+    let id = ui.make_id(("balloon_card", guid));
+    let resp = ui.interact(
+        id,
+        card_rect,
+        if open_url.is_some() { Sense::Click } else { Sense::Hover },
+    );
+    if open_url.is_some() && resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    ui.painter().fill(card_rect, Corner::Radius(16.0), bg);
+    ui.painter()
+        .stroke(card_rect, Corner::Radius(16.0), 0.75, border);
+
+    let title_fg = if bg == Color::hex(0x1C1C1E) {
+        Color::WHITE
+    } else {
+        tokens.incoming_text_primary
+    };
+    let sub_fg = if bg == Color::hex(0x1C1C1E) {
+        Color::white(0.72)
+    } else {
+        tokens.incoming_text_secondary
+    };
+
+    let mut y = card_rect.min.y + 12.0;
+    ui.painter().text(vec2(card_rect.min.x + 12.0, y), &badge_l, accent);
+    y += badge_l.size.y + 4.0;
+    ui.painter().text(vec2(card_rect.min.x + 12.0, y), &title_l, title_fg);
+    y += title_l.size.y + 4.0;
+    ui.painter().text(vec2(card_rect.min.x + 12.0, y), &sub_l, sub_fg);
+
+    if resp.clicked
+        && let Some(url) = open_url
+    {
+        ui.ctx
+            .host_commands
+            .push(HostCommand::OpenUrl(url.to_owned()));
+    }
+    (card_rect, resp.secondary_clicked)
+}
+
+fn parse_duration_secs(s: &str) -> Option<f32> {
+    let (m, sec) = s.trim().split_once(':')?;
+    let mins: f32 = m.parse().ok()?;
+    let secs: f32 = sec.parse().ok()?;
+    Some((mins * 60.0 + secs).max(1.0))
+}
+
+fn fallback_waveform(seed: &str, bars: usize) -> Vec<f32> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (0..bars)
+        .map(|i| {
+            let phase = i as f32 * 0.45 + (h % 17) as f32 * 0.2;
+            (0.22 + 0.42 * phase.sin().abs() + 0.28 * (phase * 1.7).cos().abs()).clamp(0.15, 0.96)
+        })
+        .collect()
+}
+
+pub(crate) fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let taken: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}

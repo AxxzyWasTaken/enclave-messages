@@ -1,0 +1,1233 @@
+//! Floating macOS 26 Tahoe Liquid Glass left sidebar: top chrome, search + full-text results,
+//! 3×3 pinned conversations grid with unread mini speech bubbles, and virtualized 64pt chat list.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use messages_theme::{MsgIcon, TextureCache, format_relative_time, paint_icon};
+use messages_types::{
+    BackendCommand, BackendHandle, ChatSummary, ConnectionState, ContactEntry, GlassPresets,
+    ReceiptKind, ThemeTokens, UiState, pretty_handle,
+};
+use rust_glass::context::Cursor;
+use rust_glass::prelude::{
+    Button, Color, Context, Corner, Icon, Id, MenuItem, Order, Panel, Rect, ScrollArea, Sense,
+    TextEdit, TextStyle, Tuning, Ui, Vec2, Weight, alert, context_menu, modal, vec2,
+};
+
+use crate::helpers::{
+    color_seed_for, compute_pinned_grid_layout, filter_chats_and_messages, find_contact,
+    first_name_label, paint_chat_avatar, truncate_chars,
+};
+
+/// Persistent UI controller state for the floating Liquid Glass left sidebar.
+#[derive(Clone, Debug, Default)]
+pub struct SidebarState {
+    /// Optional deterministic Unix timestamp (seconds) for relative time labels in QA snapshots.
+    pub now_unix_s: Option<u64>,
+    /// Set to `true` by the app shell (e.g. `Ctrl+K` / `Ctrl+F`) to focus the sidebar search bar.
+    pub focus_search_req: bool,
+    /// When the user clicks the Doctor/status indicator, requests opening Settings on this tab index.
+    pub requested_settings_tab: Option<usize>,
+    /// Pending local-delete confirmation `(chat_id, display_title)`.
+    pub pending_delete_chat: Option<(String, String)>,
+    /// Quick inline Contact Editor modal target `(uri, display_name, nickname)`.
+    pub editing_contact_uri: Option<String>,
+    pub editing_contact_name: String,
+    pub editing_contact_nickname: String,
+    /// Active drag-reorder source index inside `state.pinned_chat_ids`.
+    dragging_pin_index: Option<usize>,
+    /// Cached widget id of the search `TextEdit` for keyboard focus routing.
+    search_field_id: Option<Id>,
+}
+
+impl SidebarState {
+    /// Create a fresh [`SidebarState`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take any pending settings tab jump requested by clicking the connection/Doctor indicator.
+    pub fn take_requested_settings_tab(&mut self) -> Option<usize> {
+        self.requested_settings_tab.take()
+    }
+
+    fn resolve_now_unix_s(&self, state: &UiState) -> u64 {
+        if let Some(ts) = self.now_unix_s {
+            return ts;
+        }
+        let sys_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_798_062_120);
+        let newest_chat = state
+            .chats
+            .iter()
+            .filter_map(|c| c.last_message_ns)
+            .max()
+            .map(|ns| ns / 1_000_000_000)
+            .unwrap_or(0);
+        sys_now.max(newest_chat)
+    }
+}
+
+/// Deferred sidebar actions collected during immutable borrows of `state.chats` and applied cleanly.
+enum SidebarAction {
+    SelectChat { chat_id: String, jump_guid: Option<String> },
+    TogglePin(String),
+    ToggleMute(String),
+    MarkRead(String),
+    OpenGroupInfo(String),
+    OpenContactEditor(String),
+    CopyHandle(String),
+    PromptDelete(String, String),
+    ReorderPin { from: usize, to: usize },
+}
+
+/// Paint the floating macOS 26 Tahoe Liquid Glass sidebar in `Order::Bar`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_sidebar(
+    ctx: &mut Context,
+    sidebar: &mut SidebarState,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    textures: &mut TextureCache,
+    tokens: &ThemeTokens,
+    glass: &GlassPresets,
+    rect: Rect,
+) {
+    let now_unix_s = sidebar.resolve_now_unix_s(state);
+
+    // Invisible 8pt right-edge resize handle (`240..=380 pt`).
+    let handle_rect = Rect::from_min_size(
+        vec2(rect.max.x + 2.0, rect.min.y + 12.0),
+        vec2(8.0, (rect.height() - 24.0).max(20.0)),
+    );
+    let resize_layer = ctx.layer(Id::new("sidebar_resize_handle"), Order::Bar);
+    let resize_resp = ctx.interact(
+        Id::new("sidebar_resize_drag"),
+        handle_rect,
+        Rect::EVERYTHING,
+        resize_layer,
+        Sense::Drag,
+    );
+    if resize_resp.hovered || resize_resp.held {
+        ctx.cursor = Cursor::ResizeHorizontal;
+    }
+    if resize_resp.held {
+        if let Some(p) = resize_resp.pointer {
+            let new_w = (p.x - rect.min.x).clamp(240.0, 380.0);
+            if (new_w - state.sidebar_width).abs() > 0.5 {
+                state.sidebar_width = new_w;
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    let mut actions: Vec<SidebarAction> = Vec::new();
+    let mut open_settings_doctor = false;
+    let mut open_settings_general = false;
+    let mut start_new_chat = false;
+    let mut open_setup = false;
+
+    Panel::new("messages_sidebar", rect)
+        .order(Order::Bar)
+        .material(glass.sidebar)
+        .corner(Corner::Radius(26.0))
+        .padding(12.0)
+        .show(ctx, |ui| {
+            ui.spacing = 8.0;
+
+            // ---- 1. Top Header Bar ("Messages" + Status Dot + Settings + Compose) ----
+            let top_w = ui.available_width();
+            let top_rect = ui.allocate(vec2(top_w, 32.0));
+            let title_style = TextStyle::new(18.0).weight(Weight::Bold);
+            let title_layout = ui.layout_text("Messages", &title_style);
+            let title_color = ui.surface.text_color();
+            ui.painter().text(
+                vec2(top_rect.min.x + 4.0, top_rect.center().y - title_layout.size.y * 0.5),
+                &title_layout,
+                title_color,
+            );
+
+            // Right-side circular controls: [Status Dot] [Settings] [Compose]
+            let btn_d = 28.0_f32;
+            let gap = 6.0_f32;
+            let compose_rect = Rect::from_min_size(
+                vec2(top_rect.max.x - btn_d, top_rect.center().y - btn_d * 0.5),
+                Vec2::splat(btn_d),
+            );
+            let settings_rect = Rect::from_min_size(
+                vec2(compose_rect.min.x - gap - btn_d, top_rect.center().y - btn_d * 0.5),
+                Vec2::splat(btn_d),
+            );
+            let dot_hit = Rect::from_min_size(
+                vec2(settings_rect.min.x - gap - 22.0, top_rect.center().y - 11.0),
+                Vec2::splat(22.0),
+            );
+
+            state.marks.set("sidebar_status_dot", dot_hit);
+            state.marks.set("sidebar_settings_btn", settings_rect);
+            state.marks.set("sidebar_compose_btn", compose_rect);
+
+            // Status dot button
+            let (dot_color, dot_tooltip) = connection_dot_style(&state.connection, tokens);
+            let dot_resp = ui.interact(Id::new("sidebar_status_dot"), dot_hit, Sense::Click);
+            if dot_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let dot_hov = ui.ctx.animate_bool(dot_resp.id.with("h"), dot_resp.hovered, Tuning::SNAP);
+            if dot_hov > 0.01 {
+                let bg = ui.surface.fill_color().fade(dot_hov);
+                ui.painter().fill(dot_hit, Corner::Capsule, bg);
+            }
+            // Soft outer halo + crisp 8.5pt status dot
+            let halo = Rect::from_center_size(dot_hit.center(), Vec2::splat(13.5));
+            let core = Rect::from_center_size(dot_hit.center(), Vec2::splat(8.5));
+            ui.painter().fill(halo, Corner::Capsule, dot_color.alpha(0.24));
+            ui.painter().fill(core, Corner::Capsule, dot_color);
+            if dot_resp.clicked {
+                if matches!(state.connection, ConnectionState::NeedsSetup(_)) {
+                    open_setup = true;
+                } else {
+                    open_settings_doctor = true;
+                }
+            }
+            dot_resp.on_hover_text(ui, &dot_tooltip);
+
+            // Settings circular icon button
+            let set_resp = ui.interact(Id::new("sidebar_settings_btn"), settings_rect, Sense::Click);
+            if set_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let set_hov = ui.ctx.animate_bool(set_resp.id.with("h"), set_resp.hovered, Tuning::SNAP);
+            let set_bg = ui.surface.fill_color().fade(0.70 + 0.55 * set_hov);
+            let set_fg = ui.surface.text_color();
+            ui.painter().fill(settings_rect, Corner::Capsule, set_bg);
+            ui.painter().icon(settings_rect.center(), 15.5, Icon::Gear, set_fg);
+            if set_resp.clicked {
+                open_settings_general = true;
+            }
+            set_resp.on_hover_text(ui, "Settings (Ctrl+,)");
+
+            // Compose circular icon button (MsgIcon::ComposeSquarePencil)
+            let comp_resp = ui.interact(Id::new("sidebar_compose_btn"), compose_rect, Sense::Click);
+            if comp_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let comp_hov = ui.ctx.animate_bool(comp_resp.id.with("h"), comp_resp.hovered, Tuning::SNAP);
+            let comp_bg = if state.composing_new_chat {
+                tokens.imessage_blue_solid
+            } else {
+                ui.surface.fill_color().fade(0.75 + 0.55 * comp_hov)
+            };
+            let comp_fg = if state.composing_new_chat {
+                Color::WHITE
+            } else {
+                tokens.imessage_blue_solid
+            };
+            ui.painter().fill(compose_rect, Corner::Capsule, comp_bg);
+            paint_icon(ui, compose_rect.center(), 15.5, MsgIcon::ComposeSquarePencil, comp_fg);
+            if comp_resp.clicked {
+                start_new_chat = true;
+            }
+            comp_resp.on_hover_text(ui, "New Message (Ctrl+N)");
+
+            // ---- 2. Liquid Glass Search Pill ----
+            let search_w = ui.available_width();
+            let search_resp = ui.add(
+                TextEdit::new(&mut state.search_query)
+                    .hint("Search")
+                    .search()
+                    .width(search_w),
+            );
+            sidebar.search_field_id = Some(search_resp.id);
+            state.marks.set("sidebar_search", search_resp.rect);
+            if sidebar.focus_search_req {
+                ui.ctx.set_focus(Some(search_resp.id));
+                sidebar.focus_search_req = false;
+            }
+
+            // Reserve 28pt at the bottom for the compact connection/Doctor status strip.
+            let body_height = (ui.available_height() - 32.0).max(80.0);
+
+            // ---- 3. Search Results OR Pinned Grid + Virtualized Conversation List ----
+            if !state.search_query.trim().is_empty() {
+                let results = filter_chats_and_messages(state, &state.search_query, 50);
+                ScrollArea::new()
+                    .id("sidebar_search_scroll")
+                    .height(body_height)
+                    .fade(8.0, 14.0)
+                    .show(ui, |ui| {
+                        ui.spacing = 4.0;
+                        if results.matching_chat_ids.is_empty() && results.message_hits.is_empty() {
+                            ui.space(28.0);
+                            let c = ui.surface.secondary_color();
+                            let st = TextStyle::new(13.0)
+                                .weight(Weight::Medium)
+                                .align(rust_glass::prelude::TextAlign::Center);
+                            ui.styled_text("No matching conversations or messages", st, c);
+                            return;
+                        }
+
+                        if !results.matching_chat_ids.is_empty() {
+                            let hdr = TextStyle::new(11.0).weight(Weight::Semibold);
+                            let hdr_c = ui.surface.secondary_color();
+                            ui.styled_text("CONVERSATIONS", hdr, hdr_c);
+                            for chat_id in &results.matching_chat_ids {
+                                if let Some(chat) = state.chats.iter().find(|c| &c.id == chat_id) {
+                                    let row_w = ui.available_width();
+                                    let row_rect = ui.allocate(vec2(row_w, 52.0));
+                                    let resp = ui.interact(
+                                        Id::new(("search_chat_row", &chat.id)),
+                                        row_rect,
+                                        Sense::Press,
+                                    );
+                                    if resp.hovered {
+                                        ui.ctx.cursor = Cursor::Pointer;
+                                        ui.painter().fill(
+                                            row_rect,
+                                            Corner::Radius(12.0),
+                                            tokens.sidebar_row_hover,
+                                        );
+                                    }
+                                    let av = Rect::from_min_size(
+                                        vec2(row_rect.min.x + 8.0, row_rect.center().y - 18.0),
+                                        Vec2::splat(36.0),
+                                    );
+                                    paint_chat_avatar(ui, textures, state, chat, av, tokens);
+                                    let title = truncate_chars(&chat.display_title, 26);
+                                    let tl = ui.layout_text(
+                                        &title,
+                                        &TextStyle::new(13.5).weight(Weight::Semibold),
+                                    );
+                                    let tc = ui.surface.text_color();
+                                    let sc = ui.surface.secondary_color();
+                                    ui.painter().text(
+                                        vec2(av.max.x + 10.0, row_rect.min.y + 8.0),
+                                        &tl,
+                                        tc,
+                                    );
+                                    let sub = truncate_chars(&chat.last_preview, 32);
+                                    let sl = ui.layout_text(&sub, &TextStyle::new(12.0));
+                                    ui.painter().text(
+                                        vec2(av.max.x + 10.0, row_rect.min.y + 27.0),
+                                        &sl,
+                                        sc,
+                                    );
+                                    if resp.clicked {
+                                        actions.push(SidebarAction::SelectChat {
+                                            chat_id: chat.id.clone(),
+                                            jump_guid: None,
+                                        });
+                                    }
+                                }
+                            }
+                            ui.space(6.0);
+                        }
+
+                        if !results.message_hits.is_empty() {
+                            let hdr = TextStyle::new(11.0).weight(Weight::Semibold);
+                            let hdr_c = ui.surface.secondary_color();
+                            ui.styled_text(
+                                &format!("MESSAGES ({})", results.message_hits.len()),
+                                hdr,
+                                hdr_c,
+                            );
+                            for hit in &results.message_hits {
+                                let row_w = ui.available_width();
+                                let row_rect = ui.allocate(vec2(row_w, 56.0));
+                                let resp = ui.interact(
+                                    Id::new(("search_msg_hit", &hit.msg_guid)),
+                                    row_rect,
+                                    Sense::Click,
+                                );
+                                if resp.hovered {
+                                    ui.ctx.cursor = Cursor::Pointer;
+                                    ui.painter().fill(
+                                        row_rect,
+                                        Corner::Radius(12.0),
+                                        tokens.sidebar_row_hover,
+                                    );
+                                }
+                                let tc = ui.surface.text_color();
+                                let sc = ui.surface.secondary_color();
+                                let time_str = format_relative_time(hit.timestamp_ns, now_unix_s);
+                                let time_l = ui.layout_text(&time_str, &TextStyle::new(11.0));
+                                let title_str = truncate_chars(&hit.chat_title, 22);
+                                let title_l = ui.layout_text(
+                                    &title_str,
+                                    &TextStyle::new(13.0).weight(Weight::Semibold),
+                                );
+                                ui.painter().text(
+                                    vec2(row_rect.min.x + 10.0, row_rect.min.y + 7.0),
+                                    &title_l,
+                                    tc,
+                                );
+                                ui.painter().text(
+                                    vec2(
+                                        row_rect.max.x - 10.0 - time_l.size.x,
+                                        row_rect.min.y + 8.0,
+                                    ),
+                                    &time_l,
+                                    sc,
+                                );
+
+                                // Render snippet with highlighted match span in iMessage blue.
+                                paint_highlighted_snippet(
+                                    ui,
+                                    vec2(row_rect.min.x + 10.0, row_rect.min.y + 26.0),
+                                    row_rect.width() - 20.0,
+                                    &hit.snippet,
+                                    hit.match_range,
+                                    sc,
+                                    tokens.imessage_blue_solid,
+                                );
+
+                                if resp.clicked {
+                                    actions.push(SidebarAction::SelectChat {
+                                        chat_id: hit.chat_id.clone(),
+                                        jump_guid: Some(hit.msg_guid.clone()),
+                                    });
+                                }
+                            }
+                        }
+                    });
+            } else {
+                // ---- Normal Mode: Pinned 3×3 Grid + Virtualized 64pt Conversation List ----
+                let pinned_chats: Vec<(usize, ChatSummary)> = state
+                    .pinned_chat_ids
+                    .iter()
+                    .take(9)
+                    .enumerate()
+                    .filter_map(|(pin_idx, pid)| {
+                        state
+                            .chats
+                            .iter()
+                            .find(|c| &c.id == pid)
+                            .cloned()
+                            .map(|c| (pin_idx, c))
+                    })
+                    .collect();
+
+                if !pinned_chats.is_empty() {
+                    let avail_w = ui.available_width();
+                    let layout = compute_pinned_grid_layout(pinned_chats.len(), avail_w);
+                    let grid_rect = ui.allocate(vec2(avail_w, layout.total_height));
+
+                    let mut hovered_drop_slot: Option<usize> = None;
+
+                    for (visual_idx, (pin_idx, chat)) in pinned_chats.iter().enumerate() {
+                        let cell = layout.cell_rect(grid_rect.min, visual_idx);
+                        let is_selected = !state.composing_new_chat
+                            && state.selected_chat_id.as_deref() == Some(chat.id.as_str());
+                        let is_typing = state
+                            .active_typers
+                            .get(&chat.id)
+                            .is_some_and(|v| !v.is_empty());
+
+                        let tile_id = Id::new(("pinned_tile", &chat.id));
+                        let resp = ui.interact(tile_id, cell, Sense::Drag);
+                        state.marks.set(format!("pinned_tile_{}", chat.id), cell);
+
+                        if resp.hovered {
+                            ui.ctx.cursor = Cursor::Pointer;
+                        }
+
+                        // Drag-to-reorder detection (6pt slop so normal clicks select instantly)
+                        if resp.held {
+                            if let Some(p) = resp.pointer {
+                                if (p - ui.ctx.input.press_origin).length() > 6.0 {
+                                    sidebar.dragging_pin_index = Some(*pin_idx);
+                                }
+                            }
+                        }
+                        if sidebar.dragging_pin_index.is_some()
+                            && ui.ctx.input.pointer.is_some_and(|p| cell.contains(p))
+                        {
+                            hovered_drop_slot = Some(*pin_idx);
+                        }
+
+                        // Avatar center at top of tile (extra 5pt top headroom for floating mini-bubble)
+                        let av_center =
+                            vec2(cell.center().x, cell.min.y + layout.avatar_size * 0.5 + 5.0);
+                        let av_rect =
+                            Rect::from_center_size(av_center, Vec2::splat(layout.avatar_size));
+
+                        // Hover/drag highlight halo
+                        let is_drop_target = hovered_drop_slot == Some(*pin_idx)
+                            && sidebar.dragging_pin_index.is_some_and(|src| src != *pin_idx);
+                        if is_selected || is_drop_target {
+                            ui.painter().stroke(
+                                av_rect.expand(3.0),
+                                Corner::Capsule,
+                                2.4,
+                                tokens.imessage_blue_solid,
+                            );
+                        } else if resp.hovered {
+                            ui.painter().fill(
+                                cell,
+                                Corner::Radius(14.0),
+                                tokens.sidebar_row_hover,
+                            );
+                        }
+
+                        paint_chat_avatar(ui, textures, state, chat, av_rect, tokens);
+
+                        // Floating miniature speech-bubble snippet for latest unread / typing
+                        if chat.unread_count > 0 || is_typing {
+                            let snippet_text = if is_typing {
+                                "•••".to_owned()
+                            } else {
+                                truncate_chars(&chat.last_preview, 10)
+                            };
+                            if !snippet_text.is_empty() {
+                                let bubble_style = TextStyle::new(10.0).weight(Weight::Semibold);
+                                let bl = ui.layout_text(&snippet_text, &bubble_style);
+                                let bw = (bl.size.x + 12.0).clamp(26.0, cell.width() - 2.0);
+                                let bh = 17.0_f32;
+                                let br = Rect::from_min_size(
+                                    vec2(
+                                        (av_rect.max.x - bw * 0.72)
+                                            .clamp(cell.min.x, cell.max.x - bw),
+                                        av_rect.min.y - 9.0,
+                                    ),
+                                    vec2(bw, bh),
+                                );
+                                let pill_bg = if tokens.dark {
+                                    Color::hex(0x3A3A3C)
+                                } else {
+                                    Color::WHITE
+                                };
+                                let pill_fg = if is_typing {
+                                    tokens.imessage_blue_solid
+                                } else if tokens.dark {
+                                    Color::WHITE
+                                } else {
+                                    Color::BLACK
+                                };
+                                let mut p = ui.painter();
+                                p.shadow(br, Corner::Capsule, 6.0, Color::black(0.18));
+                                p.fill(br, Corner::Capsule, pill_bg);
+                                p.text_centered(br, &bl, pill_fg, 1.0);
+                            }
+                        }
+
+                        // Contact first name + optional unread blue dot below avatar
+                        let label_text = first_name_label(&chat.display_title);
+                        let lbl_style = TextStyle::new(11.5).weight(if is_selected {
+                            Weight::Semibold
+                        } else {
+                            Weight::Medium
+                        });
+                        let ll = ui.layout_text(&label_text, &lbl_style);
+                        let lbl_y = av_rect.max.y + 4.0;
+                        let dot_space = if chat.unread_count > 0 { 10.0 } else { 0.0 };
+                        let total_w = ll.size.x + dot_space;
+                        let start_x = cell.center().x - total_w * 0.5;
+                        if chat.unread_count > 0 {
+                            let dot_r = Rect::from_center_size(
+                                vec2(start_x + 3.5, lbl_y + ll.size.y * 0.5),
+                                Vec2::splat(7.0),
+                            );
+                            ui.painter().fill(dot_r, Corner::Capsule, tokens.unread_dot);
+                        }
+                        let lbl_color = if is_selected {
+                            tokens.imessage_blue_solid
+                        } else {
+                            ui.surface.text_color()
+                        };
+                        ui.painter().text(vec2(start_x + dot_space, lbl_y), &ll, lbl_color);
+
+                        // Select on click (if not dragging)
+                        if resp.clicked && sidebar.dragging_pin_index.is_none() {
+                            actions.push(SidebarAction::SelectChat {
+                                chat_id: chat.id.clone(),
+                                jump_guid: None,
+                            });
+                        }
+
+                        // Right-click context menu for pinned tile
+                        let is_muted = state.is_muted(&chat.id);
+                        let has_unread = chat.unread_count > 0;
+                        let is_group = chat.is_group;
+                        let first_participant = chat.participants.first().cloned();
+                        context_menu(ui.ctx, &resp, 200.0, |ui| {
+                            if ui.add(MenuItem::new("Unpin")).clicked {
+                                actions.push(SidebarAction::TogglePin(chat.id.clone()));
+                                ui.ctx.set_popup(resp.id.with("ctx"), false);
+                            }
+                            let mute_lbl = if is_muted { "Show Alerts" } else { "Hide Alerts" };
+                            if ui.add(MenuItem::new(mute_lbl).icon(Icon::Bell)).clicked {
+                                actions.push(SidebarAction::ToggleMute(chat.id.clone()));
+                                ui.ctx.set_popup(resp.id.with("ctx"), false);
+                            }
+                            if has_unread && ui.add(MenuItem::new("Mark as Read").icon(Icon::Check)).clicked {
+                                actions.push(SidebarAction::MarkRead(chat.id.clone()));
+                                ui.ctx.set_popup(resp.id.with("ctx"), false);
+                            }
+                            if !is_group {
+                                if let Some(uri) = first_participant {
+                                    if ui.add(MenuItem::new("Edit Contact…").icon(Icon::User)).clicked {
+                                        actions.push(SidebarAction::OpenContactEditor(uri));
+                                        ui.ctx.set_popup(resp.id.with("ctx"), false);
+                                    }
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .add(MenuItem::new("Delete Conversation").icon(Icon::Trash).destructive())
+                                .clicked
+                            {
+                                actions.push(SidebarAction::PromptDelete(
+                                    chat.id.clone(),
+                                    chat.display_title.clone(),
+                                ));
+                                ui.ctx.set_popup(resp.id.with("ctx"), false);
+                            }
+                        });
+                    }
+
+                    // Complete drag-to-reorder on pointer release
+                    if ui.ctx.input.released {
+                        if let (Some(from), Some(to)) =
+                            (sidebar.dragging_pin_index.take(), hovered_drop_slot)
+                        {
+                            if from != to {
+                                actions.push(SidebarAction::ReorderPin { from, to });
+                            }
+                        } else {
+                            sidebar.dragging_pin_index = None;
+                        }
+                    }
+
+                    ui.separator();
+                }
+
+                // ---- Virtualized 64pt Conversation List ----
+                let list_h = (ui.available_height() - 32.0).max(64.0);
+                let mut sorted_indices: Vec<usize> = (0..state.chats.len()).collect();
+                sorted_indices.sort_by(|&a, &b| {
+                    state.chats[b]
+                        .last_message_ns
+                        .unwrap_or(0)
+                        .cmp(&state.chats[a].last_message_ns.unwrap_or(0))
+                        .then_with(|| state.chats[a].id.cmp(&state.chats[b].id))
+                });
+
+                let row_h = 64.0_f32;
+                let prev_spacing = ui.spacing;
+                ui.spacing = 2.0;
+                ScrollArea::new()
+                    .id("sidebar_chats")
+                    .height(list_h)
+                    .fade(10.0, 14.0)
+                    .show_rows(ui, row_h, sorted_indices.len(), |ui, range| {
+                        for pos in range {
+                            let chat = state.chats[sorted_indices[pos]].clone();
+                            let is_selected = !state.composing_new_chat
+                                && state.selected_chat_id.as_deref() == Some(chat.id.as_str());
+                            let is_muted = state.is_muted(&chat.id);
+                            let is_pinned = state.is_pinned(&chat.id);
+                            let is_typing = state
+                                .active_typers
+                                .get(&chat.id)
+                                .is_some_and(|v| !v.is_empty());
+                            let draft_preview = if !is_selected {
+                                state
+                                    .drafts
+                                    .get(&chat.id)
+                                    .filter(|d| !d.text.trim().is_empty())
+                                    .map(|d| d.text.trim().to_owned())
+                            } else {
+                                None
+                            };
+
+                            let row_w = ui.available_width();
+                            let row_rect = ui.allocate(vec2(row_w, row_h));
+                            let row_id = Id::new(("chat_row", &chat.id));
+                            let resp = ui.interact(row_id, row_rect, Sense::Press);
+                            state.marks.set(format!("chat_row_{}", chat.id), row_rect);
+
+                            if resp.hovered {
+                                ui.ctx.cursor = Cursor::Pointer;
+                            }
+
+                            // Selection / hover pill
+                            if is_selected {
+                                ui.painter().fill(
+                                    row_rect,
+                                    Corner::Radius(14.0),
+                                    tokens.sidebar_row_selected,
+                                );
+                            } else if resp.hovered {
+                                ui.painter().fill(
+                                    row_rect,
+                                    Corner::Radius(14.0),
+                                    tokens.sidebar_row_hover,
+                                );
+                            }
+
+                            // Left 8pt unread indicator dot
+                            if chat.unread_count > 0 {
+                                let dot_r = Rect::from_center_size(
+                                    vec2(row_rect.min.x + 8.0, row_rect.center().y),
+                                    Vec2::splat(8.0),
+                                );
+                                let dot_c = if is_selected {
+                                    Color::WHITE
+                                } else {
+                                    tokens.unread_dot
+                                };
+                                ui.painter().fill(dot_r, Corner::Capsule, dot_c);
+                            }
+
+                            // 44pt circular avatar or 2×2 group collage
+                            let av_rect = Rect::from_min_size(
+                                vec2(row_rect.min.x + 16.0, row_rect.center().y - 22.0),
+                                Vec2::splat(44.0),
+                            );
+                            paint_chat_avatar(ui, textures, state, &chat, av_rect, tokens);
+
+                            // Text column bounds
+                            let text_x = av_rect.max.x + 10.0;
+                            let text_max_x = row_rect.max.x - 10.0;
+                            let text_w = (text_max_x - text_x).max(40.0);
+
+                            let primary_c = if is_selected {
+                                Color::WHITE
+                            } else {
+                                ui.surface.text_color()
+                            };
+                            let secondary_c = if is_selected {
+                                Color::white(0.84)
+                            } else {
+                                ui.surface.secondary_color()
+                            };
+
+                            // Top row: Display name + muted bell-slash + relative timestamp
+                            let time_str = format_relative_time(chat.last_message_ns, now_unix_s);
+                            let time_l = ui.layout_text(&time_str, &TextStyle::new(11.5));
+                            let time_x = text_max_x - time_l.size.x;
+                            ui.painter().text(
+                                vec2(time_x, row_rect.min.y + 10.0),
+                                &time_l,
+                                secondary_c,
+                            );
+
+                            let mut title_limit_x = time_x - 6.0;
+                            if is_muted {
+                                title_limit_x -= 16.0;
+                                paint_icon(
+                                    ui,
+                                    vec2(title_limit_x + 8.0, row_rect.min.y + 17.5),
+                                    12.0,
+                                    MsgIcon::BellSlash,
+                                    secondary_c,
+                                );
+                            }
+
+                            let title_avail = (title_limit_x - text_x).max(24.0);
+                            let max_title_chars = ((title_avail / 7.8).floor() as usize).max(4);
+                            let title_display = truncate_chars(&chat.display_title, max_title_chars);
+                            let title_l = ui.layout_text(
+                                &title_display,
+                                &TextStyle::new(14.5).weight(Weight::Semibold),
+                            );
+                            let old_clip = ui.clip;
+                            let title_clip = Rect::from_min_size(
+                                vec2(text_x, row_rect.min.y + 6.0),
+                                vec2(title_avail, 22.0),
+                            );
+                            ui.clip = old_clip.intersect(title_clip);
+                            ui.painter().text(
+                                vec2(text_x, row_rect.min.y + 8.0),
+                                &title_l,
+                                primary_c,
+                            );
+                            ui.clip = old_clip;
+
+                            // Bottom 2-line preview (Typing… / Draft / Last message)
+                            let preview_clip = Rect::from_min_size(
+                                vec2(text_x, row_rect.min.y + 27.0),
+                                vec2(text_w, 33.0),
+                            );
+                            ui.clip = old_clip.intersect(preview_clip);
+                            if is_typing {
+                                let typing_c = if is_selected {
+                                    Color::WHITE
+                                } else {
+                                    tokens.imessage_blue_solid
+                                };
+                                let tl = ui.layout_text(
+                                    "Typing…",
+                                    &TextStyle::new(13.0).weight(Weight::Semibold),
+                                );
+                                ui.painter().text(
+                                    vec2(text_x, row_rect.min.y + 28.0),
+                                    &tl,
+                                    typing_c,
+                                );
+                            } else if let Some(draft) = draft_preview {
+                                let prefix_l = ui.layout_text(
+                                    "Draft: ",
+                                    &TextStyle::new(13.0).weight(Weight::Semibold),
+                                );
+                                let draft_c = if is_selected {
+                                    Color::WHITE
+                                } else {
+                                    tokens.destructive_red
+                                };
+                                ui.painter().text(
+                                    vec2(text_x, row_rect.min.y + 28.0),
+                                    &prefix_l,
+                                    draft_c,
+                                );
+                                let body_l = ui.layout_text(
+                                    &truncate_chars(&draft, 48),
+                                    &TextStyle::new(13.0).wrap((text_w - prefix_l.size.x).max(20.0)),
+                                );
+                                ui.painter().text(
+                                    vec2(text_x + prefix_l.size.x, row_rect.min.y + 28.0),
+                                    &body_l,
+                                    secondary_c,
+                                );
+                            } else {
+                                let weight = if chat.unread_count > 0 {
+                                    Weight::Medium
+                                } else {
+                                    Weight::Regular
+                                };
+                                let prev_l = ui.layout_text(
+                                    &truncate_chars(&chat.last_preview, 84),
+                                    &TextStyle::new(13.0).weight(weight).wrap(text_w),
+                                );
+                                let prev_c = if chat.unread_count > 0 && !is_selected {
+                                    primary_c.fade(0.86)
+                                } else {
+                                    secondary_c
+                                };
+                                ui.painter().text(
+                                    vec2(text_x, row_rect.min.y + 28.0),
+                                    &prev_l,
+                                    prev_c,
+                                );
+                            }
+                            ui.clip = old_clip;
+
+                            // Subtle row divider below unselected rows
+                            if !is_selected {
+                                let sep = ui.surface.separator_color().fade(0.45);
+                                ui.painter().fill(
+                                    Rect::from_min_size(
+                                        vec2(text_x, row_rect.max.y - 0.5),
+                                        vec2(text_w, 0.5),
+                                    ),
+                                    0.0,
+                                    sep,
+                                );
+                            }
+
+                            if resp.clicked {
+                                actions.push(SidebarAction::SelectChat {
+                                    chat_id: chat.id.clone(),
+                                    jump_guid: None,
+                                });
+                            }
+
+                            // Right-click Context Menu
+                            let first_uri = chat.participants.first().cloned();
+                            context_menu(ui.ctx, &resp, 212.0, |ui| {
+                                let pin_lbl = if is_pinned { "Unpin" } else { "Pin" };
+                                if ui.add(MenuItem::new(pin_lbl)).clicked {
+                                    actions.push(SidebarAction::TogglePin(chat.id.clone()));
+                                    ui.ctx.set_popup(resp.id.with("ctx"), false);
+                                }
+                                let mute_lbl = if is_muted { "Show Alerts" } else { "Hide Alerts" };
+                                if ui.add(MenuItem::new(mute_lbl).icon(Icon::Bell)).clicked {
+                                    actions.push(SidebarAction::ToggleMute(chat.id.clone()));
+                                    ui.ctx.set_popup(resp.id.with("ctx"), false);
+                                }
+                                if chat.unread_count > 0
+                                    && ui.add(MenuItem::new("Mark as Read").icon(Icon::Check)).clicked
+                                {
+                                    actions.push(SidebarAction::MarkRead(chat.id.clone()));
+                                    ui.ctx.set_popup(resp.id.with("ctx"), false);
+                                }
+                                let info_lbl = if chat.is_group {
+                                    "Group Info…"
+                                } else {
+                                    "Contact Info…"
+                                };
+                                if ui.add(MenuItem::new(info_lbl).icon(Icon::Info)).clicked {
+                                    actions.push(SidebarAction::OpenGroupInfo(chat.id.clone()));
+                                    ui.ctx.set_popup(resp.id.with("ctx"), false);
+                                }
+                                if !chat.is_group {
+                                    if let Some(uri) = first_uri {
+                                        if ui.add(MenuItem::new("Edit Contact…").icon(Icon::User)).clicked {
+                                            actions.push(SidebarAction::OpenContactEditor(uri.clone()));
+                                            ui.ctx.set_popup(resp.id.with("ctx"), false);
+                                        }
+                                        if ui.add(MenuItem::new("Copy Handle").icon(Icon::Copy)).clicked {
+                                            actions.push(SidebarAction::CopyHandle(uri));
+                                            ui.ctx.set_popup(resp.id.with("ctx"), false);
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                if ui
+                                    .add(
+                                        MenuItem::new("Delete Conversation")
+                                            .icon(Icon::Trash)
+                                            .destructive(),
+                                    )
+                                    .clicked
+                                {
+                                    actions.push(SidebarAction::PromptDelete(
+                                        chat.id.clone(),
+                                        chat.display_title.clone(),
+                                    ));
+                                    ui.ctx.set_popup(resp.id.with("ctx"), false);
+                                }
+                            });
+                        }
+                    });
+                ui.spacing = prev_spacing;
+            }
+
+            // ---- 4. Compact Bottom Connection / Doctor Status Pill ----
+            let footer_w = ui.available_width();
+            let footer_rect = ui.allocate(vec2(footer_w, 24.0));
+            let footer_resp = ui.interact(
+                Id::new("sidebar_footer_doctor_pill"),
+                footer_rect,
+                Sense::Click,
+            );
+            if footer_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+                ui.painter().fill(footer_rect, Corner::Capsule, tokens.sidebar_row_hover);
+            }
+            let (status_color, status_text) = connection_footer_summary(&state.connection, tokens);
+            let s_dot = Rect::from_center_size(
+                vec2(footer_rect.min.x + 12.0, footer_rect.center().y),
+                Vec2::splat(7.5),
+            );
+            ui.painter().fill(s_dot, Corner::Capsule, status_color);
+            let sl = ui.layout_text(&status_text, &TextStyle::new(11.5).weight(Weight::Medium));
+            let sc = ui.surface.secondary_color();
+            ui.painter().text(
+                vec2(s_dot.max.x + 7.0, footer_rect.center().y - sl.size.y * 0.5),
+                &sl,
+                sc,
+            );
+            if footer_resp.clicked {
+                if matches!(state.connection, ConnectionState::NeedsSetup(_)) {
+                    open_setup = true;
+                } else {
+                    open_settings_doctor = true;
+                }
+            }
+        });
+
+    // Apply top-bar triggers cleanly outside Panel borrow
+    if open_setup {
+        state.setup_wizard_open = true;
+    }
+    if open_settings_doctor {
+        state.settings_open = true;
+        sidebar.requested_settings_tab = Some(3);
+    } else if open_settings_general {
+        state.settings_open = true;
+    }
+    if start_new_chat {
+        state.composing_new_chat = true;
+        state.new_chat_input.clear();
+        state.group_info_open = false;
+    }
+
+    // Apply deferred row / pin actions
+    for action in actions {
+        match action {
+            SidebarAction::SelectChat { chat_id, jump_guid } => {
+                state.composing_new_chat = false;
+                state.selected_chat_id = Some(chat_id.clone());
+                if !state.messages_by_chat.contains_key(&chat_id) {
+                    backend.request_chat_history(&chat_id);
+                }
+                mark_chat_read_if_needed(state, backend, &chat_id);
+                if let Some(guid) = jump_guid {
+                    state.scroll_to_guid_req = Some(guid.clone());
+                    state.highlighted_guid = Some((guid, ctx.time));
+                }
+                ctx.request_relayout();
+            }
+            SidebarAction::TogglePin(chat_id) => {
+                state.toggle_pin(&chat_id);
+            }
+            SidebarAction::ToggleMute(chat_id) => {
+                state.toggle_mute(&chat_id);
+            }
+            SidebarAction::MarkRead(chat_id) => {
+                mark_chat_read_if_needed(state, backend, &chat_id);
+            }
+            SidebarAction::OpenGroupInfo(chat_id) => {
+                state.composing_new_chat = false;
+                state.selected_chat_id = Some(chat_id.clone());
+                if !state.messages_by_chat.contains_key(&chat_id) {
+                    backend.request_chat_history(&chat_id);
+                }
+                state.group_info_open = true;
+            }
+            SidebarAction::OpenContactEditor(uri) => {
+                let existing = find_contact(state, &uri);
+                sidebar.editing_contact_name = existing
+                    .map(|c| c.display_name.clone())
+                    .unwrap_or_else(|| pretty_handle(&uri));
+                sidebar.editing_contact_nickname =
+                    existing.and_then(|c| c.nickname.clone()).unwrap_or_default();
+                sidebar.editing_contact_uri = Some(uri);
+            }
+            SidebarAction::CopyHandle(uri) => {
+                ctx.copy_text(pretty_handle(&uri));
+                ctx.toast(Some(Icon::Check), "Copied handle");
+            }
+            SidebarAction::PromptDelete(chat_id, title) => {
+                sidebar.pending_delete_chat = Some((chat_id, title));
+            }
+            SidebarAction::ReorderPin { from, to } => {
+                if from < state.pinned_chat_ids.len() && to < state.pinned_chat_ids.len() {
+                    let item = state.pinned_chat_ids.remove(from);
+                    state.pinned_chat_ids.insert(to, item);
+                }
+            }
+        }
+    }
+
+    // Confirmation alert for Delete Conversation
+    if let Some((chat_id, title)) = sidebar.pending_delete_chat.clone() {
+        let mut open = true;
+        let msg = format!("Remove local message history for \"{title}\"?");
+        if let Some(choice) = alert(
+            ctx,
+            Id::new("sidebar_delete_chat_alert"),
+            &mut open,
+            "Delete Conversation?",
+            &msg,
+            &["Cancel", "Delete"],
+        ) {
+            if choice == 1 {
+                backend.send(BackendCommand::DeleteConversationLocal {
+                    chat_id: chat_id.clone(),
+                });
+                state.chats.retain(|c| c.id != chat_id);
+                state.pinned_chat_ids.retain(|id| id != &chat_id);
+                state.muted_chat_ids.remove(&chat_id);
+                state.messages_by_chat.remove(&chat_id);
+                if state.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+                    state.selected_chat_id = state.chats.first().map(|c| c.id.clone());
+                }
+            }
+            sidebar.pending_delete_chat = None;
+        } else if !open {
+            sidebar.pending_delete_chat = None;
+        }
+    }
+
+    // Quick Contact Editor modal triggered from sidebar context menu
+    if let Some(uri) = sidebar.editing_contact_uri.clone() {
+        let mut open = true;
+        let mut save_clicked = false;
+        let mut cancel_clicked = false;
+        modal(ctx, Id::new("sidebar_edit_contact_modal"), &mut open, 360.0, |ui| {
+            ui.subheading("Edit Contact");
+            ui.caption(&pretty_handle(&uri));
+            ui.space(4.0);
+            ui.label("Display Name");
+            ui.add(
+                TextEdit::new(&mut sidebar.editing_contact_name)
+                    .hint("Full Name")
+                    .width(ui.available_width()),
+            );
+            ui.label("Nickname (optional)");
+            ui.add(
+                TextEdit::new(&mut sidebar.editing_contact_nickname)
+                    .hint("Short nickname")
+                    .width(ui.available_width()),
+            );
+            ui.space(6.0);
+            ui.horizontal_right(|ui| {
+                if ui.add(Button::new("Cancel")).clicked {
+                    cancel_clicked = true;
+                }
+                if ui.add(Button::new("Save").prominent()).clicked {
+                    save_clicked = true;
+                }
+            });
+        });
+        if save_clicked {
+            let existing = find_contact(state, &uri).cloned();
+            let entry = ContactEntry {
+                uri: uri.clone(),
+                display_name: sidebar.editing_contact_name.trim().to_owned(),
+                nickname: {
+                    let n = sidebar.editing_contact_nickname.trim();
+                    if n.is_empty() {
+                        None
+                    } else {
+                        Some(n.to_owned())
+                    }
+                },
+                avatar_path: existing.as_ref().and_then(|e| e.avatar_path.clone()),
+                color_seed: existing
+                    .map(|e| e.color_seed)
+                    .unwrap_or_else(|| color_seed_for(&uri)),
+            };
+            state.contacts.insert(uri.clone(), entry.clone());
+            // Update 1:1 chat title immediately for snappy UI feedback
+            let new_title = state.display_name_for(&uri);
+            if let Some(chat) = state
+                .chats
+                .iter_mut()
+                .find(|c| !c.is_group && c.participants.iter().any(|p| p == &uri))
+            {
+                chat.display_title = new_title;
+            }
+            backend.send(BackendCommand::UpsertContact(entry));
+            sidebar.editing_contact_uri = None;
+        } else if cancel_clicked || !open {
+            sidebar.editing_contact_uri = None;
+        }
+    }
+}
+
+fn mark_chat_read_if_needed(state: &mut UiState, backend: &dyn BackendHandle, chat_id: &str) {
+    let info = state
+        .chats
+        .iter_mut()
+        .find(|c| c.id == chat_id)
+        .map(|chat| {
+            let had_unread = chat.unread_count > 0;
+            chat.unread_count = 0;
+            (had_unread, chat.participants.clone())
+        });
+    if let Some((true, recipients)) = info {
+        if let Some(latest_guid) = state
+            .messages_by_chat
+            .get(chat_id)
+            .and_then(|msgs| msgs.last())
+            .map(|m| m.guid.clone())
+        {
+            backend.send(BackendCommand::SendReceipt {
+                chat_id: chat_id.to_owned(),
+                recipients,
+                latest_guid,
+                kind: ReceiptKind::Read,
+                emit_wire_receipt: state.send_read_receipts,
+            });
+        }
+    }
+}
+
+fn connection_dot_style(conn: &ConnectionState, tokens: &ThemeTokens) -> (Color, String) {
+    match conn {
+        ConnectionState::Connected {
+            pq3_active: true,
+            sep_baa_active: true,
+            ..
+        } => (
+            tokens.pq3_verified_pill_fg,
+            "Connected · PQ3 + SEP BAA Active (Click for Doctor)".to_owned(),
+        ),
+        ConnectionState::Connected {
+            pq3_active: true,
+            sep_baa_active: false,
+            ..
+        } => (
+            tokens.pq3_verified_pill_fg,
+            "Connected · PQ3 Active (Click for Doctor)".to_owned(),
+        ),
+        ConnectionState::Connected { .. } => (
+            tokens.imessage_blue_solid,
+            "Connected to iMessage (Click for Doctor)".to_owned(),
+        ),
+        ConnectionState::Connecting => (
+            tokens.status_warning,
+            "Connecting to APNs courier…".to_owned(),
+        ),
+        ConnectionState::Reconnecting { attempt, .. } => (
+            tokens.status_warning,
+            format!("Reconnecting (attempt {attempt})…"),
+        ),
+        ConnectionState::NeedsSetup(_) => (
+            tokens.destructive_red,
+            "Account setup required (Click to open Setup Wizard)".to_owned(),
+        ),
+        ConnectionState::Error(err) => (
+            tokens.destructive_red,
+            format!("Connection error: {err}"),
+        ),
+    }
+}
+
+fn connection_footer_summary(conn: &ConnectionState, tokens: &ThemeTokens) -> (Color, String) {
+    match conn {
+        ConnectionState::Connected {
+            pq3_active: true,
+            sep_baa_active: true,
+            ..
+        } => (tokens.pq3_verified_pill_fg, "Connected · PQ3 · SEP BAA".to_owned()),
+        ConnectionState::Connected {
+            pq3_active: true,
+            ..
+        } => (tokens.pq3_verified_pill_fg, "Connected · PQ3 Verified".to_owned()),
+        ConnectionState::Connected { .. } => (tokens.imessage_blue_solid, "Connected · iMessage".to_owned()),
+        ConnectionState::Connecting => (tokens.status_warning, "Connecting…".to_owned()),
+        ConnectionState::Reconnecting { attempt, .. } => (
+            tokens.status_warning,
+            format!("Reconnecting (#{attempt})…"),
+        ),
+        ConnectionState::NeedsSetup(_) => (tokens.destructive_red, "Setup Required…".to_owned()),
+        ConnectionState::Error(_) => (tokens.destructive_red, "Connection Error · Doctor".to_owned()),
+    }
+}
+
+fn paint_highlighted_snippet(
+    ui: &mut Ui,
+    origin: Vec2,
+    max_width: f32,
+    snippet: &str,
+    match_range: (usize, usize),
+    normal_color: Color,
+    highlight_color: Color,
+) {
+    let (start, end) = match_range;
+    let clip = Rect::from_min_size(origin, vec2(max_width, 20.0));
+    let old_clip = ui.clip;
+    ui.clip = old_clip.intersect(clip);
+
+    let normal_style = TextStyle::new(12.0);
+    let bold_style = TextStyle::new(12.0).weight(Weight::Semibold);
+    if start < end && end <= snippet.len() && snippet.is_char_boundary(start) && snippet.is_char_boundary(end) {
+        let before = &snippet[..start];
+        let matched = &snippet[start..end];
+        let after = &snippet[end..];
+        let l_before = ui.layout_text(before, &normal_style);
+        let l_match = ui.layout_text(matched, &bold_style);
+        let l_after = ui.layout_text(after, &normal_style);
+        let mut x = origin.x;
+        if !before.is_empty() {
+            ui.painter().text(vec2(x, origin.y), &l_before, normal_color);
+            x += l_before.size.x;
+        }
+        ui.painter().text(vec2(x, origin.y), &l_match, highlight_color);
+        x += l_match.size.x;
+        if !after.is_empty() {
+            ui.painter().text(vec2(x, origin.y), &l_after, normal_color);
+        }
+    } else {
+        let l = ui.layout_text(snippet, &normal_style);
+        ui.painter().text(origin, &l, normal_color);
+    }
+
+    ui.clip = old_clip;
+}

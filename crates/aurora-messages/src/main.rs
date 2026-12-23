@@ -1,16 +1,150 @@
 //! Aurora Messages — macOS 26 Tahoe Liquid Glass iMessage client for Linux on Apple Silicon.
 
-use messages_types::{BackendHandle, MockBackend, UiState};
+mod app;
+mod qa_harness;
 
-fn main() {
-    env_logger::init();
-    let backend = MockBackend::new();
-    let mut state = UiState::new();
-    while let Some(ev) = backend.try_recv() {
-        state.apply_backend_event(ev);
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use messages_types::MockBackend;
+use rust_glass::prelude::{Options, run};
+
+use crate::app::AuroraMessagesApp;
+
+const HELP_TEXT: &str = "\
+Aurora Messages — Pure-Rust macOS 26 Tahoe Liquid Glass iMessage client
+
+USAGE:
+    aurora-messages [OPTIONS]
+
+OPTIONS:
+    --mock                 Run interactive desktop window backed by offline MockBackend
+    --state-dir <PATH>     Override imsg state directory (default: ~/.local/share/imsg)
+    --qa-capture <DIR>     Run 12-shot headless Visual QA capture & exit-gate assertions
+    -h, --help             Print this help message
+";
+
+#[derive(Default)]
+struct CliArgs {
+    mock: bool,
+    state_dir: Option<PathBuf>,
+    qa_capture: Option<PathBuf>,
+    show_help: bool,
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
+    let mut args = CliArgs::default();
+    let mut it = iter.into_iter().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => args.show_help = true,
+            "--mock" => args.mock = true,
+            "--state-dir" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--state-dir requires a <PATH> argument".to_owned())?;
+                args.state_dir = Some(PathBuf::from(val));
+            }
+            "--qa-capture" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--qa-capture requires a <DIR> argument".to_owned())?;
+                args.qa_capture = Some(PathBuf::from(val));
+            }
+            other => {
+                return Err(format!("unknown argument '{other}' (run with --help)"));
+            }
+        }
     }
-    log::info!(
-        "aurora-messages bootstrap initialized ({} mock conversations)",
-        state.chats.len()
-    );
+    Ok(args)
+}
+
+fn init_logging() {
+    let env = env_logger::Env::default()
+        .default_filter_or("warn,aurora_messages=info,messages_backend=info");
+    env_logger::Builder::from_env(env).init();
+}
+
+fn main() -> ExitCode {
+    init_logging();
+
+    let cli = match parse_args(std::env::args()) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if cli.show_help {
+        print!("{HELP_TEXT}");
+        return ExitCode::SUCCESS;
+    }
+
+    if let Some(dir) = cli.qa_capture {
+        return match qa_harness::run_qa_capture(&dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("QA CAPTURE FAILED: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let app = if cli.mock {
+        log::info!("Starting Aurora Messages in interactive --mock mode");
+        AuroraMessagesApp::with_backend(Box::new(MockBackend::new()), cli.state_dir, true, false)
+    } else {
+        log::info!("Starting Aurora Messages in live aurora-imsg mode");
+        AuroraMessagesApp::new_live(cli.state_dir)
+    };
+
+    let options = Options {
+        title: "Aurora Messages".to_owned(),
+        size: (1180.0, 800.0),
+        min_size: (620.0, 460.0),
+        vsync: true,
+        low_power: false,
+        title_bar_follows_theme: true,
+        ..Options::default()
+    };
+
+    match run(options, app) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("aurora-messages failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parser_handles_all_flags() {
+        let def = parse_args(["aurora-messages".into()]).unwrap();
+        assert!(!def.mock && !def.show_help && def.state_dir.is_none() && def.qa_capture.is_none());
+
+        let mock = parse_args([
+            "aurora-messages".into(),
+            "--mock".into(),
+            "--state-dir".into(),
+            "/tmp/imsg-test".into(),
+        ])
+        .unwrap();
+        assert!(mock.mock);
+        assert_eq!(mock.state_dir, Some(PathBuf::from("/tmp/imsg-test")));
+
+        let qa = parse_args([
+            "aurora-messages".into(),
+            "--qa-capture".into(),
+            "/tmp/qa-out".into(),
+        ])
+        .unwrap();
+        assert_eq!(qa.qa_capture, Some(PathBuf::from("/tmp/qa-out")));
+
+        assert!(parse_args(["aurora-messages".into(), "--bogus".into()]).is_err());
+    }
 }

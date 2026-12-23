@@ -110,6 +110,7 @@ mod tests {
         assert_eq!(is_jumbo_emoji("🔥"), Some(1));
         assert_eq!(is_jumbo_emoji("🔥🔥"), Some(2));
         assert_eq!(is_jumbo_emoji("❤️👍✨"), Some(3));
+        assert_eq!(is_jumbo_emoji("👍🏽🇺🇸"), Some(2));
         assert_eq!(is_jumbo_emoji("🔥🔥🔥🔥"), None);
         assert_eq!(is_jumbo_emoji("hello 🔥"), None);
         assert_eq!(is_jumbo_emoji(""), None);
@@ -146,5 +147,605 @@ mod tests {
         let img2 = image::open(mock.group_photo_path()).expect("group procedural PNG should decode");
         assert_eq!(img2.width(), 280);
         assert_eq!(img2.height(), 180);
+    }
+
+    #[test]
+    fn viewport_gradient_continuity_and_patch_match() {
+        for dark in [false, true] {
+            let t = tokens(dark);
+            let viewport = rect(0.0, 100.0, 800.0, 600.0);
+            let grad = BubblePainter::viewport_blue_gradient(&t, viewport);
+
+            // Clamping at viewport bounds
+            assert_eq!(grad.sample_y(0.0), t.imessage_grad_top);
+            assert_eq!(grad.sample_y(100.0), t.imessage_grad_top);
+            assert_eq!(grad.sample_y(700.0), t.imessage_grad_bottom);
+            assert_eq!(grad.sample_y(900.0), t.imessage_grad_bottom);
+
+            // Corner patch gradient must match the main bubble linear gradient at every shared y.
+            let bubble = rect(200.0, 220.0, 260.0, 96.0);
+            let (b_top, b_bot) = grad.bubble_stops(bubble);
+            let patch = rect(435.0, 291.0, 25.0, 25.0);
+            let (p_top, p_bot) = grad.bubble_stops(patch);
+
+            for step in 0..=10 {
+                let frac = step as f32 / 10.0;
+                let y = patch.min.y + patch.height() * frac;
+                let b_frac = (y - bubble.min.y) / bubble.height();
+                let from_bubble = b_top.lerp(b_bot, b_frac);
+                let from_patch = p_top.lerp(p_bot, frac);
+                assert!((from_bubble.r - from_patch.r).abs() < 1e-5);
+                assert!((from_bubble.g - from_patch.g).abs() < 1e-5);
+                assert!((from_bubble.b - from_patch.b).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn glass_presets_quality_and_tint_tuning() {
+        for dark in [false, true] {
+            let ultra = glass_presets(dark, QualityPreset::Ultra, 0.35);
+            let balanced = glass_presets(dark, QualityPreset::Balanced, 0.35);
+            let reduced = glass_presets(dark, QualityPreset::ReducedTransparency, 0.35);
+
+            assert!(ultra.header_capsule.dispersion > balanced.header_capsule.dispersion);
+            assert_eq!(reduced.header_capsule.dispersion, 0.0);
+            assert_eq!(reduced.sidebar.refraction, 0.0);
+            assert_eq!(reduced.tapback_bar.magnify, 1.0);
+            assert!(ultra.tapback_bar.magnify > 1.0);
+
+            let low_tint = glass_presets(dark, QualityPreset::Balanced, 0.0);
+            let high_tint = glass_presets(dark, QualityPreset::Balanced, 1.0);
+            assert!(high_tint.sidebar.tint.unwrap().a > low_tint.sidebar.tint.unwrap().a);
+            assert!(
+                high_tint.header_capsule.tint.unwrap().a > low_tint.header_capsule.tint.unwrap().a
+            );
+            assert!(
+                high_tint.compose_capsule.tint.unwrap().a
+                    > low_tint.compose_capsule.tint.unwrap().a
+            );
+        }
+    }
+
+    #[test]
+    fn bezier_tail_rasterization_non_empty_and_symmetric() {
+        let px = 40u32;
+        let out_rgba = bubble::rasterize_tail_rgba(px, true);
+        let in_rgba = bubble::rasterize_tail_rgba(px, false);
+        assert_eq!(out_rgba.len(), (px * px * 4) as usize);
+        assert_eq!(in_rgba.len(), (px * px * 4) as usize);
+
+        let out_covered = out_rgba.chunks_exact(4).filter(|p| p[3] > 64).count();
+        let in_covered = in_rgba.chunks_exact(4).filter(|p| p[3] > 64).count();
+        assert!(out_covered > 120, "outgoing tail coverage too small: {out_covered}");
+        assert!(in_covered > 120, "incoming tail coverage too small: {in_covered}");
+        // Mirror symmetry should keep coverage essentially identical.
+        assert!(
+            out_covered.abs_diff(in_covered) <= 4,
+            "mirror mismatch: out={out_covered} in={in_covered}"
+        );
+        // Top row should be clear (no vertical clipping on the upper edge).
+        let top_row_alpha: u32 = out_rgba[..(px as usize * 4)]
+            .chunks_exact(4)
+            .map(|p| p[3] as u32)
+            .sum();
+        assert_eq!(top_row_alpha, 0, "tail clipped against top texture edge");
+    }
+
+    #[test]
+    fn all_msg_icons_rasterize_non_empty_and_cache_hits() {
+        for &icon in MsgIcon::ALL {
+            let mask = icons::rasterize_icon_mask(icon, 48);
+            assert_eq!(mask.len(), 48 * 48);
+            let covered = mask.iter().filter(|&&a| a > 64).count();
+            assert!(
+                covered > 40,
+                "MsgIcon::{icon:?} rendered nearly empty ({covered} pixels)"
+            );
+        }
+
+        // Verify GPU sprite caching inside Context works across frames without re-uploading.
+        use rust_glass::prelude::{Color, Context, Id, Order, Ui, vec2};
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(400.0, 300.0), 2.0, 0.016, &[]);
+        let layer = ctx.layer(Id::new("icons"), Order::Content);
+        {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("icons_ui"), rect(0.0, 0.0, 400.0, 300.0));
+            paint_icon(&mut ui, vec2(40.0, 40.0), 20.0, MsgIcon::SendArrow, Color::WHITE);
+            paint_icon(&mut ui, vec2(80.0, 40.0), 20.0, MsgIcon::SendArrow, Color::BLUE);
+        }
+        ctx.end_frame();
+        // Second call should hit the cached sprite instead of uploading a duplicate image.
+        let id_after_first = ctx.add_image(1, 1, vec![255, 255, 255, 255]);
+        assert_eq!(
+            id_after_first.0, 2,
+            "expected exactly 1 cached icon image upload before probe"
+        );
+    }
+
+    #[test]
+    fn bubble_avatar_and_tapback_painting_smoke() {
+        use messages_types::{ClusterPos, Reaction};
+        use rust_glass::prelude::{Context, Id, Order, Ui, vec2};
+
+        let mut ctx = Context::new();
+        let mut painter = BubblePainter::new();
+        let dark = tokens(true);
+        let stage = rect(0.0, 0.0, 800.0, 600.0);
+        let grad = BubblePainter::viewport_blue_gradient(&dark, stage);
+
+        ctx.begin_frame(vec2(800.0, 600.0), 2.0, 0.5, &[]);
+        let layer = ctx.layer(Id::new("smoke"), Order::Content);
+        {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("smoke_ui"), stage);
+            for (i, pos) in [
+                ClusterPos::Solo,
+                ClusterPos::First,
+                ClusterPos::Middle,
+                ClusterPos::Last,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let y = 20.0 + i as f32 * 56.0;
+                painter.paint_bubble(&mut ui, rect(420.0, y, 220.0, 44.0), true, pos, i == 0, &dark, &grad);
+                painter.paint_bubble(&mut ui, rect(40.0, y, 220.0, 44.0), false, pos, i == 1, &dark, &grad);
+            }
+            painter.paint_jumbo_emoji(&mut ui, rect(420.0, 260.0, 120.0, 46.0), "🔥", 1, true);
+            painter.paint_typing_bubble(&mut ui, rect(40.0, 320.0, 62.0, 34.0), 0.5, &dark);
+
+            // Avatars: initials, numeric phone fallback, and 0..=4 group collages
+            AvatarPainter::paint_avatar(&mut ui, rect(10.0, 400.0, 44.0, 44.0), "Alice Chen", "mailto:alice@example.com", None, &dark);
+            AvatarPainter::paint_avatar(&mut ui, rect(64.0, 400.0, 44.0, 44.0), "+14085550199", "tel:+14085550199", None, &dark);
+            let members: Vec<(String, String, Option<rust_glass::prelude::ImageId>)> = vec![
+                ("Alice Chen".into(), "mailto:alice@example.com".into(), None),
+                ("Bob Lee".into(), "mailto:bob@example.com".into(), None),
+                ("Maya Lin".into(), "mailto:maya@example.com".into(), None),
+                ("Sam Park".into(), "mailto:sam@example.com".into(), None),
+            ];
+            for n in 0..=4 {
+                AvatarPainter::paint_group_collage(&mut ui, rect(120.0 + n as f32 * 52.0, 400.0, 44.0, 44.0), &members[..n], &dark);
+            }
+
+            // Tapback glyphs (6 classic + emoji + sticker)
+            for (idx, rxn) in [
+                Reaction::Heart,
+                Reaction::Like,
+                Reaction::Dislike,
+                Reaction::Laugh,
+                Reaction::Emphasize,
+                Reaction::Question,
+                Reaction::Emoji("🔥".into()),
+                Reaction::Sticker,
+            ]
+            .iter()
+            .enumerate()
+            {
+                paint_tapback_glyph(&mut ui, vec2(40.0 + idx as f32 * 30.0, 500.0), 18.0, rxn, idx % 2 == 0, &dark);
+            }
+        }
+        ctx.end_frame();
+        assert!(ctx.wants_repaint(), "active typing bubble should request repaint");
+
+        // Under reduce_motion, typing bubble must not continuously request repaints.
+        ctx.theme.reduce_motion = true;
+        ctx.begin_frame(vec2(800.0, 600.0), 2.0, 1.0, &[]);
+        let layer = ctx.layer(Id::new("smoke2"), Order::Content);
+        {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("smoke2_ui"), stage);
+            painter.paint_typing_bubble(&mut ui, rect(40.0, 320.0, 62.0, 34.0), 1.0, &dark);
+        }
+        ctx.end_frame();
+        assert!(!ctx.wants_repaint(), "reduce_motion typing bubble should stay idle");
+    }
+
+    #[test]
+    fn rich_text_measure_paint_and_all_text_effects() {
+        use messages_types::{RichTextRun, TextEffect};
+        use rust_glass::prelude::{Color, Context, Id, Order, Ui, vec2};
+
+        let all_effects = [
+            TextEffect::ScaleRipple,
+            TextEffect::Stretch,
+            TextEffect::Squish,
+            TextEffect::Bounce,
+            TextEffect::Big,
+            TextEffect::Bloom,
+            TextEffect::Somersault,
+            TextEffect::ShakeVertical,
+            TextEffect::ShakeHorizontal,
+            TextEffect::Jitter,
+            TextEffect::Small,
+            TextEffect::Explode,
+        ];
+        for fx in all_effects {
+            let (off_active, scale_active) =
+                rich_text::effect_word_transform(fx, 0.35, 1, vec2(120.0, 40.0), vec2(80.0, 40.0));
+            assert!(
+                off_active.length() > 0.01 || (scale_active - 1.0).abs() > 0.01,
+                "TextEffect::{fx:?} should animate at t=0.35s"
+            );
+            let (off_done, scale_done) = rich_text::effect_word_transform(
+                fx,
+                rich_text::TEXT_EFFECT_DURATION_S + 0.1,
+                1,
+                vec2(120.0, 40.0),
+                vec2(80.0, 40.0),
+            );
+            assert_eq!(off_done, vec2(0.0, 0.0));
+            assert_eq!(scale_done, 1.0);
+        }
+
+        let runs = vec![
+            RichTextRun {
+                text: "Bold ".into(),
+                bold: true,
+                ..Default::default()
+            },
+            RichTextRun {
+                text: "italic ".into(),
+                italic: true,
+                underline: true,
+                ..Default::default()
+            },
+            RichTextRun {
+                text: "strike ".into(),
+                strikethrough: true,
+                ..Default::default()
+            },
+            RichTextRun {
+                text: "@Alice ".into(),
+                mention_uri: Some("mailto:alice@example.com".into()),
+                ..Default::default()
+            },
+            RichTextRun {
+                text: "BOOM!".into(),
+                effect: Some(TextEffect::Explode),
+                ..Default::default()
+            },
+        ];
+
+        let mut ctx = Context::new();
+        let t = tokens(false);
+        // Static render (anim_elapsed_s = None) must NOT request repaint (0% idle CPU).
+        ctx.begin_frame(vec2(500.0, 300.0), 1.0, 0.5, &[]);
+        let layer = ctx.layer(Id::new("rt"), Order::Content);
+        let measured = {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("rt_ui"), rect(0.0, 0.0, 500.0, 300.0));
+            let sz = RichTextPainter::measure_message_text(&mut ui, "", &runs, 160.0, 15.0);
+            RichTextPainter::paint_message_text(
+                &mut ui,
+                vec2(12.0, 12.0),
+                160.0,
+                "",
+                &runs,
+                15.0,
+                Color::BLACK,
+                false,
+                &t,
+                None,
+            );
+            sz
+        };
+        ctx.end_frame();
+        assert!(measured.x > 20.0 && measured.y >= 19.0);
+        assert!(!ctx.wants_repaint(), "static rich text must not request repaint");
+
+        // Active animation requests repaint cleanly.
+        ctx.begin_frame(vec2(500.0, 300.0), 1.0, 0.6, &[]);
+        let layer = ctx.layer(Id::new("rt2"), Order::Content);
+        {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("rt2_ui"), rect(0.0, 0.0, 500.0, 300.0));
+            RichTextPainter::paint_message_text(
+                &mut ui,
+                vec2(12.0, 12.0),
+                160.0,
+                "",
+                &runs,
+                15.0,
+                Color::WHITE,
+                true,
+                &t,
+                Some(0.35),
+            );
+        }
+        ctx.end_frame();
+        assert!(ctx.wants_repaint(), "animated rich text effect should request repaint");
+    }
+
+    #[test]
+    fn texture_cache_async_decode_cap_lru_eviction_and_role_evict() {
+        use rust_glass::prelude::{Context, vec2};
+        use std::time::{Duration, Instant};
+
+        // Write 4 distinct valid PNGs into a temp dir under ~/.cache or std::env::temp_dir
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aurora-messages-theme-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let write_png = |name: &str, w: u32, h: u32, rgb: [u8; 3]| -> std::path::PathBuf {
+            let p = tmp_dir.join(name);
+            let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+            img.save(&p).expect("save test PNG");
+            p
+        };
+
+        // Oversized 900x450 image tests aspect-ratio downscaling for Avatar (128px) & TimelineThumb (720px).
+        let p_big = write_png("big.png", 900, 450, [20, 130, 255]);
+        let p1 = write_png("a.png", 100, 100, [255, 40, 80]); // 40_000 bytes RGBA
+        let p2 = write_png("b.png", 100, 100, [40, 220, 90]); // 40_000 bytes RGBA
+        let p3 = write_png("c.png", 100, 100, [255, 200, 30]); // 40_000 bytes RGBA
+        let p_missing = tmp_dir.join("does-not-exist.png");
+
+        // Verify default 64 MiB budget constant.
+        let default_cache = TextureCache::new(None);
+        assert_eq!(default_cache.stats().budget_bytes, 64 * 1024 * 1024);
+
+        // Use a tight 90 KB budget (fits 2 x 100x100 = 80 KB, forces LRU eviction on 3rd!).
+        let mut cache = TextureCache::with_budget(None, 90_000);
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(400.0, 300.0), 1.0, 0.016, &[]);
+
+        // Enqueue 4 decodes simultaneously (3 valid 100x100 + 1 oversized avatar + 1 missing).
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p1, ImageRole::TimelineThumb),
+            TextureState::Pending
+        );
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p2, ImageRole::TimelineThumb),
+            TextureState::Pending
+        );
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p3, ImageRole::TimelineThumb),
+            TextureState::Pending
+        );
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p_big, ImageRole::Avatar),
+            TextureState::Pending
+        );
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p_missing, ImageRole::TimelineThumb),
+            TextureState::Pending
+        );
+        ctx.end_frame();
+
+        // Wait for background workers to finish decoding, then pump frame-by-frame verifying
+        // the strict <= 2 uploads/frame cap and LRU eviction under budget.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut total_uploaded = 0usize;
+        while cache.stats().pending_jobs > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            let next_t = ctx.time + 0.016;
+            ctx.begin_frame(vec2(400.0, 300.0), 1.0, next_t, &[]);
+            let n = cache.pump_uploads(&mut ctx);
+            assert!(
+                n <= texture_cache::MAX_UPLOADS_PER_FRAME,
+                "exceeded max 2 uploads/frame: {n}"
+            );
+            total_uploaded += n;
+            assert!(
+                cache.stats().total_bytes <= cache.stats().budget_bytes,
+                "exceeded LRU budget: {:?}",
+                cache.stats()
+            );
+            ctx.end_frame();
+        }
+
+        assert_eq!(cache.stats().pending_jobs, 0, "all background decode jobs should finish");
+        assert_eq!(total_uploaded, 4, "4 valid images should have uploaded");
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p_missing, ImageRole::TimelineThumb),
+            TextureState::Failed
+        );
+
+        // Verify oversized 900x450 image was aspect-ratio resized to <= 128px for Avatar.
+        let mut big_cache = TextureCache::new(None);
+        assert_eq!(
+            big_cache.get_or_request(&mut ctx, &p_big, ImageRole::Avatar),
+            TextureState::Pending
+        );
+        assert_eq!(
+            big_cache.get_or_request(&mut ctx, &p_big, ImageRole::TimelineThumb),
+            TextureState::Pending
+        );
+        assert_eq!(
+            big_cache.get_or_request(&mut ctx, &p_big, ImageRole::LightboxFull),
+            TextureState::Pending
+        );
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while big_cache.stats().pending_jobs > 0 && Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(10));
+            let next_t = ctx.time + 0.016;
+            ctx.begin_frame(vec2(400.0, 300.0), 1.0, next_t, &[]);
+            big_cache.pump_uploads(&mut ctx);
+            ctx.end_frame();
+        }
+        match big_cache.get_or_request(&mut ctx, &p_big, ImageRole::Avatar) {
+            TextureState::Ready(e) => {
+                assert_eq!(e.width, 128);
+                assert_eq!(e.height, 64);
+            }
+            other => panic!("expected Ready avatar, got {other:?}"),
+        }
+        match big_cache.get_or_request(&mut ctx, &p_big, ImageRole::TimelineThumb) {
+            TextureState::Ready(e) => {
+                assert_eq!(e.width, 720);
+                assert_eq!(e.height, 360);
+            }
+            other => panic!("expected Ready timeline thumb, got {other:?}"),
+        }
+        match big_cache.get_or_request(&mut ctx, &p_big, ImageRole::LightboxFull) {
+            TextureState::Ready(e) => {
+                assert_eq!(e.width, 900);
+                assert_eq!(e.height, 450);
+            }
+            other => panic!("expected Ready lightbox full, got {other:?}"),
+        }
+
+        // Evict LightboxFull only; Avatar & TimelineThumb must remain cached.
+        big_cache.evict_role(&mut ctx, ImageRole::LightboxFull);
+        assert_eq!(big_cache.stats().entry_count, 2);
+        assert!(matches!(
+            big_cache.get_or_request(&mut ctx, &p_big, ImageRole::Avatar),
+            TextureState::Ready(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn texture_cache_lru_evicts_least_recently_used_entry() {
+        use rust_glass::prelude::{Context, vec2};
+        use std::time::{Duration, Instant};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aurora-messages-theme-lru-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let write_png = |name: &str, rgb: [u8; 3]| -> std::path::PathBuf {
+            let p = tmp_dir.join(name);
+            image::RgbImage::from_pixel(100, 100, image::Rgb(rgb))
+                .save(&p)
+                .expect("save LRU test PNG");
+            p
+        };
+        let p1 = write_png("1.png", [255, 0, 0]);
+        let p2 = write_png("2.png", [0, 255, 0]);
+        let p3 = write_png("3.png", [0, 0, 255]);
+
+        // Budget fits 2 x (100*100*4 = 40_000 bytes) = 80_000 bytes, not 3 (120_000 bytes).
+        let mut cache = TextureCache::with_budget(None, 85_000);
+        let mut ctx = Context::new();
+        let pump_until_done = |cache: &mut TextureCache, ctx: &mut Context| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while cache.stats().pending_jobs > 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+                let next_t = ctx.time + 0.016;
+                ctx.begin_frame(vec2(400.0, 300.0), 1.0, next_t, &[]);
+                cache.pump_uploads(ctx);
+                ctx.end_frame();
+            }
+            assert_eq!(cache.stats().pending_jobs, 0);
+        };
+
+        // Load p1 then p2.
+        ctx.begin_frame(vec2(400.0, 300.0), 1.0, 0.016, &[]);
+        cache.get_or_request(&mut ctx, &p1, ImageRole::TimelineThumb);
+        ctx.end_frame();
+        pump_until_done(&mut cache, &mut ctx);
+
+        ctx.begin_frame(vec2(400.0, 300.0), 1.0, 0.05, &[]);
+        cache.get_or_request(&mut ctx, &p2, ImageRole::TimelineThumb);
+        ctx.end_frame();
+        pump_until_done(&mut cache, &mut ctx);
+
+        // Touch p1 on a newer frame so p2 becomes the least-recently-used entry.
+        let t_touch = ctx.time + 0.05;
+        ctx.begin_frame(vec2(400.0, 300.0), 1.0, t_touch, &[]);
+        assert!(matches!(
+            cache.get_or_request(&mut ctx, &p1, ImageRole::TimelineThumb),
+            TextureState::Ready(_)
+        ));
+        ctx.end_frame();
+
+        // Load p3: must evict p2 (LRU) and keep p1 + p3.
+        let t_p3 = ctx.time + 0.05;
+        ctx.begin_frame(vec2(400.0, 300.0), 1.0, t_p3, &[]);
+        cache.get_or_request(&mut ctx, &p3, ImageRole::TimelineThumb);
+        ctx.end_frame();
+        pump_until_done(&mut cache, &mut ctx);
+
+        assert_eq!(cache.stats().entry_count, 2);
+        assert!(cache.stats().total_bytes <= 85_000);
+        assert!(matches!(
+            cache.get_or_request(&mut ctx, &p1, ImageRole::TimelineThumb),
+            TextureState::Ready(_)
+        ));
+        assert!(matches!(
+            cache.get_or_request(&mut ctx, &p3, ImageRole::TimelineThumb),
+            TextureState::Ready(_)
+        ));
+        // p2 was evicted so requesting it now re-enqueues as Pending.
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p2, ImageRole::TimelineThumb),
+            TextureState::Pending
+        );
+        pump_until_done(&mut cache, &mut ctx);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn screen_effects_lifecycle_auto_expiry_and_bubble_overlays() {
+        use messages_types::MessageEffect;
+        use rust_glass::prelude::{Context, Id, Order, Ui, vec2};
+
+        let mut engine = ScreenEffectsEngine::new();
+        let mut ctx = Context::new();
+        let dark = tokens(true);
+        let stage = rect(0.0, 0.0, 900.0, 700.0);
+        let bubble = rect(460.0, 420.0, 220.0, 44.0);
+
+        assert!(!engine.is_active(0.0));
+        assert!(engine.active_effect(0.0).is_none());
+
+        let screen_effects = [
+            MessageEffect::Confetti,
+            MessageEffect::Balloons,
+            MessageEffect::Fireworks,
+            MessageEffect::Lasers,
+            MessageEffect::Echo,
+            MessageEffect::Spotlight,
+            MessageEffect::Love,
+            MessageEffect::ShootingStar,
+            MessageEffect::Celebration,
+        ];
+
+        for fx in screen_effects {
+            engine.trigger(fx.clone(), 10.0);
+            assert!(engine.is_active(10.0));
+            assert!(engine.is_active(10.45));
+            assert_eq!(engine.active_effect(10.45), Some(&fx));
+
+            ctx.begin_frame(vec2(900.0, 700.0), 2.0, 10.45, &[]);
+            let layer = ctx.layer(Id::new("fx"), Order::Content);
+            {
+                let mut ui = Ui::new(&mut ctx, layer, Id::new("fx_ui"), stage);
+                engine.paint_backdrop(&mut ui, stage, 10.45, &dark);
+                engine.paint_foreground(&mut ui, stage, Some(bubble), 10.45, &dark);
+            }
+            ctx.end_frame();
+            assert!(ctx.wants_repaint(), "active effect {fx:?} should request repaint");
+
+            // After 3.0s duration, effect auto-expires and stops requesting repaints (0% idle CPU).
+            assert!(!engine.is_active(13.05));
+            assert!(engine.active_effect(13.05).is_none());
+            ctx.begin_frame(vec2(900.0, 700.0), 2.0, 13.05, &[]);
+            let layer = ctx.layer(Id::new("fx_end"), Order::Content);
+            {
+                let mut ui = Ui::new(&mut ctx, layer, Id::new("fx_end_ui"), stage);
+                engine.paint_backdrop(&mut ui, stage, 13.05, &dark);
+                engine.paint_foreground(&mut ui, stage, Some(bubble), 13.05, &dark);
+            }
+            ctx.end_frame();
+            assert!(!ctx.wants_repaint(), "expired effect {fx:?} must stay idle");
+        }
+
+        // Bubble overlays: InvisibleInk (hovered & unhovered), Slam, Loud, Gentle.
+        ctx.begin_frame(vec2(900.0, 700.0), 2.0, 14.0, &[]);
+        let layer = ctx.layer(Id::new("bfx"), Order::Content);
+        {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("bfx_ui"), stage);
+            engine.paint_bubble_effect_overlay(&mut ui, bubble, &MessageEffect::InvisibleInk, 0.5, None, &dark);
+            engine.paint_bubble_effect_overlay(&mut ui, bubble, &MessageEffect::InvisibleInk, 0.5, Some(bubble.center()), &dark);
+            engine.paint_bubble_effect_overlay(&mut ui, bubble, &MessageEffect::Slam, 0.25, None, &dark);
+            engine.paint_bubble_effect_overlay(&mut ui, bubble, &MessageEffect::Loud, 0.25, None, &dark);
+            engine.paint_bubble_effect_overlay(&mut ui, bubble, &MessageEffect::Gentle, 0.40, None, &dark);
+        }
+        ctx.end_frame();
+        assert!(ctx.wants_repaint());
     }
 }

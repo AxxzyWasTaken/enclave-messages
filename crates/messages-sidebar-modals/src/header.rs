@@ -1,0 +1,884 @@
+//! Floating Liquid Glass Header Capsule + inline `"To:"` PQ3 recipient token bar & autocomplete.
+
+use std::collections::HashSet;
+
+use messages_theme::{MsgIcon, TextureCache, paint_icon};
+use messages_types::{
+    BackendHandle, EncryptionTier, GlassPresets, ReachabilityState, ThemeTokens, UiState,
+    normalize_handle, pretty_handle,
+};
+use rust_glass::context::Cursor;
+use rust_glass::input::Key;
+use rust_glass::prelude::{
+    Button, Color, Context, Corner, Icon, Id, Order, Panel, Rect, Sense, Spinner, TextEdit,
+    TextStyle, Tuning, Vec2, Weight, vec2,
+};
+
+use crate::helpers::{
+    commit_recipient_tokens, paint_chat_avatar, sync_new_chat_preview, truncate_chars,
+};
+
+/// Persistent UI controller state for the floating Liquid Glass header capsule and `"To:"` bar.
+#[derive(Clone, Debug, Default)]
+pub struct HeaderState {
+    /// Current selected match index while in-chat search is active.
+    pub in_chat_match_index: usize,
+    /// Last in-chat search query string (used to reset match index when the query changes).
+    last_in_chat_query: String,
+    /// Set by app shell (`Ctrl+N`) to focus the `"To:"` input field on the next frame.
+    pub focus_to_input_req: bool,
+    /// Set by app shell (`Ctrl+Shift+F`) to open and focus the in-chat search field.
+    pub focus_in_chat_search_req: bool,
+    /// Compact single-column mode flag: show a leading `<` back button in the header capsule.
+    pub compact_show_back: bool,
+    /// Set to `true` on frames where the compact `<` back button was clicked.
+    pub compact_back_clicked: bool,
+    /// Cached widget ID for the `"To:"` text input.
+    to_input_id: Option<Id>,
+    /// Cached widget ID for the in-chat search text input.
+    in_chat_search_id: Option<Id>,
+}
+
+impl HeaderState {
+    /// Create a fresh [`HeaderState`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// A candidate entry shown in the `"To:"` autocomplete dropdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutocompleteCandidate {
+    pub uri: String,
+    pub display_name: String,
+    pub subtitle: String,
+}
+
+/// Build deduplicated `"To:"` autocomplete suggestions matching `query` from saved contacts and
+/// recent chat participants, excluding handles already present in `existing_recipients`.
+pub fn build_autocomplete_candidates(
+    state: &UiState,
+    raw_query: &str,
+    existing_recipients: &[String],
+    limit: usize,
+) -> Vec<AutocompleteCandidate> {
+    let q = raw_query.trim().to_ascii_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let excluded: HashSet<String> = existing_recipients
+        .iter()
+        .map(|u| normalize_handle(u).to_ascii_lowercase())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    // 1. Saved contacts (sorted by display name for determinism)
+    let mut contact_uris: Vec<&String> = state.contacts.keys().collect();
+    contact_uris.sort();
+    for uri in contact_uris {
+        let norm = normalize_handle(uri).to_ascii_lowercase();
+        if excluded.contains(&norm) || !seen.insert(norm) {
+            continue;
+        }
+        let c = &state.contacts[uri];
+        let pretty = pretty_handle(uri);
+        let matches = c.display_name.to_ascii_lowercase().contains(&q)
+            || c.nickname
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
+            || uri.to_ascii_lowercase().contains(&q)
+            || pretty.to_ascii_lowercase().contains(&q);
+        if matches {
+            let label = state.display_name_for(uri);
+            out.push(AutocompleteCandidate {
+                uri: uri.clone(),
+                display_name: label,
+                subtitle: pretty,
+            });
+            if out.len() >= limit {
+                return out;
+            }
+        }
+    }
+
+    // 2. Participants from recent chats
+    for chat in &state.chats {
+        for uri in &chat.participants {
+            let norm = normalize_handle(uri).to_ascii_lowercase();
+            if excluded.contains(&norm) || !seen.insert(norm) {
+                continue;
+            }
+            let name = state.display_name_for(uri);
+            let pretty = pretty_handle(uri);
+            if name.to_ascii_lowercase().contains(&q)
+                || uri.to_ascii_lowercase().contains(&q)
+                || pretty.to_ascii_lowercase().contains(&q)
+            {
+                out.push(AutocompleteCandidate {
+                    uri: uri.clone(),
+                    display_name: name,
+                    subtitle: pretty,
+                });
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Paint the floating macOS 26 Tahoe Liquid Glass Header Capsule (or `"To:"` New Message Bar)
+/// in `Order::Bar`. Returns the rendered capsule [`Rect`] so timeline insets can clear it cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_header_capsule(
+    ctx: &mut Context,
+    header: &mut HeaderState,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    textures: &mut TextureCache,
+    tokens: &ThemeTokens,
+    glass: &GlassPresets,
+    stage_rect: Rect,
+) -> Rect {
+    header.compact_back_clicked = false;
+    let margin_left = 12.0_f32;
+    let margin_right = 16.0_f32;
+    let cap_w = (stage_rect.width() - margin_left - margin_right).max(240.0);
+    let cap_x = stage_rect.min.x + margin_left;
+    let cap_y = stage_rect.min.y + 12.0;
+
+    if state.composing_new_chat {
+        paint_new_chat_to_bar(ctx, header, state, backend, tokens, glass, cap_x, cap_y, cap_w)
+    } else {
+        paint_conversation_header(
+            ctx, header, state, textures, tokens, glass, cap_x, cap_y, cap_w,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_conversation_header(
+    ctx: &mut Context,
+    header: &mut HeaderState,
+    state: &mut UiState,
+    textures: &mut TextureCache,
+    tokens: &ThemeTokens,
+    glass: &GlassPresets,
+    cap_x: f32,
+    cap_y: f32,
+    cap_w: f32,
+) -> Rect {
+    if header.focus_in_chat_search_req && state.in_chat_search_query.is_none() {
+        state.in_chat_search_query = Some(String::new());
+    }
+    let search_open = state.in_chat_search_query.is_some();
+    let cap_h = if search_open { 102.0 } else { 56.0 };
+    let cap_rect = Rect::from_min_size(vec2(cap_x, cap_y), vec2(cap_w, cap_h));
+    let corner = if search_open {
+        Corner::Radius(26.0)
+    } else {
+        Corner::Capsule
+    };
+
+    let active_chat = state.active_chat().cloned();
+    let mut toggle_search = false;
+    let mut toggle_info = false;
+    let mut jump_to_guid: Option<String> = None;
+
+    // Pre-compute in-chat matches when search bar is open
+    let in_chat_matches: Vec<String> = if let Some(q) = state.in_chat_search_query.as_deref() {
+        let needle = q.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            Vec::new()
+        } else {
+            state
+                .active_messages()
+                .iter()
+                .filter(|m| {
+                    !m.unsent
+                        && m.text
+                            .as_deref()
+                            .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                })
+                .map(|m| m.guid.clone())
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+
+    Panel::new("messages_header_capsule", cap_rect)
+        .order(Order::Bar)
+        .material(glass.header_capsule)
+        .corner(corner)
+        .padding(10.0)
+        .show(ctx, |ui| {
+            ui.spacing = 6.0;
+            let row_w = ui.available_width();
+            let top_row = ui.allocate(vec2(row_w, 36.0));
+            let mut left_x = top_row.min.x + 2.0;
+
+            // Optional compact-mode Back button
+            if header.compact_show_back {
+                let back_r = Rect::from_min_size(
+                    vec2(left_x, top_row.center().y - 16.0),
+                    Vec2::splat(32.0),
+                );
+                let br = ui.interact(Id::new("header_compact_back"), back_r, Sense::Click);
+                if br.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                    let bg = ui.surface.fill_color();
+                    ui.painter().fill(back_r, Corner::Capsule, bg);
+                }
+                ui.painter()
+                    .icon(back_r.center(), 16.0, Icon::ChevronLeft, tokens.imessage_blue_solid);
+                if br.clicked {
+                    header.compact_back_clicked = true;
+                }
+                left_x = back_r.max.x + 6.0;
+            }
+
+            // Right-aligned action buttons: [Search] [Info (i)]
+            let btn_d = 34.0_f32;
+            let info_rect = Rect::from_min_size(
+                vec2(top_row.max.x - btn_d, top_row.center().y - btn_d * 0.5),
+                Vec2::splat(btn_d),
+            );
+            let search_rect = Rect::from_min_size(
+                vec2(info_rect.min.x - 6.0 - btn_d, top_row.center().y - btn_d * 0.5),
+                Vec2::splat(btn_d),
+            );
+            state.marks.set("header_info_btn", info_rect);
+            state.marks.set("header_search_btn", search_rect);
+
+            // Avatar + Title + PQ3 Status stack (clickable to toggle Group/Contact Info)
+            let identity_max_x = search_rect.min.x - 10.0;
+            let identity_rect = Rect {
+                min: vec2(left_x, top_row.min.y),
+                max: vec2(identity_max_x.max(left_x + 40.0), top_row.max.y),
+            };
+            let id_resp = ui.interact(Id::new("header_identity_btn"), identity_rect, Sense::Click);
+            if id_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            if id_resp.clicked && active_chat.is_some() {
+                toggle_info = true;
+            }
+
+            if let Some(chat) = &active_chat {
+                let av_rect = Rect::from_min_size(
+                    vec2(left_x, top_row.center().y - 17.0),
+                    Vec2::splat(34.0),
+                );
+                paint_chat_avatar(ui, textures, state, chat, av_rect, tokens);
+
+                let text_x = av_rect.max.x + 10.0;
+                let text_avail = (identity_max_x - text_x).max(40.0);
+                let title_chars = ((text_avail / 8.0).floor() as usize).max(6);
+                let title_str = truncate_chars(&chat.display_title, title_chars);
+                let title_l = ui.layout_text(
+                    &title_str,
+                    &TextStyle::new(15.0).weight(Weight::Semibold),
+                );
+                let tc = ui.surface.text_color();
+                ui.painter().text(vec2(text_x, top_row.min.y + 1.0), &title_l, tc);
+
+                // Subtitle + PQ3 Verified badge
+                let sub_y = top_row.min.y + 19.5;
+                let mut cur_x = text_x;
+                match chat.encryption {
+                    EncryptionTier::Pq3Tetra => {
+                        let badge_label = if chat.is_group {
+                            format!("iMessage · PQ3 Verified · {} people", chat.participants.len() + 1)
+                        } else {
+                            "iMessage · PQ3 Verified".to_owned()
+                        };
+                        let bl = ui.layout_text(
+                            &badge_label,
+                            &TextStyle::new(11.0).weight(Weight::Medium),
+                        );
+                        let pill_w = (bl.size.x + 24.0).min(text_avail);
+                        let pill_r = Rect::from_min_size(vec2(cur_x, sub_y - 1.5), vec2(pill_w, 17.5));
+                        ui.painter()
+                            .fill(pill_r, Corner::Capsule, tokens.pq3_verified_pill_bg);
+                        paint_icon(
+                            ui,
+                            vec2(pill_r.min.x + 10.0, pill_r.center().y),
+                            11.0,
+                            MsgIcon::ShieldCheckPq3,
+                            tokens.pq3_verified_pill_fg,
+                        );
+                        let old_clip = ui.clip;
+                        ui.clip = old_clip.intersect(pill_r);
+                        ui.painter().text(
+                            vec2(pill_r.min.x + 18.0, pill_r.center().y - bl.size.y * 0.5),
+                            &bl,
+                            tokens.pq3_verified_pill_fg,
+                        );
+                        ui.clip = old_clip;
+                        cur_x = pill_r.max.x + 6.0;
+                    }
+                    EncryptionTier::NgmEc => {
+                        let sub = if chat.is_group {
+                            format!("iMessage · NGM-EC · {} people", chat.participants.len() + 1)
+                        } else {
+                            "iMessage · NGM-EC".to_owned()
+                        };
+                        let sl = ui.layout_text(&sub, &TextStyle::new(11.0).weight(Weight::Medium));
+                        let sc = ui.surface.secondary_color();
+                        ui.painter().text(vec2(cur_x, sub_y), &sl, sc);
+                    }
+                    EncryptionTier::LegacyPair => {
+                        let sl = ui.layout_text(
+                            "iMessage · Legacy Pair",
+                            &TextStyle::new(11.0).weight(Weight::Medium),
+                        );
+                        ui.painter().text(vec2(cur_x, sub_y), &sl, tokens.status_warning);
+                    }
+                    EncryptionTier::Unknown => {
+                        let sub = if chat.is_group {
+                            format!("{} people", chat.participants.len() + 1)
+                        } else {
+                            chat.participants
+                                .first()
+                                .map(|u| pretty_handle(u))
+                                .unwrap_or_else(|| "iMessage".to_owned())
+                        };
+                        let sl = ui.layout_text(&sub, &TextStyle::new(11.0).weight(Weight::Medium));
+                        let sc = ui.surface.secondary_color();
+                        ui.painter().text(vec2(cur_x, sub_y), &sl, sc);
+                    }
+                }
+                let _ = cur_x;
+            } else {
+                let l = ui.layout_text(
+                    "Select a Conversation",
+                    &TextStyle::new(15.0).weight(Weight::Semibold),
+                );
+                let sc = ui.surface.secondary_color();
+                ui.painter()
+                    .text(vec2(left_x + 4.0, top_row.center().y - l.size.y * 0.5), &l, sc);
+            }
+
+            // In-chat Search button
+            let s_resp = ui.interact(Id::new("header_search_btn"), search_rect, Sense::Click);
+            if s_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let s_hov = ui.ctx.animate_bool(s_resp.id.with("h"), s_resp.hovered, Tuning::SNAP);
+            let s_bg = if search_open {
+                tokens.imessage_blue_solid
+            } else {
+                ui.surface.fill_color().fade(0.55 + 0.65 * s_hov)
+            };
+            let s_fg = if search_open {
+                Color::WHITE
+            } else {
+                ui.surface.text_color()
+            };
+            ui.painter().fill(search_rect, Corner::Capsule, s_bg);
+            ui.painter().icon(search_rect.center(), 16.0, Icon::Search, s_fg);
+            if s_resp.clicked {
+                toggle_search = true;
+            }
+            s_resp.on_hover_text(ui, "Find in Conversation (Ctrl+Shift+F)");
+
+            // Info (i) button
+            let i_resp = ui.interact(Id::new("header_info_btn"), info_rect, Sense::Click);
+            if i_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let i_hov = ui.ctx.animate_bool(i_resp.id.with("h"), i_resp.hovered, Tuning::SNAP);
+            let i_bg = if state.group_info_open {
+                tokens.imessage_blue_solid
+            } else {
+                ui.surface.fill_color().fade(0.55 + 0.65 * i_hov)
+            };
+            let i_fg = if state.group_info_open {
+                Color::WHITE
+            } else {
+                tokens.imessage_blue_solid
+            };
+            ui.painter().fill(info_rect, Corner::Capsule, i_bg);
+            ui.painter().icon(info_rect.center(), 17.5, Icon::Info, i_fg);
+            if i_resp.clicked && active_chat.is_some() {
+                toggle_info = true;
+            }
+            i_resp.on_hover_text(ui, "Conversation Info & PQ3 Keys (Ctrl+I)");
+
+            // ---- Integrated In-Chat Search Strip ----
+            if let Some(query) = state.in_chat_search_query.as_mut() {
+                ui.horizontal(|ui| {
+                    ui.spacing = 6.0;
+                    let field_w = (ui.available_width() - 188.0).max(110.0);
+                    let q_resp = ui.add(
+                        TextEdit::new(query)
+                            .hint("Find in conversation…")
+                            .search()
+                            .width(field_w),
+                    );
+                    header.in_chat_search_id = Some(q_resp.id);
+                    if header.focus_in_chat_search_req {
+                        ui.ctx.set_focus(Some(q_resp.id));
+                        header.focus_in_chat_search_req = false;
+                    }
+
+                    if *query != header.last_in_chat_query {
+                        header.last_in_chat_query = query.clone();
+                        header.in_chat_match_index = 0;
+                        if let Some(first) = in_chat_matches.last() {
+                            jump_to_guid = Some(first.clone());
+                        }
+                    }
+
+                    let count = in_chat_matches.len();
+                    if count > 0 {
+                        header.in_chat_match_index %= count;
+                    } else {
+                        header.in_chat_match_index = 0;
+                    }
+
+                    let counter_text = if query.trim().is_empty() {
+                        String::new()
+                    } else if count == 0 {
+                        "0 / 0".to_owned()
+                    } else {
+                        format!("{} / {}", header.in_chat_match_index + 1, count)
+                    };
+                    let cl = ui.layout_text(&counter_text, &TextStyle::new(12.0).weight(Weight::Medium));
+                    let c_rect = ui.allocate(vec2(46.0, 30.0));
+                    let sc = ui.surface.secondary_color();
+                    ui.painter().text_centered(c_rect, &cl, sc, 1.0);
+
+                    let prev_clicked = ui
+                        .add(Button::icon_only(Icon::ChevronUp).small())
+                        .clicked;
+                    let next_clicked = ui
+                        .add(Button::icon_only(Icon::ChevronDown).small())
+                        .clicked;
+                    if prev_clicked && count > 0 {
+                        header.in_chat_match_index =
+                            (header.in_chat_match_index + count - 1) % count;
+                        jump_to_guid = in_chat_matches.get(header.in_chat_match_index).cloned();
+                    }
+                    if next_clicked && count > 0 {
+                        header.in_chat_match_index = (header.in_chat_match_index + 1) % count;
+                        jump_to_guid = in_chat_matches.get(header.in_chat_match_index).cloned();
+                    }
+
+                    if ui.add(Button::new("Done").small().plain()).clicked {
+                        toggle_search = true;
+                    }
+                });
+            }
+        });
+
+    if toggle_search {
+        if state.in_chat_search_query.is_some() {
+            state.in_chat_search_query = None;
+            header.last_in_chat_query.clear();
+            header.in_chat_match_index = 0;
+        } else {
+            state.in_chat_search_query = Some(String::new());
+            header.focus_in_chat_search_req = true;
+        }
+    }
+    if toggle_info {
+        state.group_info_open = !state.group_info_open;
+    }
+    if let Some(guid) = jump_to_guid {
+        state.scroll_to_guid_req = Some(guid.clone());
+        state.highlighted_guid = Some((guid, ctx.time));
+    }
+
+    cap_rect
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_new_chat_to_bar(
+    ctx: &mut Context,
+    header: &mut HeaderState,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    tokens: &ThemeTokens,
+    glass: &GlassPresets,
+    cap_x: f32,
+    cap_y: f32,
+    cap_w: f32,
+) -> Rect {
+    // Pre-estimate how many chip rows are needed so the glass capsule sizes smoothly.
+    let inner_w = (cap_w - 24.0).max(180.0);
+    let chip_h = 26.0_f32;
+    let chip_gap = 6.0_f32;
+    let mut row_x = 34.0_f32; // after "To:"
+    let mut rows = 1usize;
+    let mut chip_widths = Vec::with_capacity(state.new_chat_recipients.len());
+    let pq3_label_w = ctx.measure("PQ3", 10.0, Weight::Bold).x;
+    for uri in &state.new_chat_recipients {
+        let name = state.display_name_for(uri);
+        let reach = state.reachability_cache.get(uri);
+        let extra = match reach {
+            // 10 left pad + 5 gap + 13 shield->PQ3 + pq3_label_w + 6 gap->× + 16 × button + 4 right pad
+            Some(ReachabilityState::ReachablePq3 { .. }) => 54.0 + pq3_label_w,
+            Some(ReachabilityState::Unregistered) | Some(ReachabilityState::Error(_)) => 48.0,
+            Some(ReachabilityState::Querying) | None => 44.0,
+            Some(ReachabilityState::ReachableClassical { .. }) => 38.0,
+        };
+        let label_w = ctx.measure(&name, 12.5, Weight::Semibold).x;
+        let cw = (label_w + extra).min((inner_w - 56.0).max(96.0));
+        chip_widths.push(cw);
+        if row_x + cw + chip_gap > inner_w - 36.0 && row_x > 34.0 {
+            rows += 1;
+            row_x = 0.0;
+        }
+        row_x += cw + chip_gap;
+    }
+    // Leave at least 150pt for the inline typing input on the last row, else wrap to a new row.
+    if row_x + 150.0 > inner_w - 36.0 && !state.new_chat_recipients.is_empty() {
+        rows += 1;
+    }
+    let cap_h = (20.0 + rows as f32 * 34.0).clamp(58.0, 148.0);
+    let cap_rect = Rect::from_min_size(vec2(cap_x, cap_y), vec2(cap_w, cap_h));
+
+    let mut remove_idx: Option<usize> = None;
+    let mut cancel_new_chat = false;
+    let mut commit_raw: Option<String> = None;
+    let mut input_focused = false;
+
+    Panel::new("messages_new_chat_to_bar", cap_rect)
+        .order(Order::Bar)
+        .material(glass.header_capsule)
+        .corner(Corner::Radius(28.0))
+        .padding(12.0)
+        .show(ctx, |ui| {
+            let area = ui.available();
+            let cancel_rect = Rect::from_min_size(
+                vec2(area.max.x - 28.0, area.min.y + 3.0),
+                Vec2::splat(28.0),
+            );
+            let cancel_resp = ui.interact(Id::new("new_chat_cancel_btn"), cancel_rect, Sense::Click);
+            if cancel_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let c_bg = ui.surface.fill_color().fade(if cancel_resp.hovered { 1.1 } else { 0.65 });
+            let c_fg = ui.surface.secondary_color();
+            ui.painter().fill(cancel_rect, Corner::Capsule, c_bg);
+            ui.painter().icon(cancel_rect.center(), 13.0, Icon::Close, c_fg);
+            if cancel_resp.clicked {
+                cancel_new_chat = true;
+            }
+            cancel_resp.on_hover_text(ui, "Cancel New Message (Esc)");
+
+            // "To:" prefix label
+            let to_l = ui.layout_text("To:", &TextStyle::new(14.0).weight(Weight::Medium));
+            let to_c = ui.surface.secondary_color();
+            ui.painter().text(vec2(area.min.x + 2.0, area.min.y + 7.0), &to_l, to_c);
+
+            let content_max_x = cancel_rect.min.x - 8.0;
+            let mut cur_x = area.min.x + to_l.size.x + 10.0;
+            let mut cur_y = area.min.y + 3.0;
+
+            // Render recipient chips with reachability color-coding
+            let recipients = state.new_chat_recipients.clone();
+            for (idx, uri) in recipients.iter().enumerate() {
+                let cw = chip_widths.get(idx).copied().unwrap_or(110.0);
+                if cur_x + cw > content_max_x && cur_x > area.min.x + 4.0 {
+                    cur_x = area.min.x;
+                    cur_y += 34.0;
+                }
+                let chip_rect = Rect::from_min_size(vec2(cur_x, cur_y), vec2(cw, chip_h));
+                let reach = state.reachability_cache.get(uri);
+                let name = state.display_name_for(uri);
+
+                let (bg, fg, badge_kind, tooltip_text) = match reach {
+                    Some(ReachabilityState::ReachablePq3 { device_count, .. }) => (
+                        tokens.imessage_blue_solid,
+                        Color::WHITE,
+                        ChipBadge::Pq3,
+                        format!("{} · PQ3 Verified ({device_count} devices)", pretty_handle(uri)),
+                    ),
+                    Some(ReachabilityState::ReachableClassical {
+                        device_count,
+                        is_ngm,
+                        ..
+                    }) => (
+                        tokens.imessage_blue_solid.lerp(Color::gray(0.45), 0.38),
+                        Color::WHITE,
+                        ChipBadge::None,
+                        format!(
+                            "{} · {} ({device_count} devices)",
+                            pretty_handle(uri),
+                            if *is_ngm { "NGM-EC" } else { "Legacy Pair" }
+                        ),
+                    ),
+                    Some(ReachabilityState::Unregistered) => (
+                        tokens.status_warning.alpha(0.24),
+                        if tokens.dark {
+                            tokens.status_warning
+                        } else {
+                            Color::hex(0x9A5700)
+                        },
+                        ChipBadge::Warning,
+                        format!("{} · Not registered with iMessage", pretty_handle(uri)),
+                    ),
+                    Some(ReachabilityState::Error(err)) => (
+                        tokens.destructive_red.alpha(0.20),
+                        tokens.destructive_red,
+                        ChipBadge::Warning,
+                        format!("{} · Lookup error: {err}", pretty_handle(uri)),
+                    ),
+                    Some(ReachabilityState::Querying) | None => (
+                        ui.surface.strong_fill_color(),
+                        ui.surface.text_color(),
+                        ChipBadge::Querying,
+                        format!("Checking iMessage reachability for {}…", pretty_handle(uri)),
+                    ),
+                };
+
+                let chip_resp =
+                    ui.interact(Id::new(("to_chip", uri)), chip_rect, Sense::Hover);
+                ui.painter().fill(chip_rect, Corner::Capsule, bg);
+                if matches!(badge_kind, ChipBadge::Warning) {
+                    ui.painter()
+                        .stroke(chip_rect, Corner::Capsule, 1.0, fg.alpha(0.42));
+                }
+
+                let mut lx = chip_rect.min.x + 10.0;
+                let badge_reserve = match badge_kind {
+                    ChipBadge::Pq3 => 44.0 + pq3_label_w,
+                    ChipBadge::Warning => 38.0,
+                    ChipBadge::Querying => 34.0,
+                    ChipBadge::None => 28.0,
+                };
+                let max_lbl_w = (chip_rect.width() - 10.0 - badge_reserve).max(24.0);
+                let name_style = TextStyle::new(12.5).weight(Weight::Semibold);
+                let mut nl = ui.layout_text(&name, &name_style);
+                if nl.size.x > max_lbl_w + 0.5 {
+                    let chars: Vec<char> = name.chars().collect();
+                    let mut lo = 1usize;
+                    let mut hi = chars.len();
+                    let mut best = ui.layout_text("…", &name_style);
+                    while lo <= hi {
+                        let mid = (lo + hi) / 2;
+                        let disp = truncate_chars(&name, mid);
+                        let cand = ui.layout_text(&disp, &name_style);
+                        if cand.size.x <= max_lbl_w {
+                            best = cand;
+                            lo = mid + 1;
+                        } else {
+                            if mid == 0 {
+                                break;
+                            }
+                            hi = mid - 1;
+                        }
+                    }
+                    nl = best;
+                }
+                ui.painter()
+                    .text(vec2(lx, chip_rect.center().y - nl.size.y * 0.5), &nl, fg);
+                lx += nl.size.x + 5.0;
+
+                match badge_kind {
+                    ChipBadge::Pq3 => {
+                        paint_icon(
+                            ui,
+                            vec2(lx + 5.0, chip_rect.center().y),
+                            11.0,
+                            MsgIcon::ShieldCheckPq3,
+                            Color::WHITE,
+                        );
+                        let pq_l = ui.layout_text("PQ3", &TextStyle::new(10.0).weight(Weight::Bold));
+                        ui.painter().text(
+                            vec2(lx + 13.0, chip_rect.center().y - pq_l.size.y * 0.5),
+                            &pq_l,
+                            Color::white(0.92),
+                        );
+                    }
+                    ChipBadge::Warning => {
+                        ui.painter()
+                            .icon(vec2(lx + 5.0, chip_rect.center().y), 12.0, Icon::Warning, fg);
+                    }
+                    ChipBadge::Querying => {
+                        let spin_r = Rect::from_center_size(
+                            vec2(lx + 6.0, chip_rect.center().y),
+                            Vec2::splat(12.0),
+                        );
+                        ui.in_rect(("chip_spin", idx), spin_r, |ui| {
+                            ui.add(Spinner::new().size(11.0));
+                        });
+                    }
+                    ChipBadge::None => {}
+                }
+
+                // Trailing × remove hit target
+                let x_rect = Rect::from_center_size(
+                    vec2(chip_rect.max.x - 12.0, chip_rect.center().y),
+                    Vec2::splat(16.0),
+                );
+                let x_resp = ui.interact(Id::new(("to_chip_rm", idx, uri)), x_rect, Sense::Click);
+                if x_resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                    ui.painter().fill(x_rect, Corner::Capsule, fg.alpha(0.20));
+                }
+                ui.painter().icon(x_rect.center(), 9.5, Icon::Close, fg.fade(0.88));
+                if x_resp.clicked {
+                    remove_idx = Some(idx);
+                }
+
+                chip_resp.on_hover_text(ui, &tooltip_text);
+                cur_x += cw + chip_gap;
+            }
+
+            // Inline text input placed after the last chip (wrapping to next line if tight)
+            if cur_x + 140.0 > content_max_x && cur_x > area.min.x + 4.0 {
+                cur_x = area.min.x;
+                cur_y += 34.0;
+            }
+            let input_w = (content_max_x - cur_x).max(120.0);
+            let input_rect = Rect::from_min_size(vec2(cur_x, cur_y - 3.0), vec2(input_w, 32.0));
+            let in_resp = ui.in_rect("new_chat_to_field_wrap", input_rect, |ui| {
+                ui.add(
+                    TextEdit::new(&mut state.new_chat_input)
+                        .hint("Type a name, email, or phone…")
+                        .width(input_w),
+                )
+            });
+            header.to_input_id = Some(in_resp.id);
+            state.marks.set("new_chat_to_input", in_resp.rect);
+            input_focused = in_resp.focused;
+
+            if header.focus_to_input_req {
+                ui.ctx.set_focus(Some(in_resp.id));
+                header.focus_to_input_req = false;
+                input_focused = true;
+            }
+
+            // Commit on comma/semicolon typed directly into the field
+            if state.new_chat_input.contains(',') || state.new_chat_input.contains(';') {
+                commit_raw = Some(std::mem::take(&mut state.new_chat_input));
+            }
+        });
+
+    // Handle keyboard shortcuts while `"To:"` input has focus
+    let autocomplete = build_autocomplete_candidates(
+        state,
+        &state.new_chat_input,
+        &state.new_chat_recipients,
+        6,
+    );
+    if input_focused {
+        if ctx.input.take_key(Key::Enter) || ctx.input.take_key(Key::Tab) {
+            let trimmed = state.new_chat_input.trim().to_owned();
+            if !trimmed.is_empty() {
+                if !trimmed.contains('@')
+                    && !trimmed.chars().any(|c| c.is_ascii_digit())
+                    && !autocomplete.is_empty()
+                {
+                    commit_raw = Some(autocomplete[0].uri.clone());
+                } else {
+                    commit_raw = Some(trimmed);
+                }
+                state.new_chat_input.clear();
+            }
+        } else if state.new_chat_input.is_empty()
+            && !state.new_chat_recipients.is_empty()
+            && ctx.input.take_key(Key::Backspace)
+        {
+            state.new_chat_recipients.pop();
+            sync_new_chat_preview(state, backend);
+        }
+    }
+
+    if let Some(idx) = remove_idx {
+        if idx < state.new_chat_recipients.len() {
+            state.new_chat_recipients.remove(idx);
+            sync_new_chat_preview(state, backend);
+        }
+    }
+    if let Some(raw) = commit_raw {
+        commit_recipient_tokens(state, backend, &raw);
+    }
+    if cancel_new_chat {
+        state.composing_new_chat = false;
+        state.new_chat_input.clear();
+    }
+
+    // ---- Floating Liquid Glass Autocomplete Dropdown (`Order::Popup`) ----
+    if state.composing_new_chat && !autocomplete.is_empty() {
+        let drop_w = cap_w.clamp(260.0, 420.0);
+        let row_h = 44.0_f32;
+        let drop_h = 16.0 + autocomplete.len() as f32 * row_h;
+        let drop_rect = Rect::from_min_size(vec2(cap_rect.min.x + 28.0, cap_rect.max.y + 8.0), vec2(drop_w, drop_h));
+        let mut chosen_uri: Option<String> = None;
+
+        Panel::new("new_chat_autocomplete", drop_rect)
+            .order(Order::Popup)
+            .material(glass.modal_sheet)
+            .corner(Corner::Radius(20.0))
+            .padding(8.0)
+            .show(ctx, |ui| {
+                ui.spacing = 2.0;
+                for cand in &autocomplete {
+                    let rw = ui.available_width();
+                    let r = ui.allocate(vec2(rw, row_h - 2.0));
+                    let resp = ui.interact(
+                        Id::new(("to_ac_item", &cand.uri)),
+                        r,
+                        Sense::Click,
+                    );
+                    if resp.hovered {
+                        ui.ctx.cursor = Cursor::Pointer;
+                        ui.painter()
+                            .fill(r, Corner::Radius(12.0), tokens.sidebar_row_hover);
+                    }
+                    let tc = ui.surface.text_color();
+                    let sc = ui.surface.secondary_color();
+                    let nl = ui.layout_text(
+                        &cand.display_name,
+                        &TextStyle::new(13.5).weight(Weight::Semibold),
+                    );
+                    let sl = ui.layout_text(&cand.subtitle, &TextStyle::new(11.5));
+                    ui.painter().text(vec2(r.min.x + 10.0, r.min.y + 5.0), &nl, tc);
+                    ui.painter().text(vec2(r.min.x + 10.0, r.min.y + 23.0), &sl, sc);
+
+                    if matches!(
+                        state.reachability_cache.get(&cand.uri),
+                        Some(ReachabilityState::ReachablePq3 { .. })
+                    ) {
+                        let pq = ui.layout_text("PQ3", &TextStyle::new(10.5).weight(Weight::Semibold));
+                        let badge_r = Rect::from_min_size(
+                            vec2(r.max.x - pq.size.x - 22.0, r.center().y - 9.0),
+                            vec2(pq.size.x + 14.0, 18.0),
+                        );
+                        ui.painter()
+                            .fill(badge_r, Corner::Capsule, tokens.pq3_verified_pill_bg);
+                        ui.painter()
+                            .text_centered(badge_r, &pq, tokens.pq3_verified_pill_fg, 1.0);
+                    }
+
+                    if resp.clicked {
+                        chosen_uri = Some(cand.uri.clone());
+                    }
+                }
+            });
+
+        if let Some(uri) = chosen_uri {
+            commit_recipient_tokens(state, backend, &uri);
+            state.new_chat_input.clear();
+            if let Some(id) = header.to_input_id {
+                ctx.set_focus(Some(id));
+            }
+        }
+    }
+
+    cap_rect
+}
+
+enum ChipBadge {
+    Pq3,
+    Warning,
+    Querying,
+    None,
+}

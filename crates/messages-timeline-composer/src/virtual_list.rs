@@ -1,0 +1,868 @@
+//! Variable-height prefix-sum virtualized timeline (`VirtualTimeline`).
+//!
+//! - Maintains `O(log N)` visible-slice lookup over variable-height rows so 50,000-message chats
+//!   only measure and paint rows intersecting the visible viewport (+ overscan buffer).
+//! - Anchors new chats cleanly at the bottom without frame-1 rubber-band artifacts.
+//! - Auto-scrolls when pinned to bottom; displays a floating Liquid Glass `"↓ New Messages"` pill
+//!   when scrolled up in history.
+//! - Supports smooth spring-animated `scroll_to_guid` jump with a highlight pulse.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use messages_theme::{BubblePainter, ScreenEffectsEngine, TextureCache};
+use messages_types::{
+    BackendCommand, BackendHandle, GlassPresets, ParsedBalloon, ReceiptKind, ThemeTokens,
+    TimelineRow, UiState,
+};
+use rust_glass::animation::{Spring, Tuning};
+use rust_glass::context::Cursor;
+use rust_glass::prelude::{
+    Color, Corner, Glass, Icon, Id, Order, Rect, ScrollArea, Sense, TextStyle, Ui, Weight, vec2,
+};
+use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
+
+use crate::clustering::{build_timeline_rows, vertical_gap_after_cluster};
+use crate::media_cards::AudioPlaybackState;
+use crate::message_row::{MessageRowContext, paint_timeline_row};
+
+/// Maximum readable content column width on ultrawide monitors.
+pub const TIMELINE_MAX_COLUMN_W: f32 = 860.0;
+/// Overscan above and below the viewport (in points) for seamless 120 Hz scrolling.
+const OVERSCAN_PT: f32 = 280.0;
+/// Distance from the bottom edge considered "pinned to bottom".
+const PIN_BOTTOM_THRESHOLD_PT: f32 = 38.0;
+/// Duration (seconds) of the jump-to-message highlight halo pulse.
+pub const HIGHLIGHT_PULSE_DURATION_S: f64 = 1.4;
+/// ScrollArea identifier inside the timeline stage.
+pub const TIMELINE_SCROLL_ID: &str = "timeline";
+
+/// Prefix-sum variable-height index enabling `O(log N)` visible-window slicing.
+#[derive(Clone, Debug, Default)]
+pub struct HeightIndex {
+    heights: Vec<f32>,
+    prefix_y: Vec<f32>,
+    guid_to_index: HashMap<String, usize>,
+}
+
+impl HeightIndex {
+    /// Rebuild the index with initial analytical height estimates for `rows`.
+    pub fn reset(&mut self, rows: &[TimelineRow], column_width: f32) {
+        self.heights.clear();
+        self.prefix_y.clear();
+        self.guid_to_index.clear();
+        self.heights.reserve(rows.len());
+        self.prefix_y.reserve(rows.len() + 1);
+
+        let mut acc = 0.0f32;
+        self.prefix_y.push(0.0);
+        for (idx, row) in rows.iter().enumerate() {
+            if let TimelineRow::Message { item, .. } = row {
+                self.guid_to_index.insert(item.guid.to_ascii_lowercase(), idx);
+            }
+            let h = estimate_row_height(row, column_width);
+            self.heights.push(h);
+            acc += h;
+            self.prefix_y.push(acc);
+        }
+    }
+
+    /// Number of indexed rows.
+    pub fn len(&self) -> usize {
+        self.heights.len()
+    }
+
+    /// Returns `true` when empty.
+    pub fn is_empty(&self) -> bool {
+        self.heights.is_empty()
+    }
+
+    /// Total accumulated height of all rows in points.
+    pub fn total_height(&self) -> f32 {
+        self.prefix_y.last().copied().unwrap_or(0.0)
+    }
+
+    /// Top Y offset of row `idx` in content coordinates.
+    pub fn row_top(&self, idx: usize) -> f32 {
+        self.prefix_y.get(idx).copied().unwrap_or(0.0)
+    }
+
+    /// Cached height of row `idx`.
+    pub fn row_height(&self, idx: usize) -> f32 {
+        self.heights.get(idx).copied().unwrap_or(0.0)
+    }
+
+    /// Look up the row index for a message GUID (case-insensitive).
+    pub fn index_of_guid(&self, guid: &str) -> Option<usize> {
+        self.guid_to_index.get(&guid.to_ascii_lowercase()).copied()
+    }
+
+    /// Return the visible `[first..last)` row range intersecting `[vis_top, vis_bottom]`.
+    pub fn visible_range(&self, vis_top: f32, vis_bottom: f32) -> Range<usize> {
+        let n = self.heights.len();
+        if n == 0 {
+            return 0..0;
+        }
+        // First row whose bottom (`prefix_y[i + 1]`) is >= vis_top.
+        let first = self.prefix_y[1..].partition_point(|&bot| bot < vis_top);
+        // First row whose top (`prefix_y[i]`) is > vis_bottom.
+        let last = self.prefix_y[..n].partition_point(|&top| top <= vis_bottom);
+        first.min(n)..last.min(n)
+    }
+
+    /// Update row `idx`'s height if it differs by `> 0.5 pt`, returning `(changed, delta)`.
+    pub fn update_height(&mut self, idx: usize, actual_h: f32) -> (bool, f32) {
+        let Some(slot) = self.heights.get_mut(idx) else {
+            return (false, 0.0);
+        };
+        let clamped = actual_h.max(1.0);
+        let delta = clamped - *slot;
+        if delta.abs() <= 0.5 {
+            return (false, 0.0);
+        }
+        *slot = clamped;
+        // Shift subsequent prefix sums in-place (`O(N)` over f32 = < 2 us for 10k rows).
+        for y in &mut self.prefix_y[(idx + 1)..] {
+            *y += delta;
+        }
+        (true, delta)
+    }
+}
+
+/// Fast analytical height estimate used before a row enters the visible viewport.
+pub fn estimate_row_height(row: &TimelineRow, column_width: f32) -> f32 {
+    match row {
+        TimelineRow::DateDivider { .. } => 34.0,
+        TimelineRow::SystemEvent { .. } => 28.0,
+        TimelineRow::TypingIndicator { .. } => 48.0,
+        TimelineRow::Message {
+            item,
+            cluster,
+            show_sender_label,
+            ..
+        } => {
+            if item.unsent {
+                return 34.0 + vertical_gap_after_cluster(*cluster);
+            }
+            let mut h = 0.0f32;
+            if *show_sender_label {
+                h += 18.0;
+            }
+            if !item.active_reactions.is_empty() {
+                h += 12.0;
+            }
+            if item.reply_to_guid.is_some() {
+                h += 48.0;
+            }
+
+            let bubble_max_w = (column_width * 0.66).clamp(220.0, 520.0);
+            let chars_per_line = ((bubble_max_w - 26.0) / 8.2).max(12.0);
+
+            if item.is_audio_message {
+                h += 54.0;
+            } else {
+                let mut body_h = 0.0f32;
+                if item.subject.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    body_h += 24.0;
+                }
+                if let Some(text) = item.text.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(count) = messages_theme::is_jumbo_emoji(text) {
+                        body_h += if count <= 1 { 48.0 } else { 36.0 };
+                    } else {
+                        let lines = text
+                            .split('\n')
+                            .map(|seg| ((seg.chars().count() as f32) / chars_per_line).ceil().max(1.0))
+                            .sum::<f32>();
+                        body_h += (lines * 19.5 + 16.0).max(34.0);
+                    }
+                }
+                for att in &item.attachments {
+                    let is_img = att
+                        .mime_type
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("image/"));
+                    body_h += if is_img { 206.0 } else { 66.0 };
+                }
+                if let Some(balloon) = &item.balloon {
+                    body_h += match balloon {
+                        ParsedBalloon::UrlPreview(_) => 104.0,
+                        ParsedBalloon::Poll(p) => 56.0 + p.options.len() as f32 * 40.0,
+                        _ => 84.0,
+                    };
+                }
+                h += body_h.max(34.0);
+            }
+
+            if !item.edits.is_empty() || item.effect.is_some() {
+                h += 20.0;
+            }
+            h + vertical_gap_after_cluster(*cluster)
+        }
+    }
+}
+
+/// Persistent UI controller state for the virtualized message timeline.
+#[derive(Default)]
+pub struct TimelineState {
+    pub index: HeightIndex,
+    rows: Vec<TimelineRow>,
+    active_chat_id: Option<String>,
+    last_message_count: usize,
+    last_typers_key: String,
+    last_column_w: f32,
+    last_total_content_h: f32,
+    pinned_to_bottom: bool,
+    scroll_initialized: bool,
+    pending_scroll_to_bottom: bool,
+    unread_while_scrolled_up: usize,
+    jump_spring: Option<(Spring, f32)>,
+    /// Per-bubble effect replay timestamps (`guid -> ctx.time`).
+    pub bubble_effect_replays: HashMap<String, f64>,
+    /// Local interactive state for audio waveform playback & scrubbing.
+    pub audio: AudioPlaybackState,
+    /// Local interactive poll vote overrides (`(msg_guid, option_id) -> voted`).
+    pub local_poll_votes: HashMap<String, String>,
+    /// Last screen rect of the bubble that triggered a screen effect (for Lasers/Spotlight origin).
+    pub last_effect_origin: Option<Rect>,
+    /// Tracks hover start time per bubble guid for delayed reaction trigger reveal.
+    hover_since: Option<(String, f64)>,
+}
+
+impl TimelineState {
+    /// Create a fresh [`TimelineState`].
+    pub fn new() -> Self {
+        Self {
+            pinned_to_bottom: true,
+            pending_scroll_to_bottom: true,
+            ..Default::default()
+        }
+    }
+
+    /// Returns `true` when the timeline is currently pinned near the bottom.
+    pub fn is_pinned_to_bottom(&self) -> bool {
+        self.pinned_to_bottom
+    }
+
+    /// Number of newly arrived messages while the user is scrolled up in history.
+    pub fn unseen_count(&self) -> usize {
+        self.unread_while_scrolled_up
+    }
+
+    /// Request scrolling smoothly to the latest message on the next frame.
+    pub fn scroll_to_bottom(&mut self) {
+        self.pinned_to_bottom = true;
+        self.pending_scroll_to_bottom = true;
+        self.unread_while_scrolled_up = 0;
+        self.jump_spring = None;
+    }
+
+    /// Trigger a bubble-scoped expressive effect replay (`Slam`, `Loud`, `Gentle`, etc.) for `guid`.
+    pub fn trigger_bubble_effect(&mut self, guid: impl Into<String>, now_s: f64) {
+        self.bubble_effect_replays.insert(guid.into(), now_s);
+    }
+
+    /// Access the currently cached flattened [`TimelineRow`] slice.
+    pub fn rows(&self) -> &[TimelineRow] {
+        &self.rows
+    }
+
+    /// Paint the virtualized chat timeline inside `stage_rect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &mut self,
+        ui: &mut Ui,
+        state: &mut UiState,
+        backend: &dyn BackendHandle,
+        textures: &mut TextureCache,
+        bubbles: &mut BubblePainter,
+        effects: &mut ScreenEffectsEngine,
+        tokens: &ThemeTokens,
+        glass: &GlassPresets,
+        stage_rect: Rect,
+        header_inset: f32,
+        compose_inset: f32,
+    ) {
+        paint_timeline(
+            ui,
+            self,
+            state,
+            backend,
+            textures,
+            bubbles,
+            effects,
+            tokens,
+            glass,
+            stage_rect,
+            header_inset,
+            compose_inset,
+        );
+    }
+
+    /// Synchronize rows & prefix-sum index with the active chat's messages and typers.
+    fn sync_rows(&mut self, state: &UiState, column_width: f32) {
+        let chat_id = state.selected_chat_id.as_deref();
+        let chat_changed = self.active_chat_id.as_deref() != chat_id;
+
+        let active_chat = state.active_chat();
+        let messages = state.active_messages();
+        let typers: Vec<String> = chat_id
+            .and_then(|cid| state.active_typers.get(cid))
+            .map(|entries| entries.iter().map(|(s, _)| s.clone()).collect())
+            .unwrap_or_default();
+        let typers_key = typers.join("|");
+
+        let width_changed = (self.last_column_w - column_width).abs() > 2.0;
+
+        if chat_changed {
+            self.active_chat_id = chat_id.map(str::to_owned);
+            self.pinned_to_bottom = true;
+            self.scroll_initialized = false;
+            self.pending_scroll_to_bottom = true;
+            self.unread_while_scrolled_up = 0;
+            self.jump_spring = None;
+            self.hover_since = None;
+            self.last_message_count = messages.len();
+            self.last_typers_key = typers_key;
+            self.last_column_w = column_width;
+            self.rows = build_timeline_rows(active_chat, messages, &typers);
+            self.index.reset(&self.rows, column_width);
+            return;
+        }
+
+        let prev_msg_count = self.last_message_count;
+        let msg_grew = messages.len() > prev_msg_count;
+        let msg_changed = messages.len() != prev_msg_count;
+        let typers_changed = typers_key != self.last_typers_key;
+
+        // Always rebuild lightweight row wrappers so edits/reactions/delivery status stay live,
+        // while preserving refined heights when structure & width are unchanged!
+        let new_rows = build_timeline_rows(active_chat, messages, &typers);
+        let structural_change =
+            new_rows.len() != self.rows.len() || msg_changed || typers_changed || width_changed;
+
+        if structural_change {
+            // Preserve measured heights for matching message GUIDs across rebuilds.
+            let mut prev_heights: HashMap<String, f32> = HashMap::new();
+            if !width_changed {
+                for (i, row) in self.rows.iter().enumerate() {
+                    if let TimelineRow::Message { item, .. } = row {
+                        prev_heights.insert(item.guid.clone(), self.index.row_height(i));
+                    }
+                }
+            }
+            self.rows = new_rows;
+            self.index.reset(&self.rows, column_width);
+            if !width_changed {
+                for (i, row) in self.rows.iter().enumerate() {
+                    if let TimelineRow::Message { item, .. } = row {
+                        if let Some(&h) = prev_heights.get(&item.guid) {
+                            self.index.update_height(i, h);
+                        }
+                    }
+                }
+            }
+            self.last_message_count = messages.len();
+            self.last_typers_key = typers_key;
+            self.last_column_w = column_width;
+
+            if msg_grew {
+                if self.pinned_to_bottom {
+                    self.pending_scroll_to_bottom = true;
+                } else {
+                    let added = messages.len().saturating_sub(prev_msg_count);
+                    let latest_is_mine = messages.last().is_some_and(|m| m.is_from_me);
+                    if latest_is_mine {
+                        self.scroll_to_bottom();
+                    } else {
+                        self.unread_while_scrolled_up =
+                            self.unread_while_scrolled_up.saturating_add(added);
+                    }
+                }
+            } else if typers_changed && self.pinned_to_bottom {
+                self.pending_scroll_to_bottom = true;
+            }
+        } else {
+            self.rows = new_rows;
+        }
+    }
+}
+
+/// Render the virtualized chat timeline inside `stage_rect`, including message clustering,
+/// inline media & balloons, Tapback badges, `"Edited"` history expansion, screen effects,
+/// and the floating `"↓ New Messages"` jump pill.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_timeline(
+    ui: &mut Ui,
+    timeline: &mut TimelineState,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    textures: &mut TextureCache,
+    bubbles: &mut BubblePainter,
+    effects: &mut ScreenEffectsEngine,
+    tokens: &ThemeTokens,
+    glass: &GlassPresets,
+    stage_rect: Rect,
+    header_inset: f32,
+    compose_inset: f32,
+) {
+    let now_s = ui.ctx.time;
+
+    // Sync any newly requested screen effect from UiState into ScreenEffectsEngine.
+    if let Some((fx, started)) = state.active_screen_effect.clone() {
+        if (now_s - started) < 0.05 && !effects.is_active(now_s) {
+            effects.trigger(fx, started);
+        }
+        if now_s - started >= 3.0 {
+            state.active_screen_effect = None;
+        }
+    }
+
+    // Clear expired jump highlight pulse.
+    if let Some((_, started)) = &state.highlighted_guid {
+        if now_s - *started > HIGHLIGHT_PULSE_DURATION_S {
+            state.highlighted_guid = None;
+        } else {
+            ui.ctx.request_repaint();
+        }
+    }
+
+    // Subtle full-stage ambient vertical gradient + screen-effect backdrop.
+    ui.painter().gradient(
+        stage_rect,
+        0.0,
+        tokens.stage_ambient_top,
+        tokens.stage_ambient_bottom,
+        vec2(0.0, 1.0),
+    );
+    effects.paint_backdrop(ui, stage_rect, now_s, tokens);
+
+    // Compute centered readable column width.
+    let column_width = stage_rect.width().min(TIMELINE_MAX_COLUMN_W).max(260.0);
+
+    // Sync timeline rows & prefix-sum index with active conversation.
+    timeline.sync_rows(state, column_width);
+
+    // Empty / new-chat placeholder when no messages exist yet.
+    if timeline.rows.is_empty() {
+        let msg = if state.composing_new_chat {
+            "New iMessage — enter a recipient above and start typing"
+        } else if state.selected_chat_id.is_none() {
+            "Select a conversation or press Ctrl+N to start a new message"
+        } else {
+            "No messages yet. Say hello!"
+        };
+        let layout = ui.layout_text(msg, &TextStyle::new(14.0).weight(Weight::Medium));
+        ui.painter()
+            .text_centered(stage_rect, &layout, tokens.text_tertiary, 1.0);
+        return;
+    }
+
+    // Handle explicit scroll-to-GUID jump requests (e.g. from reply quote click or search hit).
+    let view_h = stage_rect.height().max(1.0);
+    if let Some(target_guid) = state.scroll_to_guid_req.take() {
+        if let Some(row_idx) = timeline.index.index_of_guid(&target_guid) {
+            let row_y = timeline.index.row_top(row_idx);
+            let total_content = timeline.index.total_height() + header_inset + compose_inset;
+            let max_scroll = (total_content - view_h).max(0.0);
+            let target_y = (row_y + header_inset - view_h * 0.38).clamp(0.0, max_scroll);
+            let cur_y = scroll_offset_in_stage(ui, stage_rect);
+            timeline.jump_spring = Some((Spring::new(cur_y), target_y));
+            timeline.pinned_to_bottom = target_y >= max_scroll - PIN_BOTTOM_THRESHOLD_PT;
+            timeline.pending_scroll_to_bottom = false;
+            state.highlighted_guid = Some((target_guid, now_s));
+            ui.ctx.request_repaint();
+        }
+    }
+
+    // Check Slam camera-shake offset for active bubble slam replays.
+    let shake_y = compute_slam_shake(timeline, now_s, ui.ctx.theme.reduce_motion);
+    if shake_y.abs() > 0.01 {
+        ui.ctx.request_repaint();
+    }
+
+    // Paint the scrollable stage inside `stage_rect`.
+    let stage_shifted = stage_rect.translate(vec2(0.0, shake_y));
+    let viewport_grad = BubblePainter::viewport_blue_gradient(tokens, stage_rect);
+
+    let mut scroll_delta_adjust = 0.0f32;
+    let mut current_scroll_y = 0.0f32;
+    let mut current_max_scroll = 0.0f32;
+
+    ui.in_rect("timeline_stage", stage_shifted, |ui| {
+        let total_h = timeline.index.total_height();
+        let total_content_h = total_h + header_inset + compose_inset;
+        let max_scroll = (total_content_h - view_h).max(0.0);
+        current_max_scroll = max_scroll;
+
+        // Read existing scroll offset before applying any jump/pin adjustments.
+        let mut cur_y = scroll_offset(ui, TIMELINE_SCROLL_ID).y;
+        let user_wheeled = ui.ctx.input.scroll.y.abs() > 0.01;
+        if user_wheeled {
+            timeline.jump_spring = None;
+            timeline.pending_scroll_to_bottom = false;
+        }
+
+        // Frame-2 safe bottom anchoring: wait until ScrollArea has recorded content height once,
+        // then jump cleanly to `max_scroll` without rubber-band overshoot.
+        if timeline.pending_scroll_to_bottom {
+            if timeline.scroll_initialized {
+                set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, max_scroll));
+                cur_y = max_scroll;
+                timeline.pending_scroll_to_bottom = false;
+                timeline.pinned_to_bottom = true;
+            } else {
+                // Frame 1 for a newly opened chat: let ScrollArea record content height first,
+                // then snap cleanly on Frame 2.
+                timeline.scroll_initialized = true;
+                ui.ctx.request_repaint();
+            }
+        } else if let Some((mut spring, target_y)) = timeline.jump_spring {
+            let moving = spring.step_within(
+                target_y.clamp(0.0, max_scroll),
+                ui.ctx.tuning(Tuning::new(0.32, 0.92)),
+                ui.ctx.dt,
+                0.5,
+            );
+            set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, spring.value));
+            cur_y = spring.value;
+            if moving {
+                timeline.jump_spring = Some((spring, target_y));
+                ui.ctx.request_repaint();
+            } else {
+                timeline.jump_spring = None;
+            }
+        } else if timeline.pinned_to_bottom
+            && !user_wheeled
+            && (total_content_h - timeline.last_total_content_h).abs() > 0.5
+        {
+            // Keep anchored to bottom when composer grows/shrinks or expanded edit history shifts height.
+            set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, max_scroll));
+            cur_y = max_scroll;
+        }
+        timeline.last_total_content_h = total_content_h;
+        current_scroll_y = cur_y;
+
+        // Update pinned state when not mid-initial-anchor.
+        if !timeline.pending_scroll_to_bottom && timeline.jump_spring.is_none() {
+            let near_bottom = cur_y >= max_scroll - PIN_BOTTOM_THRESHOLD_PT || max_scroll <= 1.0;
+            timeline.pinned_to_bottom = near_bottom;
+            if near_bottom {
+                timeline.unread_while_scrolled_up = 0;
+            }
+        }
+
+        // Compute O(log N) visible range with overscan.
+        let vis_top = (cur_y - header_inset - OVERSCAN_PT).max(0.0);
+        let vis_bottom = (cur_y - header_inset + view_h + OVERSCAN_PT).max(0.0);
+        let visible_rows = timeline.index.visible_range(vis_top, vis_bottom);
+
+        // Identify the last outgoing message GUID so delivery/read receipt renders beneath it.
+        let last_outgoing_guid = timeline
+            .rows
+            .iter()
+            .rev()
+            .find_map(|r| match r {
+                TimelineRow::Message { item, .. } if item.is_from_me && !item.unsent => {
+                    Some(item.guid.clone())
+                }
+                _ => None,
+            });
+        let editing_guid = state
+            .active_draft()
+            .and_then(|d| d.editing_guid.clone());
+        let is_group = state.active_chat().is_some_and(|c| c.is_group);
+
+        // Pre-count edited and photo message ordinal indices before `visible_rows.start`
+        // so deterministic QA marks (`edited_toggle_1`, `inline_photo_1`, `bubble_photo`) stay stable!
+        let mut edited_counter = 0usize;
+        let mut photo_counter = 0usize;
+        let mut marked_first_photo_bubble = false;
+        for row in &timeline.rows[..visible_rows.start] {
+            if let TimelineRow::Message { item, .. } = row {
+                if !item.edits.is_empty() && !item.unsent {
+                    edited_counter += 1;
+                }
+                let img_count = item
+                    .attachments
+                    .iter()
+                    .filter(|a| {
+                        a.mime_type
+                            .as_deref()
+                            .is_some_and(|m| m.starts_with("image/"))
+                    })
+                    .count();
+                if img_count > 0 {
+                    marked_first_photo_bubble = true;
+                    photo_counter += img_count;
+                }
+            }
+        }
+
+        // Snapshot rows slice length and clone only the visible slice (`~15..30` items)
+        // so `timeline` can be mutably accessed for height/audio/replay updates.
+        let visible_slice: Vec<TimelineRow> = timeline.rows[visible_rows.clone()].to_vec();
+        let first_idx = visible_rows.start;
+        let leading_space = timeline.index.row_top(first_idx);
+
+        ScrollArea::new()
+            .id(TIMELINE_SCROLL_ID)
+            .content_width(TIMELINE_MAX_COLUMN_W)
+            .insets(header_inset, compose_inset)
+            .fade(22.0, 22.0)
+            .bar_inset(4.0)
+            .show(ui, |ui| {
+                ui.spacing = 0.0;
+                if leading_space > 0.0 {
+                    ui.space(leading_space);
+                }
+
+                let mut row_ctx = MessageRowContext {
+                    state,
+                    backend,
+                    textures,
+                    bubbles,
+                    effects,
+                    tokens,
+                    viewport_grad,
+                    is_group,
+                    last_outgoing_guid: last_outgoing_guid.as_deref(),
+                    editing_guid: editing_guid.as_deref(),
+                    edited_counter: &mut edited_counter,
+                    photo_counter: &mut photo_counter,
+                    marked_first_photo_bubble: &mut marked_first_photo_bubble,
+                    audio: &mut timeline.audio,
+                    local_poll_votes: &mut timeline.local_poll_votes,
+                    bubble_effect_replays: &mut timeline.bubble_effect_replays,
+                    hover_since: &mut timeline.hover_since,
+                    last_effect_origin: &mut timeline.last_effect_origin,
+                };
+
+                for (offset, row) in visible_slice.iter().enumerate() {
+                    let row_idx = first_idx + offset;
+                    let y_before = ui.cursor.y;
+                    paint_timeline_row(ui, row_idx, row, &mut row_ctx);
+                    let actual_h = (ui.cursor.y - y_before).max(1.0);
+
+                    let old_top = timeline.index.row_top(row_idx);
+                    let (changed, delta) = timeline.index.update_height(row_idx, actual_h);
+                    if changed {
+                        // Preserve viewport stability when a row above the top edge refines its height.
+                        if old_top < cur_y - header_inset && !timeline.pinned_to_bottom {
+                            scroll_delta_adjust += delta;
+                        }
+                        ui.ctx.request_repaint();
+                    }
+                }
+
+                let updated_total = timeline.index.total_height();
+                ui.reserve(vec2(ui.available_width(), updated_total));
+            });
+
+        if scroll_delta_adjust.abs() > 0.5 {
+            let next_y = (cur_y + scroll_delta_adjust).max(0.0);
+            set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, next_y));
+        }
+    });
+
+    // Paint foreground full-screen effects on `Order::Content` ABOVE bubbles and BELOW `Order::Bar`
+    // so confetti/balloons/fireworks/lasers physically refract through floating Liquid Glass chrome!
+    effects.paint_foreground(ui, stage_rect, timeline.last_effect_origin, now_s, tokens);
+
+    // Floating Liquid Glass "↓ New Messages" / Scroll-to-Bottom pill on `Order::Bar`
+    // when scrolled meaningfully up in history.
+    let show_jump_pill =
+        !timeline.pinned_to_bottom && current_max_scroll > 80.0 && current_scroll_y < current_max_scroll - 96.0;
+    let pill_t = ui.ctx.animate_bool(
+        Id::new("timeline_jump_pill_show"),
+        show_jump_pill,
+        Tuning::new(0.28, 0.84),
+    );
+    if pill_t > 0.02 {
+        paint_scroll_to_bottom_pill(
+            ui,
+            timeline,
+            state,
+            backend,
+            tokens,
+            glass,
+            stage_rect,
+            compose_inset,
+            pill_t,
+        );
+    }
+}
+
+/// Read the timeline ScrollArea's current Y offset using the exact same Id derivation.
+fn scroll_offset_in_stage(ui: &mut Ui, stage_rect: Rect) -> f32 {
+    let mut y = 0.0;
+    ui.in_rect("timeline_stage", stage_rect, |ui| {
+        y = scroll_offset(ui, TIMELINE_SCROLL_ID).y;
+    });
+    y
+}
+
+/// Compute damped vertical camera shake for active `MessageEffect::Slam` replays.
+fn compute_slam_shake(timeline: &TimelineState, now_s: f64, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 0.0;
+    }
+    let mut best = 0.0f32;
+    for &started in timeline.bubble_effect_replays.values() {
+        let elapsed = (now_s - started) as f32;
+        if (0.12..0.52).contains(&elapsed) {
+            let t = elapsed - 0.12;
+            let amp = 4.0 * (-t * 10.0).exp();
+            let dy = amp * (t * 48.0).sin();
+            if dy.abs() > best.abs() {
+                best = dy;
+            }
+        }
+    }
+    best
+}
+
+/// Floating Liquid Glass `"↓ New Messages"` / jump-to-bottom pill rendered on `Order::Bar`.
+#[allow(clippy::too_many_arguments)]
+fn paint_scroll_to_bottom_pill(
+    ui: &mut Ui,
+    timeline: &mut TimelineState,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    tokens: &ThemeTokens,
+    glass: &GlassPresets,
+    stage_rect: Rect,
+    compose_inset: f32,
+    presence: f32,
+) {
+    let unseen = timeline.unread_while_scrolled_up;
+    let label = if unseen > 0 {
+        format!("{unseen} New Message{}", if unseen == 1 { "" } else { "s" })
+    } else {
+        "Jump to Latest".to_owned()
+    };
+
+    let layout = ui.layout_text(&label, &TextStyle::new(12.5).weight(Weight::Semibold));
+    let pill_w = (layout.size.x + 42.0).max(122.0);
+    let pill_h = 32.0;
+    let cy = stage_rect.max.y - compose_inset - 14.0 + (1.0 - presence) * 14.0;
+    let pill_rect = Rect::from_center_size(vec2(stage_rect.center().x, cy), vec2(pill_w, pill_h));
+
+    state.marks.set("scroll_to_bottom_pill", pill_rect);
+
+    let layer = ui.ctx.layer(Id::new("timeline_jump_pill_layer"), Order::Bar);
+    let id = Id::new("timeline_jump_pill_btn");
+    let resp = ui
+        .ctx
+        .interact(id, pill_rect, Rect::EVERYTHING, layer, Sense::Click);
+    if resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    let mut mat = glass.header_capsule;
+    if unseen > 0 {
+        mat.tint = Some(tokens.imessage_blue_solid.alpha(0.84));
+        mat.rim = 0.85;
+    }
+    let mut g = Glass::new(pill_rect, Corner::Capsule, mat).presence(presence);
+    let backdrop = ui.ctx.prepare_glass(id, &mut g, true);
+    let fg = if unseen > 0 {
+        Color::WHITE
+    } else {
+        backdrop.surface().text_color()
+    };
+
+    let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
+    p.opacity = presence;
+    p.glass(&g);
+    p.icon(
+        vec2(pill_rect.min.x + 17.0, pill_rect.center().y),
+        13.0,
+        Icon::ChevronDown,
+        fg,
+    );
+    p.text(
+        vec2(
+            pill_rect.min.x + 30.0,
+            pill_rect.center().y - layout.size.y * 0.5,
+        ),
+        &layout,
+        fg,
+    );
+
+    if resp.clicked {
+        timeline.scroll_to_bottom();
+        if let Some(chat) = state.active_chat().cloned() {
+            if let Some(last_msg) = state.active_messages().last() {
+                backend.send(BackendCommand::SendReceipt {
+                    chat_id: chat.id,
+                    recipients: chat.participants,
+                    latest_guid: last_msg.guid.clone(),
+                    kind: ReceiptKind::Read,
+                    emit_wire_receipt: state.send_read_receipts,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use messages_types::{ClusterPos, DeliveryStatus, MessageItem};
+
+    fn make_row(idx: usize) -> TimelineRow {
+        TimelineRow::Message {
+            item: MessageItem {
+                guid: format!("MSG-{idx:05}"),
+                chat_id: "chat".to_owned(),
+                sender: "alice".to_owned(),
+                is_from_me: idx % 2 == 0,
+                text: Some(format!("Message number {idx} with some body text")),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some((1_798_000_000 + idx as u64 * 10) * 1_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            },
+            cluster: ClusterPos::Solo,
+            show_sender_label: false,
+            show_avatar: false,
+        }
+    }
+
+    #[test]
+    fn prefix_sum_virtual_index_lookup_and_updates_work_at_scale() {
+        let rows: Vec<TimelineRow> = (0..5_000).map(make_row).collect();
+        let mut idx = HeightIndex::default();
+        idx.reset(&rows, 760.0);
+
+        assert_eq!(idx.len(), 5_000);
+        assert!(idx.total_height() > 100_000.0);
+        assert_eq!(idx.index_of_guid("msg-04999"), Some(4999));
+
+        // Check visible window near middle of 5,000 rows only returns a tight slice.
+        let mid_y = idx.row_top(2500);
+        let vis = idx.visible_range(mid_y - 200.0, mid_y + 800.0);
+        assert!(vis.contains(&2500));
+        assert!(vis.len() < 40, "expected tight virtual slice, got {}", vis.len());
+
+        // Refine a row height and verify prefix sums update accurately.
+        let before_total = idx.total_height();
+        let before_next = idx.row_top(2501);
+        let (changed, delta) = idx.update_height(2500, idx.row_height(2500) + 42.0);
+        assert!(changed);
+        assert!((delta - 42.0).abs() < 0.01);
+        assert!((idx.row_top(2501) - (before_next + 42.0)).abs() < 0.01);
+        assert!((idx.total_height() - (before_total + 42.0)).abs() < 0.01);
+    }
+}

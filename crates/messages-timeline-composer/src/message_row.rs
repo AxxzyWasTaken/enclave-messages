@@ -1,0 +1,1242 @@
+//! Pixel-accurate Apple Messages timeline row renderer:
+//! - Clustered outgoing viewport-gradient blue bubbles & incoming neutral bubbles
+//! - Borderless jumbo emoji, bold Subject lines, rich text & iOS 18 text effects
+//! - Inline Reply Quote cards + curved connector arc with click-to-jump
+//! - Clickable `"Edited"` history expansion (prior `StoredEdit` bubbles at `0.58` opacity)
+//! - Unsent tombstones, delivery/read/played/retry receipts, bubble effects & `"↻ Replay"`
+//! - Hover reaction trigger pill, right-click Tapback overlay, and animated 3-dot typing bubble
+
+use std::collections::HashMap;
+use std::f32::consts::FRAC_PI_2;
+
+use messages_theme::{
+    AvatarPainter, BubblePainter, ImageRole, MsgIcon, RichTextPainter, ScreenEffectsEngine,
+    TextureCache, TextureState, ViewportGradient, is_jumbo_emoji, paint_icon,
+};
+use messages_types::{
+    BackendCommand, BackendHandle, ClusterPos, DeliveryStatus, MessageEffect, MessageItem,
+    ParsedBalloon, SendMessageReq, ThemeTokens, TimelineRow, UiState,
+};
+use rust_glass::context::Cursor;
+use rust_glass::prelude::{Color, Corner, Rect, Sense, TextStyle, Ui, Vec2, Weight, vec2};
+
+use crate::clustering::{format_clock_time, vertical_gap_after_cluster};
+use crate::media_cards::{
+    AudioPlaybackState, is_image_attachment, measure_file_card_width, paint_audio_waveform_pill,
+    paint_balloon_card, paint_file_card, paint_inline_photo, truncate_ellipsis,
+};
+use crate::tapback_ui::paint_bubble_tapback_badges;
+use crate::virtual_list::HIGHLIGHT_PULSE_DURATION_S;
+
+const ROW_PAD_X: f32 = 18.0;
+const GROUP_AVATAR_SIZE: f32 = 28.0;
+const GROUP_AVATAR_GUTTER: f32 = 36.0; // 28pt avatar + 8pt gap
+const BUBBLE_PAD_X: f32 = 13.0;
+const BUBBLE_PAD_Y: f32 = 8.0;
+const BUBBLE_MIN_W: f32 = 38.0;
+const BUBBLE_MIN_H: f32 = 34.0;
+
+/// Shared mutable rendering context passed to each visible [`TimelineRow`].
+pub struct MessageRowContext<'a> {
+    pub state: &'a mut UiState,
+    pub backend: &'a dyn BackendHandle,
+    pub textures: &'a mut TextureCache,
+    pub bubbles: &'a mut BubblePainter,
+    pub effects: &'a mut ScreenEffectsEngine,
+    pub tokens: &'a ThemeTokens,
+    pub viewport_grad: ViewportGradient,
+    pub is_group: bool,
+    pub last_outgoing_guid: Option<&'a str>,
+    pub editing_guid: Option<&'a str>,
+    pub edited_counter: &'a mut usize,
+    pub photo_counter: &'a mut usize,
+    pub marked_first_photo_bubble: &'a mut bool,
+    pub audio: &'a mut AudioPlaybackState,
+    pub local_poll_votes: &'a mut HashMap<String, String>,
+    pub bubble_effect_replays: &'a mut HashMap<String, f64>,
+    pub hover_since: &'a mut Option<(String, f64)>,
+    pub last_effect_origin: &'a mut Option<Rect>,
+}
+
+/// Paint one [`TimelineRow`] inside the virtualized timeline `Ui`.
+pub fn paint_timeline_row(
+    ui: &mut Ui,
+    _row_idx: usize,
+    row: &TimelineRow,
+    ctx: &mut MessageRowContext<'_>,
+) {
+    match row {
+        TimelineRow::DateDivider {
+            label_bold,
+            label_time,
+        } => paint_date_divider(ui, label_bold, label_time, ctx.tokens),
+
+        TimelineRow::SystemEvent { text } => paint_system_event(ui, text, ctx.tokens),
+
+        TimelineRow::TypingIndicator { senders } => paint_typing_row(ui, senders, ctx),
+
+        TimelineRow::Message {
+            item,
+            cluster,
+            show_sender_label,
+            show_avatar,
+        } => paint_message_item(
+            ui,
+            item,
+            *cluster,
+            *show_sender_label,
+            *show_avatar,
+            ctx,
+        ),
+    }
+}
+
+fn paint_date_divider(ui: &mut Ui, label_bold: &str, label_time: &str, tokens: &ThemeTokens) {
+    let w = ui.available_width();
+    let r = ui.allocate(vec2(w, 34.0));
+    let bold_l = ui.layout_text(label_bold, &TextStyle::new(11.5).weight(Weight::Semibold));
+    let space_w = if !label_bold.is_empty() && !label_time.is_empty() {
+        4.5
+    } else {
+        0.0
+    };
+    let time_l = ui.layout_text(label_time, &TextStyle::new(11.5).weight(Weight::Regular));
+    let total_w = bold_l.size.x + space_w + time_l.size.x;
+    let x0 = r.center().x - total_w * 0.5;
+    let y_bold = r.center().y - bold_l.size.y * 0.5;
+    let y_time = r.center().y - time_l.size.y * 0.5;
+    let mut p = ui.painter();
+    p.text(vec2(x0, y_bold), &bold_l, tokens.incoming_text_secondary);
+    if !label_time.is_empty() {
+        p.text(
+            vec2(x0 + bold_l.size.x + space_w, y_time),
+            &time_l,
+            tokens.incoming_text_secondary,
+        );
+    }
+}
+
+fn paint_system_event(ui: &mut Ui, text: &str, tokens: &ThemeTokens) {
+    let w = ui.available_width();
+    let r = ui.allocate(vec2(w, 28.0));
+    let l = ui.layout_text(text, &TextStyle::new(11.5).weight(Weight::Medium));
+    ui.painter()
+        .text_centered(r, &l, tokens.incoming_text_secondary, 1.0);
+}
+
+fn paint_typing_row(ui: &mut Ui, senders: &[String], ctx: &mut MessageRowContext<'_>) {
+    let w = ui.available_width();
+    let row_h = 46.0f32;
+    let r = ui.allocate(vec2(w, row_h));
+
+    let gutter = if ctx.is_group { GROUP_AVATAR_GUTTER } else { 0.0 };
+    let bx = r.min.x + ROW_PAD_X + gutter;
+    let by = r.min.y + 4.0;
+    let bubble_rect = Rect::from_min_size(vec2(bx, by), vec2(62.0, 34.0));
+
+    if ctx.is_group
+        && let Some(first_sender) = senders.first()
+    {
+        let display = ctx.state.display_name_for(first_sender);
+        let photo = lookup_contact_avatar(ui, ctx.state, ctx.textures, first_sender);
+        let avatar_rect = Rect::from_min_size(
+            vec2(r.min.x + ROW_PAD_X, bubble_rect.max.y - GROUP_AVATAR_SIZE),
+            vec2(GROUP_AVATAR_SIZE, GROUP_AVATAR_SIZE),
+        );
+        AvatarPainter::paint_avatar(ui, avatar_rect, &display, first_sender, photo, ctx.tokens);
+    }
+
+    ctx.bubbles
+        .paint_typing_bubble(ui, bubble_rect, ui.ctx.time, ctx.tokens);
+
+    // Animate 3-dot wave ONLY while this typing bubble intersects the visible clip rect!
+    if bubble_rect.intersects(&ui.clip) && !ui.ctx.theme.reduce_motion {
+        ui.ctx.request_repaint();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_message_item(
+    ui: &mut Ui,
+    item: &MessageItem,
+    cluster: ClusterPos,
+    show_sender_label: bool,
+    show_avatar: bool,
+    ctx: &mut MessageRowContext<'_>,
+) {
+    let avail_w = ui.available_width();
+    let content_left = ROW_PAD_X;
+    let content_right = (avail_w - ROW_PAD_X).max(content_left + 120.0);
+    let content_w = (content_right - content_left).max(120.0);
+    let group_indent = if ctx.is_group && !item.is_from_me {
+        GROUP_AVATAR_GUTTER
+    } else {
+        0.0
+    };
+    let bubble_max_w = ((content_w - group_indent) * 0.66).clamp(220.0, 520.0);
+
+    // Dim non-target bubbles subtly when Edit mode is spotlighting one message.
+    let saved_opacity = ui.opacity;
+    if let Some(editing) = ctx.editing_guid
+        && !editing.eq_ignore_ascii_case(&item.guid)
+    {
+        ui.opacity *= 0.65;
+    }
+
+    // 1. Unsent tombstone ghost pill.
+    if item.unsent {
+        paint_unsent_tombstone(
+            ui,
+            item,
+            avail_w,
+            content_left + group_indent,
+            content_right,
+            ctx,
+        );
+        ui.space(vertical_gap_after_cluster(cluster));
+        ui.opacity = saved_opacity;
+        return;
+    }
+
+    // 2. Group incoming sender name label (`First`/`Solo`).
+    if show_sender_label {
+        let sender_name = ctx.state.display_name_for(&item.sender);
+        let l = ui.layout_text(&sender_name, &TextStyle::new(11.5).weight(Weight::Medium));
+        let r = ui.allocate(vec2(avail_w, 17.0));
+        ui.painter().text(
+            vec2(r.min.x + content_left + group_indent + 10.0, r.min.y + 1.0),
+            &l,
+            ctx.tokens.incoming_text_secondary,
+        );
+    }
+
+    // 3. Inline Reply Quote Card + curved connector spine (if `reply_to_guid` is set).
+    let mut reply_quote_rect: Option<Rect> = None;
+    if let Some(parent_guid) = item.reply_to_guid.as_deref() {
+        reply_quote_rect = Some(paint_reply_quote_card(
+            ui,
+            item,
+            parent_guid,
+            avail_w,
+            content_left + group_indent,
+            content_right,
+            bubble_max_w,
+            ctx,
+        ));
+    }
+
+    // 4. Expanded Edit History bubbles stacked at `0.58` opacity above the edited bubble.
+    if !item.edits.is_empty() && ctx.state.expanded_edit_guids.contains(&item.guid) {
+        let prev_op = ui.opacity;
+        ui.opacity = prev_op * 0.58;
+        for (edit_idx, edit) in item.edits.iter().enumerate() {
+            let text_w_cap = (bubble_max_w - BUBBLE_PAD_X * 2.0).max(60.0);
+            let measured = RichTextPainter::measure_message_text(
+                ui,
+                &edit.text,
+                &[],
+                text_w_cap,
+                14.0,
+            );
+            let bw = (measured.x + BUBBLE_PAD_X * 2.0).clamp(BUBBLE_MIN_W, bubble_max_w);
+            let bh = (measured.y + BUBBLE_PAD_Y * 2.0).max(32.0);
+            let row_rect = ui.allocate(vec2(avail_w, bh + 3.0));
+            let bx = if item.is_from_me {
+                row_rect.min.x + content_right - bw
+            } else {
+                row_rect.min.x + content_left + group_indent
+            };
+            let brect = Rect::from_min_size(vec2(bx, row_rect.min.y), vec2(bw, bh));
+            ctx.bubbles.paint_bubble(
+                ui,
+                brect,
+                item.is_from_me,
+                if edit_idx == 0 {
+                    ClusterPos::First
+                } else {
+                    ClusterPos::Middle
+                },
+                false,
+                ctx.tokens,
+                &ctx.viewport_grad,
+            );
+            let fg = if item.is_from_me {
+                ctx.tokens.outgoing_text_primary
+            } else {
+                ctx.tokens.incoming_text_primary
+            };
+            RichTextPainter::paint_message_text(
+                ui,
+                brect.min + vec2(BUBBLE_PAD_X, BUBBLE_PAD_Y),
+                text_w_cap,
+                &edit.text,
+                &[],
+                14.0,
+                fg,
+                item.is_from_me,
+                ctx.tokens,
+                None,
+            );
+        }
+        ui.opacity = prev_op;
+    }
+
+    // 5. Extra top clearance for overhanging Tapback corner badges.
+    if !item.active_reactions.is_empty() {
+        ui.space(12.0);
+    }
+
+    // 6. Primary message content (Audio pill, Jumbo Emoji, Inline Photos, File cards, Balloons, Text bubble).
+    let bubble_id = ui.make_id(("msg_bubble", &item.guid));
+    let mut main_bubble_rect: Option<Rect> = None;
+    let mut tapback_anchor_rect: Option<Rect> = None;
+    let mut secondary_clicked = false;
+    let mut bubble_hovered = false;
+
+    let image_atts: Vec<_> = item
+        .attachments
+        .iter()
+        .filter(|a| is_image_attachment(a))
+        .collect();
+    let file_atts: Vec<_> = item
+        .attachments
+        .iter()
+        .filter(|a| !is_image_attachment(a))
+        .collect();
+
+    // Check active bubble effect animation timing (`Slam`, `Loud`, `Gentle`, `InvisibleInk`).
+    let effect_elapsed_s = ctx
+        .bubble_effect_replays
+        .get(&item.guid)
+        .map(|&started| (ui.ctx.time - started).max(0.0) as f32);
+    let effect_transform = item
+        .effect
+        .as_ref()
+        .and_then(|fx| bubble_effect_transform(fx, effect_elapsed_s, ui.ctx.theme.reduce_motion));
+    if effect_transform.is_some() {
+        ui.ctx.request_repaint();
+    }
+
+    if item.is_audio_message {
+        let row_rect = ui.allocate(vec2(avail_w, 48.0));
+        let bx = if item.is_from_me {
+            row_rect.min.x + content_right - 252.0
+        } else {
+            row_rect.min.x + content_left + group_indent
+        };
+        let (pill_rect, sec) =
+            paint_audio_waveform_pill(ui, item, vec2(bx, row_rect.min.y), ctx.audio, ctx.tokens);
+        main_bubble_rect = Some(pill_rect);
+        tapback_anchor_rect = Some(pill_rect);
+        secondary_clicked |= sec;
+    } else {
+        // 6a. Inline Photo attachments above caption bubble.
+        let mut first_photo_rect: Option<Rect> = None;
+        for att in &image_atts {
+            *ctx.photo_counter += 1;
+            let ord = *ctx.photo_counter;
+            let photo_w_cap = bubble_max_w.min(280.0);
+            // Pre-estimate allocated height based on cached texture aspect ratio when ready.
+            let est_size = estimate_photo_size(ui, ctx.textures, att, photo_w_cap);
+            let row_rect = ui.allocate(vec2(avail_w, est_size.y + 3.0));
+            let px = if item.is_from_me {
+                row_rect.min.x + content_right - est_size.x
+            } else {
+                row_rect.min.x + content_left + group_indent
+            };
+            let (prect, sec) = paint_inline_photo(
+                ui,
+                item,
+                att,
+                vec2(px, row_rect.min.y),
+                photo_w_cap,
+                ord,
+                ctx.state,
+                ctx.backend,
+                ctx.textures,
+                ctx.tokens,
+            );
+            if first_photo_rect.is_none() {
+                first_photo_rect = Some(prect);
+            }
+            if tapback_anchor_rect.is_none() {
+                tapback_anchor_rect = Some(prect);
+            }
+            main_bubble_rect = Some(match main_bubble_rect {
+                Some(prev) => prev.union(prect),
+                None => prect,
+            });
+            secondary_clicked |= sec;
+        }
+
+        // 6b. Rich URL / Ecosystem Balloon card.
+        if let Some(balloon) = &item.balloon {
+            let card_w = bubble_max_w.clamp(240.0, 296.0);
+            let bx_preview = if item.is_from_me {
+                ui.max_rect.min.x + content_right - card_w
+            } else {
+                ui.max_rect.min.x + content_left + group_indent
+            };
+            let y0 = ui.next_pos().y;
+            let (crect, sec) = paint_balloon_card(
+                ui,
+                item,
+                balloon,
+                vec2(bx_preview, y0),
+                card_w,
+                ctx.local_poll_votes,
+                ctx.tokens,
+            );
+            ui.allocate(vec2(avail_w, crect.height() + 3.0));
+            if tapback_anchor_rect.is_none() {
+                tapback_anchor_rect = Some(crect);
+            }
+            main_bubble_rect = Some(match main_bubble_rect {
+                Some(prev) => prev.union(crect),
+                None => crect,
+            });
+            secondary_clicked |= sec;
+        }
+
+        // 6c. Text / Subject / File attachments bubble.
+        let suppress_redundant_balloon_text = match (&item.balloon, item.text.as_deref()) {
+            (Some(ParsedBalloon::UrlPreview(u)), Some(t)) => t.trim() == u.url.trim(),
+            (Some(ParsedBalloon::Poll(p)), Some(t)) => t.trim() == p.question.trim(),
+            _ => false,
+        };
+        let display_text = if suppress_redundant_balloon_text {
+            None
+        } else {
+            item.text.as_deref().filter(|s| !s.is_empty())
+        };
+        let has_subject = item
+            .subject
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_rich = !item.rich_runs.is_empty();
+        let has_files = !file_atts.is_empty();
+
+        let jumbo = if !has_subject && !has_files && !has_rich && image_atts.is_empty() && item.balloon.is_none() {
+            display_text.and_then(is_jumbo_emoji)
+        } else {
+            None
+        };
+
+        if let (Some(count), Some(emoji_str)) = (jumbo, display_text) {
+            let font_sz = if count <= 1 { 38.0 } else { 26.0 };
+            let layout = ui.layout_text(emoji_str, &TextStyle::new(font_sz));
+            let row_rect = ui.allocate(vec2(avail_w, layout.size.y + 4.0));
+            let ex = if item.is_from_me {
+                row_rect.min.x + content_right - layout.size.x - 2.0
+            } else {
+                row_rect.min.x + content_left + group_indent + 2.0
+            };
+            let erect = Rect::from_min_size(vec2(ex, row_rect.min.y + 2.0), layout.size);
+            let resp = ui.interact(bubble_id, erect, Sense::Click);
+            bubble_hovered |= resp.hovered;
+            secondary_clicked |= resp.secondary_clicked || resp.double_clicked;
+            ctx.bubbles
+                .paint_jumbo_emoji(ui, erect, emoji_str, count, item.is_from_me);
+            if tapback_anchor_rect.is_none() {
+                tapback_anchor_rect = Some(erect);
+            }
+            main_bubble_rect = Some(erect);
+        } else if display_text.is_some() || has_subject || has_rich || has_files {
+            let text_w_cap = (bubble_max_w - BUBBLE_PAD_X * 2.0).max(60.0);
+
+            let subj_layout = item
+                .subject
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    ui.layout_text(
+                        s,
+                        &TextStyle::new(15.0).weight(Weight::Bold).wrap(text_w_cap),
+                    )
+                });
+            let text_size = if display_text.is_some() || has_rich {
+                RichTextPainter::measure_message_text(
+                    ui,
+                    display_text.unwrap_or(""),
+                    &item.rich_runs,
+                    text_w_cap,
+                    15.0,
+                )
+            } else {
+                Vec2::ZERO
+            };
+
+            let files_w = if has_files {
+                file_atts
+                    .iter()
+                    .map(|att| measure_file_card_width(ui, att, text_w_cap))
+                    .fold(220.0_f32, f32::max)
+                    .min(text_w_cap)
+            } else {
+                0.0
+            };
+            let files_h = if has_files {
+                file_atts.len() as f32 * 64.0
+            } else {
+                0.0
+            };
+
+            let subj_w = subj_layout.as_ref().map_or(0.0, |l| l.size.x);
+            let subj_h = subj_layout.as_ref().map_or(0.0, |l| l.size.y + 4.0);
+            let body_gap = if (subj_h > 0.0 || text_size.y > 0.0) && has_files {
+                6.0
+            } else {
+                0.0
+            };
+
+            let inner_w = subj_w.max(text_size.x).max(files_w);
+            let inner_h = subj_h + text_size.y + body_gap + files_h;
+            let bw = (inner_w + BUBBLE_PAD_X * 2.0).clamp(BUBBLE_MIN_W, bubble_max_w);
+            let bh = (inner_h + BUBBLE_PAD_Y * 2.0).max(BUBBLE_MIN_H);
+
+            let row_rect = ui.allocate(vec2(avail_w, bh));
+            let bx = if item.is_from_me {
+                row_rect.min.x + content_right - bw
+            } else {
+                row_rect.min.x + content_left + group_indent
+            };
+            let base_brect = Rect::from_min_size(vec2(bx, row_rect.min.y), vec2(bw, bh));
+
+            // Apply expressive bubble effect scale/offset if active (`Slam`, `Loud`, `Gentle`).
+            let brect = match effect_transform {
+                Some((offset, scale)) => base_brect
+                    .translate(offset)
+                    .scale_from_center(scale, scale),
+                None => base_brect,
+            };
+
+            let resp = ui.interact(bubble_id, brect, Sense::Click);
+            bubble_hovered |= resp.hovered;
+            secondary_clicked |= resp.secondary_clicked || resp.double_clicked;
+
+            ctx.bubbles.paint_bubble(
+                ui,
+                brect,
+                item.is_from_me,
+                cluster,
+                resp.hovered,
+                ctx.tokens,
+                &ctx.viewport_grad,
+            );
+
+            let fg = if item.is_from_me {
+                ctx.tokens.outgoing_text_primary
+            } else {
+                ctx.tokens.incoming_text_primary
+            };
+            let mut cur_y = brect.min.y + BUBBLE_PAD_Y;
+            let text_x = brect.min.x + BUBBLE_PAD_X;
+
+            if let Some(sl) = subj_layout {
+                ui.painter().text(vec2(text_x, cur_y), &sl, fg);
+                cur_y += sl.size.y + 4.0;
+            }
+            if display_text.is_some() || has_rich {
+                let anim_elapsed = if item.rich_runs.iter().any(|r| r.effect.is_some()) && resp.hovered {
+                    Some(((ui.ctx.time % 2.4) as f32).max(0.0))
+                } else {
+                    None
+                };
+                RichTextPainter::paint_message_text(
+                    ui,
+                    vec2(text_x, cur_y),
+                    text_w_cap,
+                    display_text.unwrap_or(""),
+                    &item.rich_runs,
+                    15.0,
+                    fg,
+                    item.is_from_me,
+                    ctx.tokens,
+                    anim_elapsed,
+                );
+                cur_y += text_size.y + body_gap;
+            }
+            let file_card_w = inner_w.min(text_w_cap).max(files_w);
+            for att in &file_atts {
+                let (_, sec) = paint_file_card(
+                    ui,
+                    item,
+                    att,
+                    vec2(text_x, cur_y),
+                    file_card_w,
+                    ctx.backend,
+                    ctx.tokens,
+                );
+                secondary_clicked |= sec;
+                cur_y += 64.0;
+            }
+
+            // Paint expressive bubble overlay (`InvisibleInk` shimmer/brush, `Slam` dust, etc.).
+            if let Some(fx) = &item.effect {
+                let elapsed = effect_elapsed_s.unwrap_or(0.0);
+                if matches!(fx, MessageEffect::InvisibleInk) || effect_elapsed_s.is_some_and(|e| e < 2.6) {
+                    ctx.effects.paint_bubble_effect_overlay(
+                        ui,
+                        brect,
+                        fx,
+                        elapsed,
+                        ui.ctx.input.pointer,
+                        ctx.tokens,
+                    );
+                }
+            }
+
+            if tapback_anchor_rect.is_none() {
+                tapback_anchor_rect = Some(brect);
+            }
+            main_bubble_rect = Some(match main_bubble_rect {
+                Some(prev) => prev.union(brect),
+                None => brect,
+            });
+        }
+
+        // Register `"bubble_photo"` mark on the first message containing an inline photo!
+        if !*ctx.marked_first_photo_bubble
+            && let Some(pr) = first_photo_rect
+        {
+            *ctx.marked_first_photo_bubble = true;
+            ctx.state.marks.set("bubble_photo", main_bubble_rect.unwrap_or(pr));
+        }
+    }
+
+    // 7. Connect inline Reply Quote Card down into the primary bubble shoulder with a curved arc.
+    if let (Some(qrect), Some(brect)) = (reply_quote_rect, main_bubble_rect) {
+        paint_reply_connector_arc(ui, qrect, brect, item.is_from_me, ctx.tokens);
+    }
+
+    // 8. Register deterministic `bubble_{guid}` mark, group avatar, highlight pulse, tapback badges & hover trigger.
+    if let Some(brect) = main_bubble_rect {
+        ctx.state.marks.set(format!("bubble_{}", item.guid), brect);
+
+        // Group chat incoming avatar bottom-aligned to the last bubble in a cluster.
+        if show_avatar {
+            let sender_name = ctx.state.display_name_for(&item.sender);
+            let photo = lookup_contact_avatar(ui, ctx.state, ctx.textures, &item.sender);
+            let avatar_rect = Rect::from_min_size(
+                vec2(
+                    ui.max_rect.min.x + content_left,
+                    brect.max.y - GROUP_AVATAR_SIZE,
+                ),
+                vec2(GROUP_AVATAR_SIZE, GROUP_AVATAR_SIZE),
+            );
+            AvatarPainter::paint_avatar(
+                ui,
+                avatar_rect,
+                &sender_name,
+                &item.sender,
+                photo,
+                ctx.tokens,
+            );
+        }
+
+        // Highlight pulse halo after `scroll_to_guid` jump.
+        if let Some((hguid, started)) = &ctx.state.highlighted_guid
+            && hguid.eq_ignore_ascii_case(&item.guid)
+        {
+            let elapsed = (ui.ctx.time - *started).clamp(0.0, HIGHLIGHT_PULSE_DURATION_S) as f32;
+            let fade = 1.0 - (elapsed / HIGHLIGHT_PULSE_DURATION_S as f32);
+            let pulse = 0.5 + 0.5 * (elapsed * 7.5).sin();
+            let halo_alpha = (0.35 + 0.45 * pulse) * fade;
+            ui.painter().stroke(
+                brect.expand(3.5),
+                Corner::Radius(21.0),
+                2.5,
+                ctx.tokens.selection_highlight.fade(halo_alpha * 2.2),
+            );
+        }
+
+        // Sculpted bubble-corner Tapback badges anchored to the top rendered media/bubble rect.
+        let badge_anchor = tapback_anchor_rect.unwrap_or(brect);
+        paint_bubble_tapback_badges(ui, item, badge_anchor, ctx.state, ctx.backend, ctx.tokens);
+
+        // Hover reaction trigger pill beside the bubble (`>= 0.20s` hover or pointer on pill).
+        let trigger_cx = if item.is_from_me {
+            brect.min.x - 18.0
+        } else {
+            brect.max.x + 18.0
+        };
+        let trigger_rect = Rect::from_center_size(vec2(trigger_cx, brect.center().y), vec2(24.0, 24.0));
+        let ptr_near = ui
+            .ctx
+            .input
+            .pointer
+            .is_some_and(|p| brect.expand2(vec2(32.0, 6.0)).contains(p));
+        if bubble_hovered || ptr_near {
+            match ctx.hover_since {
+                Some((g, _)) if g == &item.guid => {}
+                _ => *ctx.hover_since = Some((item.guid.clone(), ui.ctx.time)),
+            }
+            let hovered_for = ctx
+                .hover_since
+                .as_ref()
+                .map_or(0.0, |(_, t)| ui.ctx.time - *t);
+            let trig_id = ui.make_id(("hover_react_btn", &item.guid));
+            let trig_resp = ui.interact(trig_id, trigger_rect, Sense::Click);
+            if hovered_for >= 0.16 || trig_resp.hovered {
+                if trig_resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                let bg = if ctx.tokens.dark {
+                    Color::white(if trig_resp.hovered { 0.18 } else { 0.10 })
+                } else {
+                    Color::black(if trig_resp.hovered { 0.10 } else { 0.055 })
+                };
+                ui.painter().fill(trigger_rect, Corner::Capsule, bg);
+                paint_icon(
+                    ui,
+                    trigger_rect.center(),
+                    13.5,
+                    MsgIcon::EmojiFace,
+                    ctx.tokens.incoming_text_secondary,
+                );
+                if trig_resp.clicked {
+                    ctx.state.active_tapback_target = Some((item.guid.clone(), brect));
+                    ui.ctx.request_repaint();
+                }
+            }
+        } else if ctx
+            .hover_since
+            .as_ref()
+            .is_some_and(|(g, _)| g == &item.guid)
+        {
+            *ctx.hover_since = None;
+        }
+
+        // Right-click or double-click opens the Floating Liquid Glass Tapback Pill Bar + Context Menu.
+        if secondary_clicked {
+            ctx.state.active_tapback_target = Some((item.guid.clone(), brect));
+            ui.ctx.request_repaint();
+        }
+
+        // 9. Metadata footer row: `"Edited"`, `"↻ Replay"`, and Delivery / Read / Played / Retry receipts.
+        paint_metadata_footer(
+            ui,
+            item,
+            brect,
+            avail_w,
+            content_left + group_indent,
+            content_right,
+            ctx,
+        );
+    }
+
+    // 10. Inter- or intra-cluster vertical spacing (`2pt` inside cluster, `12pt` across senders).
+    ui.space(vertical_gap_after_cluster(cluster));
+    ui.opacity = saved_opacity;
+}
+
+fn paint_unsent_tombstone(
+    ui: &mut Ui,
+    item: &MessageItem,
+    avail_w: f32,
+    left_x: f32,
+    right_x: f32,
+    ctx: &mut MessageRowContext<'_>,
+) {
+    let text = if item.is_from_me {
+        "You unsent a message".to_owned()
+    } else {
+        format!("{} unsent a message", ctx.state.display_name_for(&item.sender))
+    };
+    let layout = ui.layout_text(&text, &TextStyle::new(12.0).weight(Weight::Regular));
+    let pw = layout.size.x + 24.0;
+    let ph = 28.0;
+    let row_rect = ui.allocate(vec2(avail_w, ph + 4.0));
+    let px = if item.is_from_me {
+        row_rect.min.x + right_x - pw
+    } else {
+        row_rect.min.x + left_x
+    };
+    let pill = Rect::from_min_size(vec2(px, row_rect.min.y + 2.0), vec2(pw, ph));
+    ctx.state.marks.set(format!("bubble_{}", item.guid), pill);
+
+    ui.painter().fill(
+        pill,
+        Corner::Capsule,
+        ctx.tokens.unsent_ghost_border.fade(0.28),
+    );
+    ui.painter()
+        .stroke(pill, Corner::Capsule, 1.0, ctx.tokens.unsent_ghost_border);
+    ui.painter()
+        .text_centered(pill, &layout, ctx.tokens.text_tertiary, 1.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_reply_quote_card(
+    ui: &mut Ui,
+    item: &MessageItem,
+    parent_guid: &str,
+    avail_w: f32,
+    left_x: f32,
+    right_x: f32,
+    bubble_max_w: f32,
+    ctx: &mut MessageRowContext<'_>,
+) -> Rect {
+    let parent = ctx.state.message_by_guid(&item.chat_id, parent_guid);
+    let author = match parent {
+        Some(p) if p.is_from_me => "You".to_owned(),
+        Some(p) => ctx.state.display_name_for(&p.sender),
+        None => "Original message".to_owned(),
+    };
+    let snippet = match parent {
+        Some(p) if p.unsent => "Message unsent".to_owned(),
+        Some(p) => {
+            let raw = p
+                .text
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(if p.is_audio_message {
+                    "Audio Message"
+                } else if !p.attachments.is_empty() {
+                    "Attachment"
+                } else {
+                    "Message"
+                });
+            truncate_ellipsis(raw, 72)
+        }
+        None => "Quoted message unavailable".to_owned(),
+    };
+
+    let quote_max_w = (bubble_max_w * 0.82).max(160.0);
+    let inner_w = (quote_max_w - 22.0).max(80.0);
+    let author_l = ui.layout_text(&author, &TextStyle::new(11.5).weight(Weight::Semibold));
+    let body_l = ui.layout_text(&snippet, &TextStyle::new(12.5).wrap(inner_w));
+    let card_w = (author_l.size.x.max(body_l.size.x) + 22.0).clamp(112.0, quote_max_w);
+    let card_h = (author_l.size.y + body_l.size.y + 14.0).clamp(36.0, 60.0);
+
+    let row_rect = ui.allocate(vec2(avail_w, card_h + 6.0));
+    let qx = if item.is_from_me {
+        row_rect.min.x + right_x - card_w - 14.0
+    } else {
+        row_rect.min.x + left_x + 14.0
+    };
+    let qrect = Rect::from_min_size(vec2(qx, row_rect.min.y), vec2(card_w, card_h));
+
+    let qid = ui.make_id(("reply_quote", &item.guid));
+    let resp = ui.interact(qid, qrect, Sense::Click);
+    if resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    let bg = if item.is_from_me {
+        ctx.tokens.reply_quote_out_bg
+    } else {
+        ctx.tokens.reply_quote_in_bg
+    };
+    ui.painter().fill(qrect, Corner::Radius(13.0), bg);
+    ui.painter().stroke(
+        qrect,
+        Corner::Radius(13.0),
+        1.0,
+        ctx.tokens.reply_thread_line.fade(if resp.hovered { 1.4 } else { 0.8 }),
+    );
+    ui.painter().text(
+        vec2(qrect.min.x + 11.0, qrect.min.y + 6.0),
+        &author_l,
+        ctx.tokens.incoming_text_secondary,
+    );
+    ui.painter().text(
+        vec2(qrect.min.x + 11.0, qrect.min.y + 6.0 + author_l.size.y + 1.0),
+        &body_l,
+        ctx.tokens.incoming_text_primary.fade(0.78),
+    );
+
+    if resp.clicked {
+        ctx.state.scroll_to_guid_req = Some(parent_guid.to_owned());
+        ui.ctx.request_repaint();
+    }
+
+    qrect
+}
+
+/// Draw Apple's subtle `1.5 pt` curved thread connector linking the inline quote card to the reply bubble.
+fn paint_reply_connector_arc(
+    ui: &mut Ui,
+    quote_rect: Rect,
+    bubble_rect: Rect,
+    is_from_me: bool,
+    tokens: &ThemeTokens,
+) {
+    let r = 9.0f32;
+    let col = tokens.reply_thread_line;
+    let mut p = ui.painter();
+    if is_from_me {
+        // Right spine: drop vertically from quote right edge, curve inward into bubble top-right shoulder.
+        let spine_x = (quote_rect.max.x + 8.0).min(bubble_rect.max.x - 4.0);
+        let y0 = quote_rect.center().y;
+        let y_elbow = (bubble_rect.min.y - 2.0).max(y0 + r);
+        p.line(vec2(quote_rect.max.x, y0), vec2(spine_x - r * 0.4, y0), 1.5, col);
+        p.line(vec2(spine_x, y0 + r * 0.4), vec2(spine_x, y_elbow), 1.5, col);
+        p.arc(
+            vec2(spine_x - r, y0 + r),
+            r,
+            1.5,
+            -FRAC_PI_2,
+            FRAC_PI_2,
+            col,
+            col,
+        );
+    } else {
+        // Left spine: drop vertically along left edge of quote card and curve into bubble shoulder.
+        let spine_x = (quote_rect.min.x - 8.0).max(bubble_rect.min.x + 4.0);
+        let y0 = quote_rect.center().y;
+        let y_elbow = (bubble_rect.min.y - 2.0).max(y0 + r);
+        p.line(vec2(spine_x + r * 0.4, y0), vec2(quote_rect.min.x, y0), 1.5, col);
+        p.line(vec2(spine_x, y0 + r * 0.4), vec2(spine_x, y_elbow), 1.5, col);
+        p.arc(
+            vec2(spine_x + r, y0 + r),
+            r,
+            1.5,
+            std::f32::consts::PI,
+            FRAC_PI_2,
+            col,
+            col,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_metadata_footer(
+    ui: &mut Ui,
+    item: &MessageItem,
+    bubble_rect: Rect,
+    avail_w: f32,
+    left_x: f32,
+    right_x: f32,
+    ctx: &mut MessageRowContext<'_>,
+) {
+    let show_edited = !item.edits.is_empty();
+    let show_replay = item.effect.is_some();
+    let is_last_outgoing = ctx
+        .last_outgoing_guid
+        .is_some_and(|g| g.eq_ignore_ascii_case(&item.guid));
+    let show_receipt = item.is_from_me && (is_last_outgoing || item.delivery == DeliveryStatus::Failed);
+
+    if !show_edited && !show_replay && !show_receipt {
+        return;
+    }
+
+    let row_rect = ui.allocate(vec2(avail_w, 18.0));
+    let mut parts: Vec<FooterPart> = Vec::new();
+
+    if show_receipt {
+        let (label, color, is_retry) = match item.delivery {
+            DeliveryStatus::Sending => ("Sending…".to_owned(), ctx.tokens.text_tertiary, false),
+            DeliveryStatus::Sent => ("Sent".to_owned(), ctx.tokens.incoming_text_secondary, false),
+            DeliveryStatus::Delivered => {
+                ("Delivered".to_owned(), ctx.tokens.incoming_text_secondary, false)
+            }
+            DeliveryStatus::Read { timestamp_ns } => {
+                let txt = if ctx.is_group && !item.read_by.is_empty() {
+                    let names: Vec<String> = item
+                        .read_by
+                        .iter()
+                        .take(2)
+                        .map(|u| ctx.state.display_name_for(u))
+                        .collect();
+                    format!("Read by {}", names.join(" & "))
+                } else if let Some(ns) = timestamp_ns {
+                    format!("Read {}", format_clock_time(ns / 1_000_000_000))
+                } else {
+                    "Read".to_owned()
+                };
+                (txt, ctx.tokens.incoming_text_secondary, false)
+            }
+            DeliveryStatus::Played { .. } => {
+                ("Played".to_owned(), ctx.tokens.incoming_text_secondary, false)
+            }
+            DeliveryStatus::Failed => (
+                "! Not Delivered — Retry".to_owned(),
+                ctx.tokens.destructive_red,
+                true,
+            ),
+        };
+        parts.push(FooterPart {
+            kind: if is_retry {
+                FooterKind::Retry
+            } else {
+                FooterKind::Static
+            },
+            label,
+            color,
+        });
+    }
+
+    if show_edited {
+        let expanded = ctx.state.expanded_edit_guids.contains(&item.guid);
+        parts.push(FooterPart {
+            kind: FooterKind::EditedToggle,
+            label: if expanded {
+                "Hide Edits".to_owned()
+            } else {
+                "Edited".to_owned()
+            },
+            color: ctx.tokens.edited_link,
+        });
+    }
+
+    if show_replay {
+        let fx_name = item
+            .effect
+            .as_ref()
+            .map(effect_display_name)
+            .unwrap_or("Effect");
+        let label = if ui.ctx.theme.reduce_motion {
+            format!("Sent with {fx_name} · Replay")
+        } else {
+            "↻ Replay".to_owned()
+        };
+        parts.push(FooterPart {
+            kind: FooterKind::ReplayEffect,
+            label,
+            color: ctx.tokens.edited_link,
+        });
+    }
+
+    // Measure all parts to align cleanly under the bubble's spine edge.
+    let layouts: Vec<_> = parts
+        .iter()
+        .map(|p| ui.layout_text(&p.label, &TextStyle::new(11.0).weight(Weight::Semibold)))
+        .collect();
+    let sep_l = ui.layout_text(" · ", &TextStyle::new(11.0));
+    let total_w: f32 = layouts.iter().map(|l| l.size.x).sum::<f32>()
+        + sep_l.size.x * parts.len().saturating_sub(1) as f32;
+
+    let mut cur_x = if item.is_from_me {
+        row_rect.min.x + right_x - total_w - 4.0
+    } else {
+        row_rect.min.x + left_x + 4.0
+    };
+    let cy = row_rect.center().y;
+
+    for (i, (part, layout)) in parts.into_iter().zip(layouts.into_iter()).enumerate() {
+        if i > 0 {
+            ui.painter().text(
+                vec2(cur_x, cy - sep_l.size.y * 0.5),
+                &sep_l,
+                ctx.tokens.text_tertiary,
+            );
+            cur_x += sep_l.size.x;
+        }
+        let prect = Rect::from_min_size(
+            vec2(cur_x - 3.0, row_rect.min.y),
+            vec2(layout.size.x + 6.0, row_rect.height()),
+        );
+        ui.painter().text(
+            vec2(cur_x, cy - layout.size.y * 0.5),
+            &layout,
+            part.color,
+        );
+
+        match part.kind {
+            FooterKind::Static => {}
+            FooterKind::EditedToggle => {
+                *ctx.edited_counter += 1;
+                let ord = *ctx.edited_counter;
+                ctx.state
+                    .marks
+                    .set(format!("edited_toggle_{ord}"), prect);
+                ctx.state
+                    .marks
+                    .set(format!("edited_toggle_{}", item.guid), prect);
+
+                let tid = ui.make_id(("edited_toggle", &item.guid));
+                let resp = ui.interact(tid, prect, Sense::Click);
+                if resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked {
+                    if !ctx.state.expanded_edit_guids.remove(&item.guid) {
+                        ctx.state.expanded_edit_guids.insert(item.guid.clone());
+                    }
+                    ui.ctx.request_repaint();
+                }
+            }
+            FooterKind::ReplayEffect => {
+                let rid = ui.make_id(("replay_effect", &item.guid));
+                let resp = ui.interact(rid, prect, Sense::Click);
+                if resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked
+                    && let Some(fx) = item.effect.clone()
+                {
+                    let now = ui.ctx.time;
+                    *ctx.last_effect_origin = Some(bubble_rect);
+                    ctx.bubble_effect_replays.insert(item.guid.clone(), now);
+                    if is_screen_effect(&fx) {
+                        ctx.effects.trigger(fx.clone(), now);
+                        ctx.state.active_screen_effect = Some((fx, now));
+                    }
+                    ui.ctx.request_repaint();
+                }
+            }
+            FooterKind::Retry => {
+                let rid = ui.make_id(("retry_send", &item.guid));
+                let resp = ui.interact(rid, prect, Sense::Click);
+                if resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked {
+                    let (recipients, group_id, group_name) = ctx
+                        .state
+                        .active_chat()
+                        .map(|c| {
+                            (
+                                c.participants.clone(),
+                                c.group_id.clone(),
+                                c.is_group.then(|| c.display_title.clone()),
+                            )
+                        })
+                        .unwrap_or_else(|| (vec![item.chat_id.clone()], None, None));
+                    ctx.backend.send(BackendCommand::SendMessage(SendMessageReq {
+                        client_temp_guid: item.guid.clone(),
+                        chat_id: item.chat_id.clone(),
+                        recipients,
+                        group_id,
+                        group_name,
+                        text: item.text.clone().unwrap_or_default(),
+                        subject: item.subject.clone(),
+                        reply_to_guid: item.reply_to_guid.clone(),
+                        reply_to_part: item.reply_to_guid.as_ref().map(|_| 0),
+                        effect: item.effect.clone(),
+                        rich_runs: item.rich_runs.clone(),
+                        attachments: Vec::new(),
+                        url_preview: None,
+                    }));
+                }
+            }
+        }
+
+        cur_x += layout.size.x;
+    }
+}
+
+struct FooterPart {
+    kind: FooterKind,
+    label: String,
+    color: Color,
+}
+
+enum FooterKind {
+    Static,
+    EditedToggle,
+    ReplayEffect,
+    Retry,
+}
+
+fn lookup_contact_avatar(
+    ui: &mut Ui,
+    state: &UiState,
+    textures: &mut TextureCache,
+    handle: &str,
+) -> Option<rust_glass::ImageId> {
+    let path = state
+        .contacts
+        .get(handle)
+        .and_then(|c| c.avatar_path.as_deref())?;
+    match textures.get_or_request(ui.ctx, path, ImageRole::Avatar) {
+        TextureState::Ready(entry) => Some(entry.image_id),
+        _ => None,
+    }
+}
+
+fn estimate_photo_size(
+    ui: &mut Ui,
+    textures: &mut TextureCache,
+    att: &messages_types::StoredAttachment,
+    max_w: f32,
+) -> Vec2 {
+    let max_h = 300.0f32;
+    if let Some(p) = att.local_path.as_deref() {
+        if let TextureState::Ready(entry) =
+            textures.get_or_request(ui.ctx, std::path::Path::new(p), ImageRole::TimelineThumb)
+        {
+            if entry.width > 0 && entry.height > 0 {
+                let aspect = entry.width as f32 / entry.height as f32;
+                let mut w = max_w;
+                let mut h = w / aspect;
+                if h > max_h {
+                    h = max_h;
+                    w = h * aspect;
+                }
+                return vec2(w.clamp(110.0, max_w), h.clamp(90.0, max_h));
+            }
+        }
+    }
+    vec2(max_w.min(264.0), 186.0)
+}
+
+fn bubble_effect_transform(
+    fx: &MessageEffect,
+    elapsed_s: Option<f32>,
+    reduce_motion: bool,
+) -> Option<(Vec2, f32)> {
+    if reduce_motion {
+        return None;
+    }
+    let t = elapsed_s?;
+    match fx {
+        MessageEffect::Slam if t < 0.7 => {
+            let k = (t / 0.16).clamp(0.0, 1.0);
+            let scale = if t < 0.16 {
+                1.85 - 0.85 * k * k
+            } else {
+                let dt = t - 0.16;
+                1.0 + 0.08 * (-dt * 12.0).exp() * (dt * 34.0).sin()
+            };
+            Some((Vec2::ZERO, scale))
+        }
+        MessageEffect::Loud if t < 0.85 => {
+            let decay = (-t * 4.5).exp();
+            let scale = 1.0 + 0.34 * decay * (1.0 - (t * 2.5).min(1.0) * 0.4);
+            let dx = (t * 18.0 * std::f32::consts::TAU).sin() * 5.0 * decay;
+            Some((vec2(dx, 0.0), scale))
+        }
+        MessageEffect::Gentle if t < 1.1 => {
+            let k = (t / 1.1).clamp(0.0, 1.0);
+            let ease = k * k * (3.0 - 2.0 * k);
+            Some((Vec2::ZERO, 0.72 + 0.28 * ease))
+        }
+        _ => None,
+    }
+}
+
+pub fn is_screen_effect(fx: &MessageEffect) -> bool {
+    matches!(
+        fx,
+        MessageEffect::Echo
+            | MessageEffect::Spotlight
+            | MessageEffect::Balloons
+            | MessageEffect::Confetti
+            | MessageEffect::Love
+            | MessageEffect::Lasers
+            | MessageEffect::Fireworks
+            | MessageEffect::ShootingStar
+            | MessageEffect::Celebration
+    )
+}
+
+pub fn effect_display_name(fx: &MessageEffect) -> &'static str {
+    match fx {
+        MessageEffect::Slam => "Slam",
+        MessageEffect::Loud => "Loud",
+        MessageEffect::Gentle => "Gentle",
+        MessageEffect::InvisibleInk => "Invisible Ink",
+        MessageEffect::Echo => "Echo",
+        MessageEffect::Spotlight => "Spotlight",
+        MessageEffect::Balloons => "Balloons",
+        MessageEffect::Confetti => "Confetti",
+        MessageEffect::Love => "Love",
+        MessageEffect::Lasers => "Lasers",
+        MessageEffect::Fireworks => "Fireworks",
+        MessageEffect::ShootingStar => "Shooting Star",
+        MessageEffect::Celebration => "Celebration",
+        MessageEffect::Custom(_) => "Effect",
+    }
+}
