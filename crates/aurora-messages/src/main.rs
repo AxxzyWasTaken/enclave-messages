@@ -65,7 +65,27 @@ fn init_logging() {
     env_logger::Builder::from_env(env).init();
 }
 
+fn configure_vulkan_env() {
+    // Called single-threaded at process startup before logging, wgpu, or worker threads spawn.
+    // Borealis/Honeykrisp on Apple Silicon Linux currently reports Vulkan conformance 0.0.0.0,
+    // which wgpu hides unless non-compliant adapters are explicitly allowed. Also opt out of
+    // game-only frame-generation/upscaling implicit Vulkan layers for a crisp 120 Hz desktop UI.
+    for (key, val) in [
+        ("WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER", "1"),
+        ("DISABLE_MAKO", "1"),
+        ("DISABLE_LSFGVK", "1"),
+    ] {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: invoked at the top of `main` before any other thread exists.
+            unsafe {
+                std::env::set_var(key, val);
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    configure_vulkan_env();
     init_logging();
 
     let cli = match parse_args(std::env::args()) {
