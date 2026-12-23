@@ -1,0 +1,274 @@
+//! Backend command/event protocol and [`BackendHandle`] trait contract.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use imsg::message_ops::{MessageEffect, Reaction, RichTextRun};
+use imsg::store::{StoredCapabilities, StoredPeerDevice};
+
+use crate::state::{ChatSummary, ContactEntry, DoctorReport, MessageItem};
+
+/// Attachment queued on disk for outgoing MMCS upload (`c = 150`).
+#[derive(Clone, Debug)]
+pub struct OutgoingAttachment {
+    pub path: PathBuf,
+    pub filename: String,
+    pub mime_type: Option<String>,
+    pub size_bytes: u64,
+}
+
+/// Request payload for sending a message, reply, effect, rich text, or attachment.
+#[derive(Clone, Debug)]
+pub struct SendMessageReq {
+    pub client_temp_guid: String,
+    pub chat_id: String,
+    pub recipients: Vec<String>,
+    pub group_id: Option<String>,
+    pub group_name: Option<String>,
+    pub text: String,
+    pub subject: Option<String>,
+    pub reply_to_guid: Option<String>,
+    pub reply_to_part: Option<u64>,
+    pub effect: Option<MessageEffect>,
+    pub rich_runs: Vec<RichTextRun>,
+    pub attachments: Vec<OutgoingAttachment>,
+    pub url_preview: Option<String>,
+}
+
+/// Commands dispatched from the UI thread to the backend worker.
+#[derive(Clone, Debug)]
+pub enum BackendCommand {
+    /// Inform worker of window focus / typing state for adaptive poll sleep (`150ms` vs `2.5s` vs `5s`).
+    SetActivityHint { window_focused: bool, user_typing: bool },
+    /// Send text, rich text, reply, effect, URL preview, or attachments (with auto 5032 retry).
+    SendMessage(SendMessageReq),
+    /// Toggle or set a Tapback reaction (`enable = true` -> 2000..2006, `false` -> 3000..3006).
+    SendReaction {
+        chat_id: String,
+        recipients: Vec<String>,
+        group_id: Option<String>,
+        target_guid: String,
+        target_part: u64,
+        target_text: String,
+        reaction: Reaction,
+        enable: bool,
+    },
+    /// Edit an outgoing message (`c = 118, et = 1`).
+    EditMessage {
+        chat_id: String,
+        recipients: Vec<String>,
+        target_guid: String,
+        part_index: u64,
+        new_text: String,
+    },
+    /// Retract / unsend an outgoing message (`c = 118, et = 2`).
+    UnsendMessage {
+        chat_id: String,
+        recipients: Vec<String>,
+        target_guid: String,
+    },
+    /// Start or stop outgoing typing indicator (`c = 100`).
+    SetTyping {
+        chat_id: String,
+        recipients: Vec<String>,
+        group_id: Option<String>,
+        is_typing: bool,
+    },
+    /// Mark chat read locally and optionally send `c = 102` Read / `c = 103` Played receipt.
+    SendReceipt {
+        chat_id: String,
+        recipients: Vec<String>,
+        latest_guid: String,
+        kind: ReceiptKind,
+        emit_wire_receipt: bool,
+    },
+    /// Live `c = 96` IDS `id-query` reachability & PQ3 prekey check for `"To:"` chips or inspector.
+    QueryHandle { uri: String },
+    /// Trigger on-demand MMCS `c = 151` download of an attachment if not yet cached on disk.
+    DownloadAttachment {
+        chat_id: String,
+        msg_guid: String,
+        attachment_guid: String,
+    },
+    /// Group operations (`c = 190`).
+    RenameGroup {
+        chat_id: String,
+        recipients: Vec<String>,
+        group_id: String,
+        new_name: String,
+    },
+    UpdateGroupParticipants {
+        chat_id: String,
+        old_recipients: Vec<String>,
+        new_recipients: Vec<String>,
+        group_id: String,
+        group_version: u64,
+        group_name: Option<String>,
+    },
+    SetGroupPhoto {
+        chat_id: String,
+        recipients: Vec<String>,
+        group_id: String,
+        group_version: u64,
+        photo_path: Option<PathBuf>,
+    },
+    /// Contacts & local metadata mutations.
+    UpsertContact(ContactEntry),
+    DeleteContact { uri: String },
+    ImportVCard { path: PathBuf },
+    DeleteConversationLocal { chat_id: String },
+    /// CloudKit Messages-in-iCloud sync & Doctor / Guided Setup commands.
+    TriggerCloudKitSync,
+    RunDoctorCheck { verify_live_ids: bool },
+    SetupProvisionAdi,
+    SetupSignIn { email: String, password: String },
+    SetupSubmit2fa { code: String },
+    SetupCompleteRegistration {
+        handle: String,
+        baa_url: Option<String>,
+        baa_cmd: Option<String>,
+    },
+    Shutdown,
+}
+
+/// Receipt type for wire commands `c = 101..=103`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptKind {
+    Delivered,
+    Read,
+    Played,
+}
+
+/// IDS reachability and cryptographic tier for a recipient handle.
+#[derive(Clone, Debug)]
+pub enum ReachabilityState {
+    Querying,
+    ReachablePq3 {
+        device_count: usize,
+        capabilities: StoredCapabilities,
+    },
+    ReachableClassical {
+        device_count: usize,
+        is_ngm: bool,
+        capabilities: StoredCapabilities,
+    },
+    Unregistered,
+    Error(String),
+}
+
+/// Overall connection / account provisioning state.
+#[derive(Clone, Debug)]
+pub enum ConnectionState {
+    NeedsSetup(SetupStep),
+    Connecting,
+    Connected {
+        handle: String,
+        pq3_active: bool,
+        sep_baa_active: bool,
+    },
+    Reconnecting {
+        attempt: u32,
+        last_error: String,
+    },
+    Error(String),
+}
+
+/// Step in the guided first-run Liquid Glass setup wizard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupStep {
+    WelcomeProvision,
+    AppleIdCredentials {
+        adi_ready: bool,
+        sep_detected: bool,
+        error: Option<String>,
+    },
+    TwoFactorCode {
+        email: String,
+        error: Option<String>,
+    },
+    SelectHandleAndRegister {
+        candidate_handles: Vec<String>,
+        error: Option<String>,
+    },
+    Complete,
+}
+
+/// Events emitted by the backend worker to update [`crate::UiState`].
+#[derive(Clone, Debug)]
+pub enum BackendEvent {
+    /// Full initial snapshot on startup (from `LocalStore` + `contacts.json`).
+    InitialSnapshot {
+        self_handle: Option<String>,
+        chats: Vec<ChatSummary>,
+        active_chat_messages: Option<(String, Vec<MessageItem>)>,
+        contacts: HashMap<String, ContactEntry>,
+        connection: ConnectionState,
+        doctor: DoctorReport,
+    },
+    ConnectionChanged(ConnectionState),
+    ChatMessagesLoaded {
+        chat_id: String,
+        messages: Vec<MessageItem>,
+    },
+    MessageUpserted {
+        chat_id: String,
+        message: MessageItem,
+        is_new_incoming: bool,
+    },
+    MessageSendConfirmed {
+        chat_id: String,
+        client_temp_guid: String,
+        wire_guid: String,
+    },
+    MessageSendFailed {
+        chat_id: String,
+        guid: String,
+        error: String,
+    },
+    PeerTyping {
+        chat_id: String,
+        sender: String,
+        is_typing: bool,
+        expires_at_unix_ms: u64,
+    },
+    AttachmentProgress {
+        msg_guid: String,
+        attachment_guid: String,
+        fraction: f32,
+    },
+    AttachmentReady {
+        msg_guid: String,
+        attachment_guid: String,
+        local_path: PathBuf,
+    },
+    HandleReachability {
+        uri: String,
+        state: ReachabilityState,
+        devices: Vec<StoredPeerDevice>,
+    },
+    GroupMetadataUpdated {
+        chat: ChatSummary,
+    },
+    ContactsUpdated(HashMap<String, ContactEntry>),
+    CloudKitSyncProgress {
+        synced_messages: usize,
+        running: bool,
+        status_text: String,
+    },
+    DoctorUpdated(DoctorReport),
+    SetupStepChanged(SetupStep),
+    Toast {
+        is_warning: bool,
+        message: String,
+    },
+    FocusChatFromNotification {
+        chat_id: String,
+    },
+}
+
+/// Non-blocking handle linking the UI thread to either a live `imsg` backend or [`crate::MockBackend`].
+pub trait BackendHandle: Send {
+    fn send(&self, cmd: BackendCommand);
+    fn try_recv(&self) -> Option<BackendEvent>;
+    fn request_chat_history(&self, chat_id: &str);
+}

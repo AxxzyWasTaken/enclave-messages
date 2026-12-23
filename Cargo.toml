@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/messages-types",
+    "crates/messages-theme",
+    "crates/messages-backend",
+    "crates/messages-sidebar-modals",
+    "crates/messages-timeline-composer",
+    "crates/aurora-messages",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+rust-glass = { path = "../rust-glass/crates/rust-glass" }
+imsg = { path = "../aurora-imsg" }
+messages-types = { path = "crates/messages-types" }
+messages-theme = { path = "crates/messages-theme" }
+messages-backend = { path = "crates/messages-backend" }
+messages-sidebar-modals = { path = "crates/messages-sidebar-modals" }
+messages-timeline-composer = { path = "crates/messages-timeline-composer" }
+
+crossbeam-channel = "0.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+notify-rust = { version = "4", default-features = false, features = ["z"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"
+zeno = "0.3.3"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+opt-level = 3

@@ -1,0 +1,14 @@
+[package]
+name = "messages-timeline-composer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+messages-types.workspace = true
+messages-theme.workspace = true
+rust-glass.workspace = true
+unicode-segmentation.workspace = true
+rfd.workspace = true
+log.workspace = true

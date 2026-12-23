@@ -1,0 +1,654 @@
+//! Normalized UI view-models and root [`UiState`] container.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use imsg::balloons::ParsedBalloon;
+use imsg::message_ops::{MessageEffect, Reaction, RichTextRun};
+use imsg::store::{StoredAttachment, StoredEdit, StoredPeerDevice};
+use rust_glass::prelude::Rect;
+
+use crate::protocol::{BackendEvent, ConnectionState, ReachabilityState};
+use crate::theme::{AppearanceMode, QualityPreset};
+
+/// Key used in `UiState::drafts` while composing a brand-new conversation.
+pub const NEW_CHAT_DRAFT_KEY: &str = "__new_chat__";
+
+/// Local contact metadata persisted in `$IMSG_STATE_DIR/contacts.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContactEntry {
+    pub uri: String,
+    pub display_name: String,
+    pub nickname: Option<String>,
+    pub avatar_path: Option<PathBuf>,
+    pub color_seed: u8,
+}
+
+/// Highest verified end-to-end encryption tier for a conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncryptionTier {
+    Pq3Tetra,
+    NgmEc,
+    LegacyPair,
+    Unknown,
+}
+
+/// Sidebar & header summary view-model for a single conversation.
+#[derive(Clone, Debug)]
+pub struct ChatSummary {
+    pub id: String,
+    pub display_title: String,
+    pub participants: Vec<String>,
+    pub is_group: bool,
+    pub group_id: Option<String>,
+    pub group_version: u64,
+    pub group_photo_path: Option<PathBuf>,
+    pub last_message_ns: Option<u64>,
+    pub last_preview: String,
+    pub unread_count: u64,
+    pub encryption: EncryptionTier,
+    pub peer_devices: Vec<StoredPeerDevice>,
+}
+
+/// Visual position of a message inside a consecutive same-sender cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClusterPos {
+    Solo,
+    First,
+    Middle,
+    Last,
+}
+
+/// Delivery & receipt status for an outgoing message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryStatus {
+    Sending,
+    Sent,
+    Delivered,
+    Read { timestamp_ns: Option<u64> },
+    Played { timestamp_ns: Option<u64> },
+    Failed,
+}
+
+/// Reduced active Tapback reaction on a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveReaction {
+    pub sender: String,
+    pub is_from_me: bool,
+    pub reaction: Reaction,
+}
+
+/// Normalized timeline message item ready for painting.
+#[derive(Clone, Debug)]
+pub struct MessageItem {
+    pub guid: String,
+    pub chat_id: String,
+    pub sender: String,
+    pub is_from_me: bool,
+    pub text: Option<String>,
+    pub subject: Option<String>,
+    pub rich_runs: Vec<RichTextRun>,
+    pub timestamp_ns: Option<u64>,
+    pub verified_pq3: bool,
+    pub reply_to_guid: Option<String>,
+    pub effect: Option<MessageEffect>,
+    pub is_audio_message: bool,
+    pub audio_peaks: Option<Vec<f32>>, // 36 normalized 0.0..=1.0 waveform bars
+    pub attachments: Vec<StoredAttachment>,
+    pub balloon: Option<ParsedBalloon>,
+    pub active_reactions: Vec<ActiveReaction>,
+    pub edits: Vec<StoredEdit>,
+    pub unsent: bool,
+    pub delivery: DeliveryStatus,
+    pub read_by: Vec<String>,
+}
+
+/// Flattened row inside the virtualized chat timeline.
+#[derive(Clone, Debug)]
+pub enum TimelineRow {
+    DateDivider {
+        label_bold: String,
+        label_time: String,
+    },
+    SystemEvent {
+        text: String,
+    },
+    Message {
+        item: MessageItem,
+        cluster: ClusterPos,
+        show_sender_label: bool,
+        show_avatar: bool,
+    },
+    TypingIndicator {
+        senders: Vec<String>,
+    },
+}
+
+/// Per-conversation composer draft state (persisted in `ui_state.json`).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct DraftState {
+    pub text: String,
+    pub subject: Option<String>,
+    pub show_subject: bool,
+    pub reply_to_guid: Option<String>,
+    pub editing_guid: Option<String>,
+    pub staged_files: Vec<PathBuf>,
+    pub pending_effect: Option<String>,
+    pub show_rich_toolbar: bool,
+    pub active_bold: bool,
+    pub active_italic: bool,
+    pub active_underline: bool,
+    pub active_strikethrough: bool,
+    pub active_text_effect: Option<String>,
+}
+
+impl DraftState {
+    /// Returns `true` when the draft has no text, subject, or staged attachments.
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.subject.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.staged_files.is_empty()
+    }
+
+    /// Clear text, banners, staged attachments, and pending effect after send.
+    pub fn clear_after_send(&mut self) {
+        self.text.clear();
+        self.subject = None;
+        self.reply_to_guid = None;
+        self.editing_guid = None;
+        self.staged_files.clear();
+        self.pending_effect = None;
+    }
+}
+
+/// Diagnostic snapshot of all 8 `imsg` subsystems.
+#[derive(Clone, Debug, Default)]
+pub struct DoctorReport {
+    pub state_dir: PathBuf,
+    pub adi_provisioned: bool,
+    pub login_dsid: Option<String>,
+    pub mme_present: bool,
+    pub ids_auth_valid_days: Option<i64>,
+    pub push_mode: Option<String>,
+    pub push_valid_days: Option<i64>,
+    pub ids_cert_valid_days: Option<i64>,
+    pub pq3_fingerprint: Option<String>,
+    pub aurora_sep_available: bool,
+    pub live_ids_verified: Option<bool>,
+}
+
+/// Widget rectangle registry for deterministic Headless Visual QA interaction & assertions.
+#[derive(Clone, Debug, Default)]
+pub struct Marks(pub HashMap<String, Rect>);
+
+impl Marks {
+    pub fn set(&mut self, name: impl Into<String>, rect: Rect) {
+        self.0.insert(name.into(), rect);
+    }
+
+    pub fn get(&self, name: &str) -> Option<Rect> {
+        self.0.get(name).copied()
+    }
+}
+
+/// Shared UI state consumed by sidebar, timeline, composer, modals, and app shell.
+pub struct UiState {
+    pub self_handle: Option<String>,
+    pub connection: ConnectionState,
+    pub doctor: DoctorReport,
+    pub chats: Vec<ChatSummary>,
+    pub messages_by_chat: HashMap<String, Vec<MessageItem>>,
+    pub contacts: HashMap<String, ContactEntry>,
+    pub reachability_cache: HashMap<String, ReachabilityState>,
+    pub selected_chat_id: Option<String>,
+    pub composing_new_chat: bool,
+    pub new_chat_recipients: Vec<String>,
+    pub new_chat_input: String,
+    pub pinned_chat_ids: Vec<String>,
+    pub muted_chat_ids: HashSet<String>,
+    pub search_query: String,
+    pub in_chat_search_query: Option<String>,
+    pub drafts: HashMap<String, DraftState>,
+    pub active_typers: HashMap<String, Vec<(String, u64)>>, // chat_id -> [(sender, expires_ms)]
+    pub expanded_edit_guids: HashSet<String>,
+    pub active_tapback_target: Option<(String, Rect)>,
+    pub lightbox_target: Option<(String, String, PathBuf)>, // (msg_guid, att_guid, path)
+    pub group_info_open: bool,
+    pub settings_open: bool,
+    pub setup_wizard_open: bool,
+    pub sidebar_width: f32,
+    pub appearance: AppearanceMode,
+    pub quality_preset: QualityPreset,
+    pub glass_tint: f32,
+    pub send_read_receipts: bool,
+    pub notifications_enabled: bool,
+    pub show_notification_previews: bool,
+    pub active_screen_effect: Option<(MessageEffect, f64)>, // (effect, started_at_ctx_time)
+    pub highlighted_guid: Option<(String, f64)>,
+    pub scroll_to_guid_req: Option<String>,
+    pub cloudkit_sync_status: (usize, bool, String),
+    pub marks: Marks,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            self_handle: None,
+            connection: ConnectionState::Connecting,
+            doctor: DoctorReport::default(),
+            chats: Vec::new(),
+            messages_by_chat: HashMap::new(),
+            contacts: HashMap::new(),
+            reachability_cache: HashMap::new(),
+            selected_chat_id: None,
+            composing_new_chat: false,
+            new_chat_recipients: Vec::new(),
+            new_chat_input: String::new(),
+            pinned_chat_ids: Vec::new(),
+            muted_chat_ids: HashSet::new(),
+            search_query: String::new(),
+            in_chat_search_query: None,
+            drafts: HashMap::new(),
+            active_typers: HashMap::new(),
+            expanded_edit_guids: HashSet::new(),
+            active_tapback_target: None,
+            lightbox_target: None,
+            group_info_open: false,
+            settings_open: false,
+            setup_wizard_open: false,
+            sidebar_width: 300.0,
+            appearance: AppearanceMode::Auto,
+            quality_preset: QualityPreset::Balanced,
+            glass_tint: 0.35,
+            send_read_receipts: true,
+            notifications_enabled: true,
+            show_notification_previews: true,
+            active_screen_effect: None,
+            highlighted_guid: None,
+            scroll_to_guid_req: None,
+            cloudkit_sync_status: (0, false, "Idle".to_owned()),
+            marks: Marks::default(),
+        }
+    }
+}
+
+impl UiState {
+    /// Create a fresh [`UiState`] with macOS 26 Tahoe defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolve a user-friendly display name for an IDS URI (`mailto:...`, `tel:...`, or raw handle).
+    pub fn display_name_for(&self, uri: &str) -> String {
+        if let Some(entry) = self.contacts.get(uri) {
+            if let Some(nick) = entry.nickname.as_deref().filter(|s| !s.trim().is_empty()) {
+                return nick.to_owned();
+            }
+            if !entry.display_name.trim().is_empty() {
+                return entry.display_name.clone();
+            }
+        }
+        let normalized = normalize_handle(uri);
+        if normalized != uri {
+            if let Some(entry) = self.contacts.get(&normalized) {
+                if let Some(nick) = entry.nickname.as_deref().filter(|s| !s.trim().is_empty()) {
+                    return nick.to_owned();
+                }
+                if !entry.display_name.trim().is_empty() {
+                    return entry.display_name.clone();
+                }
+            }
+        }
+        pretty_handle(uri)
+    }
+
+    /// Return the currently selected conversation summary, if any.
+    pub fn active_chat(&self) -> Option<&ChatSummary> {
+        let id = self.selected_chat_id.as_deref()?;
+        self.chats.iter().find(|c| c.id == id)
+    }
+
+    /// Return a mutable reference to the currently selected conversation summary, if any.
+    pub fn active_chat_mut(&mut self) -> Option<&mut ChatSummary> {
+        let id = self.selected_chat_id.as_deref()?;
+        self.chats.iter_mut().find(|c| c.id == id)
+    }
+
+    /// Return the chronological message list for the currently selected conversation.
+    pub fn active_messages(&self) -> &[MessageItem] {
+        self.selected_chat_id
+            .as_deref()
+            .and_then(|id| self.messages_by_chat.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Key used to store the current composer draft.
+    pub fn active_draft_key(&self) -> String {
+        if self.composing_new_chat {
+            NEW_CHAT_DRAFT_KEY.to_owned()
+        } else {
+            self.selected_chat_id
+                .clone()
+                .unwrap_or_else(|| NEW_CHAT_DRAFT_KEY.to_owned())
+        }
+    }
+
+    /// Return a mutable reference to the active chat's [`DraftState`], inserting a default if absent.
+    pub fn active_draft_mut(&mut self) -> &mut DraftState {
+        let key = self.active_draft_key();
+        self.drafts.entry(key).or_default()
+    }
+
+    /// Return an immutable reference to the active chat's [`DraftState`], if any.
+    pub fn active_draft(&self) -> Option<&DraftState> {
+        let key = self.active_draft_key();
+        self.drafts.get(&key)
+    }
+
+    /// Look up a message by GUID within a chat.
+    pub fn message_by_guid(&self, chat_id: &str, guid: &str) -> Option<&MessageItem> {
+        self.messages_by_chat
+            .get(chat_id)?
+            .iter()
+            .find(|m| m.guid.eq_ignore_ascii_case(guid))
+    }
+
+    /// Returns `true` if `chat_id` is pinned in the sidebar grid.
+    pub fn is_pinned(&self, chat_id: &str) -> bool {
+        self.pinned_chat_ids.iter().any(|id| id == chat_id)
+    }
+
+    /// Toggle pin state for `chat_id` (capped at 9 pinned chats to fit the 3×3 grid).
+    pub fn toggle_pin(&mut self, chat_id: &str) {
+        if let Some(pos) = self.pinned_chat_ids.iter().position(|id| id == chat_id) {
+            self.pinned_chat_ids.remove(pos);
+        } else if self.pinned_chat_ids.len() < 9 {
+            self.pinned_chat_ids.push(chat_id.to_owned());
+        }
+    }
+
+    /// Returns `true` if notifications are hidden (muted) for `chat_id`.
+    pub fn is_muted(&self, chat_id: &str) -> bool {
+        self.muted_chat_ids.contains(chat_id)
+    }
+
+    /// Toggle muted (Hide Alerts) state for `chat_id`.
+    pub fn toggle_mute(&mut self, chat_id: &str) {
+        if !self.muted_chat_ids.remove(chat_id) {
+            self.muted_chat_ids.insert(chat_id.to_owned());
+        }
+    }
+
+    /// Apply a [`BackendEvent`] to mutate [`UiState`] cleanly.
+    pub fn apply_backend_event(&mut self, event: BackendEvent) {
+        match event {
+            BackendEvent::InitialSnapshot {
+                self_handle,
+                chats,
+                active_chat_messages,
+                contacts,
+                connection,
+                doctor,
+            } => {
+                self.self_handle = self_handle;
+                self.chats = chats;
+                self.contacts = contacts;
+                self.connection = connection;
+                self.doctor = doctor;
+                if let Some((chat_id, msgs)) = active_chat_messages {
+                    if self.selected_chat_id.is_none() {
+                        self.selected_chat_id = Some(chat_id.clone());
+                    }
+                    self.messages_by_chat.insert(chat_id, msgs);
+                } else if self.selected_chat_id.is_none() {
+                    self.selected_chat_id = self.chats.first().map(|c| c.id.clone());
+                }
+            }
+            BackendEvent::ConnectionChanged(conn) => {
+                self.setup_wizard_open = matches!(conn, ConnectionState::NeedsSetup(_));
+                self.connection = conn;
+            }
+            BackendEvent::ChatMessagesLoaded { chat_id, messages } => {
+                self.messages_by_chat.insert(chat_id, messages);
+            }
+            BackendEvent::MessageUpserted {
+                chat_id,
+                message,
+                is_new_incoming,
+            } => {
+                let preview = preview_for_message(&message);
+                let ts = message.timestamp_ns;
+                let list = self.messages_by_chat.entry(chat_id.clone()).or_default();
+                if let Some(existing) = list
+                    .iter_mut()
+                    .find(|m| m.guid.eq_ignore_ascii_case(&message.guid))
+                {
+                    *existing = message;
+                } else {
+                    list.push(message);
+                }
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+                    chat.last_preview = preview;
+                    if let Some(t) = ts {
+                        if chat.last_message_ns.is_none_or(|prev| t >= prev) {
+                            chat.last_message_ns = Some(t);
+                        }
+                    }
+                    if is_new_incoming && self.selected_chat_id.as_deref() != Some(chat_id.as_str())
+                    {
+                        chat.unread_count = chat.unread_count.saturating_add(1);
+                    }
+                }
+            }
+            BackendEvent::MessageSendConfirmed {
+                chat_id,
+                client_temp_guid,
+                wire_guid,
+            } => {
+                if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
+                    if let Some(msg) = list
+                        .iter_mut()
+                        .find(|m| m.guid == client_temp_guid || m.guid == wire_guid)
+                    {
+                        msg.guid = wire_guid;
+                        if msg.delivery == DeliveryStatus::Sending {
+                            msg.delivery = DeliveryStatus::Delivered;
+                        }
+                    }
+                }
+            }
+            BackendEvent::MessageSendFailed {
+                chat_id,
+                guid,
+                error: _,
+            } => {
+                if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
+                    if let Some(msg) = list.iter_mut().find(|m| m.guid == guid) {
+                        msg.delivery = DeliveryStatus::Failed;
+                    }
+                }
+            }
+            BackendEvent::PeerTyping {
+                chat_id,
+                sender,
+                is_typing,
+                expires_at_unix_ms,
+            } => {
+                let entry = self.active_typers.entry(chat_id).or_default();
+                entry.retain(|(s, _)| s != &sender);
+                if is_typing {
+                    entry.push((sender, expires_at_unix_ms));
+                }
+            }
+            BackendEvent::AttachmentProgress { .. } => {}
+            BackendEvent::AttachmentReady {
+                msg_guid,
+                attachment_guid,
+                local_path,
+            } => {
+                let path_str = local_path.to_string_lossy().into_owned();
+                for list in self.messages_by_chat.values_mut() {
+                    if let Some(msg) = list
+                        .iter_mut()
+                        .find(|m| m.guid.eq_ignore_ascii_case(&msg_guid))
+                    {
+                        if let Some(att) = msg
+                            .attachments
+                            .iter_mut()
+                            .find(|a| a.guid == attachment_guid)
+                        {
+                            att.local_path = Some(path_str.clone());
+                        }
+                    }
+                }
+            }
+            BackendEvent::HandleReachability {
+                uri,
+                state,
+                devices,
+            } => {
+                self.reachability_cache.insert(uri.clone(), state);
+                for chat in &mut self.chats {
+                    if chat.participants.iter().any(|p| p == &uri) {
+                        chat.peer_devices.retain(|d| d.participant != uri);
+                        chat.peer_devices.extend(devices.clone());
+                    }
+                }
+            }
+            BackendEvent::GroupMetadataUpdated { chat } => {
+                if let Some(existing) = self.chats.iter_mut().find(|c| c.id == chat.id) {
+                    *existing = chat;
+                } else {
+                    self.chats.insert(0, chat);
+                }
+            }
+            BackendEvent::ContactsUpdated(contacts) => {
+                self.contacts = contacts;
+            }
+            BackendEvent::CloudKitSyncProgress {
+                synced_messages,
+                running,
+                status_text,
+            } => {
+                self.cloudkit_sync_status = (synced_messages, running, status_text);
+            }
+            BackendEvent::DoctorUpdated(report) => {
+                self.doctor = report;
+            }
+            BackendEvent::SetupStepChanged(step) => {
+                if step == crate::protocol::SetupStep::Complete {
+                    self.setup_wizard_open = false;
+                } else {
+                    self.connection = ConnectionState::NeedsSetup(step);
+                }
+            }
+            BackendEvent::Toast { .. } => {}
+            BackendEvent::FocusChatFromNotification { chat_id } => {
+                self.composing_new_chat = false;
+                self.selected_chat_id = Some(chat_id);
+            }
+        }
+    }
+}
+
+/// Normalize a raw user-typed email or phone number into an Apple IDS URI (`mailto:` or `tel:`).
+pub fn normalize_handle(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("mailto:") || trimmed.starts_with("tel:") {
+        return trimmed.to_owned();
+    }
+    if trimmed.contains('@') {
+        return format!("mailto:{}", trimmed.to_ascii_lowercase());
+    }
+    let mut digits = String::with_capacity(trimmed.len() + 2);
+    let has_plus = trimmed.starts_with('+');
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        }
+    }
+    if digits.is_empty() {
+        return trimmed.to_owned();
+    }
+    if has_plus {
+        format!("tel:+{digits}")
+    } else if digits.len() == 10 {
+        format!("tel:+1{digits}")
+    } else if digits.len() == 11 && digits.starts_with('1') {
+        format!("tel:+{digits}")
+    } else {
+        format!("tel:+{digits}")
+    }
+}
+
+/// Format an IDS URI (`mailto:...` or `tel:...`) into a clean display label.
+pub fn pretty_handle(uri: &str) -> String {
+    if let Some(email) = uri.strip_prefix("mailto:") {
+        return email.to_owned();
+    }
+    if let Some(tel) = uri.strip_prefix("tel:") {
+        let digits: String = tel.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 11 && digits.starts_with('1') {
+            return format!(
+                "+1 ({}) {}-{}",
+                &digits[1..4],
+                &digits[4..7],
+                &digits[7..11]
+            );
+        }
+        return tel.to_owned();
+    }
+    uri.to_owned()
+}
+
+/// Build a concise sidebar preview string for a [`MessageItem`].
+pub fn preview_for_message(msg: &MessageItem) -> String {
+    if msg.unsent {
+        return "Message unsent".to_owned();
+    }
+    if let Some(text) = msg.text.as_deref().filter(|s| !s.trim().is_empty()) {
+        return text.trim().to_owned();
+    }
+    if msg.is_audio_message {
+        return "Audio Message".to_owned();
+    }
+    if let Some(att) = msg.attachments.first() {
+        let mime = att.mime_type.as_deref().unwrap_or("");
+        if mime.starts_with("image/") {
+            return "Photo".to_owned();
+        }
+        if let Some(name) = att.filename.as_deref() {
+            return name.to_owned();
+        }
+        return "Attachment".to_owned();
+    }
+    if let Some(balloon) = &msg.balloon {
+        return match balloon {
+            ParsedBalloon::UrlPreview(u) => u
+                .title
+                .clone()
+                .unwrap_or_else(|| u.url.clone()),
+            ParsedBalloon::Poll(p) => format!("Poll: {}", p.question),
+            ParsedBalloon::CheckIn(c) => c.caption.clone(),
+            ParsedBalloon::FindMy(f) => f
+                .label
+                .clone()
+                .unwrap_or_else(|| "Shared Location".to_owned()),
+            ParsedBalloon::Collaboration(c) => c.title.clone(),
+            ParsedBalloon::BusinessChat(b) => b.title.clone(),
+            ParsedBalloon::AskToBuy(a) => a.title.clone(),
+            ParsedBalloon::AppleCash(a) => a
+                .amount
+                .clone()
+                .map(|amt| format!("Apple Cash {amt}"))
+                .unwrap_or_else(|| "Apple Cash".to_owned()),
+            ParsedBalloon::Drawing(d) => d.caption.clone(),
+            ParsedBalloon::Unknown(b) => b.text.clone(),
+        };
+    }
+    String::new()
+}

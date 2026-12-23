@@ -1,0 +1,18 @@
+[package]
+name = "aurora-messages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+messages-types.workspace = true
+messages-theme.workspace = true
+messages-backend.workspace = true
+messages-sidebar-modals.workspace = true
+messages-timeline-composer.workspace = true
+rust-glass.workspace = true
+imsg.workspace = true
+image.workspace = true
+log.workspace = true
+env_logger.workspace = true

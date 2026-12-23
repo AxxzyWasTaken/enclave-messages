@@ -1,0 +1,12 @@
+[package]
+name = "messages-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rust-glass.workspace = true
+imsg.workspace = true
+serde.workspace = true
+crossbeam-channel.workspace = true
