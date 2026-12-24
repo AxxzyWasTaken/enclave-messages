@@ -17,7 +17,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 rust-glass = { git = "https://github.com/MasterKPG/rust-glass.git", rev = "92ca11a5902f4804cac4dda4d287b0f44c18914d" }
-imsg = { git = "https://github.com/AxxzyWasTaken/aurora-imsg.git", rev = "3724179a754f9e109d79444cae2eb66ee4905972" }
+imsg = { git = "https://github.com/AxxzyWasTaken/aurora-imsg.git", rev = "dd235129c6067c73603f383af357aff944b7f850" }
 messages-types = { path = "crates/messages-types" }
 messages-theme = { path = "crates/messages-theme" }
 messages-backend = { path = "crates/messages-backend" }
