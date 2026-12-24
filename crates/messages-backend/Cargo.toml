@@ -9,10 +9,17 @@ license.workspace = true
 messages-types.workspace = true
 rust-glass.workspace = true
 imsg.workspace = true
+enclave-facetime.workspace = true
+enclave-media.workspace = true
 crossbeam-channel.workspace = true
 notify-rust.workspace = true
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8"] }
+plist = "1"
+prost = "0.13"
+rand = "0.8"
 serde.workspace = true
 serde_json.workspace = true
+zeroize = { version = "1", features = ["derive"] }
 log.workspace = true
 env_logger.workspace = true
 

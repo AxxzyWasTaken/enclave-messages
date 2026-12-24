@@ -5,6 +5,7 @@ pub mod contacts;
 pub mod daemon;
 pub mod desktop;
 pub mod diagnostics;
+pub mod facetime_bridge;
 pub mod live_backend;
 
 pub use contacts::{

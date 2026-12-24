@@ -12,7 +12,8 @@ use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use imsg::adi_provision::{DeviceHeaders, provision_direct};
 use imsg::anisette::{AnisetteConfig, AnisetteProvider, DirectAnisette, MacAnisetteProvider};
 use imsg::apns::{
-    CourierLifecycle, PushIdentity, PushKey, RsaPrivateKey, obtain_push_identity,
+    CourierLifecycle, DEFAULT_APNS_TOPICS, PushIdentity, PushKey, RsaPrivateKey,
+    TOPIC_FACETIME_MULTI, TOPIC_FACETIME_VIDEO, obtain_push_identity,
     obtain_push_identity_aurora_sep,
 };
 use imsg::apple_import::{AppleImportOptions, AppleImportSummary, import_apple_messages};
@@ -27,9 +28,11 @@ use imsg::cloud_records::{
 use imsg::cloudkit::CloudKitClient;
 use imsg::csr::{IdsRegistrationRsaKeyPair, cert_validity_unix};
 use imsg::error::{IMessageError, Result as ImsgResult};
+use imsg::facetime::{CMD_FT_WRAPPED_KEYS, FaceTimeEvent};
 use imsg::ids::{
-    BaaSigner, IdsAuthMaterial, MultiHandleRegistration, RemoteBaaSigner, device_ua,
-    local_hardware_serial, register_all_handles,
+    AliasProvisionOperation, BaaSigner, FACETIME_ESS_SERVICE, FACETIME_MULTI_SERVICE,
+    IdsAuthMaterial, IdsClient, MADRID_SERVICE, MultiHandleRegistration, RemoteBaaSigner,
+    device_ua, local_hardware_serial, register_all_handles,
 };
 use imsg::keychain_recovery::{
     is_pet_reauth_required, list_escrow_devices, recover_messages3_pcs_key_with_pet,
@@ -39,8 +42,8 @@ use imsg::message_ops::{
     RenamePayload, RichTextRun, TypingPayload, UrlPreviewPayload,
 };
 use imsg::messages::{
-    DeviceTarget, IMMessage, IdSigningKey, IdsMessageIdentity, Messenger, ReceivedEvent,
-    TOPIC_MADRID, TOPIC_PRIVATE_IDS, finish_attachment_download, random_uuid,
+    BValue, DeviceTarget, IMMessage, IdSigningKey, IdsMessageIdentity, Messenger, ReceivedEvent,
+    finish_attachment_download, random_uuid,
 };
 use imsg::mmcs_upload::{MmcsConfig, parse_image_dimensions, prepare_attachment, upload_attachment};
 use imsg::nac::{NacProvider, PureRustNacProvider};
@@ -54,9 +57,9 @@ use imsg::store::{
 };
 use messages_types::{
     ActiveReaction, BackendCommand, BackendEvent, BackendHandle, ChatSummary, ConnectionState,
-    ContactEntry, DeliveryStatus, DoctorReport, EncryptionTier, EscrowDeviceSummary, MessageItem,
-    ReachabilityState, ReceiptKind, SendMessageReq, SetupStep, extract_core_guid,
-    normalize_handle, preview_for_message,
+    ContactEntry, DeliveryStatus, DoctorReport, EncryptionTier, EscrowDeviceSummary,
+    FaceTimeCallKind, MessageItem, ReachabilityState, ReceiptKind, SendMessageReq, SetupStep,
+    extract_core_guid, normalize_handle, preview_for_message,
 };
 use rust_glass::Waker;
 use serde::{Deserialize, Serialize};
@@ -69,6 +72,10 @@ use crate::contacts::{
 use crate::daemon::GuiLeaseGuard;
 use crate::desktop::{DesktopNotifier, ensure_dir_0700, load_ui_prefs, write_atomic_0600};
 use crate::diagnostics::guid_prefix;
+use crate::facetime_bridge::{
+    DEFAULT_FACETIME_LINK_TTL_SECS, FaceTimeAction, FaceTimeBridge, FaceTimeSessionSignal,
+    create_facetime_link_from_pseudonym,
+};
 
 const MSG_ZONE: &str = "messageManateeZone";
 const ATTACHMENTS_DIRNAME: &str = "attachments";
@@ -191,6 +198,8 @@ struct ImsgConfig {
     baa_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baa_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    service_certs: HashMap<String, Vec<u8>>,
 }
 
 /// Active APNs courier + IDS signing key bundle.
@@ -418,6 +427,10 @@ struct BackendWorker {
     pending_2fa: PendingTwoFa,
     pending_pcs_auth: PendingPcsRecoveryAuth,
 
+    facetime: FaceTimeBridge,
+    ft_sig_tx: Sender<(String, FaceTimeSessionSignal)>,
+    ft_sig_rx: Receiver<(String, FaceTimeSessionSignal)>,
+
     bundle: Option<CourierBundle>,
     needs_setup: bool,
     reconnect_attempt: u32,
@@ -462,6 +475,7 @@ impl BackendWorker {
         let self_aliases = load_self_aliases(&state_dir, self_handle.as_deref());
 
         let (bg_tx, bg_rx) = unbounded();
+        let (ft_sig_tx, ft_sig_rx) = unbounded();
         let (media_tx, media_rx) = unbounded();
         let media_dir = state_dir.clone();
         let media_bg_tx = bg_tx.clone();
@@ -519,6 +533,9 @@ impl BackendWorker {
             auto_sync_icloud: ui_prefs.auto_sync_icloud,
             pending_2fa: PendingTwoFa::default(),
             pending_pcs_auth: PendingPcsRecoveryAuth::default(),
+            facetime: FaceTimeBridge::new(),
+            ft_sig_tx,
+            ft_sig_rx,
             bundle: None,
             needs_setup: false,
             reconnect_attempt: 0,
@@ -586,6 +603,8 @@ impl BackendWorker {
     }
 
     fn finish_shutdown(&mut self) {
+        let ft_actions = self.facetime.shutdown();
+        self.execute_facetime_actions(ft_actions);
         self.flush_store_now();
         self.bundle = None;
         self.shutdown_media_worker();
@@ -637,6 +656,11 @@ impl BackendWorker {
                 self.handle_bg_result(res);
             }
 
+            // Drain all pending FaceTime media-session control/lifecycle signals.
+            while let Ok((call_uuid, sig)) = self.ft_sig_rx.try_recv() {
+                self.handle_facetime_session_signal(&call_uuid, sig);
+            }
+
             // Drain all pending UI commands.
             while let Ok(msg) = self.cmd_rx.try_recv() {
                 self.handle_worker_msg(msg);
@@ -662,6 +686,11 @@ impl BackendWorker {
                     recv(self.bg_rx) -> res => {
                         if let Ok(r) = res {
                             self.handle_bg_result(r);
+                        }
+                    },
+                    recv(self.ft_sig_rx) -> res => {
+                        if let Ok((call_uuid, sig)) = res {
+                            self.handle_facetime_session_signal(&call_uuid, sig);
                         }
                     }
                 }
@@ -692,6 +721,12 @@ impl BackendWorker {
                             }
                             continue;
                         },
+                        recv(self.ft_sig_rx) -> res => {
+                            if let Ok((call_uuid, sig)) = res {
+                                self.handle_facetime_session_signal(&call_uuid, sig);
+                            }
+                            continue;
+                        },
                         default(wait) => {}
                     }
                 }
@@ -714,7 +749,11 @@ impl BackendWorker {
             }
 
             // Adaptive kernel-blocking read timeout on APNs TCP socket (0% CPU idle, 0ms RX latency).
-            let poll_slice = if self.user_typing {
+            // During an active/incoming FaceTime call, cap slice at 50ms so session control signals
+            // (WrappedPeerKeysReady, Disconnected, mute/hangup) react instantaneously.
+            let poll_slice = if self.facetime.has_active_or_incoming_call() {
+                Duration::from_millis(50)
+            } else if self.user_typing {
                 Duration::from_millis(150)
             } else if self.window_focused {
                 Duration::from_millis(300)
@@ -1557,69 +1596,736 @@ impl BackendWorker {
                 chat_id,
                 recipients,
                 kind,
-            } => {
-                log::info!(
-                    "FaceTime live backend stub: StartFaceTimeCall kind={kind:?} chat_id={chat_id:?} recipients={}",
-                    recipients.len()
-                );
-                self.emit(BackendEvent::Toast {
-                    is_warning: true,
-                    message: "FaceTime live signaling is not wired yet (coming in Wave 3C)"
-                        .to_owned(),
-                });
-            }
+            } => self.cmd_start_facetime_call(chat_id, recipients, kind),
             BackendCommand::AcceptFaceTimeCall {
                 call_uuid,
                 with_video,
-            } => {
-                log::info!(
-                    "FaceTime live backend stub: AcceptFaceTimeCall call_uuid={call_uuid} with_video={with_video}"
-                );
-                self.emit(BackendEvent::Toast {
-                    is_warning: true,
-                    message: "FaceTime live call accept is not wired yet".to_owned(),
-                });
-            }
+            } => self.cmd_accept_facetime_call(call_uuid, with_video),
             BackendCommand::DeclineFaceTimeCall { call_uuid } => {
-                log::info!("FaceTime live backend stub: DeclineFaceTimeCall call_uuid={call_uuid}");
-                self.emit(BackendEvent::FaceTimeCallEnded {
-                    call_uuid,
-                    reason: "Declined".to_owned(),
-                });
+                self.cmd_decline_facetime_call(call_uuid)
             }
-            BackendCommand::EndFaceTimeCall { call_uuid } => {
-                log::info!("FaceTime live backend stub: EndFaceTimeCall call_uuid={call_uuid}");
-                self.emit(BackendEvent::FaceTimeCallEnded {
-                    call_uuid,
-                    reason: "Call Ended".to_owned(),
-                });
-            }
+            BackendCommand::EndFaceTimeCall { call_uuid } => self.cmd_end_facetime_call(call_uuid),
             BackendCommand::ToggleFaceTimeMute { call_uuid } => {
-                log::info!("FaceTime live backend stub: ToggleFaceTimeMute call_uuid={call_uuid}");
+                self.cmd_toggle_facetime_mute(call_uuid)
             }
             BackendCommand::ToggleFaceTimeCamera { call_uuid } => {
-                log::info!(
-                    "FaceTime live backend stub: ToggleFaceTimeCamera call_uuid={call_uuid}"
-                );
+                self.cmd_toggle_facetime_camera(call_uuid)
             }
             BackendCommand::UpgradeFaceTimeToVideo { call_uuid } => {
-                log::info!(
-                    "FaceTime live backend stub: UpgradeFaceTimeToVideo call_uuid={call_uuid}"
-                );
-                self.emit(BackendEvent::Toast {
-                    is_warning: true,
-                    message: "FaceTime video upgrade is not wired yet".to_owned(),
-                });
+                self.cmd_upgrade_facetime_to_video(call_uuid)
             }
             BackendCommand::CreateFaceTimeLink { chat_id, title } => {
-                log::info!(
-                    "FaceTime live backend stub: CreateFaceTimeLink chat_id={chat_id:?} title={title:?}"
+                self.cmd_create_facetime_link(chat_id, title)
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Live FaceTime Audio & Video bridge commands, IDS multi-service & links
+    // -----------------------------------------------------------------------
+
+    fn load_local_ngm_signing_scalar(&self) -> Result<[u8; 32], String> {
+        let ngm_path = self.state_dir.join("ngm_identity.json");
+        match NgmIdentity::load_json(&ngm_path) {
+            Ok(Some(ngm)) => Ok(*ngm.device_scalar()),
+            Ok(None) => Err(
+                "NGM device identity (ngm_identity.json) is missing; re-register this device for FaceTime"
+                    .to_owned(),
+            ),
+            Err(err) => Err(format!("Failed loading NGM device identity: {err}")),
+        }
+    }
+
+    fn is_valid_service_cert(cert_der: &[u8]) -> bool {
+        if cert_der.is_empty() {
+            return false;
+        }
+        match cert_validity_unix(cert_der) {
+            Ok((_, not_after)) => not_after > now_unix_secs() + 300,
+            Err(_) => true,
+        }
+    }
+
+    fn ensure_facetime_service_cert(&mut self, service: &str) -> Result<Vec<u8>, String> {
+        if let Some(cert) = self.store.service_cert(service) {
+            if Self::is_valid_service_cert(cert) {
+                return Ok(cert.to_vec());
+            }
+        }
+
+        let cfg = load_imsg_config(&self.state_dir);
+        if let Some(cert) = cfg.service_certs.get(service) {
+            if Self::is_valid_service_cert(cert) {
+                self.store.set_service_cert(service, cert.clone());
+                self.mark_store_dirty();
+                return Ok(cert.clone());
+            }
+        }
+
+        // Transparently upgrade/re-register multi-service IDS certs (`madrid` + `facetime.multi` + `ess`).
+        log::info!(
+            "FaceTime service certificate missing for {service}; attempting multi-service IDS registration"
+        );
+        let fallback_handle = self.self_handle.clone().or(cfg.default_handle.clone());
+        let reg_res = (|| -> ImsgResult<MultiHandleRegistration> {
+            ensure_ids_auth_cert(&self.state_dir, &mut self.store)?;
+            ensure_push_identity(&self.state_dir)?;
+            register_all_ids_handles(
+                &self.state_dir,
+                fallback_handle.as_deref(),
+                None,
+                cfg.baa_url.as_deref(),
+                cfg.baa_cmd.as_deref(),
+                true,
+                &mut self.store,
+            )
+        })();
+
+        match reg_res {
+            Ok(reg) => {
+                if !reg.service_certs.is_empty() {
+                    let mut updated_cfg = load_imsg_config(&self.state_dir);
+                    updated_cfg.default_handle = Some(reg.default_handle.clone());
+                    updated_cfg.confirmed_handles = reg.registered_uris.clone();
+                    updated_cfg.service_certs = reg.service_certs.clone();
+                    let _ = save_imsg_config(&self.state_dir, &updated_cfg);
+                }
+                if let Some(cert) = self.store.service_cert(service).map(|b| b.to_vec()) {
+                    return Ok(cert);
+                }
+                Err(format!(
+                    "IDS multi-service registration succeeded but did not issue a certificate for {service}"
+                ))
+            }
+            Err(err) => Err(format!(
+                "FaceTime IDS certificate unavailable ({service}); refresh Apple ID credentials / Sync All Handles ({err})"
+            )),
+        }
+    }
+
+    fn resolve_facetime_targets(
+        &mut self,
+        uris: &[String],
+        ft_multi_cert: &[u8],
+    ) -> ImsgResult<Vec<DeviceTarget>> {
+        let handle = self
+            .self_handle
+            .clone()
+            .ok_or_else(|| IMessageError::Auth("no active self handle".into()))?;
+        let mut query_uris: Vec<String> = uris
+            .iter()
+            .map(|u| normalize_handle(u))
+            .filter(|u| !u.is_empty())
+            .collect();
+        if !query_uris.iter().any(|u| u.eq_ignore_ascii_case(&handle)) {
+            query_uris.push(handle);
+        }
+        query_uris.sort();
+        query_uris.dedup();
+
+        let ess_cert = self
+            .store
+            .service_cert(FACETIME_ESS_SERVICE)
+            .map(|b| b.to_vec())
+            .or_else(|| {
+                load_imsg_config(&self.state_dir)
+                    .service_certs
+                    .get(FACETIME_ESS_SERVICE)
+                    .cloned()
+            });
+
+        let bundle = self
+            .bundle
+            .as_mut()
+            .ok_or_else(|| IMessageError::Network("not connected to APNs courier".into()))?;
+
+        let mut targets = match bundle.messenger.query_devices_with_cert(
+            FACETIME_MULTI_SERVICE,
+            FACETIME_MULTI_SERVICE,
+            &query_uris,
+            &bundle.ids_key,
+            ft_multi_cert,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                log::warn!(
+                    "FaceTime multi id-query failed ({err}); trying ESS / fallback target lookup"
                 );
+                Vec::new()
+            }
+        };
+
+        if targets.is_empty() {
+            if let Some(ref cert) = ess_cert {
+                if let Ok(ess_targets) = bundle.messenger.query_devices_with_cert(
+                    TOPIC_FACETIME_VIDEO,
+                    FACETIME_ESS_SERVICE,
+                    &query_uris,
+                    &bundle.ids_key,
+                    cert,
+                ) {
+                    targets = ess_targets;
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            let signer = IdSigningKey::Rsa {
+                key: &bundle.ids_key,
+                cert_der: &bundle.ids_cert,
+            };
+            if let Ok(madrid_targets) = bundle.messenger.query_devices(&query_uris, &signer) {
+                targets = madrid_targets;
+            }
+        }
+
+        if !targets.is_empty() {
+            self.store.cache_peer_targets(&targets, now_unix_secs());
+            for t in &targets {
+                let entry = self
+                    .device_target_cache
+                    .entry(t.participant.clone())
+                    .or_default();
+                if !entry.iter().any(|e| e.push_token == t.push_token) {
+                    entry.push(t.clone());
+                }
+            }
+        }
+        Ok(targets)
+    }
+
+    fn resolve_facetime_display_and_chat(&self, uri: &str) -> (String, Option<String>) {
+        let norm = normalize_handle(uri);
+        let display = self
+            .contacts
+            .get(&norm)
+            .map(|c| c.display_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format_handle_display(&norm));
+        let chat_id = self
+            .store
+            .conversations()
+            .iter()
+            .find(|c| {
+                let is_group = c.group_version.is_some()
+                    || c.display_name
+                        .as_deref()
+                        .is_some_and(|n| !n.trim().is_empty())
+                    || c.participants
+                        .iter()
+                        .filter(|p| !is_handle_in_set(p, &self.self_aliases))
+                        .count()
+                        > 1;
+                !is_group
+                    && (c.id.eq_ignore_ascii_case(&norm)
+                        || c.participants.iter().any(|p| p.eq_ignore_ascii_case(&norm)))
+            })
+            .map(|c| c.id.clone());
+        (display, chat_id)
+    }
+
+    fn cmd_start_facetime_call(
+        &mut self,
+        chat_id: Option<String>,
+        recipients: Vec<String>,
+        kind: FaceTimeCallKind,
+    ) {
+        let Some(self_handle) = self.self_handle.clone() else {
+            self.emit(BackendEvent::Toast {
+                is_warning: true,
+                message: "Account not configured for FaceTime".to_owned(),
+            });
+            return;
+        };
+        if self.bundle.is_none() {
+            self.emit(BackendEvent::Toast {
+                is_warning: true,
+                message: "Not connected to Apple Push service".to_owned(),
+            });
+            return;
+        }
+
+        let mut peer_handles: Vec<String> = recipients
+            .into_iter()
+            .map(|r| normalize_handle(&r))
+            .filter(|r| !r.is_empty() && !self.is_self_handle(r))
+            .collect();
+        peer_handles.sort();
+        peer_handles.dedup();
+        if peer_handles.is_empty() {
+            self.emit(BackendEvent::Toast {
+                is_warning: true,
+                message: "Select at least one recipient to start a FaceTime call".to_owned(),
+            });
+            return;
+        }
+
+        let ngm_scalar = match self.load_local_ngm_signing_scalar() {
+            Ok(s) => s,
+            Err(err) => {
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
-                    message: "FaceTime Link creation is not wired yet (coming in Wave 3C)"
-                        .to_owned(),
+                    message: err,
                 });
+                return;
+            }
+        };
+
+        let ft_cert = match self.ensure_facetime_service_cert(FACETIME_MULTI_SERVICE) {
+            Ok(c) => c,
+            Err(err) => {
+                log::warn!("StartFaceTimeCall blocked: {err}");
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: err,
+                });
+                return;
+            }
+        };
+
+        let targets = match self.resolve_facetime_targets(&peer_handles, &ft_cert) {
+            Ok(t) if !t.is_empty() => t,
+            Ok(_) => {
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: "No FaceTime-reachable devices found for recipient".to_owned(),
+                });
+                return;
+            }
+            Err(err) => {
+                log::warn!("StartFaceTimeCall target lookup failed: {err}");
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: format!("FaceTime device lookup failed: {err}"),
+                });
+                return;
+            }
+        };
+
+        let display_name = if peer_handles.len() == 1 {
+            self.resolve_facetime_display_and_chat(&peer_handles[0]).0
+        } else {
+            let names: Vec<String> = peer_handles
+                .iter()
+                .take(3)
+                .map(|h| self.resolve_facetime_display_and_chat(h).0)
+                .collect();
+            names.join(", ")
+        };
+
+        let actions = self.facetime.start_outgoing_call(
+            self_handle,
+            chat_id,
+            peer_handles,
+            display_name,
+            kind,
+            targets,
+            ngm_scalar,
+            self.event_tx.clone(),
+            self.waker.clone(),
+        );
+        self.execute_facetime_actions(actions);
+    }
+
+    fn cmd_accept_facetime_call(&mut self, call_uuid: String, with_video: bool) {
+        let Some(self_handle) = self.self_handle.clone() else {
+            self.emit(BackendEvent::Toast {
+                is_warning: true,
+                message: "Account not configured for FaceTime".to_owned(),
+            });
+            return;
+        };
+        if self.bundle.is_none() {
+            self.emit(BackendEvent::Toast {
+                is_warning: true,
+                message: "Not connected to Apple Push service".to_owned(),
+            });
+            return;
+        }
+        let Some(peer_handles) = self.facetime.incoming_peer_handles(&call_uuid) else {
+            self.emit(BackendEvent::FaceTimeCallEnded {
+                call_uuid,
+                reason: "Call no longer ringing".to_owned(),
+            });
+            return;
+        };
+
+        let ngm_scalar = match self.load_local_ngm_signing_scalar() {
+            Ok(s) => s,
+            Err(err) => {
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: err,
+                });
+                return;
+            }
+        };
+
+        let ft_cert = match self.ensure_facetime_service_cert(FACETIME_MULTI_SERVICE) {
+            Ok(c) => c,
+            Err(err) => {
+                log::warn!("AcceptFaceTimeCall blocked: {err}");
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: err,
+                });
+                return;
+            }
+        };
+
+        let targets = self
+            .resolve_facetime_targets(&peer_handles, &ft_cert)
+            .unwrap_or_default();
+
+        let actions = self.facetime.accept_incoming_call(
+            &call_uuid,
+            with_video,
+            self_handle,
+            targets,
+            ngm_scalar,
+            self.event_tx.clone(),
+            self.waker.clone(),
+        );
+        self.execute_facetime_actions(actions);
+    }
+
+    fn cmd_decline_facetime_call(&mut self, call_uuid: String) {
+        if let Some(peer_handles) = self.facetime.incoming_peer_handles(&call_uuid) {
+            let mut cached_targets = Vec::new();
+            for h in &peer_handles {
+                if let Some(devs) = self.device_target_cache.get(h) {
+                    cached_targets.extend(devs.iter().cloned());
+                }
+            }
+            if cached_targets.is_empty() {
+                if let Some(ft_cert) = self
+                    .store
+                    .service_cert(FACETIME_MULTI_SERVICE)
+                    .map(|b| b.to_vec())
+                {
+                    if let Ok(resolved) = self.resolve_facetime_targets(&peer_handles, &ft_cert) {
+                        cached_targets = resolved;
+                    }
+                }
+            }
+            if !cached_targets.is_empty() {
+                self.facetime
+                    .set_incoming_targets(&call_uuid, cached_targets);
+            }
+        }
+        let actions = self.facetime.decline_call(&call_uuid);
+        self.execute_facetime_actions(actions);
+    }
+
+    fn cmd_end_facetime_call(&mut self, call_uuid: String) {
+        let actions = self.facetime.end_call(&call_uuid);
+        self.execute_facetime_actions(actions);
+    }
+
+    fn cmd_toggle_facetime_mute(&mut self, call_uuid: String) {
+        let actions = self.facetime.toggle_mute(&call_uuid);
+        self.execute_facetime_actions(actions);
+    }
+
+    fn cmd_toggle_facetime_camera(&mut self, call_uuid: String) {
+        let actions = self.facetime.toggle_camera(&call_uuid);
+        self.execute_facetime_actions(actions);
+    }
+
+    fn cmd_upgrade_facetime_to_video(&mut self, call_uuid: String) {
+        let actions = self.facetime.upgrade_to_video(&call_uuid);
+        self.execute_facetime_actions(actions);
+    }
+
+    fn cmd_create_facetime_link(&mut self, chat_id: Option<String>, title: Option<String>) {
+        let ft_cert = match self.ensure_facetime_service_cert(FACETIME_MULTI_SERVICE) {
+            Ok(c) => c,
+            Err(err) => {
+                log::warn!("CreateFaceTimeLink blocked: {err}");
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: err,
+                });
+                return;
+            }
+        };
+
+        let ids_key = match self.bundle.as_ref() {
+            Some(b) => b.ids_key.clone(),
+            None => match std::fs::read(self.state_dir.join("ids_key.der"))
+                .map_err(IMessageError::from)
+                .and_then(|der| RsaPrivateKey::from_pkcs1_der(&der))
+            {
+                Ok(k) => k,
+                Err(err) => {
+                    self.emit(BackendEvent::Toast {
+                        is_warning: true,
+                        message: format!("FaceTime Link requires IDS identity key: {err}"),
+                    });
+                    return;
+                }
+            },
+        };
+
+        let push = match PushIdentity::load_json(&self.state_dir.join("push_identity.json")) {
+            Ok(Some(p)) if !p.token.is_empty() => p,
+            Ok(_) => {
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: "FaceTime Link requires an active APNs push identity".to_owned(),
+                });
+                return;
+            }
+            Err(err) => {
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: format!("Failed loading APNs push identity: {err}"),
+                });
+                return;
+            }
+        };
+
+        let ids_client = match self.store.ids_bag().cloned() {
+            Some(bag) => IdsClient::with_bag(bag),
+            None => IdsClient::new(),
+        };
+        let expiry = now_unix_secs().saturating_add(DEFAULT_FACETIME_LINK_TTL_SECS);
+        let pseudonym = match ids_client.provision_alias(
+            AliasProvisionOperation::Create,
+            None,
+            expiry,
+            &ids_key,
+            &ft_cert,
+            &push,
+            self.self_handle.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                log::warn!("Gondola provision_alias failed: {err}");
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: format!("FaceTime Link provisioning failed: {err}"),
+                });
+                return;
+            }
+        };
+
+        let link = match create_facetime_link_from_pseudonym(&pseudonym, title) {
+            Ok(l) => l,
+            Err(err) => {
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: err,
+                });
+                return;
+            }
+        };
+
+        let self_handle = self.self_handle.clone();
+        let actions = self
+            .facetime
+            .register_created_link(link, chat_id, self_handle.as_deref());
+        self.execute_facetime_actions(actions);
+    }
+
+    fn handle_incoming_facetime_event(&mut self, ft_event: FaceTimeEvent) {
+        let contacts = &self.contacts;
+        let store = &self.store;
+        let self_aliases = &self.self_aliases;
+        let sig_tx = self.ft_sig_tx.clone();
+        let actions = self.facetime.handle_apns_event(
+            ft_event,
+            |uri| {
+                let norm = normalize_handle(uri);
+                let display = contacts
+                    .get(&norm)
+                    .map(|c| c.display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format_handle_display(&norm));
+                let chat_id = store
+                    .conversations()
+                    .iter()
+                    .find(|c| {
+                        let is_group = c.group_version.is_some()
+                            || c.display_name
+                                .as_deref()
+                                .is_some_and(|n| !n.trim().is_empty())
+                            || c.participants
+                                .iter()
+                                .filter(|p| !is_handle_in_set(p, self_aliases))
+                                .count()
+                                > 1;
+                        !is_group
+                            && (c.id.eq_ignore_ascii_case(&norm)
+                                || c.participants.iter().any(|p| p.eq_ignore_ascii_case(&norm)))
+                    })
+                    .map(|c| c.id.clone());
+                (display, chat_id)
+            },
+            sig_tx,
+        );
+        self.execute_facetime_actions(actions);
+    }
+
+    fn handle_facetime_session_signal(&mut self, call_uuid: &str, signal: FaceTimeSessionSignal) {
+        let actions = self.facetime.handle_session_signal(call_uuid, signal);
+        self.execute_facetime_actions(actions);
+    }
+
+    fn execute_facetime_actions(&mut self, actions: Vec<FaceTimeAction>) {
+        for action in actions {
+            match action {
+                FaceTimeAction::Emit(ev) => self.emit(ev),
+                FaceTimeAction::NotifyIncoming { caller, is_video } => {
+                    let _ = self.notifier.notify_incoming_facetime(&caller, is_video);
+                }
+                FaceTimeAction::AllocateQuickRelay {
+                    call_uuid,
+                    targets,
+                    member_count,
+                } => {
+                    let alloc_res = self.bundle.as_mut().map(|b| {
+                        b.messenger
+                            .allocate_quickrelay(&call_uuid, &targets, member_count)
+                    });
+                    match alloc_res {
+                        Some(Ok(req_uuid)) => {
+                            self.facetime.record_alloc_request_uuid(&call_uuid, req_uuid);
+                        }
+                        Some(Err(err)) => {
+                            log::error!(
+                                "FaceTime allocate_quickrelay failed (call={}): {err}",
+                                guid_prefix(&call_uuid)
+                            );
+                            let teardown = self.facetime.end_call(&call_uuid);
+                            self.execute_facetime_actions(teardown);
+                            self.emit(BackendEvent::Toast {
+                                is_warning: true,
+                                message: format!("FaceTime relay allocation failed: {err}"),
+                            });
+                        }
+                        None => {
+                            let teardown = self.facetime.end_call(&call_uuid);
+                            self.execute_facetime_actions(teardown);
+                        }
+                    }
+                }
+                FaceTimeAction::SendRing { params, targets } => {
+                    if let Some(bundle) = self.bundle.as_mut() {
+                        if let Err(err) = bundle.messenger.send_facetime_ring(&params, &targets) {
+                            log::warn!(
+                                "FaceTime send_facetime_ring failed (call={}): {err}",
+                                guid_prefix(&params.group_id)
+                            );
+                        }
+                    }
+                }
+                FaceTimeAction::SendAccept { params, targets } => {
+                    if let Some(bundle) = self.bundle.as_mut() {
+                        if let Err(err) = bundle.messenger.send_facetime_accept(&params, &targets) {
+                            log::warn!(
+                                "FaceTime send_facetime_accept failed (call={}): {err}",
+                                guid_prefix(&params.group_id)
+                            );
+                        }
+                    }
+                }
+                FaceTimeAction::SendPreKey {
+                    call_uuid,
+                    participant_id,
+                    prekey,
+                    targets,
+                } => {
+                    if let Some(bundle) = self.bundle.as_mut() {
+                        if let Err(err) = bundle.messenger.send_facetime_prekey(
+                            &call_uuid,
+                            participant_id,
+                            &prekey,
+                            &targets,
+                        ) {
+                            log::warn!(
+                                "FaceTime send_facetime_prekey failed (call={}): {err}",
+                                guid_prefix(&call_uuid)
+                            );
+                        }
+                    }
+                }
+                FaceTimeAction::SendWrappedKeysPayload {
+                    call_uuid,
+                    payload_bplist,
+                    target,
+                } => {
+                    if let Some(bundle) = self.bundle.as_mut() {
+                        let (uuid_bytes, _) = random_uuid();
+                        let expiry_s = now_unix_secs().saturating_add(605);
+                        let extras = vec![
+                            ("eX".into(), BValue::UInt(expiry_s)),
+                            ("siu".into(), BValue::Bool(false)),
+                        ];
+                        if let Err(err) = bundle.messenger.send_encrypted_command_on_topic(
+                            TOPIC_FACETIME_MULTI,
+                            CMD_FT_WRAPPED_KEYS,
+                            &uuid_bytes,
+                            std::slice::from_ref(&target),
+                            false,
+                            &extras,
+                            |_| Ok(Some(payload_bplist.clone())),
+                        ) {
+                            log::warn!(
+                                "FaceTime c=211 wrapped key send failed (call={}): {err}",
+                                guid_prefix(&call_uuid)
+                            );
+                        }
+                    }
+                }
+                FaceTimeAction::SendLeave {
+                    call_uuid,
+                    participant_id,
+                    is_initiator,
+                    targets,
+                } => {
+                    if let Some(bundle) = self.bundle.as_mut() {
+                        if let Err(err) = bundle.messenger.send_facetime_leave(
+                            &call_uuid,
+                            participant_id,
+                            is_initiator,
+                            &targets,
+                        ) {
+                            log::warn!(
+                                "FaceTime send_facetime_leave failed (call={}): {err}",
+                                guid_prefix(&call_uuid)
+                            );
+                        }
+                    }
+                }
+                FaceTimeAction::SendDecline { call_uuid, targets } => {
+                    if let Some(bundle) = self.bundle.as_mut() {
+                        if let Err(err) = bundle.messenger.send_facetime_decline(&call_uuid, &targets) {
+                            log::warn!(
+                                "FaceTime send_facetime_decline failed (call={}): {err}",
+                                guid_prefix(&call_uuid)
+                            );
+                        }
+                    }
+                }
+                FaceTimeAction::SendControl {
+                    message,
+                    targets,
+                    sender_override,
+                } => {
+                    if let Some(bundle) = self.bundle.as_mut() {
+                        if let Err(err) = bundle.messenger.send_facetime_control(
+                            &message,
+                            &targets,
+                            sender_override.as_deref(),
+                        ) {
+                            log::warn!(
+                                "FaceTime send_facetime_control failed (type={}): {err}",
+                                message.r#type
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1646,6 +2352,9 @@ impl BackendWorker {
                 let mut updated_cfg = load_imsg_config(&self.state_dir);
                 updated_cfg.default_handle = Some(reg.default_handle.clone());
                 updated_cfg.confirmed_handles = reg.registered_uris.clone();
+                if !reg.service_certs.is_empty() {
+                    updated_cfg.service_certs = reg.service_certs.clone();
+                }
                 let _ = save_imsg_config(&self.state_dir, &updated_cfg);
 
                 self.self_handle = Some(reg.default_handle.clone());
@@ -3979,6 +4688,9 @@ impl BackendWorker {
                     );
                     append_redacted_wire_error(&self.state_dir, command, &outer_keys, &error);
                 }
+                ReceivedEvent::FaceTime(ft_event) => {
+                    self.handle_incoming_facetime_event(ft_event);
+                }
                 _ => {}
             }
         }
@@ -4683,6 +5395,9 @@ impl BackendWorker {
             cfg.confirmed_handles = reg.registered_uris.clone();
             cfg.baa_url = clean_url.clone();
             cfg.baa_cmd = clean_cmd.clone();
+            if !reg.service_certs.is_empty() {
+                cfg.service_certs = reg.service_certs.clone();
+            }
             save_imsg_config(&self.state_dir, &cfg)?;
             Ok((reg.default_handle, reg.registered_uris))
         })();
@@ -6596,11 +7311,18 @@ fn register_all_ids_handles(
                         .or_else(|| uris.iter().find(|u| u.starts_with("tel:")).cloned())
                         .or_else(|| uris.first().cloned())
                         .unwrap_or_default();
+                    let mut service_certs = store.service_certs().clone();
+                    if service_certs.is_empty() {
+                        service_certs = load_imsg_config(dir).service_certs;
+                    }
+                    service_certs
+                        .entry(MADRID_SERVICE.to_owned())
+                        .or_insert_with(|| existing.clone());
                     return Ok(MultiHandleRegistration {
                         registered_uris: uris,
                         default_handle,
                         cert_der: existing,
-                        service_certs: HashMap::new(),
+                        service_certs,
                     });
                 }
             }
@@ -6690,6 +7412,10 @@ fn register_all_ids_handles(
         .map(|(_, na)| na.saturating_sub(7 * 86_400).max(now_s + 3600))
         .unwrap_or(now_s + 30 * 86_400);
     store.set_registration_schedule(now_s, renew_at_s);
+    store.set_cert_der(reg.cert_der.clone());
+    if !reg.service_certs.is_empty() {
+        store.set_service_certs(reg.service_certs.clone());
+    }
     let _ = store.save();
     Ok(reg)
 }
@@ -7192,11 +7918,13 @@ pub(crate) fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<Courie
     let loaded_token = push_token.clone();
     let mut lifecycle =
         CourierLifecycle::new_with_push_key(push_cert.clone(), push_key.clone(), push_token);
-    lifecycle.set_topics(&[
-        "com.apple.private.alloy.sms".into(),
-        TOPIC_MADRID.into(),
-        TOPIC_PRIVATE_IDS.into(),
-    ]);
+    let mut topics: Vec<String> = vec!["com.apple.private.alloy.sms".into()];
+    for t in DEFAULT_APNS_TOPICS {
+        if !topics.iter().any(|existing| existing == t) {
+            topics.push((*t).to_owned());
+        }
+    }
+    lifecycle.set_topics(&topics);
     let courier = lifecycle.connect()?;
     if let Some(tok) = lifecycle.token() {
         if loaded_token.as_deref() != Some(tok) {
@@ -8018,6 +8746,63 @@ mod tests {
             !worker.reconnect_for_send_retry("text send", &IMessageError::Network("eof".into()))
         );
         assert_eq!(worker.reconnect_attempt, 1);
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn facetime_service_certs_persistence_and_graceful_missing_creds() {
+        let dir = temp_dir("ft-service-certs");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy config.json without service_certs loads cleanly.
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"apple_id_email":"user@example.com","default_handle":"tel:+14155550100"}"#,
+        )
+        .unwrap();
+        let legacy = load_imsg_config(&dir);
+        assert!(legacy.service_certs.is_empty());
+
+        // 2. Saving multi-service certs in config.json is transparently loaded into LocalStore.
+        let mut cfg = legacy;
+        cfg.service_certs
+            .insert(MADRID_SERVICE.to_owned(), vec![1, 2, 3, 4]);
+        cfg.service_certs
+            .insert(FACETIME_MULTI_SERVICE.to_owned(), vec![5, 6, 7, 8]);
+        cfg.service_certs
+            .insert(FACETIME_ESS_SERVICE.to_owned(), vec![9, 10, 11, 12]);
+        save_imsg_config(&dir, &cfg).unwrap();
+
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, _event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+        let multi = worker
+            .ensure_facetime_service_cert(FACETIME_MULTI_SERVICE)
+            .expect("must load persisted facetime.multi cert without network");
+        assert_eq!(multi, vec![5, 6, 7, 8]);
+        assert_eq!(
+            worker.store.service_cert(FACETIME_MULTI_SERVICE),
+            Some(&[5, 6, 7, 8][..])
+        );
+
+        // 3. Missing service cert with no Apple credentials returns a clear non-crashing error.
+        let missing_err = worker
+            .ensure_facetime_service_cert("com.apple.private.alloy.missing.test")
+            .unwrap_err();
+        assert!(missing_err.contains("FaceTime IDS certificate unavailable"));
+
+        // 4. Missing NGM identity returns a clear error instead of allowing unsigned QR uploads.
+        assert!(worker.load_local_ngm_signing_scalar().is_err());
+
+        // 5. Real NgmIdentity persisted to ngm_identity.json loads exact 32-byte scalar.
+        let ngm = NgmIdentity::generate().unwrap();
+        ngm.save_json(&dir.join("ngm_identity.json")).unwrap();
+        assert_eq!(
+            worker.load_local_ngm_signing_scalar().unwrap(),
+            *ngm.device_scalar()
+        );
+
         worker.shutdown_media_worker();
         let _ = std::fs::remove_dir_all(&dir);
     }
