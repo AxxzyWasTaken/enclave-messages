@@ -9,7 +9,8 @@ use std::time::Duration;
 use messages_backend::{LiveImsgBackend, PersistedUiPrefs, load_ui_prefs, save_ui_prefs};
 use messages_sidebar_modals::{
     SidebarModalsState, commit_recipient_tokens, paint_group_info_sheet, paint_header_capsule,
-    paint_lightbox, paint_settings_modal, paint_setup_wizard, paint_sidebar,
+    paint_icloud_unlock_modal, paint_lightbox, paint_settings_modal, paint_setup_wizard,
+    paint_sidebar,
 };
 use messages_theme::{BubblePainter, FontBootstrap, ScreenEffectsEngine, TextureCache};
 use messages_timeline_composer::{
@@ -282,6 +283,10 @@ impl AuroraMessagesApp {
                 self.tapback_overlay.reset();
                 handled = true;
             } else if self.composer.close_popovers() {
+                handled = true;
+            } else if self.state.icloud_unlock_open && !self.state.pcs_recovery_running {
+                self.state.icloud_unlock_open = false;
+                self.sidebar_modals.icloud_unlock.reset_on_close();
                 handled = true;
             } else if self.state.setup_wizard_open {
                 self.state.setup_wizard_open = false;
@@ -715,6 +720,15 @@ impl App for AuroraMessagesApp {
             &glass,
             viewport,
         );
+        paint_icloud_unlock_modal(
+            ctx,
+            &mut self.sidebar_modals.icloud_unlock,
+            &mut self.state,
+            backend,
+            &tokens,
+            &glass,
+            viewport,
+        );
 
         if wizard_was_open
             && !self.state.setup_wizard_open
@@ -782,6 +796,7 @@ fn prefs_fingerprint(state: &UiState) -> u64 {
     state.send_read_receipts.hash(&mut h);
     state.notifications_enabled.hash(&mut h);
     state.show_notification_previews.hash(&mut h);
+    state.auto_sync_icloud.hash(&mut h);
     let mut draft_keys: Vec<&String> = state.drafts.keys().collect();
     draft_keys.sort();
     for k in draft_keys {

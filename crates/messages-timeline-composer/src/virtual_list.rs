@@ -12,13 +12,14 @@ use std::ops::Range;
 
 use messages_theme::{BubblePainter, ScreenEffectsEngine, TextureCache};
 use messages_types::{
-    BackendCommand, BackendHandle, GlassPresets, ParsedBalloon, ReceiptKind, ThemeTokens,
-    TimelineRow, UiState,
+    BackendCommand, BackendHandle, ConnectionState, GlassPresets, ParsedBalloon, ReceiptKind,
+    ThemeTokens, TimelineRow, UiState,
 };
 use rust_glass::animation::{Spring, Tuning};
 use rust_glass::context::Cursor;
 use rust_glass::prelude::{
-    Color, Corner, Glass, Icon, Id, Order, Rect, ScrollArea, Sense, TextStyle, Ui, Weight, vec2,
+    Align, Button, Color, Corner, Glass, Icon, Id, Order, Rect, ScrollArea, Sense, Spinner,
+    TextStyle, Ui, Vec2, Weight, vec2,
 };
 use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
 
@@ -444,6 +445,37 @@ pub fn paint_timeline(
 
     // Empty / new-chat placeholder when no messages exist yet.
     if timeline.rows.is_empty() {
+        let signed_in = !matches!(state.connection, ConnectionState::NeedsSetup(_));
+        if !state.composing_new_chat
+            && signed_in
+            && state.chats.is_empty()
+            && !state.doctor.pcs_messages3_present
+        {
+            paint_empty_icloud_sync_card(ui, state, backend, tokens, glass, stage_rect);
+            return;
+        }
+        if !state.composing_new_chat
+            && signed_in
+            && state.chats.is_empty()
+            && state.doctor.pcs_messages3_present
+            && state.cloudkit_sync_status.1
+        {
+            let card_w = 380.0_f32.min((stage_rect.width() - 48.0).max(260.0));
+            let card_r = Rect::from_center_size(stage_rect.center(), vec2(card_w, 120.0));
+            let id = Id::new("empty_icloud_syncing_card");
+            let mut g = Glass::new(card_r, Corner::Radius(24.0), glass.header_capsule);
+            let backdrop = ui.ctx.prepare_glass(id, &mut g, false);
+            ui.painter().glass(&g);
+            let status = state.cloudkit_sync_status.2.clone();
+            let mut card_ui = Ui::new(ui.ctx, ui.layer, id, card_r.shrink(20.0));
+            card_ui.surface = backdrop.surface();
+            card_ui.align = Align::Center;
+            card_ui.spacing = 10.0;
+            card_ui.add(Spinner::new().size(20.0));
+            card_ui.strong("Syncing Past Chats from iCloud");
+            card_ui.secondary(&status);
+            return;
+        }
         let msg = if state.composing_new_chat {
             "New iMessage — enter a recipient above and start typing"
         } else if state.selected_chat_id.is_none() {
@@ -802,6 +834,89 @@ fn paint_scroll_to_bottom_pill(
                 });
             }
         }
+    }
+}
+
+/// Sleek macOS 26 Liquid Glass empty-state card shown when signed in with no local
+/// chats yet and `pcs_messages3.bin` is not yet unlocked.
+fn paint_empty_icloud_sync_card(
+    ui: &mut Ui,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    tokens: &ThemeTokens,
+    glass: &GlassPresets,
+    stage_rect: Rect,
+) {
+    let card_w = 430.0_f32.min((stage_rect.width() - 48.0).max(280.0));
+    let card_h = 268.0_f32;
+    let card_rect = Rect::from_center_size(stage_rect.center(), vec2(card_w, card_h))
+        .snap(ui.ctx.pixels_per_point);
+    state.marks.set("empty_icloud_sync_card", card_rect);
+
+    let id = Id::new("empty_icloud_sync_card");
+    let mut g = Glass::new(card_rect, Corner::Radius(28.0), glass.modal_sheet);
+    let backdrop = ui.ctx.prepare_glass(id, &mut g, false);
+    ui.painter().glass(&g);
+
+    let mut open_unlock = false;
+    let mut start_new_msg = false;
+
+    let mut card_ui = Ui::new(ui.ctx, ui.layer, id, card_rect.shrink(24.0));
+    card_ui.surface = backdrop.surface();
+    card_ui.align = Align::Center;
+    card_ui.spacing = 10.0;
+
+    // Hero blue gradient badge
+    let badge_slot = card_ui.allocate(vec2(card_ui.available_width(), 48.0));
+    let badge_r = Rect::from_center_size(badge_slot.center(), Vec2::splat(46.0));
+    card_ui.painter().gradient(
+        badge_r,
+        Corner::Radius(14.0),
+        tokens.imessage_grad_top,
+        tokens.imessage_grad_bottom,
+        vec2(0.0, 1.0),
+    );
+    card_ui
+        .painter()
+        .icon(badge_r.center(), 22.0, Icon::Download, Color::WHITE);
+
+    card_ui.subheading("Sync Past Chats from iCloud");
+    card_ui.secondary(
+        "Unlock your encrypted Messages in iCloud history with your device passcode or Apple Recovery Key.",
+    );
+    card_ui.space(6.0);
+
+    let sync_btn = card_ui.add(
+        Button::new("Sync Past Chats from iCloud")
+            .icon(Icon::Download)
+            .prominent()
+            .width(card_ui.available_width()),
+    );
+    state.marks.set("empty_sync_icloud_btn", sync_btn.rect);
+    if sync_btn.clicked {
+        open_unlock = true;
+    }
+
+    let new_btn = card_ui.add(
+        Button::new("New Message (Ctrl+N)")
+            .icon(Icon::Pencil)
+            .width(card_ui.available_width()),
+    );
+    state.marks.set("empty_new_msg_btn", new_btn.rect);
+    if new_btn.clicked {
+        start_new_msg = true;
+    }
+
+    if open_unlock {
+        state.icloud_unlock_open = true;
+        state.escrow_loading = true;
+        state.escrow_error = None;
+        state.pcs_recovery_result = None;
+        backend.send(BackendCommand::ListEscrowDevices);
+        ui.ctx.request_repaint();
+    } else if start_new_msg {
+        state.composing_new_chat = true;
+        ui.ctx.request_repaint();
     }
 }
 

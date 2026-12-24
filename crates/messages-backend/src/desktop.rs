@@ -111,6 +111,8 @@ pub struct PersistedUiPrefs {
     pub notifications_enabled: bool,
     #[serde(default = "default_true")]
     pub show_notification_previews: bool,
+    #[serde(default = "default_true")]
+    pub auto_sync_icloud: bool,
     #[serde(default)]
     pub drafts: HashMap<String, DraftState>,
 }
@@ -128,6 +130,7 @@ impl Default for PersistedUiPrefs {
             send_read_receipts: true,
             notifications_enabled: true,
             show_notification_previews: true,
+            auto_sync_icloud: true,
             drafts: HashMap::new(),
         }
     }
@@ -153,6 +156,7 @@ impl PersistedUiPrefs {
             send_read_receipts: state.send_read_receipts,
             notifications_enabled: state.notifications_enabled,
             show_notification_previews: state.show_notification_previews,
+            auto_sync_icloud: state.auto_sync_icloud,
             drafts: non_empty_drafts,
         }
     }
@@ -168,6 +172,7 @@ impl PersistedUiPrefs {
         state.send_read_receipts = self.send_read_receipts;
         state.notifications_enabled = self.notifications_enabled;
         state.show_notification_previews = self.show_notification_previews;
+        state.auto_sync_icloud = self.auto_sync_icloud;
         state.drafts = self.drafts.clone();
     }
 }
@@ -374,6 +379,7 @@ mod tests {
             send_read_receipts: false,
             notifications_enabled: true,
             show_notification_previews: false,
+            auto_sync_icloud: true,
             drafts: HashMap::from([(
                 "mailto:alice@example.com".to_owned(),
                 DraftState {

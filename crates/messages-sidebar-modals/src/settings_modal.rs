@@ -93,6 +93,7 @@ pub fn paint_settings_modal(
 
     let mut close_now = dim_resp.clicked || ctx.input.take_key(Key::Escape);
     let mut open_wizard = false;
+    let mut open_icloud_unlock = false;
     let mut trigger_cloudkit = false;
     let mut trigger_doctor = false;
     let mut import_vcard = false;
@@ -194,7 +195,13 @@ pub fn paint_settings_modal(
                     &mut save_contact_entry,
                     &mut delete_contact_uri,
                 ),
-                2 => paint_icloud_tab(ui, state, tokens, &mut trigger_cloudkit),
+                2 => paint_icloud_tab(
+                    ui,
+                    state,
+                    tokens,
+                    &mut trigger_cloudkit,
+                    &mut open_icloud_unlock,
+                ),
                 _ => paint_doctor_tab(ui, state, tokens, &mut trigger_doctor, &mut open_wizard),
             }
         });
@@ -211,6 +218,15 @@ pub fn paint_settings_modal(
     if open_wizard {
         state.settings_open = false;
         state.setup_wizard_open = true;
+        return;
+    }
+    if open_icloud_unlock {
+        state.settings_open = false;
+        state.icloud_unlock_open = true;
+        state.escrow_loading = true;
+        state.escrow_error = None;
+        state.pcs_recovery_result = None;
+        backend.send(BackendCommand::ListEscrowDevices);
         return;
     }
     if import_vcard {
@@ -524,34 +540,64 @@ fn paint_contacts_tab(
 
 fn paint_icloud_tab(
     ui: &mut Ui,
-    state: &UiState,
+    state: &mut UiState,
     tokens: &ThemeTokens,
     trigger_cloudkit: &mut bool,
+    open_icloud_unlock: &mut bool,
 ) {
-    let (synced_count, running, status_text) = &state.cloudkit_sync_status;
+    let (synced_count, running, status_text) = state.cloudkit_sync_status.clone();
+    let pcs_ready = state.doctor.pcs_messages3_present;
+
     settings_card(ui, tokens, "Messages in iCloud (CloudKit Manatee)", |ui| {
+        SettingsRow::new("Automatically sync Messages from iCloud on startup")
+            .icon(Icon::Download, tokens.imessage_blue_solid)
+            .show(ui, |ui| {
+                ui.add(Toggle::new(&mut state.auto_sync_icloud));
+            });
+
+        doctor_row(
+            ui,
+            "iCloud Messages PCS Key",
+            if pcs_ready {
+                "Unlocked (pcs_messages3.bin)"
+            } else {
+                "Locked — Unlock to sync history"
+            },
+            if pcs_ready {
+                tokens.pq3_verified_pill_fg
+            } else {
+                tokens.status_warning
+            },
+        );
+
         ui.horizontal(|ui| {
             ui.spacing = 8.0;
-            if *running {
+            if running {
                 ui.add(Spinner::new().size(16.0));
-                ui.strong("Syncing messageManateeZone…");
-            } else {
+                ui.strong("Syncing Messages in iCloud…");
+            } else if pcs_ready {
                 let ic_pos = ui.next_pos() + vec2(8.0, 9.0);
                 ui.painter()
                     .icon(ic_pos, 15.0, Icon::Check, tokens.pq3_verified_pill_fg);
                 ui.space(22.0);
                 ui.strong("CloudKit Sync Status");
+            } else {
+                let ic_pos = ui.next_pos() + vec2(8.0, 9.0);
+                ui.painter()
+                    .icon(ic_pos, 15.0, Icon::Warning, tokens.status_warning);
+                ui.space(22.0);
+                ui.strong("Unlock Past Chats from iCloud");
             }
         });
 
-        ui.secondary(status_text);
+        ui.secondary(&status_text);
         ui.caption(&format!(
             "Synchronized messages in local encrypted store: {synced_count}"
         ));
 
-        let progress = if *running {
+        let progress = if running {
             0.55
-        } else if *synced_count > 0 {
+        } else if synced_count > 0 {
             1.0
         } else {
             0.0
@@ -563,18 +609,39 @@ fn paint_icloud_tab(
         );
 
         ui.space(4.0);
-        ui.add_enabled(!*running, |ui| {
-            if ui
-                .add(
-                    Button::new("Sync Messages from iCloud Now")
-                        .icon(Icon::Download)
-                        .prominent(),
-                )
-                .clicked
-            {
-                *trigger_cloudkit = true;
+        if pcs_ready {
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                ui.add_enabled(!running, |ui| {
+                    if ui
+                        .add(
+                            Button::new("Sync Messages from iCloud Now")
+                                .icon(Icon::Download)
+                                .prominent(),
+                        )
+                        .clicked
+                    {
+                        *trigger_cloudkit = true;
+                    }
+                });
+                if ui
+                    .add(Button::new("Re-unlock Key…").icon(Icon::Sliders).small())
+                    .clicked
+                {
+                    *open_icloud_unlock = true;
+                }
+            });
+        } else {
+            let unlock_resp = ui.add(
+                Button::new("Sync Past Chats from iCloud")
+                    .icon(Icon::Download)
+                    .prominent(),
+            );
+            state.marks.set("settings_icloud_unlock_btn", unlock_resp.rect);
+            if unlock_resp.clicked {
+                *open_icloud_unlock = true;
             }
-        });
+        }
     });
 }
 
@@ -686,6 +753,20 @@ fn paint_doctor_tab(
             None => ("Not tested yet", ui.surface.secondary_color()),
         };
         doctor_row(ui, "Live IDS Verification", live_txt, live_c);
+        doctor_row(
+            ui,
+            "Messages in iCloud PCS Key",
+            if doc.pcs_messages3_present {
+                "Unlocked"
+            } else {
+                "Locked (Unlock in iCloud & Sync)"
+            },
+            if doc.pcs_messages3_present {
+                tokens.pq3_verified_pill_fg
+            } else {
+                tokens.status_warning
+            },
+        );
     });
 
     ui.horizontal(|ui| {

@@ -14,8 +14,8 @@ pub use mock::{
     MOCK_SAM_CHAT, MOCK_SELF_HANDLE, MockBackend,
 };
 pub use protocol::{
-    BackendCommand, BackendEvent, BackendHandle, ConnectionState, OutgoingAttachment,
-    ReachabilityState, ReceiptKind, SendMessageReq, SetupStep,
+    BackendCommand, BackendEvent, BackendHandle, ConnectionState, EscrowDeviceSummary,
+    OutgoingAttachment, ReachabilityState, ReceiptKind, SendMessageReq, SetupStep,
 };
 pub use state::{
     ActiveReaction, ChatSummary, ClusterPos, ContactEntry, DeliveryStatus, DoctorReport,
@@ -194,6 +194,26 @@ mod tests {
         );
         assert_eq!(state.cloudkit_sync_status.0, 42);
         assert_eq!(state.doctor.live_ids_verified, Some(true));
+        assert!(state.auto_sync_icloud);
+
+        // Safe read-only escrow device enumeration & PCS recovery flow in MockBackend
+        backend.send(BackendCommand::ListEscrowDevices);
+        drain_events(&backend, &mut state);
+        assert_eq!(state.escrow_devices.len(), 2);
+        assert_eq!(
+            state.escrow_devices[0].device_name.as_deref(),
+            Some("iPhone 16 Pro")
+        );
+
+        state.doctor.pcs_messages3_present = false;
+        backend.send(BackendCommand::RecoverPcsAndSync {
+            record_id: Some(state.escrow_devices[0].record_id.clone()),
+            secret: "123456".to_owned(),
+            is_recovery_key: false,
+        });
+        drain_events(&backend, &mut state);
+        assert!(state.doctor.pcs_messages3_present);
+        assert!(matches!(state.pcs_recovery_result, Some((true, _))));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use imsg::message_ops::{MessageEffect, Reaction, RichTextRun};
 use imsg::store::{StoredAttachment, StoredEdit, StoredPeerDevice};
 use rust_glass::prelude::Rect;
 
-use crate::protocol::{BackendEvent, ConnectionState, ReachabilityState};
+use crate::protocol::{BackendEvent, ConnectionState, EscrowDeviceSummary, ReachabilityState};
 use crate::theme::{AppearanceMode, QualityPreset};
 
 /// Key used in `UiState::drafts` while composing a brand-new conversation.
@@ -175,6 +175,7 @@ pub struct DoctorReport {
     pub pq3_fingerprint: Option<String>,
     pub aurora_sep_available: bool,
     pub live_ids_verified: Option<bool>,
+    pub pcs_messages3_present: bool,
 }
 
 /// Widget rectangle registry for deterministic Headless Visual QA interaction & assertions.
@@ -216,6 +217,7 @@ pub struct UiState {
     pub group_info_open: bool,
     pub settings_open: bool,
     pub setup_wizard_open: bool,
+    pub icloud_unlock_open: bool,
     pub sidebar_width: f32,
     pub appearance: AppearanceMode,
     pub quality_preset: QualityPreset,
@@ -223,10 +225,16 @@ pub struct UiState {
     pub send_read_receipts: bool,
     pub notifications_enabled: bool,
     pub show_notification_previews: bool,
+    pub auto_sync_icloud: bool,
     pub active_screen_effect: Option<(MessageEffect, f64)>, // (effect, started_at_ctx_time)
     pub highlighted_guid: Option<(String, f64)>,
     pub scroll_to_guid_req: Option<String>,
     pub cloudkit_sync_status: (usize, bool, String),
+    pub escrow_devices: Vec<EscrowDeviceSummary>,
+    pub escrow_loading: bool,
+    pub escrow_error: Option<String>,
+    pub pcs_recovery_running: bool,
+    pub pcs_recovery_result: Option<(bool, String)>,
     pub marks: Marks,
 }
 
@@ -256,6 +264,7 @@ impl Default for UiState {
             group_info_open: false,
             settings_open: false,
             setup_wizard_open: false,
+            icloud_unlock_open: false,
             sidebar_width: 300.0,
             appearance: AppearanceMode::Auto,
             quality_preset: QualityPreset::Balanced,
@@ -263,10 +272,16 @@ impl Default for UiState {
             send_read_receipts: true,
             notifications_enabled: true,
             show_notification_previews: true,
+            auto_sync_icloud: true,
             active_screen_effect: None,
             highlighted_guid: None,
             scroll_to_guid_req: None,
             cloudkit_sync_status: (0, false, "Idle".to_owned()),
+            escrow_devices: Vec::new(),
+            escrow_loading: false,
+            escrow_error: None,
+            pcs_recovery_running: false,
+            pcs_recovery_result: None,
             marks: Marks::default(),
         }
     }
@@ -517,10 +532,19 @@ impl UiState {
                 }
             }
             BackendEvent::GroupMetadataUpdated { chat } => {
+                let chat_id = chat.id.clone();
                 if let Some(existing) = self.chats.iter_mut().find(|c| c.id == chat.id) {
                     *existing = chat;
                 } else {
                     self.chats.insert(0, chat);
+                }
+                self.chats.sort_by(|a, b| {
+                    b.last_message_ns
+                        .cmp(&a.last_message_ns)
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                if self.selected_chat_id.is_none() && !self.composing_new_chat {
+                    self.selected_chat_id = Some(chat_id);
                 }
             }
             BackendEvent::ContactsUpdated(contacts) => {
@@ -532,6 +556,18 @@ impl UiState {
                 status_text,
             } => {
                 self.cloudkit_sync_status = (synced_messages, running, status_text);
+            }
+            BackendEvent::EscrowDevicesListed { devices, error } => {
+                self.escrow_loading = false;
+                self.escrow_devices = devices;
+                self.escrow_error = error;
+            }
+            BackendEvent::PcsRecoveryFinished { ok, message } => {
+                self.pcs_recovery_running = false;
+                if ok {
+                    self.doctor.pcs_messages3_present = true;
+                }
+                self.pcs_recovery_result = Some((ok, message));
             }
             BackendEvent::DoctorUpdated(report) => {
                 self.doctor = report;

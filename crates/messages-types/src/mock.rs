@@ -11,7 +11,8 @@ use imsg::message_ops::{MessageEffect, Reaction, RichTextRun, TextEffect, UrlPre
 use imsg::store::{StoredAttachment, StoredCapabilities, StoredEdit, StoredPeerDevice};
 
 use crate::protocol::{
-    BackendCommand, BackendEvent, BackendHandle, ConnectionState, ReachabilityState, SetupStep,
+    BackendCommand, BackendEvent, BackendHandle, ConnectionState, EscrowDeviceSummary,
+    ReachabilityState, SetupStep,
 };
 use crate::state::{
     ActiveReaction, ChatSummary, ContactEntry, DeliveryStatus, DoctorReport, EncryptionTier,
@@ -532,6 +533,53 @@ impl BackendHandle for MockBackend {
                 });
             }
 
+            BackendCommand::ListEscrowDevices => {
+                self.emit(BackendEvent::EscrowDevicesListed {
+                    devices: vec![
+                        EscrowDeviceSummary {
+                            record_id: "MOCK-ESCROW-IPHONE-01".to_owned(),
+                            label: "com.apple.protectedcloudstorage.record".to_owned(),
+                            device_name: Some("iPhone 16 Pro".to_owned()),
+                            numeric_passcode: Some(true),
+                            passcode_length: Some(6),
+                            remaining_attempts: Some(9),
+                            silent_attempt_allowed: false,
+                        },
+                        EscrowDeviceSummary {
+                            record_id: "MOCK-ESCROW-MAC-02".to_owned(),
+                            label: "com.apple.protectedcloudstorage.record".to_owned(),
+                            device_name: Some("MacBook Pro (M4 Max)".to_owned()),
+                            numeric_passcode: Some(false),
+                            passcode_length: None,
+                            remaining_attempts: Some(10),
+                            silent_attempt_allowed: false,
+                        },
+                    ],
+                    error: None,
+                });
+            }
+
+            BackendCommand::RecoverPcsAndSync { secret, .. } => {
+                if secret.trim().is_empty() {
+                    self.emit(BackendEvent::PcsRecoveryFinished {
+                        ok: false,
+                        message: "Passcode or recovery key cannot be empty".to_owned(),
+                    });
+                } else {
+                    inner.doctor.pcs_messages3_present = true;
+                    self.emit(BackendEvent::DoctorUpdated(inner.doctor.clone()));
+                    self.emit(BackendEvent::PcsRecoveryFinished {
+                        ok: true,
+                        message: "iCloud Keychain unlocked — syncing past chats".to_owned(),
+                    });
+                    self.emit(BackendEvent::CloudKitSyncProgress {
+                        synced_messages: 42,
+                        running: false,
+                        status_text: "Up to date (42 messages synced)".to_owned(),
+                    });
+                }
+            }
+
             BackendCommand::RunDoctorCheck { verify_live_ids } => {
                 if verify_live_ids {
                     inner.doctor.live_ids_verified = Some(true);
@@ -690,6 +738,7 @@ fn build_mock_doctor(asset_dir: &Path) -> DoctorReport {
         pq3_fingerprint: Some("PQ3-MLKEM768-4F9A:8B2C:1E70:9D44".to_owned()),
         aurora_sep_available: true,
         live_ids_verified: Some(true),
+        pcs_messages3_present: true,
     }
 }
 

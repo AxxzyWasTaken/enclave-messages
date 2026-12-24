@@ -4,6 +4,7 @@
 pub mod group_info;
 pub mod header;
 pub mod helpers;
+pub mod icloud_unlock_modal;
 pub mod lightbox;
 pub mod settings_modal;
 pub mod setup_wizard;
@@ -18,6 +19,7 @@ pub use helpers::{
     commit_recipient_tokens, compute_pinned_grid_layout, filter_chats_and_messages,
     parse_and_dedup_recipients,
 };
+pub use icloud_unlock_modal::{IcloudUnlockState, paint_icloud_unlock_modal};
 pub use lightbox::{LightboxState, paint_lightbox};
 pub use messages_theme::{AvatarPainter, MsgIcon, TextureCache};
 pub use messages_types::{BackendHandle, GlassPresets, ThemeTokens, UiState};
@@ -25,7 +27,7 @@ pub use settings_modal::{SettingsModalState, paint_settings_modal};
 pub use setup_wizard::{SetupWizardState, paint_setup_wizard};
 pub use sidebar::{SidebarState, paint_sidebar};
 
-/// Convenience state bundle owning all 6 sidebar & modal controller states for the app shell.
+/// Convenience state bundle owning all sidebar & modal controller states for the app shell.
 #[derive(Clone, Debug, Default)]
 pub struct SidebarModalsState {
     pub sidebar: SidebarState,
@@ -34,6 +36,7 @@ pub struct SidebarModalsState {
     pub lightbox: LightboxState,
     pub settings: SettingsModalState,
     pub setup_wizard: SetupWizardState,
+    pub icloud_unlock: IcloudUnlockState,
 }
 
 impl SidebarModalsState {
@@ -400,6 +403,60 @@ mod tests {
         assert!(
             !ctx.wants_repaint(),
             "settled modals must not leak continuous repaints at idle"
+        );
+    }
+
+    #[test]
+    fn icloud_unlock_modal_lists_devices_and_settles_without_idle_leak() {
+        let (backend, mut state) = seeded_mock();
+        state.doctor.pcs_messages3_present = false;
+        state.icloud_unlock_open = true;
+        let mut bundle = SidebarModalsState::new();
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let viewport = rect(0.0, 0.0, 1180.0, 780.0);
+
+        let mut ctx = Context::new();
+        ctx.theme.dark = true;
+        // Frame 0 triggers automatic safe ListEscrowDevices
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.0, &[]);
+        paint_icloud_unlock_modal(
+            &mut ctx,
+            &mut bundle.icloud_unlock,
+            &mut state,
+            &backend,
+            &tok,
+            &gl,
+            viewport,
+        );
+        ctx.end_frame();
+
+        while let Some(ev) = backend.try_recv() {
+            state.apply_backend_event(ev);
+        }
+        assert_eq!(state.escrow_devices.len(), 2);
+        assert!(!state.escrow_loading);
+
+        // Settle modal with devices displayed and confirm 0 idle repaint leak.
+        for frame in 1..90 {
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, frame as f64 / 60.0, &[]);
+            paint_icloud_unlock_modal(
+                &mut ctx,
+                &mut bundle.icloud_unlock,
+                &mut state,
+                &backend,
+                &tok,
+                &gl,
+                viewport,
+            );
+            ctx.end_frame();
+        }
+        assert!(state.marks.get("icloud_unlock_modal").is_some());
+        assert!(state.marks.get("icloud_unlock_secret_input").is_some());
+        assert!(state.marks.get("icloud_unlock_submit_btn").is_some());
+        assert!(
+            !ctx.wants_repaint(),
+            "settled iCloud Unlock modal must not leak continuous repaints at idle"
         );
     }
 }

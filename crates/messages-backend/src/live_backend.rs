@@ -18,13 +18,14 @@ use imsg::apns::{
 use imsg::aurora_baa::AuroraBaaClient;
 use imsg::balloons::{ParsedBalloon, classify_balloon};
 use imsg::client::{AuthOutcome, Client};
-use imsg::cloudkit::CloudKitClient;
+use imsg::cloud_records::sync_messages_from_icloud;
 use imsg::csr::{IdsRegistrationRsaKeyPair, cert_validity_unix};
 use imsg::error::{IMessageError, Result as ImsgResult};
 use imsg::ids::{
     AuthSignatureMaterial, BaaSigner, IdsAuthMaterial, IdsClient, RemoteBaaSigner,
     build_register_request, device_ua, local_hardware_serial,
 };
+use imsg::keychain_recovery::{list_escrow_devices, recover_messages3_pcs_key};
 use imsg::message_ops::{
     AttachmentXml, GroupPhotoPayload, MessageEffect, ParticipantChange, Reaction, ReactionPayload,
     RenamePayload, RichTextRun, TypingPayload, UrlPreviewPayload,
@@ -36,15 +37,17 @@ use imsg::messages::{
 use imsg::mmcs_upload::{MmcsConfig, parse_image_dimensions, prepare_attachment, upload_attachment};
 use imsg::nac::{NacProvider, PureRustNacProvider};
 use imsg::ngm::NgmIdentity;
+use imsg::pcs_zone;
+use imsg::recover::RecoverySecret;
 use imsg::store::{
     LocalStore, StoredAttachment, StoredCapabilities, StoredConversation, StoredEdit,
     StoredMessage, StoredPeerDevice, StoredReaction,
 };
-use imsg::{msgtext, pcs, pcs_zone};
 use messages_types::{
     ActiveReaction, BackendCommand, BackendEvent, BackendHandle, ChatSummary, ConnectionState,
-    DeliveryStatus, DoctorReport, EncryptionTier, MessageItem, ReachabilityState, ReceiptKind,
-    SendMessageReq, SetupStep, normalize_handle, preview_for_message,
+    DeliveryStatus, DoctorReport, EncryptionTier, EscrowDeviceSummary, MessageItem,
+    ReachabilityState, ReceiptKind, SendMessageReq, SetupStep, normalize_handle,
+    preview_for_message,
 };
 use rust_glass::Waker;
 use serde::{Deserialize, Serialize};
@@ -235,6 +238,7 @@ struct BackendWorker {
 
     window_focused: bool,
     user_typing: bool,
+    auto_sync_icloud: bool,
     pending_2fa: PendingTwoFa,
 
     bundle: Option<CourierBundle>,
@@ -287,6 +291,7 @@ impl BackendWorker {
             device_target_cache: HashMap::new(),
             window_focused: true,
             user_typing: false,
+            auto_sync_icloud: ui_prefs.auto_sync_icloud,
             pending_2fa: PendingTwoFa::default(),
             bundle: None,
             needs_setup: false,
@@ -321,6 +326,7 @@ impl BackendWorker {
             .first()
             .map(|c| (c.id.clone(), self.project_chat_messages(&c.id)));
 
+        let pcs_present = doctor.pcs_messages3_present;
         self.emit(BackendEvent::InitialSnapshot {
             self_handle: self.self_handle.clone(),
             chats,
@@ -332,6 +338,11 @@ impl BackendWorker {
 
         if !self.needs_setup {
             self.attempt_connect();
+            // Default automatic Messages-in-iCloud past chat sync on startup when enabled
+            // and pcs_messages3.bin is already unlocked.
+            if self.auto_sync_icloud && pcs_present {
+                self.cmd_cloudkit_sync();
+            }
         }
 
         // 2. Main event/command loop (zero busy-spin).
@@ -556,6 +567,7 @@ impl BackendWorker {
                     prefs.show_notification_previews,
                 );
                 self.muted_chat_ids = prefs.muted_chat_ids;
+                self.auto_sync_icloud = prefs.auto_sync_icloud;
             }
             BackendCommand::SendMessage(req) => self.cmd_send_message(req),
             BackendCommand::SendReaction {
@@ -680,6 +692,12 @@ impl BackendWorker {
                 let _ = save_deleted_chats(&self.state_dir, &self.deleted_chat_ids);
             }
             BackendCommand::TriggerCloudKitSync => self.cmd_cloudkit_sync(),
+            BackendCommand::ListEscrowDevices => self.cmd_list_escrow_devices(),
+            BackendCommand::RecoverPcsAndSync {
+                record_id,
+                secret,
+                is_recovery_key,
+            } => self.cmd_recover_pcs_and_sync(record_id, secret, is_recovery_key),
             BackendCommand::RunDoctorCheck { verify_live_ids } => {
                 let mut report = compute_doctor_report(&self.state_dir, false);
                 if verify_live_ids {
@@ -2061,8 +2079,112 @@ impl BackendWorker {
     }
 
     // -----------------------------------------------------------------------
-    // CloudKit Messages-in-iCloud sync
+    // CloudKit Messages-in-iCloud sync & iCloud Keychain Escrow PCS recovery
     // -----------------------------------------------------------------------
+
+    fn cmd_list_escrow_devices(&mut self) {
+        let res = (|| -> ImsgResult<Vec<EscrowDeviceSummary>> {
+            let (mut client, mut ani, _mme_token) = ensure_mme_client(&self.state_dir)?;
+            let devices = list_escrow_devices(&mut client, &mut *ani)?;
+            Ok(devices
+                .into_iter()
+                .map(|d| EscrowDeviceSummary {
+                    record_id: d.record_id,
+                    label: d.label,
+                    device_name: d.device_name,
+                    numeric_passcode: d.numeric_passcode,
+                    passcode_length: d.passcode_length,
+                    remaining_attempts: d.remaining_attempts,
+                    silent_attempt_allowed: d.silent_attempt_allowed,
+                })
+                .collect())
+        })();
+
+        match res {
+            Ok(devices) => {
+                self.emit(BackendEvent::EscrowDevicesListed {
+                    devices,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                self.emit(BackendEvent::EscrowDevicesListed {
+                    devices: Vec::new(),
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    fn cmd_recover_pcs_and_sync(
+        &mut self,
+        record_id: Option<String>,
+        mut secret: String,
+        is_recovery_key: bool,
+    ) {
+        let is_empty = secret.trim().is_empty();
+        if is_empty {
+            wipe_string(&mut secret);
+            self.emit(BackendEvent::PcsRecoveryFinished {
+                ok: false,
+                message: "Passcode or recovery key cannot be empty".to_owned(),
+            });
+            return;
+        }
+
+        // Convert immediately into ZeroizeOnDrop RecoverySecret and wipe raw String.
+        let recovery_secret = if is_recovery_key {
+            RecoverySecret::RecoveryKey(secret.clone())
+        } else {
+            RecoverySecret::Passcode(secret.clone())
+        };
+        wipe_string(&mut secret);
+
+        // Single-shot Escrow SRP recovery — NEVER retried automatically on failure!
+        let res = (|| -> ImsgResult<()> {
+            let (mut client, mut ani, _mme_token) = ensure_mme_client(&self.state_dir)?;
+            let mut key_bytes = recover_messages3_pcs_key(
+                &mut client,
+                &mut *ani,
+                record_id,
+                recovery_secret,
+            )?;
+            let parse_res = pcs_zone::parse_pcs_private_key(&key_bytes);
+            if let Err(err) = parse_res {
+                wipe_bytes(&mut key_bytes);
+                return Err(err);
+            }
+            let out_path = pcs_messages3_path(&self.state_dir);
+            let write_res = write_atomic_0600(&out_path, &key_bytes)
+                .map_err(|e| IMessageError::Storage(format!("write {}: {e}", out_path.display())));
+            wipe_bytes(&mut key_bytes);
+            write_res?;
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                let doctor = compute_doctor_report(&self.state_dir, false);
+                self.emit(BackendEvent::DoctorUpdated(doctor));
+                self.emit(BackendEvent::PcsRecoveryFinished {
+                    ok: true,
+                    message: "iCloud Keychain unlocked — syncing past chats…".to_owned(),
+                });
+                self.cmd_cloudkit_sync();
+            }
+            Err(err) => {
+                let msg = format!("{err}");
+                self.emit(BackendEvent::PcsRecoveryFinished {
+                    ok: false,
+                    message: msg.clone(),
+                });
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: format!("iCloud unlock failed: {msg}"),
+                });
+            }
+        }
+    }
 
     fn cmd_cloudkit_sync(&mut self) {
         self.emit(BackendEvent::CloudKitSyncProgress {
@@ -2071,9 +2193,31 @@ impl BackendWorker {
             status_text: "Connecting to iCloud Messages...".to_owned(),
         });
 
-        let mut reader = match open_cloudkit_reader(&self.state_dir) {
-            Ok(r) => r,
+        let key_path = pcs_messages3_path(&self.state_dir);
+        let mut raw_key = match std::fs::read(&key_path) {
+            Ok(bytes) => bytes,
             Err(err) => {
+                let msg = format!(
+                    "PCS Messages3 key not found at {} ({err}) — unlock iCloud Keychain to sync history",
+                    key_path.display()
+                );
+                self.emit(BackendEvent::CloudKitSyncProgress {
+                    synced_messages: 0,
+                    running: false,
+                    status_text: msg.clone(),
+                });
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: msg,
+                });
+                return;
+            }
+        };
+
+        let (client, mut ani, mme_token) = match ensure_mme_client(&self.state_dir) {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                wipe_bytes(&mut raw_key);
                 let msg = format!("CloudKit sync unavailable: {err}");
                 self.emit(BackendEvent::CloudKitSyncProgress {
                     synced_messages: 0,
@@ -2088,80 +2232,117 @@ impl BackendWorker {
             }
         };
 
-        let mut token: Option<Vec<u8>> = self
-            .store
-            .sync_token(MSG_ZONE)
-            .or_else(|| std::fs::read(self.state_dir.join("sync_token")).ok());
-        let mut total = 0usize;
-        let mut touched_chats: HashSet<String> = HashSet::new();
+        let mut ck = match client.cloudkit_messages_client() {
+            Ok(ck) => ck,
+            Err(err) => {
+                wipe_bytes(&mut raw_key);
+                let msg = format!("CloudKit client init failed: {err}");
+                self.emit(BackendEvent::CloudKitSyncProgress {
+                    synced_messages: 0,
+                    running: false,
+                    status_text: msg.clone(),
+                });
+                return;
+            }
+        };
 
-        loop {
-            match reader.sync_page(token.as_deref()) {
-                Ok((msgs, next, more_coming)) => {
-                    for mut stored in msgs {
-                        if let Some(ts) = stored.timestamp_ns {
-                            stored.timestamp_ns = Some(normalize_timestamp_ns(ts));
-                        }
-                        if let Some(me) = self.self_handle.as_deref() {
-                            if normalize_handle(&stored.sender)
-                                .eq_ignore_ascii_case(&normalize_handle(me))
-                            {
-                                stored.is_from_me = true;
-                            }
-                        }
-                        let chat_id = stored.chat_id.clone();
-                        self.store.upsert_message(stored);
-                        touched_chats.insert(chat_id);
-                        total += 1;
-                    }
-                    self.emit(BackendEvent::CloudKitSyncProgress {
-                        synced_messages: total,
-                        running: more_coming,
-                        status_text: format!("Synced {total} message(s)..."),
-                    });
-                    let unchanged = next.as_deref() == token.as_deref();
-                    if let Some(t) = next.filter(|t| !t.is_empty()) {
-                        self.store.set_sync_token(MSG_ZONE, &t);
-                        let _ = write_atomic_0600(&self.state_dir.join("sync_token"), &t);
-                        token = Some(t);
-                    } else {
-                        break;
-                    }
-                    if !more_coming || unchanged {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let _ = self.store.save();
-                    let msg = format!("CloudKit sync error after {total} message(s): {err}");
-                    self.emit(BackendEvent::CloudKitSyncProgress {
-                        synced_messages: total,
-                        running: false,
-                        status_text: msg.clone(),
-                    });
-                    self.emit(BackendEvent::Toast {
-                        is_warning: true,
-                        message: msg,
-                    });
-                    return;
+        let init_res = ani
+            .get_data()
+            .and_then(|ani_data| ck.ck_app_init(&mme_token, &ani_data));
+        if let Err(err) = init_res {
+            wipe_bytes(&mut raw_key);
+            let msg = format!("CloudKit auth failed: {err}");
+            self.emit(BackendEvent::CloudKitSyncProgress {
+                synced_messages: 0,
+                running: false,
+                status_text: msg.clone(),
+            });
+            self.emit(BackendEvent::Toast {
+                is_warning: true,
+                message: msg,
+            });
+            return;
+        }
+
+        // Migrate legacy standalone sync_token file into LocalStore if needed.
+        if self.store.sync_token(MSG_ZONE).is_none() {
+            if let Ok(legacy) = std::fs::read(self.state_dir.join("sync_token")) {
+                if !legacy.is_empty() {
+                    self.store.set_sync_token(MSG_ZONE, &legacy);
                 }
             }
         }
 
-        let _ = self.store.save();
-        for chat_id in touched_chats {
-            if let Some(chat) = self.project_chat_by_id(&chat_id) {
-                self.emit(BackendEvent::GroupMetadataUpdated { chat });
-            }
-            let messages = self.project_chat_messages(&chat_id);
-            self.emit(BackendEvent::ChatMessagesLoaded { chat_id, messages });
-        }
+        let event_tx = self.event_tx.clone();
+        let waker = self.waker.clone();
+        let sync_res = sync_messages_from_icloud(
+            &ck,
+            &raw_key,
+            &mut self.store,
+            self.self_handle.as_deref(),
+            &mut *ani,
+            |count, running, status| {
+                let _ = event_tx.send(BackendEvent::CloudKitSyncProgress {
+                    synced_messages: count,
+                    running,
+                    status_text: status.to_owned(),
+                });
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+            },
+        );
+        wipe_bytes(&mut raw_key);
 
-        self.emit(BackendEvent::CloudKitSyncProgress {
-            synced_messages: total,
-            running: false,
-            status_text: format!("Up to date ({total} new message(s) synced)"),
-        });
+        match sync_res {
+            Ok(summary) => {
+                if let Some(tok) = self.store.sync_token(MSG_ZONE) {
+                    let _ = write_atomic_0600(&self.state_dir.join("sync_token"), &tok);
+                }
+                let _ = self.store.save();
+
+                for chat_id in &summary.touched_chat_ids {
+                    self.deleted_chat_ids.remove(chat_id);
+                    if let Some(chat) = self.project_chat_by_id(chat_id) {
+                        self.emit(BackendEvent::GroupMetadataUpdated { chat });
+                    }
+                    let messages = self.project_chat_messages(chat_id);
+                    self.emit(BackendEvent::ChatMessagesLoaded {
+                        chat_id: chat_id.clone(),
+                        messages,
+                    });
+                }
+
+                let total_stored = self.store.message_count();
+                let status_text = if summary.synced_messages > 0 || summary.synced_chats > 0 {
+                    format!(
+                        "Up to date ({} chat(s), {} new message(s) synced)",
+                        summary.touched_chat_ids.len(),
+                        summary.new_messages
+                    )
+                } else {
+                    format!("Up to date ({total_stored} message(s) in local store)")
+                };
+                self.emit(BackendEvent::CloudKitSyncProgress {
+                    synced_messages: total_stored,
+                    running: false,
+                    status_text,
+                });
+            }
+            Err(err) => {
+                let _ = self.store.save();
+                let msg = format!("CloudKit sync error: {err}");
+                self.emit(BackendEvent::CloudKitSyncProgress {
+                    synced_messages: self.store.message_count(),
+                    running: false,
+                    status_text: msg.clone(),
+                });
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: msg,
+                });
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2386,9 +2567,13 @@ impl BackendWorker {
                 self.self_handle = Some(norm_handle);
                 self.needs_setup = false;
                 let doctor = compute_doctor_report(&self.state_dir, false);
+                let pcs_present = doctor.pcs_messages3_present;
                 self.emit(BackendEvent::DoctorUpdated(doctor));
                 self.emit(BackendEvent::SetupStepChanged(SetupStep::Complete));
                 self.attempt_connect();
+                if self.auto_sync_icloud && pcs_present {
+                    self.cmd_cloudkit_sync();
+                }
             }
             Err(err) => {
                 self.emit(BackendEvent::SetupStepChanged(
@@ -2585,6 +2770,7 @@ pub fn compute_doctor_report(state_dir: &Path, verify_live_ids: bool) -> DoctorR
         });
 
     let aurora_sep_available = AuroraBaaClient::default_socket().is_available();
+    let pcs_messages3_present = pcs_messages3_path(state_dir).exists();
 
     DoctorReport {
         state_dir: state_dir.to_path_buf(),
@@ -2598,6 +2784,7 @@ pub fn compute_doctor_report(state_dir: &Path, verify_live_ids: bool) -> DoctorR
         pq3_fingerprint,
         aurora_sep_available,
         live_ids_verified: verify_live_ids.then_some(false),
+        pcs_messages3_present,
     }
 }
 
@@ -3793,17 +3980,38 @@ fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<CourierBundle> {
 }
 
 // ---------------------------------------------------------------------------
-// CloudKit Messages-in-iCloud reader (mirrors aurora-imsg `cmd_read`)
+// CloudKit & Escrow session helpers
 // ---------------------------------------------------------------------------
 
-struct CloudKitReader {
-    ck: CloudKitClient,
-    ani: Box<dyn AnisetteProvider>,
-    record_key: Vec<u8>,
-    owner: String,
+fn pcs_messages3_path(dir: &Path) -> PathBuf {
+    std::env::var("KC_MSG_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join("pcs_messages3.bin"))
 }
 
-fn open_cloudkit_reader(dir: &Path) -> ImsgResult<CloudKitReader> {
+fn wipe_bytes(buf: &mut Vec<u8>) {
+    for b in buf.iter_mut() {
+        // SAFETY: volatile write to valid mutable reference prevents dead-store elimination.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    buf.clear();
+}
+
+fn wipe_string(s: &mut String) {
+    // SAFETY: writing 0x00 bytes into UTF-8 buffer before immediately clearing is valid.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
+fn ensure_mme_client(dir: &Path) -> ImsgResult<(Client, Box<dyn AnisetteProvider>, String)> {
     let (headers, adi_identifier) = device_identity(dir)?;
     let mut ani = anisette(dir, &adi_identifier)?;
     let mut client = load_client(dir)?;
@@ -3820,180 +4028,7 @@ fn open_cloudkit_reader(dir: &Path) -> ImsgResult<CloudKitReader> {
         client.save_state(&client_state_path(dir))?;
         tok
     };
-
-    let mut ck = client.cloudkit_messages_client()?;
-    let ani_data = ani.get_data()?;
-    ck.ck_app_init(&mme_token, &ani_data)?;
-    let key_path = std::env::var("KC_MSG_KEY")
-        .unwrap_or_else(|_| dir.join("pcs_messages3.bin").to_string_lossy().into_owned());
-    let raw = std::fs::read(&key_path).map_err(|e| {
-        IMessageError::CloudKit(format!(
-            "PCS Messages3 key not found at {key_path}: {e}"
-        ))
-    })?;
-    let (_pubx, svc_priv) = pcs_zone::parse_pcs_private_key(&raw)?;
-    let owner = ck.owner_id();
-    let zone_obj = ck.fetch_zone(&mut *ani, MSG_ZONE, &owner)?;
-    let zone_pi = zone_obj
-        .protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .ok_or_else(|| IMessageError::CloudKit("no zone protection info".into()))?;
-    let (_zm, zone_priv) = pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
-    let record_key = zone_obj
-        .record_protection_info
-        .as_ref()
-        .and_then(|p| p.protection_info.clone())
-        .and_then(|der| pcs_zone::unwrap_record(&der, &zone_priv).ok())
-        .ok_or_else(|| IMessageError::CloudKit("no record template key".into()))?;
-
-    Ok(CloudKitReader {
-        ck,
-        ani,
-        record_key,
-        owner,
-    })
-}
-
-impl CloudKitReader {
-    fn sync_page(
-        &mut self,
-        token: Option<&[u8]>,
-    ) -> ImsgResult<(Vec<StoredMessage>, Option<Vec<u8>>, bool)> {
-        let page = self
-            .ck
-            .retrieve_changes(&mut *self.ani, MSG_ZONE, &self.owner, token)?;
-        let more_coming = match page.status {
-            1 => true,
-            2 => false,
-            _ => !page.changes.is_empty(),
-        };
-        let mut out = Vec::new();
-        for c in &page.changes {
-            let Some(rec) = &c.record else { continue };
-            let name = rec
-                .record_identifier
-                .as_ref()
-                .and_then(|ri| ri.value.as_ref())
-                .and_then(|v| v.name.clone())
-                .unwrap_or_default();
-
-            let mut text: Option<String> = None;
-            let mut chat: Option<String> = None;
-            let mut sender: Option<String> = None;
-            let mut guid: Option<String> = None;
-            let mut time_ns: Option<u64> = None;
-            let mut decrypted_fields: Vec<(String, Vec<u8>)> = Vec::new();
-
-            for f in &rec.record_field {
-                let fname = f
-                    .identifier
-                    .as_ref()
-                    .and_then(|i| i.name.clone())
-                    .unwrap_or_default();
-                let Some(v) = &f.value else { continue };
-                let Some(ct) = &v.bytes_value else { continue };
-                if v.is_encrypted == Some(true) {
-                    let aad = format!("{MSG_ZONE}-{name}-{fname}");
-                    if let Ok(pt) = pcs::decrypt(&self.record_key, ct, aad.as_bytes()) {
-                        match fname.as_str() {
-                            "msgProto" => text = msgtext::msgproto_text(&pt).ok().flatten(),
-                            "chatID" => chat = unproto_string(&pt),
-                            "sender" => sender = unproto_string(&pt),
-                            "dcId" if sender.is_none() => sender = unproto_string(&pt),
-                            "guid" => guid = unproto_string(&pt),
-                            "time" => {
-                                if let Some(t) = unproto_time(&pt) {
-                                    time_ns = Some(t);
-                                }
-                            }
-                            _ => {}
-                        }
-                        decrypted_fields.push((fname, pt));
-                    }
-                } else {
-                    decrypted_fields.push((fname, ct.clone()));
-                }
-            }
-
-            if text.is_none() || guid.is_none() || sender.is_none() || chat.is_none() {
-                if let Ok(parsed) = msgtext::decode_message_v3_record(&name, &decrypted_fields) {
-                    if text.is_none() {
-                        text = parsed.text;
-                    }
-                    if guid.is_none() {
-                        guid = parsed.guid;
-                    }
-                    if sender.is_none() {
-                        sender = parsed.sender;
-                    }
-                    if chat.is_none() {
-                        chat = parsed.chat_guid;
-                    }
-                    if time_ns.is_none() {
-                        time_ns = parsed.timestamp;
-                    }
-                }
-            }
-
-            if text.is_some() || chat.is_some() {
-                out.push(StoredMessage {
-                    guid: guid.unwrap_or(name),
-                    chat_id: chat
-                        .or_else(|| sender.clone())
-                        .unwrap_or_else(|| "unknown".into()),
-                    sender: sender.unwrap_or_default(),
-                    text,
-                    timestamp_ns: time_ns,
-                    ..Default::default()
-                });
-            }
-        }
-        Ok((out, page.continuation_token, more_coming))
-    }
-}
-
-fn unproto_string(v: &[u8]) -> Option<String> {
-    if v.len() > 2 && v[0] == 0x32 {
-        let mut l: usize = 0;
-        let mut sh = 0u32;
-        let mut pos = 1;
-        loop {
-            let b = *v.get(pos)?;
-            pos += 1;
-            if sh >= usize::BITS {
-                return None;
-            }
-            l |= ((b & 0x7f) as usize) << sh;
-            sh += 7;
-            if b & 0x80 == 0 {
-                break;
-            }
-        }
-        if pos.checked_add(l)? <= v.len() {
-            return String::from_utf8(v[pos..pos + l].to_vec()).ok();
-        }
-    }
-    None
-}
-
-fn unproto_time(data: &[u8]) -> Option<u64> {
-    if data.is_empty() || data[0] != 0x18 {
-        return None;
-    }
-    let mut v: u64 = 0;
-    let mut sh = 0u32;
-    for &b in &data[1..] {
-        if sh >= 64 {
-            return None;
-        }
-        v |= ((b & 0x7f) as u64) << sh;
-        sh += 7;
-        if b & 0x80 == 0 {
-            return Some(v);
-        }
-    }
-    None
+    Ok((client, ani, mme_token))
 }
 
 #[cfg(test)]

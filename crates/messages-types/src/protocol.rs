@@ -8,6 +8,18 @@ use imsg::store::{StoredCapabilities, StoredPeerDevice};
 
 use crate::state::{ChatSummary, ContactEntry, DoctorReport, MessageItem};
 
+/// Safe, secret-free summary of an iCloud Keychain Escrow device record.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EscrowDeviceSummary {
+    pub record_id: String,
+    pub label: String,
+    pub device_name: Option<String>,
+    pub numeric_passcode: Option<bool>,
+    pub passcode_length: Option<u64>,
+    pub remaining_attempts: Option<u64>,
+    pub silent_attempt_allowed: bool,
+}
+
 /// Attachment queued on disk for outgoing MMCS upload (`c = 150`).
 #[derive(Clone, Debug)]
 pub struct OutgoingAttachment {
@@ -117,8 +129,16 @@ pub enum BackendCommand {
     DeleteContact { uri: String },
     ImportVCard { path: PathBuf },
     DeleteConversationLocal { chat_id: String },
-    /// CloudKit Messages-in-iCloud sync & Doctor / Guided Setup commands.
+    /// CloudKit Messages-in-iCloud sync, Escrow PCS recovery & Doctor / Guided Setup commands.
     TriggerCloudKitSync,
+    /// Safely list iCloud Keychain Escrow devices via read-only `GETRECORDS` (0 attempts used).
+    ListEscrowDevices,
+    /// Single-shot iCloud Keychain Escrow unlock (`pcs_messages3.bin`) followed by full CloudKit sync.
+    RecoverPcsAndSync {
+        record_id: Option<String>,
+        secret: String,
+        is_recovery_key: bool,
+    },
     RunDoctorCheck { verify_live_ids: bool },
     SetupProvisionAdi,
     SetupSignIn { email: String, password: String },
@@ -254,6 +274,14 @@ pub enum BackendEvent {
         synced_messages: usize,
         running: bool,
         status_text: String,
+    },
+    EscrowDevicesListed {
+        devices: Vec<EscrowDeviceSummary>,
+        error: Option<String>,
+    },
+    PcsRecoveryFinished {
+        ok: bool,
+        message: String,
     },
     DoctorUpdated(DoctorReport),
     SetupStepChanged(SetupStep),
