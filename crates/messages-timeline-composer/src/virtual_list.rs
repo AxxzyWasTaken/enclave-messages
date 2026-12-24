@@ -631,18 +631,18 @@ pub fn paint_timeline(
         // Read existing scroll offset before applying any jump/pin adjustments.
         let mut cur_y = scroll_offset(ui, TIMELINE_SCROLL_ID).y;
         let user_wheeled = ui.ctx.input.scroll.y.abs() > 0.01;
+        let user_scrolling = user_wheeled || ui.ctx.input.down;
         if user_wheeled {
             timeline.jump_spring = None;
             timeline.pending_scroll_to_bottom = false;
         }
 
         // Frame-2 safe bottom anchoring: wait until ScrollArea has recorded content height once,
-        // then jump cleanly to `max_scroll` without rubber-band overshoot.
+        // then snap cleanly to `max_scroll` without rubber-band overshoot.
         if timeline.pending_scroll_to_bottom {
             if timeline.scroll_initialized {
                 set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, max_scroll));
                 cur_y = max_scroll;
-                timeline.pending_scroll_to_bottom = false;
                 timeline.pinned_to_bottom = true;
             } else {
                 // Frame 1 for a newly opened chat: let ScrollArea record content height first,
@@ -666,24 +666,16 @@ pub fn paint_timeline(
                 timeline.jump_spring = None;
             }
         } else if timeline.pinned_to_bottom
-            && !user_wheeled
-            && (total_content_h - timeline.last_total_content_h).abs() > 0.5
+            && !user_scrolling
+            && ((total_content_h - timeline.last_total_content_h).abs() > 0.5
+                || (max_scroll - cur_y).abs() > 0.5)
         {
-            // Keep anchored to bottom when composer grows/shrinks or expanded edit history shifts height.
+            // Keep anchored to bottom when new messages arrive, images expand, or composer grows.
             set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, max_scroll));
             cur_y = max_scroll;
         }
         timeline.last_total_content_h = total_content_h;
         current_scroll_y = cur_y;
-
-        // Update pinned state when not mid-initial-anchor.
-        if !timeline.pending_scroll_to_bottom && timeline.jump_spring.is_none() {
-            let near_bottom = cur_y >= max_scroll - PIN_BOTTOM_THRESHOLD_PT || max_scroll <= 1.0;
-            timeline.pinned_to_bottom = near_bottom;
-            if near_bottom {
-                timeline.unread_while_scrolled_up = 0;
-            }
-        }
 
         // Compute O(log N) visible range with overscan.
         let vis_top = (cur_y - header_inset - OVERSCAN_PT).max(0.0);
@@ -717,6 +709,7 @@ pub fn paint_timeline(
         let first_idx = visible_rows.start;
         let leading_space = timeline.index.row_top(first_idx);
 
+        let mut updated_total = total_h;
         ScrollArea::new()
             .id(TIMELINE_SCROLL_ID)
             .content_width(TIMELINE_MAX_COLUMN_W)
@@ -767,13 +760,45 @@ pub fn paint_timeline(
                     }
                 }
 
-                let updated_total = timeline.index.total_height();
+                updated_total = timeline.index.total_height();
                 ui.reserve(vec2(ui.available_width(), updated_total));
             });
 
-        if scroll_delta_adjust.abs() > 0.5 {
-            let next_y = (cur_y + scroll_delta_adjust).max(0.0);
+        let updated_content_h = updated_total + header_inset + compose_inset;
+        let updated_max_scroll = (updated_content_h - view_h).max(0.0);
+        current_max_scroll = updated_max_scroll;
+        let after_y = scroll_offset(ui, TIMELINE_SCROLL_ID).y;
+        current_scroll_y = after_y;
+
+        // Only allow explicit user wheel/drag interactions to unpin the bottom camera.
+        // Incoming messages or refined row heights MUST keep `pinned_to_bottom = true`.
+        if user_scrolling && timeline.jump_spring.is_none() {
+            let near_bottom =
+                after_y >= updated_max_scroll - PIN_BOTTOM_THRESHOLD_PT || updated_max_scroll <= 1.0;
+            timeline.pinned_to_bottom = near_bottom;
+            if near_bottom {
+                timeline.unread_while_scrolled_up = 0;
+            }
+        }
+
+        if (timeline.pinned_to_bottom || timeline.pending_scroll_to_bottom)
+            && timeline.scroll_initialized
+            && !user_scrolling
+            && timeline.jump_spring.is_none()
+        {
+            if (after_y - updated_max_scroll).abs() > 0.5 || (updated_total - total_h).abs() > 0.5 {
+                set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, updated_max_scroll));
+                current_scroll_y = updated_max_scroll;
+                timeline.last_total_content_h = updated_content_h;
+                ui.ctx.request_repaint();
+            } else {
+                timeline.pending_scroll_to_bottom = false;
+                timeline.unread_while_scrolled_up = 0;
+            }
+        } else if scroll_delta_adjust.abs() > 0.5 {
+            let next_y = (after_y + scroll_delta_adjust).max(0.0);
             set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, next_y));
+            current_scroll_y = next_y;
         }
     });
 

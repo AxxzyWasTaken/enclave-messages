@@ -392,6 +392,7 @@ struct BackendWorker {
     attachment_xml_cache: HashMap<(String, String), AttachmentXml>,
     device_target_cache: HashMap<String, Vec<DeviceTarget>>,
     in_flight_downloads: HashSet<String>,
+    pending_mmcs_downloads: Vec<(String, String, String)>,
     missing_cloud_assets: HashSet<String>,
     fetched_nicknames: HashSet<String>,
     carddav_sync_running: bool,
@@ -491,6 +492,7 @@ impl BackendWorker {
             attachment_xml_cache: HashMap::new(),
             device_target_cache: HashMap::new(),
             in_flight_downloads: HashSet::new(),
+            pending_mmcs_downloads: Vec::new(),
             missing_cloud_assets: HashSet::new(),
             fetched_nicknames: HashSet::new(),
             carddav_sync_running: false,
@@ -782,6 +784,11 @@ impl BackendWorker {
                     pq3_active,
                     sep_baa_active,
                 }));
+                let queued: Vec<(String, String, String)> =
+                    self.pending_mmcs_downloads.drain(..).collect();
+                for (cid, mg, ag) in queued {
+                    self.cmd_download_attachment(cid, mg, ag);
+                }
             }
             Err(err) => {
                 self.handle_transport_drop(&err.to_string());
@@ -1009,6 +1016,14 @@ impl BackendWorker {
                 is_prefetch,
             } => {
                 self.in_flight_downloads.remove(&dedup_key);
+                if !is_prefetch {
+                    append_redacted_wire_error(
+                        &self.state_dir,
+                        151,
+                        &["mmcs_download".to_owned()],
+                        &error,
+                    );
+                }
                 self.emit(BackendEvent::AttachmentProgress {
                     msg_guid: msg_guid.clone(),
                     attachment_guid: attachment_guid.clone(),
@@ -2267,6 +2282,18 @@ impl BackendWorker {
             return;
         };
 
+        if self.bundle.is_none() {
+            if !self
+                .pending_mmcs_downloads
+                .iter()
+                .any(|(_, mg, ag)| mg.eq_ignore_ascii_case(&msg_guid) && ag == &attachment_guid)
+            {
+                self.pending_mmcs_downloads
+                    .push((chat_id, msg_guid, attachment_guid));
+            }
+            return;
+        }
+
         if !self.in_flight_downloads.insert(dedup_key.clone()) {
             return;
         }
@@ -2288,6 +2315,12 @@ impl BackendWorker {
             Ok(auth) => auth,
             Err(err) => {
                 self.in_flight_downloads.remove(&dedup_key);
+                append_redacted_wire_error(
+                    &self.state_dir,
+                    151,
+                    &["mmcs_auth".to_owned()],
+                    &err.to_string(),
+                );
                 self.emit(BackendEvent::AttachmentProgress {
                     msg_guid,
                     attachment_guid,

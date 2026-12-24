@@ -597,7 +597,10 @@ impl UiState {
                 fraction,
                 ..
             } => {
-                if fraction < 0.0 || fraction >= 1.0 {
+                if fraction < 0.0 {
+                    self.downloading_attachments.remove(&attachment_guid);
+                    self.auto_download_requested.remove(&attachment_guid);
+                } else if fraction >= 1.0 {
                     self.downloading_attachments.remove(&attachment_guid);
                 } else {
                     self.downloading_attachments
