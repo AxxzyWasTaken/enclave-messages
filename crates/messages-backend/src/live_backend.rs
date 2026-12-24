@@ -4967,7 +4967,7 @@ fn maybe_generate_video_thumbnail(video_path: &Path, mime_opt: Option<&str>) -> 
     let ok = std::process::Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(video_path)
-        .args(["-vframes", "1", "-vf", "scale='min(480,iw):-2'"])
+        .args(["-vframes", "1", "-vf", "scale='min(960,iw):-2':flags=lanczos"])
         .arg(&thumb_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

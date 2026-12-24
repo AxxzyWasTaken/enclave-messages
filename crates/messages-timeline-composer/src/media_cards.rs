@@ -15,6 +15,8 @@ use rust_glass::prelude::{
     Color, Corner, Icon, Id, Rect, Sense, TextStyle, Ui, Vec2, Weight, rect, vec2,
 };
 
+use crate::video_player::{InlineVideoState, format_video_time};
+
 /// Playback & scrub state for interactive Audio Message waveform pills.
 /// Audio playback is strictly user-initiated on click (never on idle or during tests)
 /// and owns any active `mpv`/`ffplay` child process so [`Drop`] always reaps it cleanly.
@@ -525,9 +527,30 @@ pub fn video_thumbnail_path(video_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Paint an inline Video poster card (`248 × 168 pt`, or aspect-fitted when a poster thumbnail
-/// exists) with a translucent circular Play / Download badge, live download progress bar,
-/// quota-empty `"Not in iCloud"` state, and local playback via [`open_local_file`].
+/// Aspect-fit an inline video card within `max_w.clamp(160.0, 280.0) × 240 pt`.
+pub(crate) fn fit_video_card_size(dims: Option<(u32, u32)>, max_width: f32) -> Vec2 {
+    let max_w = max_width.clamp(160.0, 280.0);
+    let max_h = 240.0f32;
+    if let Some((dw, dh)) = dims
+        && dw > 0
+        && dh > 0
+    {
+        let aspect = dw as f32 / dh as f32;
+        let mut w = max_w;
+        let mut h = w / aspect;
+        if h > max_h {
+            h = max_h;
+            w = h * aspect;
+        }
+        return vec2(w.clamp(140.0, max_w), h.clamp(100.0, max_h));
+    }
+    vec2(max_w.min(248.0), 164.0)
+}
+
+/// Paint an inline Video card (`248 × 164 pt`, or aspect-fitted from poster thumbnail / active
+/// video dimensions) supporting single-click inline playback with synced audio + mute toggle,
+/// double-click external open via [`open_local_file`], live download progress, and quota-empty
+/// `"Not in iCloud"` state.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_video_card(
     ui: &mut Ui,
@@ -536,14 +559,11 @@ pub fn paint_video_card(
     origin: Vec2,
     max_width: f32,
     download_progress: Option<f32>,
+    video: &mut InlineVideoState,
     backend: &dyn BackendHandle,
     textures: &mut TextureCache,
     tokens: &ThemeTokens,
 ) -> (Rect, bool) {
-    let max_w = max_width.clamp(160.0, 280.0);
-    let max_h = 240.0f32;
-    let mut target_size = vec2(max_w.min(248.0), 164.0);
-
     let ready_path = att
         .local_path
         .as_deref()
@@ -553,6 +573,7 @@ pub fn paint_video_card(
     let is_downloading = !is_ready && download_progress.is_some();
     let is_unavailable =
         !is_ready && !is_downloading && (att.has_cloud_asset == Some(false) || att.mmcs_url.is_none());
+    let is_playing = is_ready && video.is_playing(&att.guid);
 
     let thumb_path = ready_path
         .as_deref()
@@ -562,18 +583,14 @@ pub fn paint_video_card(
         Some(p) => textures.get_or_request(ui.ctx, p, ImageRole::TimelineThumb),
         None => TextureState::Pending,
     };
-    if let TextureState::Ready(entry) = tex_state {
-        if entry.width > 0 && entry.height > 0 {
-            let aspect = entry.width as f32 / entry.height as f32;
-            let mut w = max_w;
-            let mut h = w / aspect;
-            if h > max_h {
-                h = max_h;
-                w = h * aspect;
-            }
-            target_size = vec2(w.clamp(140.0, max_w), h.clamp(100.0, max_h));
+
+    let aspect_dims = match tex_state {
+        TextureState::Ready(entry) if entry.width > 0 && entry.height > 0 => {
+            Some((entry.width, entry.height))
         }
-    }
+        _ => video.dimensions_for(&att.guid),
+    };
+    let target_size = fit_video_card_size(aspect_dims, max_width);
 
     let card_rect = Rect::from_min_size(origin, target_size);
     let id = ui.make_id(("video_card", &msg.guid, &att.guid));
@@ -583,37 +600,70 @@ pub fn paint_video_card(
         Sense::Click
     };
     let resp = ui.interact(id, card_rect, sense);
-    if resp.hovered && !is_unavailable && !is_downloading {
+
+    // Top-right Mute/Unmute pill hitbox registered AFTER card_rect so it wins hit-testing
+    // above the card surface in rust-glass (`(order, z, idx)` topmost rule).
+    let mute_rect = Rect::from_min_size(
+        vec2(card_rect.max.x - 26.0 - 8.0, card_rect.min.y + 8.0),
+        vec2(26.0, 26.0),
+    );
+    let mute_resp = if is_playing {
+        Some(ui.interact(
+            ui.make_id(("video_mute", &msg.guid, &att.guid)),
+            mute_rect,
+            Sense::Click,
+        ))
+    } else {
+        None
+    };
+    let mute_clicked = mute_resp.as_ref().is_some_and(|r| r.clicked);
+    let mute_hovered = mute_resp.as_ref().is_some_and(|r| r.hovered);
+
+    if (resp.hovered && !is_unavailable && !is_downloading) || mute_hovered {
         ui.ctx.cursor = Cursor::Pointer;
     }
 
-    match tex_state {
-        TextureState::Ready(entry) => {
-            ui.painter().image(
-                card_rect,
-                Corner::Radius(16.0),
-                entry.image_id,
-                rect(0.0, 0.0, 1.0, 1.0),
-                Color::WHITE,
-            );
-            // Subtle dark vignette for Play glyph contrast.
-            ui.painter()
-                .fill(card_rect, Corner::Radius(16.0), Color::black(0.18));
-        }
-        _ => {
-            let (top_c, bot_c) = if is_unavailable {
-                if tokens.dark {
-                    (Color::hex(0x191A1F), Color::hex(0x131418))
-                } else {
-                    (Color::hex(0x373942), Color::hex(0x282A31))
+    // Paint video frame (live inline texture -> poster fallback during first ~100ms -> gradient).
+    let live_image = is_playing.then(|| video.current_image_for(&att.guid)).flatten();
+    if let Some(frame_img) = live_image {
+        ui.painter().image(
+            card_rect,
+            Corner::Radius(16.0),
+            frame_img,
+            rect(0.0, 0.0, 1.0, 1.0),
+            Color::WHITE,
+        );
+    } else {
+        match tex_state {
+            TextureState::Ready(entry) => {
+                ui.painter().image(
+                    card_rect,
+                    Corner::Radius(16.0),
+                    entry.image_id,
+                    rect(0.0, 0.0, 1.0, 1.0),
+                    Color::WHITE,
+                );
+                if !is_playing {
+                    // Subtle dark vignette for Play glyph contrast while idle/paused.
+                    ui.painter()
+                        .fill(card_rect, Corner::Radius(16.0), Color::black(0.18));
                 }
-            } else if tokens.dark {
-                (Color::hex(0x1E2028), Color::hex(0x111216))
-            } else {
-                (Color::hex(0x2C2E38), Color::hex(0x1B1D24))
-            };
-            ui.painter()
-                .gradient(card_rect, Corner::Radius(16.0), top_c, bot_c, vec2(0.0, 1.0));
+            }
+            _ => {
+                let (top_c, bot_c) = if is_unavailable {
+                    if tokens.dark {
+                        (Color::hex(0x191A1F), Color::hex(0x131418))
+                    } else {
+                        (Color::hex(0x373942), Color::hex(0x282A31))
+                    }
+                } else if tokens.dark {
+                    (Color::hex(0x1E2028), Color::hex(0x111216))
+                } else {
+                    (Color::hex(0x2C2E38), Color::hex(0x1B1D24))
+                };
+                ui.painter()
+                    .gradient(card_rect, Corner::Radius(16.0), top_c, bot_c, vec2(0.0, 1.0));
+            }
         }
     }
     ui.painter().stroke(
@@ -623,110 +673,201 @@ pub fn paint_video_card(
         Color::white(if is_unavailable { 0.08 } else { 0.14 }),
     );
 
-    if !is_unavailable {
-        // Centered frosted Play / Download circle (dimmed & non-interactive while downloading).
-        let hovered_action = resp.hovered && !is_downloading;
-        let play_d = if hovered_action { 50.0 } else { 46.0 };
-        let play_rect = Rect::from_center_size(card_rect.center(), Vec2::splat(play_d));
+    if is_playing {
+        let (elapsed_s, duration_opt) = video
+            .elapsed_and_duration(&att.guid)
+            .unwrap_or((0.0, None));
+
+        // 1. Subtle thin white progress bar (`2.5 pt`) along the bottom inset.
+        if let Some(dur) = duration_opt.filter(|&d| d > 0.05) {
+            let frac = (elapsed_s / dur).clamp(0.0, 1.0) as f32;
+            let track_rect = Rect::from_min_size(
+                vec2(card_rect.min.x + 10.0, card_rect.max.y - 8.5),
+                vec2((card_rect.width() - 20.0).max(20.0), 2.5),
+            );
+            ui.painter()
+                .fill(track_rect, Corner::Capsule, Color::white(0.28));
+            let fill_w = (track_rect.width() * frac).max(2.5);
+            let fill_rect = Rect::from_min_size(track_rect.min, vec2(fill_w, track_rect.height()));
+            ui.painter()
+                .fill(fill_rect, Corner::Capsule, Color::white(0.92));
+        }
+
+        // 2. Compact translucent bottom-right time pill (`0:04 / 0:18`, or hover expand hint).
+        let time_text = if resp.hovered {
+            "Double-click to expand".to_owned()
+        } else {
+            match duration_opt {
+                Some(dur) => format!("{} / {}", format_video_time(elapsed_s), format_video_time(dur)),
+                None => format_video_time(elapsed_s),
+            }
+        };
+        let tl = ui.layout_text(&time_text, &TextStyle::new(10.5).weight(Weight::Medium));
+        let pill_w = (tl.size.x + 12.0).min(card_rect.width() - 20.0);
+        let pill_rect = Rect::from_min_size(
+            vec2(card_rect.max.x - pill_w - 8.0, card_rect.max.y - 31.0),
+            vec2(pill_w, 18.0),
+        );
+        ui.painter()
+            .fill(pill_rect, Corner::Capsule, Color::black(0.56));
+        ui.painter()
+            .text_centered(pill_rect, &tl, Color::WHITE, 1.0);
+
+        // 3. Compact translucent top-right Mute/Unmute circular pill (`26×26 pt`).
+        let muted = video.is_muted();
         ui.painter().fill(
-            play_rect,
+            mute_rect,
             Corner::Capsule,
-            Color::black(if hovered_action { 0.62 } else { 0.48 }),
+            Color::black(if mute_hovered { 0.68 } else { 0.50 }),
         );
         ui.painter().stroke(
-            play_rect,
+            mute_rect,
             Corner::Capsule,
-            1.0,
-            Color::white(if is_downloading { 0.22 } else { 0.32 }),
+            0.75,
+            Color::white(if mute_hovered { 0.36 } else { 0.22 }),
         );
-        let center_icon = if is_ready {
-            Icon::Play
-        } else {
-            Icon::Download
-        };
-        let icon_offset = if is_ready {
-            vec2(2.0, 0.0)
-        } else {
-            Vec2::ZERO
-        };
         ui.painter().icon(
-            play_rect.center() + icon_offset,
-            20.0,
-            center_icon,
-            if is_downloading {
-                Color::white(0.55)
+            mute_rect.center(),
+            13.0,
+            Icon::Volume,
+            if muted { Color::white(0.52) } else { Color::WHITE },
+        );
+        if muted {
+            ui.painter().line(
+                mute_rect.center() + vec2(-5.5, -5.5),
+                mute_rect.center() + vec2(5.5, 5.5),
+                1.6,
+                Color::WHITE,
+            );
+        }
+
+        // 4. Centered frosted Pause glyph ONLY while hovered so playback stays unobstructed.
+        if resp.hovered {
+            let pause_rect = Rect::from_center_size(card_rect.center(), Vec2::splat(46.0));
+            ui.painter()
+                .fill(pause_rect, Corner::Capsule, Color::black(0.56));
+            ui.painter()
+                .stroke(pause_rect, Corner::Capsule, 1.0, Color::white(0.30));
+            ui.painter()
+                .icon(pause_rect.center(), 19.0, Icon::Pause, Color::WHITE);
+        }
+    } else {
+        if !is_unavailable {
+            // Centered frosted Play / Download circle (dimmed & non-interactive while downloading).
+            let hovered_action = resp.hovered && !is_downloading;
+            let play_d = if hovered_action { 50.0 } else { 46.0 };
+            let play_rect = Rect::from_center_size(card_rect.center(), Vec2::splat(play_d));
+            ui.painter().fill(
+                play_rect,
+                Corner::Capsule,
+                Color::black(if hovered_action { 0.62 } else { 0.48 }),
+            );
+            ui.painter().stroke(
+                play_rect,
+                Corner::Capsule,
+                1.0,
+                Color::white(if is_downloading { 0.22 } else { 0.32 }),
+            );
+            let center_icon = if is_ready {
+                Icon::Play
+            } else {
+                Icon::Download
+            };
+            let icon_offset = if is_ready {
+                vec2(2.0, 0.0)
+            } else {
+                Vec2::ZERO
+            };
+            ui.painter().icon(
+                play_rect.center() + icon_offset,
+                20.0,
+                center_icon,
+                if is_downloading {
+                    Color::white(0.55)
+                } else {
+                    Color::WHITE
+                },
+            );
+        }
+
+        // Bottom-right translucent badge showing video size / download state / unavailability.
+        let badge_text = if is_ready {
+            match att.size {
+                Some(sz) => format!("Video · {}", format_bytes(sz)),
+                None => "Video".to_owned(),
+            }
+        } else if is_downloading {
+            match att.size {
+                Some(sz) => format!("Video · {} · Downloading…", format_bytes(sz)),
+                None => "Video · Downloading…".to_owned(),
+            }
+        } else if is_unavailable {
+            match att.size {
+                Some(sz) => format!("Video · {} · Not in iCloud", format_bytes(sz)),
+                None => "Video · Not in iCloud".to_owned(),
+            }
+        } else {
+            match att.size {
+                Some(sz) => format!("Video · {} · Download", format_bytes(sz)),
+                None => "Video · Download".to_owned(),
+            }
+        };
+        let bl = ui.layout_text(&badge_text, &TextStyle::new(11.0).weight(Weight::Medium));
+        let pill_w = (bl.size.x + 14.0).min(card_rect.width() - 16.0);
+        let pill_bottom_inset = if is_downloading { 32.0 } else { 26.0 };
+        let pill_rect = Rect::from_min_size(
+            vec2(
+                card_rect.max.x - pill_w - 8.0,
+                card_rect.max.y - pill_bottom_inset,
+            ),
+            vec2(pill_w, 19.0),
+        );
+        ui.painter().fill(
+            pill_rect,
+            Corner::Capsule,
+            Color::black(if is_unavailable { 0.42 } else { 0.55 }),
+        );
+        ui.painter().text_centered(
+            pill_rect,
+            &bl,
+            if is_unavailable {
+                Color::white(0.68)
             } else {
                 Color::WHITE
             },
+            1.0,
         );
+
+        // Subtle progress bar along the bottom edge while downloading.
+        if let Some(frac) = download_progress.filter(|_| is_downloading) {
+            let track_rect = Rect::from_min_size(
+                vec2(card_rect.min.x + 10.0, card_rect.max.y - 9.0),
+                vec2((card_rect.width() - 20.0).max(20.0), 4.0),
+            );
+            let fill_w = (track_rect.width() * frac.clamp(0.08, 1.0)).max(8.0);
+            let fill_rect = Rect::from_min_size(track_rect.min, vec2(fill_w, track_rect.height()));
+            ui.painter()
+                .fill(track_rect, Corner::Capsule, Color::white(0.20));
+            ui.painter()
+                .fill(fill_rect, Corner::Capsule, tokens.imessage_blue_solid);
+        }
     }
 
-    // Bottom-right translucent badge showing video size / download state / unavailability.
-    let badge_text = if is_ready {
-        match att.size {
-            Some(sz) => format!("Video · {}", format_bytes(sz)),
-            None => "Video".to_owned(),
-        }
-    } else if is_downloading {
-        match att.size {
-            Some(sz) => format!("Video · {} · Downloading…", format_bytes(sz)),
-            None => "Video · Downloading…".to_owned(),
-        }
-    } else if is_unavailable {
-        match att.size {
-            Some(sz) => format!("Video · {} · Not in iCloud", format_bytes(sz)),
-            None => "Video · Not in iCloud".to_owned(),
-        }
-    } else {
-        match att.size {
-            Some(sz) => format!("Video · {} · Download", format_bytes(sz)),
-            None => "Video · Download".to_owned(),
-        }
-    };
-    let bl = ui.layout_text(&badge_text, &TextStyle::new(11.0).weight(Weight::Medium));
-    let pill_w = (bl.size.x + 14.0).min(card_rect.width() - 16.0);
-    let pill_bottom_inset = if is_downloading { 32.0 } else { 26.0 };
-    let pill_rect = Rect::from_min_size(
-        vec2(
-            card_rect.max.x - pill_w - 8.0,
-            card_rect.max.y - pill_bottom_inset,
-        ),
-        vec2(pill_w, 19.0),
-    );
-    ui.painter().fill(
-        pill_rect,
-        Corner::Capsule,
-        Color::black(if is_unavailable { 0.42 } else { 0.55 }),
-    );
-    ui.painter().text_centered(
-        pill_rect,
-        &bl,
-        if is_unavailable {
-            Color::white(0.68)
-        } else {
-            Color::WHITE
-        },
-        1.0,
-    );
-
-    // Subtle progress bar along the bottom edge while downloading.
-    if let Some(frac) = download_progress.filter(|_| is_downloading) {
-        let track_rect = Rect::from_min_size(
-            vec2(card_rect.min.x + 10.0, card_rect.max.y - 9.0),
-            vec2((card_rect.width() - 20.0).max(20.0), 4.0),
-        );
-        let fill_w = (track_rect.width() * frac.clamp(0.08, 1.0)).max(8.0);
-        let fill_rect = Rect::from_min_size(track_rect.min, vec2(fill_w, track_rect.height()));
-        ui.painter()
-            .fill(track_rect, Corner::Capsule, Color::white(0.20));
-        ui.painter()
-            .fill(fill_rect, Corner::Capsule, tokens.imessage_blue_solid);
-    }
-
-    if resp.clicked && !is_downloading && !is_unavailable {
+    // Interaction dispatch: Mute pill first, then double-click external open, then single-click inline toggle.
+    if mute_clicked {
+        video.toggle_mute();
+        ui.ctx.request_repaint();
+    } else if !is_downloading && !is_unavailable {
         if let Some(path) = ready_path {
-            open_local_file(&path);
-        } else {
+            if resp.double_clicked {
+                video.stop(Some(ui.ctx));
+                video.clear_paused_position(&att.guid);
+                video.suppress_click_after_double_click(&att.guid, ui.ctx.time);
+                open_local_file(&path);
+            } else if resp.clicked && !video.take_suppressed_click(&att.guid, ui.ctx.time) {
+                video.toggle_play(&att.guid, &path, Some(ui.ctx));
+            }
+        } else if resp.clicked {
             backend.send(BackendCommand::DownloadAttachment {
                 chat_id: msg.chat_id.clone(),
                 msg_guid: msg.guid.clone(),

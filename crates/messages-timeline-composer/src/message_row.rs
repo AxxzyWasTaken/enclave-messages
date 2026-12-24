@@ -22,11 +22,12 @@ use rust_glass::prelude::{Color, Corner, Rect, Sense, TextStyle, Ui, Vec2, Weigh
 
 use crate::clustering::{format_clock_time, vertical_gap_after_cluster};
 use crate::media_cards::{
-    AudioPlaybackState, is_image_attachment, is_video_attachment, measure_file_card_width,
-    paint_audio_waveform_pill, paint_balloon_card, paint_file_card, paint_inline_photo,
-    paint_video_card, truncate_ellipsis,
+    AudioPlaybackState, fit_video_card_size, is_image_attachment, is_video_attachment,
+    measure_file_card_width, paint_audio_waveform_pill, paint_balloon_card, paint_file_card,
+    paint_inline_photo, paint_video_card, truncate_ellipsis,
 };
 use crate::tapback_ui::paint_bubble_tapback_badges;
+use crate::video_player::InlineVideoState;
 use crate::virtual_list::HIGHLIGHT_PULSE_DURATION_S;
 
 const ROW_PAD_X: f32 = 18.0;
@@ -53,6 +54,7 @@ pub struct MessageRowContext<'a> {
     pub photo_counter: &'a mut usize,
     pub marked_first_photo_bubble: &'a mut bool,
     pub audio: &'a mut AudioPlaybackState,
+    pub video: &'a mut InlineVideoState,
     pub local_poll_votes: &'a mut HashMap<String, String>,
     pub bubble_effect_replays: &'a mut HashMap<String, f64>,
     pub hover_since: &'a mut Option<(String, f64)>,
@@ -382,10 +384,10 @@ fn paint_message_item(
             secondary_clicked |= sec;
         }
 
-        // 6a-2. Inline Video poster cards.
+        // 6a-2. Inline Video cards (single-click inline playback, double-click external open).
         for att in &video_atts {
             let vid_w_cap = bubble_max_w.min(280.0);
-            let est_size = estimate_video_size(ui, ctx.textures, att, vid_w_cap);
+            let est_size = estimate_video_size(ui, ctx.textures, ctx.video, att, vid_w_cap);
             let row_rect = ui.allocate(vec2(avail_w, est_size.y + 3.0));
             let vx = if item.is_from_me {
                 row_rect.min.x + content_right - est_size.x
@@ -400,6 +402,7 @@ fn paint_message_item(
                 vec2(vx, row_rect.min.y),
                 vid_w_cap,
                 dl_progress,
+                ctx.video,
                 ctx.backend,
                 ctx.textures,
                 ctx.tokens,
@@ -1261,31 +1264,22 @@ fn lookup_contact_avatar(
 fn estimate_video_size(
     ui: &mut Ui,
     textures: &mut TextureCache,
+    video: &InlineVideoState,
     att: &messages_types::StoredAttachment,
     max_w: f32,
 ) -> Vec2 {
-    let max_w = max_w.clamp(160.0, 280.0);
-    let max_h = 240.0f32;
     if let Some(p) = att.local_path.as_deref() {
         let thumb = crate::media_cards::video_thumbnail_path(std::path::Path::new(p));
-        if thumb.exists() {
-            if let TextureState::Ready(entry) =
+        if thumb.exists()
+            && let TextureState::Ready(entry) =
                 textures.get_or_request(ui.ctx, &thumb, ImageRole::TimelineThumb)
-            {
-                if entry.width > 0 && entry.height > 0 {
-                    let aspect = entry.width as f32 / entry.height as f32;
-                    let mut w = max_w;
-                    let mut h = w / aspect;
-                    if h > max_h {
-                        h = max_h;
-                        w = h * aspect;
-                    }
-                    return vec2(w.clamp(140.0, max_w), h.clamp(100.0, max_h));
-                }
-            }
+            && entry.width > 0
+            && entry.height > 0
+        {
+            return fit_video_card_size(Some((entry.width, entry.height)), max_w);
         }
     }
-    vec2(max_w.min(248.0), 164.0)
+    fit_video_card_size(video.dimensions_for(&att.guid), max_w)
 }
 
 fn estimate_photo_size(

@@ -10,5 +10,6 @@ messages-types.workspace = true
 messages-theme.workspace = true
 rust-glass.workspace = true
 unicode-segmentation.workspace = true
+serde_json.workspace = true
 rfd.workspace = true
 log.workspace = true

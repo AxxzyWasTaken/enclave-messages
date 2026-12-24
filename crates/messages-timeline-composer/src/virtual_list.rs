@@ -26,6 +26,7 @@ use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
 use crate::clustering::{build_timeline_rows, vertical_gap_after_cluster};
 use crate::media_cards::AudioPlaybackState;
 use crate::message_row::{MessageRowContext, paint_timeline_row};
+use crate::video_player::InlineVideoState;
 
 /// Maximum readable content column width on ultrawide monitors.
 pub const TIMELINE_MAX_COLUMN_W: f32 = 860.0;
@@ -274,6 +275,8 @@ pub struct TimelineState {
     pub bubble_effect_replays: HashMap<String, f64>,
     /// Local interactive state for audio waveform playback & scrubbing.
     pub audio: AudioPlaybackState,
+    /// Local interactive state for inline video card playback.
+    pub video: InlineVideoState,
     /// Local interactive poll vote overrides (`(msg_guid, option_id) -> voted`).
     pub local_poll_votes: HashMap<String, String>,
     /// Last screen rect of the bubble that triggered a screen effect (for Lasers/Spotlight origin).
@@ -353,7 +356,12 @@ impl TimelineState {
     }
 
     /// Synchronize rows & prefix-sum index with the active chat's messages and typers.
-    fn sync_rows(&mut self, state: &UiState, column_width: f32) {
+    fn sync_rows(
+        &mut self,
+        state: &UiState,
+        column_width: f32,
+        ctx: Option<&mut rust_glass::prelude::Context>,
+    ) {
         let chat_id = state.selected_chat_id.as_deref();
         let chat_changed = self.active_chat_id.as_deref() != chat_id;
 
@@ -415,6 +423,7 @@ impl TimelineState {
         }
 
         if chat_changed {
+            self.video.stop(ctx);
             self.active_chat_id = chat_id.map(str::to_owned);
             self.pinned_to_bottom = true;
             self.scroll_initialized = false;
@@ -542,8 +551,11 @@ pub fn paint_timeline(
     // Compute centered readable column width.
     let column_width = stage_rect.width().min(TIMELINE_MAX_COLUMN_W).max(260.0);
 
-    // Sync timeline rows & prefix-sum index with active conversation.
-    timeline.sync_rows(state, column_width);
+    // Sync timeline rows & prefix-sum index with active conversation (stops inline video on chat change).
+    timeline.sync_rows(state, column_width, Some(ui.ctx));
+
+    // Upload new decoded video frames (freeing previous GPU texture) and reap finished processes.
+    timeline.video.poll_texture(ui.ctx);
 
     // Empty / new-chat placeholder when no messages exist yet.
     if timeline.rows.is_empty() {
@@ -626,7 +638,6 @@ pub fn paint_timeline(
         let total_h = timeline.index.total_height();
         let total_content_h = total_h + header_inset + compose_inset;
         let max_scroll = (total_content_h - view_h).max(0.0);
-        current_max_scroll = max_scroll;
 
         // Read existing scroll offset before applying any jump/pin adjustments.
         let mut cur_y = scroll_offset(ui, TIMELINE_SCROLL_ID).y;
@@ -675,7 +686,6 @@ pub fn paint_timeline(
             cur_y = max_scroll;
         }
         timeline.last_total_content_h = total_content_h;
-        current_scroll_y = cur_y;
 
         // Compute O(log N) visible range with overscan.
         let vis_top = (cur_y - header_inset - OVERSCAN_PT).max(0.0);
@@ -737,6 +747,7 @@ pub fn paint_timeline(
                     photo_counter: &mut photo_counter,
                     marked_first_photo_bubble: &mut marked_first_photo_bubble,
                     audio: &mut timeline.audio,
+                    video: &mut timeline.video,
                     local_poll_votes: &mut timeline.local_poll_votes,
                     bubble_effect_replays: &mut timeline.bubble_effect_replays,
                     hover_since: &mut timeline.hover_since,

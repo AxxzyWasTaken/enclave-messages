@@ -7,6 +7,7 @@ pub mod composer_edit;
 pub mod media_cards;
 pub mod message_row;
 pub mod tapback_ui;
+pub mod video_player;
 pub mod virtual_list;
 
 pub use clustering::{
@@ -30,6 +31,10 @@ pub use tapback_ui::{
     CLASSIC_TAPBACKS, GroupedTapback, QUICK_EMOJI_GRID, TapbackDetailsTarget, TapbackOverlayState,
     dispatch_toggle_reaction, group_reactions, is_own_reaction, paint_bubble_tapback_badges,
     paint_tapback_overlay, user_has_reaction,
+};
+pub use video_player::{
+    DEFAULT_VIDEO_FPS, InlineVideoState, MAX_VIDEO_DECODE_EDGE, VideoMeta, compute_target_dims,
+    format_video_time, parse_ffprobe_video_meta, parse_fps, probe_video_meta,
 };
 pub use virtual_list::{
     HeightIndex, HIGHLIGHT_PULSE_DURATION_S, TIMELINE_MAX_COLUMN_W, TIMELINE_SCROLL_ID,
