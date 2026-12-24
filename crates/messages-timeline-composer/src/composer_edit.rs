@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use messages_types::ThemeTokens;
+use messages_types::{ThemeTokens, normalize_pasted_text, read_system_clipboard_text};
 use rust_glass::accessibility::Role;
 use rust_glass::animation::Tuning;
 use rust_glass::context::{Cursor, HostCommand, Id, Sense};
@@ -262,6 +262,7 @@ impl ComposerEditState {
             return (out, None, false);
         }
 
+        let cmd = (mods.command || mods.super_key) && !mods.alt;
         match key {
             Key::Backspace | Key::Delete => {
                 if self.cursor == self.anchor {
@@ -291,7 +292,7 @@ impl ComposerEditState {
                 self.last_caret = self.cursor;
                 out.changed = true;
             }
-            Key::Enter if mods.command => {
+            Key::Enter if cmd => {
                 out.open_effect_picker = true;
             }
             Key::Enter => {
@@ -304,21 +305,21 @@ impl ComposerEditState {
                     drop_focus = true;
                 }
             }
-            Key::Char('a') if mods.command => {
+            Key::Char('a') if cmd => {
                 self.anchor = 0;
                 self.cursor = text.len();
             }
-            Key::Char('z') if mods.command => {
+            Key::Char('z') if cmd => {
                 if self.step_history(mods.shift, text) {
                     out.changed = true;
                 }
             }
-            Key::Char('y') if mods.command => {
+            Key::Char('y') if cmd => {
                 if self.step_history(true, text) {
                     out.changed = true;
                 }
             }
-            Key::Char(c @ ('c' | 'x')) if mods.command => {
+            Key::Char(c @ ('c' | 'x')) if cmd => {
                 let (a, b) = self.selection_range();
                 if a != b {
                     copied = Some(text[a..b].to_owned());
@@ -330,9 +331,9 @@ impl ComposerEditState {
                     }
                 }
             }
-            Key::Char('b') if mods.command => out.toggle_bold = true,
-            Key::Char('i') if mods.command => out.toggle_italic = true,
-            Key::Char('u') if mods.command => out.toggle_underline = true,
+            Key::Char('b') if cmd => out.toggle_bold = true,
+            Key::Char('i') if cmd => out.toggle_italic = true,
+            Key::Char('u') if cmd => out.toggle_underline = true,
             _ => {}
         }
 
@@ -396,13 +397,21 @@ impl ComposerEditState {
 
         if resp.focused && preedit.is_none() {
             let keys = ui.ctx.input.keys.clone();
-            let shift_held = ui.ctx.input.modifiers.shift;
             let raw_text = std::mem::take(&mut ui.ctx.input.text);
-            // Filter stray '\r'/'\n' on plain Enter so winit's Event::Text never injects a newline when submitting.
-            let typed: String = raw_text
-                .chars()
-                .filter(|c| !c.is_control() || (shift_held && *c == '\n'))
-                .collect();
+            // Filter stray '\r'/'\n' only on plain Enter so winit's Event::Text never injects a
+            // newline when submitting, while preserving multiline newlines from clipboard paste.
+            let has_plain_enter = keys.iter().any(|(k, m)| *k == Key::Enter && !m.shift);
+            let typed = if has_plain_enter {
+                raw_text
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>()
+            } else {
+                normalize_pasted_text(&raw_text)
+            };
+            let has_paste_key = keys.iter().any(|(k, m)| {
+                *k == Key::Char('v') && (m.command || m.ctrl || m.super_key) && !m.alt
+            });
 
             let nav_layout = if keys.iter().any(|(k, _)| matches!(k, Key::Up | Key::Down)) {
                 Some(ui.layout_text(text, &style))
@@ -453,6 +462,12 @@ impl ComposerEditState {
             if !typed.is_empty() && !out.submitted {
                 self.insert_text(text, &typed, now);
                 out.changed = true;
+            } else if has_paste_key && !out.submitted {
+                // Fallback for Wayland/X11 when rust-glass did not already emit Event::Paste.
+                if let Some(pasted) = read_system_clipboard_text() {
+                    self.insert_text(text, &pasted, now);
+                    out.changed = true;
+                }
             }
         }
 
@@ -748,5 +763,92 @@ mod tests {
         assert!(rects[0].width() > 4.0 && rects[0].height() > 10.0);
         assert!(rects[1].width() > 4.0 && rects[1].height() > 10.0);
         assert!(rects[1].min.y > rects[0].min.y);
+    }
+
+    #[test]
+    fn super_key_shortcuts_select_copy_cut_undo_redo() {
+        let mut edit = ComposerEditState::new();
+        let mut text = String::new();
+        edit.insert_text(&mut text, "hello wayland", 1.0);
+
+        let super_mod = Modifiers {
+            super_key: true,
+            ..Default::default()
+        };
+
+        // Super+A selects all.
+        let _ = edit.apply_key(&mut text, Key::Char('a'), super_mod, 1.1, false, None);
+        assert_eq!(edit.selection_range(), (0, text.len()));
+
+        // Super+C copies selected text without modifying buffer.
+        let (out_c, copied_c, _) =
+            edit.apply_key(&mut text, Key::Char('c'), super_mod, 1.2, false, None);
+        assert!(!out_c.changed);
+        assert_eq!(copied_c.as_deref(), Some("hello wayland"));
+        assert_eq!(text, "hello wayland");
+
+        // Super+X cuts selected text.
+        let (out_x, copied_x, _) =
+            edit.apply_key(&mut text, Key::Char('x'), super_mod, 1.3, false, None);
+        assert!(out_x.changed);
+        assert_eq!(copied_x.as_deref(), Some("hello wayland"));
+        assert_eq!(text, "");
+
+        // Super+Z undoes the cut, Super+Y redoes it.
+        let (out_z, _, _) = edit.apply_key(&mut text, Key::Char('z'), super_mod, 1.4, false, None);
+        assert!(out_z.changed);
+        assert_eq!(text, "hello wayland");
+        let (out_y, _, _) = edit.apply_key(&mut text, Key::Char('y'), super_mod, 1.5, false, None);
+        assert!(out_y.changed);
+        assert_eq!(text, "");
+    }
+
+    #[test]
+    fn multiline_paste_preserves_newlines_in_composer_show() {
+        use rust_glass::input::Event;
+        use rust_glass::prelude::{Order, rect};
+
+        let mut ctx = rust_glass::Context::new();
+        let mut edit = ComposerEditState::new();
+        let mut text = String::new();
+        let tok = messages_theme::tokens(true);
+        let id = Id::new("test_composer_paste");
+        let box_rect = rect(10.0, 10.0, 320.0, 60.0);
+
+        // Focus composer and paste multiline text with CRLF.
+        ctx.begin_frame(
+            vec2(400.0, 200.0),
+            1.0,
+            0.1,
+            &[Event::Paste("line one\r\nline two\nline three".into())],
+        );
+        let out_paste = {
+            let layer = ctx.layer(Id::new("paste_layer"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("paste_ui"), box_rect);
+            edit.show(&mut ui, id, box_rect, &mut text, "iMessage", false, true, &tok)
+        };
+        let _ = ctx.end_frame();
+        assert!(out_paste.changed);
+        assert_eq!(text, "line one\nline two\nline three");
+
+        // Plain Enter with stray '\n' text submits without appending an extra newline.
+        ctx.begin_frame(
+            vec2(400.0, 200.0),
+            1.0,
+            0.2,
+            &[
+                Event::Modifiers(Modifiers::default()),
+                Event::Key(Key::Enter),
+                Event::Text("\n".into()),
+            ],
+        );
+        let out_enter = {
+            let layer = ctx.layer(Id::new("paste_layer"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("paste_ui"), box_rect);
+            edit.show(&mut ui, id, box_rect, &mut text, "iMessage", false, false, &tok)
+        };
+        let _ = ctx.end_frame();
+        assert!(out_enter.submitted);
+        assert_eq!(text, "line one\nline two\nline three");
     }
 }

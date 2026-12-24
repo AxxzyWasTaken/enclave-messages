@@ -12,9 +12,9 @@
 //!   deadline and `45s` refresh cap, 0% idle CPU)
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1063,26 +1063,28 @@ pub fn paint_composer_capsule(
                     "iMessage"
                 };
 
-                // On `Ctrl+V` while the composer input is focused, attempt clipboard image paste
-                // before falling through to plain text paste (never polled per-frame).
+                // On `Ctrl+V` / `Super+V` while the composer input is focused, attempt clipboard
+                // image paste ONLY when no pasted text was already delivered (so apps offering
+                // both text and PNG paste text cleanly and never run image probes twice).
                 let has_ctrl_v = ui.ctx.input.keys.iter().any(|(k, m)| {
-                    *k == Key::Char('v') && (m.command || m.ctrl) && !m.alt
+                    *k == Key::Char('v') && (m.command || m.ctrl || m.super_key) && !m.alt
                 });
-                let mut image_pasted_this_frame = false;
-                if has_ctrl_v
-                    && (composer.input_focused || request_focus)
-                    && let Some(att) = try_paste_clipboard_image()
-                {
-                    let draft = state.active_draft_mut();
-                    if !draft.staged_files.contains(&att.path) {
-                        draft.staged_files.push(att.path);
+                let had_pasted_text = !ui.ctx.input.text.is_empty();
+                let mut tried_image_paste = false;
+                if has_ctrl_v && !had_pasted_text && (composer.input_focused || request_focus) {
+                    tried_image_paste = true;
+                    if let Some(att) = try_paste_clipboard_image() {
+                        let draft = state.active_draft_mut();
+                        if !draft.staged_files.contains(&att.path) {
+                            draft.staged_files.push(att.path);
+                        }
+                        ui.ctx.input.keys.retain(|(k, m)| {
+                            !(*k == Key::Char('v')
+                                && (m.command || m.ctrl || m.super_key)
+                                && !m.alt)
+                        });
+                        ui.ctx.request_repaint();
                     }
-                    ui.ctx.input.keys.retain(|(k, m)| {
-                        !(*k == Key::Char('v') && (m.command || m.ctrl) && !m.alt)
-                    });
-                    ui.ctx.input.text.clear();
-                    ui.ctx.request_repaint();
-                    image_pasted_this_frame = true;
                 }
 
                 let edit_out = {
@@ -1100,7 +1102,8 @@ pub fn paint_composer_capsule(
                 };
                 composer.input_focused = edit_out.focused;
                 if has_ctrl_v
-                    && !image_pasted_this_frame
+                    && !had_pasted_text
+                    && !tried_image_paste
                     && edit_out.focused
                     && let Some(att) = try_paste_clipboard_image()
                 {
@@ -1109,7 +1112,7 @@ pub fn paint_composer_capsule(
                         draft.staged_files.push(att.path);
                     }
                     ui.ctx.input.keys.retain(|(k, m)| {
-                        !(*k == Key::Char('v') && (m.command || m.ctrl) && !m.alt)
+                        !(*k == Key::Char('v') && (m.command || m.ctrl || m.super_key) && !m.alt)
                     });
                     ui.ctx.request_repaint();
                 }
@@ -2240,40 +2243,21 @@ fn is_valid_image_magic(mime_type: &str, bytes: &[u8]) -> bool {
 }
 
 fn read_bounded_stdout(cmd: &mut Command, max_bytes: usize) -> Option<Vec<u8>> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let mut buf = Vec::new();
-    let read_res = stdout.take((max_bytes + 1) as u64).read_to_end(&mut buf);
-    if read_res.is_err() || buf.len() > max_bytes {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    let status = child.wait().ok()?;
-    if !status.success() || buf.is_empty() {
-        return None;
-    }
-    Some(buf)
+    messages_types::read_bounded_stdout_with_timeout(
+        cmd,
+        max_bytes,
+        messages_types::CLIPBOARD_PASTE_TIMEOUT,
+    )
 }
 
 fn read_clipboard_image_bytes() -> Option<(&'static str, Vec<u8>)> {
     let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     if has_wayland {
-        let list_out = Command::new("wl-paste")
-            .arg("--list-types")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !list_out.status.success() {
-            return None;
-        }
-        let mime = select_clipboard_image_mime(&String::from_utf8_lossy(&list_out.stdout))?;
+        let list_bytes = read_bounded_stdout(
+            Command::new("wl-paste").arg("--list-types"),
+            64 * 1024,
+        )?;
+        let mime = select_clipboard_image_mime(&String::from_utf8_lossy(&list_bytes))?;
         let bytes = read_bounded_stdout(
             Command::new("wl-paste").args(["--type", mime]),
             MAX_CLIPBOARD_IMAGE_BYTES,

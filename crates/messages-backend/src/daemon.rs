@@ -918,6 +918,7 @@ impl ActiveDaemonState {
                     for_uuid,
                     status,
                     error,
+                    ..
                 } => {
                     let detail = error.unwrap_or_else(|| format!("status={status:?}"));
                     log::error!(

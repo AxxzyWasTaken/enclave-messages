@@ -2,7 +2,7 @@
 //! MMCS attachment transfers, CloudKit Messages-in-iCloud sync, Doctor diagnostics,
 //! and guided 4-step account setup with Apple Silicon SEP BAA auto-detection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::thread::{self, JoinHandle};
@@ -382,6 +382,92 @@ pub fn resolve_state_dir(explicit: Option<PathBuf>) -> PathBuf {
 // Background worker state machine
 // ---------------------------------------------------------------------------
 
+const RECENT_OUTBOUND_RETRY_CAP: usize = 32;
+
+/// Planned single-device resend triggered by a `c=120` Tetra decryption error.
+#[derive(Clone, Debug)]
+struct C120RetryPlan {
+    guid: String,
+    sender: Option<String>,
+    sender_token: Vec<u8>,
+    msg: IMMessage,
+}
+
+/// Bounded ring of recently sent outbound `IMMessage`s with a strict 1-retry cap
+/// per `(UPPERCASE_GUID, device_token)` for `c=120` Tetra decryption recovery.
+#[derive(Default)]
+struct OutboundRetryCache {
+    entries: VecDeque<(String, IMMessage)>,
+    retried: HashSet<(String, Vec<u8>)>,
+}
+
+impl OutboundRetryCache {
+    fn record(&mut self, msg: &IMMessage) {
+        let key = msg.id.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return;
+        }
+        self.entries.retain(|(existing, _)| existing != &key);
+        self.entries.push_back((key, msg.clone()));
+        while self.entries.len() > RECENT_OUTBOUND_RETRY_CAP {
+            if let Some((evicted_guid, _)) = self.entries.pop_front() {
+                self.retried.retain(|(g, _)| g != &evicted_guid);
+            }
+        }
+    }
+
+    fn plan_c120_retry(
+        &mut self,
+        for_uuid: Option<&str>,
+        status: Option<i64>,
+        error: Option<&str>,
+        sender: Option<&str>,
+        sender_token: Option<&[u8]>,
+    ) -> Option<C120RetryPlan> {
+        if !is_tetra_decryption_error(status, error) {
+            return None;
+        }
+        let guid = for_uuid?.trim().to_ascii_uppercase();
+        if guid.is_empty() {
+            return None;
+        }
+        let token = sender_token?;
+        if token.is_empty() {
+            return None;
+        }
+        let msg = self
+            .entries
+            .iter()
+            .rev()
+            .find(|(g, _)| g == &guid)
+            .map(|(_, m)| m.clone())?;
+        let retry_key = (guid.clone(), token.to_vec());
+        if !self.retried.insert(retry_key) {
+            return None;
+        }
+        Some(C120RetryPlan {
+            guid,
+            sender: sender
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            sender_token: token.to_vec(),
+            msg,
+        })
+    }
+}
+
+fn is_tetra_decryption_error(status: Option<i64>, error: Option<&str>) -> bool {
+    status == Some(200) || error.is_some_and(|e| e.contains("Tetra"))
+}
+
+fn filter_targets_for_token(targets: Vec<DeviceTarget>, failing_token: &[u8]) -> Vec<DeviceTarget> {
+    targets
+        .into_iter()
+        .filter(|t| t.push_token.as_slice() == failing_token)
+        .collect()
+}
+
 struct BackendWorker {
     state_dir: PathBuf,
     cmd_rx: Receiver<WorkerMsg>,
@@ -411,6 +497,7 @@ struct BackendWorker {
     sent_played_receipts: HashSet<String>,
     attachment_xml_cache: HashMap<(String, String), AttachmentXml>,
     device_target_cache: HashMap<String, Vec<DeviceTarget>>,
+    recent_outbound: OutboundRetryCache,
     in_flight_downloads: HashSet<String>,
     pending_mmcs_downloads: Vec<(String, String, String)>,
     missing_cloud_assets: HashSet<String>,
@@ -519,6 +606,7 @@ impl BackendWorker {
             sent_played_receipts: HashSet::new(),
             attachment_xml_cache: HashMap::new(),
             device_target_cache: HashMap::new(),
+            recent_outbound: OutboundRetryCache::default(),
             in_flight_downloads: HashSet::new(),
             pending_mmcs_downloads: Vec::new(),
             missing_cloud_assets: HashSet::new(),
@@ -2503,7 +2591,12 @@ impl BackendWorker {
 
         let mmcs_cfg = build_mmcs_config(&self.state_dir);
 
-        let result: ImsgResult<(String, Vec<StoredAttachment>, Option<ParsedBalloon>)> = (|| {
+        let result: ImsgResult<(
+            String,
+            Vec<StoredAttachment>,
+            Option<ParsedBalloon>,
+            Option<IMMessage>,
+        )> = (|| {
             if !req.attachments.is_empty() {
                 let mut uploaded_xmls = Vec::with_capacity(req.attachments.len());
                 let mut stored_atts = Vec::with_capacity(req.attachments.len());
@@ -2642,7 +2735,7 @@ impl BackendWorker {
                         }
                     }
                 };
-                Ok((wire_guid, stored_atts, None))
+                Ok((wire_guid, stored_atts, None, Some(msg)))
             } else if let Some(url) = &req.url_preview {
                 let mut attempt = 0u8;
                 let (wire_guid, payload) = loop {
@@ -2684,6 +2777,7 @@ impl BackendWorker {
                     wire_guid,
                     Vec::new(),
                     Some(ParsedBalloon::UrlPreview(payload)),
+                    None,
                 ))
             } else {
                 let mut msg = if !req.rich_runs.is_empty() {
@@ -2734,12 +2828,16 @@ impl BackendWorker {
                         }
                     }
                 };
-                Ok((wire_guid, Vec::new(), None))
+                Ok((wire_guid, Vec::new(), None, Some(msg)))
             }
         })();
 
         match result {
-            Ok((wire_guid, stored_atts, balloon)) => {
+            Ok((wire_guid, stored_atts, balloon, sent_msg)) => {
+                if let Some(mut im_msg) = sent_msg {
+                    im_msg.id = wire_guid.clone();
+                    self.recent_outbound.record(&im_msg);
+                }
                 let ts_ns = now_unix_ns();
                 let stored = StoredMessage {
                     guid: wire_guid.to_uppercase(),
@@ -3019,6 +3117,15 @@ impl BackendWorker {
 
         match send_result {
             Ok((wire_guid, att)) => {
+                let mut voice_msg =
+                    IMMessage::new_audio_message(att.clone(), participants.clone(), handle.clone());
+                voice_msg.id = wire_guid.clone();
+                voice_msg.group_id = group_id.clone();
+                voice_msg.group_name = group_name.clone();
+                voice_msg.reply_to_guid = reply_to_guid.clone();
+                voice_msg.reply_to_part = reply_to_guid.as_ref().map(|_| 0);
+                self.recent_outbound.record(&voice_msg);
+
                 let ts_ns = now_unix_ns();
                 let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
                 let local_path_str = save_downloaded_attachment(
@@ -4641,33 +4748,100 @@ impl BackendWorker {
                     for_uuid,
                     status,
                     error,
+                    sender,
+                    sender_token,
                 } => {
-                    let detail = error.unwrap_or_else(|| format!("status={status:?}"));
-                    let is_secondary_ratchet = detail.starts_with("secondary-")
-                        || detail.contains("TetraRatchetingErrors");
-                    if is_secondary_ratchet {
-                        log::warn!(
-                            "Secondary-device PQ3 ratchet reset notice (guid={}, status={status:?}): {detail}",
-                            for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
-                        );
-                    } else {
-                        log::error!(
-                            "Received wire Error (guid={}, status={status:?}): {detail}",
-                            for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
-                        );
-                        if let Some(u) = for_uuid {
-                            if let Some(msg) = self.store.get_message(&u) {
-                                self.emit(BackendEvent::MessageSendFailed {
-                                    chat_id: msg.chat_id.clone(),
-                                    guid: msg.guid.clone(),
-                                    error: detail.clone(),
-                                });
+                    let detail = error
+                        .clone()
+                        .unwrap_or_else(|| format!("status={status:?}"));
+                    let mut recovered_via_retry = false;
+                    if let Some(plan) = self.recent_outbound.plan_c120_retry(
+                        for_uuid.as_deref(),
+                        status,
+                        error.as_deref(),
+                        sender.as_deref(),
+                        sender_token.as_deref(),
+                    ) {
+                        let query_uris: Vec<String> = match &plan.sender {
+                            Some(s) => vec![s.clone()],
+                            None => plan.msg.participants.clone(),
+                        };
+                        let retry_res: ImsgResult<bool> = (|| match self.bundle.as_mut() {
+                            Some(bundle) if !query_uris.is_empty() => {
+                                let signer = IdSigningKey::Rsa {
+                                    key: &bundle.ids_key,
+                                    cert_der: &bundle.ids_cert,
+                                };
+                                let refreshed =
+                                    bundle.messenger.query_devices(&query_uris, &signer)?;
+                                if let Some(sender_uri) = &plan.sender {
+                                    self.device_target_cache
+                                        .insert(sender_uri.clone(), refreshed.clone());
+                                }
+                                let failing_only =
+                                    filter_targets_for_token(refreshed, &plan.sender_token);
+                                if failing_only.is_empty() {
+                                    Ok(false)
+                                } else {
+                                    bundle
+                                        .messenger
+                                        .send_message_to_devices(&plan.msg, &failing_only)?;
+                                    Ok(true)
+                                }
+                            }
+                            _ => Ok(false),
+                        })();
+                        match retry_res {
+                            Ok(true) => {
+                                recovered_via_retry = true;
+                                self.persist_messenger_state();
+                                log::info!(
+                                    "Recovered c=120 Tetra error by refreshing prekeys and resending once to failing device (guid={}, status={status:?}): {detail}",
+                                    guid_prefix(&plan.guid)
+                                );
+                            }
+                            Ok(false) => {
+                                log::warn!(
+                                    "c=120 Tetra retry skipped: failing device token not present after id-query refresh (guid={})",
+                                    guid_prefix(&plan.guid)
+                                );
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "c=120 Tetra single-device resend failed (guid={}): {err}",
+                                    guid_prefix(&plan.guid)
+                                );
                             }
                         }
-                        self.emit(BackendEvent::Toast {
-                            is_warning: true,
-                            message: format!("iMessage error: {detail}"),
-                        });
+                    }
+
+                    if !recovered_via_retry {
+                        let is_secondary_ratchet = detail.starts_with("secondary-")
+                            || detail.contains("TetraRatchetingErrors");
+                        if is_secondary_ratchet {
+                            log::warn!(
+                                "Secondary-device PQ3 ratchet reset notice (guid={}, status={status:?}): {detail}",
+                                for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
+                            );
+                        } else {
+                            log::error!(
+                                "Received wire Error (guid={}, status={status:?}): {detail}",
+                                for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
+                            );
+                            if let Some(u) = for_uuid {
+                                if let Some(msg) = self.store.get_message(&u) {
+                                    self.emit(BackendEvent::MessageSendFailed {
+                                        chat_id: msg.chat_id.clone(),
+                                        guid: msg.guid.clone(),
+                                        error: detail.clone(),
+                                    });
+                                }
+                            }
+                            self.emit(BackendEvent::Toast {
+                                is_warning: true,
+                                message: format!("iMessage error: {detail}"),
+                            });
+                        }
                     }
                 }
                 ReceivedEvent::RegistrationRefreshRequired { command } => {
@@ -8805,5 +8979,116 @@ mod tests {
 
         worker.shutdown_media_worker();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c120_outbound_retry_cache_caps_retries_and_targets_only_failing_device() {
+        let mut cache = OutboundRetryCache::default();
+        let mut msg = IMMessage::new_text(
+            "hello multi-device",
+            vec!["mailto:peer@example.com".into()],
+            "mailto:me@example.com".into(),
+        );
+        msg.id = "aaaa1111-2222-4333-8444-555566667777".into();
+        cache.record(&msg);
+
+        let dev_a = vec![0xAA; 32];
+        let dev_b = vec![0xBB; 32];
+
+        // Non-Tetra error (status != 200 and no "Tetra" substring) must NOT trigger retry.
+        assert!(
+            cache
+                .plan_c120_retry(
+                    Some("AAAA1111-2222-4333-8444-555566667777"),
+                    Some(500),
+                    Some("transient server fault"),
+                    Some("mailto:peer@example.com"),
+                    Some(&dev_a),
+                )
+                .is_none()
+        );
+
+        // First c=120 Tetra error for dev_a produces a retry plan (case-insensitive GUID).
+        let plan_a = cache
+            .plan_c120_retry(
+                Some("AAAA1111-2222-4333-8444-555566667777"),
+                Some(200),
+                Some("TetraAKE-0 missingRegisteredKeysHash"),
+                Some("mailto:peer@example.com"),
+                Some(&dev_a),
+            )
+            .expect("first c=120 for dev_a must plan retry");
+        assert_eq!(plan_a.guid, "AAAA1111-2222-4333-8444-555566667777");
+        assert_eq!(plan_a.sender.as_deref(), Some("mailto:peer@example.com"));
+        assert_eq!(plan_a.sender_token, dev_a);
+        assert_eq!(plan_a.msg.text, "hello multi-device");
+
+        // Second c=120 for the SAME (guid, dev_a) MUST be suppressed (1 retry max!).
+        assert!(
+            cache
+                .plan_c120_retry(
+                    Some("AAAA1111-2222-4333-8444-555566667777"),
+                    Some(200),
+                    Some("TetraRatchetingErrors"),
+                    Some("mailto:peer@example.com"),
+                    Some(&dev_a),
+                )
+                .is_none()
+        );
+
+        // A sibling device dev_b for the same GUID still gets its single retry via error.contains("Tetra").
+        let plan_b = cache
+            .plan_c120_retry(
+                Some("aaaa1111-2222-4333-8444-555566667777"),
+                None,
+                Some("secondary-TetraRatchetingErrors"),
+                Some("mailto:peer@example.com"),
+                Some(&dev_b),
+            )
+            .expect("sibling device dev_b gets its own single retry");
+        assert_eq!(plan_b.sender_token, dev_b);
+
+        // Token filtering selects ONLY the failing device and never resends to healthy siblings.
+        let peer_id = IdsMessageIdentity::generate().unwrap();
+        let make_target = |tok: Vec<u8>| DeviceTarget {
+            participant: "mailto:peer@example.com".into(),
+            push_token: tok,
+            session_token: vec![1, 2, 3],
+            identity: peer_id.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: imsg::messages::PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let filtered = filter_targets_for_token(
+            vec![make_target(dev_a.clone()), make_target(dev_b.clone())],
+            &dev_a,
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].push_token, dev_a);
+
+        // Bounded ring eviction at RECENT_OUTBOUND_RETRY_CAP (32) drops oldest entry and prunes retried set.
+        for idx in 0..RECENT_OUTBOUND_RETRY_CAP {
+            let mut m = msg.clone();
+            m.id = format!("RING-MSG-{idx:04}");
+            cache.record(&m);
+        }
+        assert_eq!(cache.entries.len(), RECENT_OUTBOUND_RETRY_CAP);
+        assert!(
+            cache.retried.is_empty(),
+            "evicting oldest GUID must prune its entries from retried set"
+        );
+        assert!(
+            cache
+                .plan_c120_retry(
+                    Some("AAAA1111-2222-4333-8444-555566667777"),
+                    Some(200),
+                    Some("Tetra"),
+                    Some("mailto:peer@example.com"),
+                    Some(&vec![0xCC; 32]),
+                )
+                .is_none(),
+            "evicted GUID must no longer trigger retry"
+        );
     }
 }

@@ -18,8 +18,8 @@ rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-rust-glass = { git = "https://github.com/AxxzyWasTaken/rust-glass.git", rev = "271785825f323650ccc7d476f333da78539870dc" }
-imsg = { git = "https://github.com/AxxzyWasTaken/enclave-imsg.git", rev = "72867dfad8a235301bb757ea9935ea7e54c8dc5c" }
+rust-glass = { git = "https://github.com/AxxzyWasTaken/rust-glass.git", rev = "e4fe04a57cd4d4d744bc42f44138f8eafe9e9054" }
+imsg = { git = "https://github.com/AxxzyWasTaken/enclave-imsg.git", rev = "27b3b474ba5e265d321c74f13b2e61f69f61d681" }
 enclave-media = { path = "crates/enclave-media" }
 enclave-facetime = { path = "crates/enclave-facetime" }
 messages-types = { path = "crates/messages-types" }

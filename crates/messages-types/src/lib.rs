@@ -1,5 +1,6 @@
 //! Frozen shared type contracts and deterministic [`MockBackend`] for Enclave.
 
+pub mod clipboard;
 pub mod facetime;
 pub mod mock;
 pub mod protocol;
@@ -10,6 +11,11 @@ pub use imsg::balloons::ParsedBalloon;
 pub use imsg::message_ops::{MessageEffect, Reaction, RichTextRun, TextEffect};
 pub use imsg::store::{StoredAttachment, StoredCapabilities, StoredEdit, StoredPeerDevice};
 
+pub use clipboard::{
+    CLIPBOARD_PASTE_TIMEOUT, MAX_CLIPBOARD_TEXT_BYTES, copy_text_to_system_clipboard,
+    normalize_pasted_text, read_bounded_stdout_with_timeout, read_system_clipboard_text,
+    run_copy_command, run_paste_command,
+};
 pub use facetime::{
     FaceTimeCallDirection, FaceTimeCallInfo, FaceTimeCallKind, FaceTimeCallPhase,
     FaceTimeVideoFrame,
