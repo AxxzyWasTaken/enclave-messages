@@ -4,6 +4,7 @@ members = [
     "crates/messages-types",
     "crates/messages-theme",
     "crates/enclave-media",
+    "crates/enclave-facetime",
     "crates/messages-backend",
     "crates/messages-sidebar-modals",
     "crates/messages-timeline-composer",
@@ -20,6 +21,7 @@ license = "MIT OR Apache-2.0"
 rust-glass = { git = "https://github.com/AxxzyWasTaken/rust-glass.git", rev = "271785825f323650ccc7d476f333da78539870dc" }
 imsg = { git = "https://github.com/AxxzyWasTaken/enclave-imsg.git", rev = "72867dfad8a235301bb757ea9935ea7e54c8dc5c" }
 enclave-media = { path = "crates/enclave-media" }
+enclave-facetime = { path = "crates/enclave-facetime" }
 messages-types = { path = "crates/messages-types" }
 messages-theme = { path = "crates/messages-theme" }
 messages-backend = { path = "crates/messages-backend" }
@@ -36,6 +38,11 @@ unicode-segmentation = "1"
 zeno = "0.3.3"
 log = "0.4"
 env_logger = "0.11"
+
+[patch.crates-io]
+quinn = { path = "crates/enclave-facetime/vendor/quinn/quinn" }
+quinn-proto = { path = "crates/enclave-facetime/vendor/quinn/quinn-proto" }
+quinn-udp = { path = "crates/enclave-facetime/vendor/quinn/quinn-udp" }
 
 [profile.release]
 lto = "thin"
