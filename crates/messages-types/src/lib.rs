@@ -210,6 +210,8 @@ mod tests {
             record_id: Some(state.escrow_devices[0].record_id.clone()),
             secret: "123456".to_owned(),
             is_recovery_key: false,
+            apple_id_password: None,
+            twofa_code: None,
         });
         drain_events(&backend, &mut state);
         assert!(state.doctor.pcs_messages3_present);

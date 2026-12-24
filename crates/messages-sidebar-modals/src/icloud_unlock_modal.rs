@@ -23,6 +23,10 @@ pub struct IcloudUnlockState {
     pub secret_mode: usize,
     /// Masked secret buffer (wiped immediately upon submit or close).
     pub secret_input: String,
+    /// Optional masked Apple ID password buffer for refreshing expired GSA PET (wiped immediately).
+    pub apple_password_input: String,
+    /// Inline 6-digit Apple 2FA verification code when PET refresh triggers 2FA.
+    pub twofa_code_input: String,
     /// Tracks whether `ListEscrowDevices` has already been dispatched for the current open session.
     pub requested_devices: bool,
     /// Tracks whether recovery succeeded during this modal session so we auto-close once chats load.
@@ -35,24 +39,30 @@ impl Drop for IcloudUnlockState {
     }
 }
 
+fn wipe_buffer(buf: &mut String) {
+    // SAFETY: zeroing UTF-8 buffer bytes before immediate `.clear()` preserves validity.
+    unsafe {
+        for b in buf.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    buf.clear();
+}
+
 impl IcloudUnlockState {
     /// Create a fresh [`IcloudUnlockState`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Overwrite and clear the in-memory secret input immediately.
+    /// Overwrite and clear all in-memory secret inputs immediately.
     pub fn clear_secret(&mut self) {
-        // SAFETY: zeroing UTF-8 buffer bytes before immediate `.clear()` preserves validity.
-        unsafe {
-            for b in self.secret_input.as_bytes_mut() {
-                std::ptr::write_volatile(b, 0);
-            }
-        }
-        self.secret_input.clear();
+        wipe_buffer(&mut self.secret_input);
+        wipe_buffer(&mut self.apple_password_input);
+        wipe_buffer(&mut self.twofa_code_input);
     }
 
-    /// Reset transient session flags and wipe secret buffer when closing.
+    /// Reset transient session flags and wipe secret buffers when closing.
     pub fn reset_on_close(&mut self) {
         self.clear_secret();
         self.requested_devices = false;
@@ -72,7 +82,17 @@ pub fn paint_icloud_unlock_modal(
     viewport: Rect,
 ) {
     if !state.icloud_unlock_open {
-        if modal.requested_devices || !modal.secret_input.is_empty() || modal.awaiting_sync_close {
+        if modal.requested_devices
+            || !modal.secret_input.is_empty()
+            || !modal.apple_password_input.is_empty()
+            || !modal.twofa_code_input.is_empty()
+            || modal.awaiting_sync_close
+        {
+            if state.pcs_recovery_needs_twofa {
+                backend.send(BackendCommand::CancelPcsRecoveryAuth);
+                state.pcs_recovery_needs_twofa = false;
+            }
+            state.pcs_recovery_needs_apple_password = false;
             modal.reset_on_close();
         }
         return;
@@ -81,12 +101,22 @@ pub fn paint_icloud_unlock_modal(
     // Automatically issue safe read-only GETRECORDS once when the modal opens.
     if !modal.requested_devices {
         modal.requested_devices = true;
+        state.pcs_recovery_needs_apple_password = false;
+        state.pcs_recovery_needs_twofa = false;
         if !state.escrow_loading && state.escrow_devices.is_empty() {
             state.escrow_loading = true;
             state.escrow_error = None;
             state.pcs_recovery_result = None;
             backend.send(BackendCommand::ListEscrowDevices);
         }
+    }
+
+    // Clear sync-close flag if recovery stopped with an error or auth prompt.
+    if modal.awaiting_sync_close
+        && !state.pcs_recovery_running
+        && matches!(state.pcs_recovery_result, Some((false, _)))
+    {
+        modal.awaiting_sync_close = false;
     }
 
     // Auto-close smoothly once PCS recovery succeeds and CloudKit sync finishes (or chats load).
@@ -96,6 +126,8 @@ pub fn paint_icloud_unlock_modal(
         if unlocked_ok && (!sync_running || !state.chats.is_empty()) {
             modal.reset_on_close();
             state.icloud_unlock_open = false;
+            state.pcs_recovery_needs_apple_password = false;
+            state.pcs_recovery_needs_twofa = false;
             ctx.toast(Some(Icon::Check), "Messages in iCloud unlocked & synced");
             ctx.request_repaint();
             return;
@@ -105,7 +137,7 @@ pub fn paint_icloud_unlock_modal(
     let id = Id::new("messages_icloud_unlock_modal");
     let layer = ctx.layer(id, Order::Modal);
     let modal_w = 520.0_f32.min((viewport.width() - 32.0).max(360.0));
-    let modal_h = 540.0_f32.min((viewport.height() - 48.0).max(380.0));
+    let modal_h = 620.0_f32.min((viewport.height() - 40.0).max(420.0));
     let modal_rect = Rect::from_center_size(viewport.center(), vec2(modal_w, modal_h))
         .snap(ctx.pixels_per_point);
 
@@ -126,12 +158,14 @@ pub fn paint_icloud_unlock_modal(
     let mut close_now = !busy && (dim_resp.clicked || ctx.input.take_key(Key::Escape));
     let mut retry_devices = false;
     let mut submit_unlock = false;
+    let mut submit_twofa = false;
+    let mut cancel_twofa = false;
 
     let inner = modal_rect.shrink(22.0);
     let mut ui = Ui::new(ctx, layer, id, inner);
     ui.surface = backdrop.surface();
     ui.clip = modal_rect.shrink(2.0);
-    ui.spacing = 12.0;
+    ui.spacing = 10.0;
 
     // ---- Top Header Row ----
     let top_w = ui.available_width();
@@ -227,7 +261,7 @@ pub fn paint_icloud_unlock_modal(
         modal.selected_device_idx = modal.selected_device_idx.min(count.saturating_sub(1));
         for (i, dev) in state.escrow_devices.iter().take(3).enumerate() {
             let selected = i == modal.selected_device_idx;
-            let row_r = ui.allocate(vec2(ui.available_width(), 48.0));
+            let row_r = ui.allocate(vec2(ui.available_width(), 44.0));
             let resp = ui.interact(id.with(("escrow_dev", i)), row_r, Sense::Click);
             if resp.hovered && !busy {
                 ui.ctx.cursor = Cursor::Pointer;
@@ -261,9 +295,9 @@ pub fn paint_icloud_unlock_modal(
             );
             let ml = ui.layout_text(&truncate_chars(&meta_line, 44), &TextStyle::new(11.5));
             ui.painter()
-                .text(vec2(row_r.min.x + 12.0, row_r.min.y + 7.0), &nl, tc);
+                .text(vec2(row_r.min.x + 12.0, row_r.min.y + 5.0), &nl, tc);
             ui.painter()
-                .text(vec2(row_r.min.x + 12.0, row_r.min.y + 26.0), &ml, sc);
+                .text(vec2(row_r.min.x + 12.0, row_r.min.y + 23.0), &ml, sc);
 
             if let Some(rem) = dev.remaining_attempts {
                 let badge_txt = format!("{rem} left");
@@ -288,82 +322,195 @@ pub fn paint_icloud_unlock_modal(
         }
     }
 
-    // ---- Step 2: Secret Type Toggle & Masked Input ----
-    ui.add_enabled(!busy, |ui| {
-        ui.add(
-            Segmented::new(
-                &mut modal.secret_mode,
-                &["Device Passcode", "Recovery Key (28-char)"],
-            )
-            .width(ui.available_width()),
-        );
-    });
-
     let is_recovery_key = modal.secret_mode == 1;
-    let hint = if is_recovery_key {
-        "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
-    } else {
-        "Device Passcode or iCloud Security Code"
-    };
-    let mut input_focused = false;
-    ui.add_enabled(!busy, |ui| {
-        let resp = ui.add(
-            TextEdit::new(&mut modal.secret_input)
-                .hint(hint)
-                .password()
-                .width(ui.available_width()),
+
+    // ---- Step 2: Inline 2FA Step OR Passcode + Apple ID Password Inputs ----
+    if state.pcs_recovery_needs_twofa {
+        let twofa_title = ui.layout_text(
+            "Apple ID Two-Factor Verification",
+            &TextStyle::new(13.0).weight(Weight::Semibold),
         );
-        state.marks.set("icloud_unlock_secret_input", resp.rect);
-        input_focused = resp.focused;
-    });
+        let twofa_lbl_r = ui.allocate(vec2(ui.available_width(), 18.0));
+        ui.painter().text(twofa_lbl_r.min, &twofa_title, tc);
 
-    ui.caption(
-        "Apple enforces a ~10-attempt escrow limit. Your passcode is never logged, saved, or retried automatically.",
-    );
-
-    // ---- Status / Error / Live Sync Progress ----
-    if state.pcs_recovery_running || (modal.awaiting_sync_close && state.cloudkit_sync_status.1) {
-        let (_, _, ref sync_txt) = state.cloudkit_sync_status;
-        let status = if state.pcs_recovery_running {
-            "Unlocking iCloud Keychain Escrow…"
-        } else {
-            sync_txt.as_str()
-        };
-        ui.horizontal(|ui| {
-            ui.spacing = 8.0;
-            ui.add(Spinner::new().size(16.0));
-            ui.strong(status);
+        let mut twofa_focused = false;
+        ui.add_enabled(!busy, |ui| {
+            let resp = ui.add(
+                TextEdit::new(&mut modal.twofa_code_input)
+                    .hint("6-digit verification code")
+                    .width(ui.available_width()),
+            );
+            state.marks.set("icloud_unlock_twofa_input", resp.rect);
+            twofa_focused = resp.focused;
         });
-        ui.add(
-            ProgressBar::new(if state.pcs_recovery_running { 0.45 } else { 0.78 })
-                .height(6.0)
-                .tint(tokens.imessage_blue_solid),
-        );
-    } else if let Some((ok, msg)) = state.pcs_recovery_result.clone() {
-        let c = if ok {
-            tokens.pq3_verified_pill_fg
-        } else {
-            tokens.destructive_red
-        };
-        paint_banner(&mut ui, &msg, c);
-    }
 
-    // ---- Action Row ----
-    let can_submit = !busy && !modal.secret_input.trim().is_empty();
-    let enter_submit = can_submit && input_focused && ui.ctx.input.take_key(Key::Enter);
-    ui.space(2.0);
-    ui.add_enabled(can_submit, |ui| {
-        let btn = ui.add(
-            Button::new("Unlock & Sync History")
-                .icon(Icon::Check)
-                .prominent()
-                .width(ui.available_width()),
+        ui.caption(
+            "Enter the 6-digit code sent to your trusted Apple device to finish authorizing Keychain unlock (0 passcode attempts used).",
         );
-        state.marks.set("icloud_unlock_submit_btn", btn.rect);
-        if btn.clicked {
-            submit_unlock = true;
+
+        // ---- Status / Error / Live Sync Progress ----
+        if state.pcs_recovery_running || (modal.awaiting_sync_close && state.cloudkit_sync_status.1) {
+            let (_, _, ref sync_txt) = state.cloudkit_sync_status;
+            let status = if state.pcs_recovery_running {
+                "Verifying code & unlocking iCloud Keychain…"
+            } else {
+                sync_txt.as_str()
+            };
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                ui.add(Spinner::new().size(16.0));
+                ui.strong(status);
+            });
+            ui.add(
+                ProgressBar::new(if state.pcs_recovery_running { 0.55 } else { 0.82 })
+                    .height(6.0)
+                    .tint(tokens.imessage_blue_solid),
+            );
+        } else if let Some((ok, msg)) = state.pcs_recovery_result.clone() {
+            let c = if ok {
+                tokens.pq3_verified_pill_fg
+            } else if msg.contains("sent a 6-digit") {
+                tokens.imessage_blue_solid
+            } else {
+                tokens.destructive_red
+            };
+            paint_banner(&mut ui, &msg, c);
         }
-    });
+
+        let digits_count = modal
+            .twofa_code_input
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .count();
+        let can_submit_twofa = !busy && digits_count == 6;
+        let enter_twofa = can_submit_twofa && twofa_focused && ui.ctx.input.take_key(Key::Enter);
+
+        ui.space(2.0);
+        ui.add_enabled(can_submit_twofa, |ui| {
+            let btn = ui.add(
+                Button::new("Verify Code & Unlock")
+                    .icon(Icon::Check)
+                    .prominent()
+                    .width(ui.available_width()),
+            );
+            state.marks.set("icloud_unlock_submit_btn", btn.rect);
+            if btn.clicked || enter_twofa {
+                submit_twofa = true;
+            }
+        });
+
+        ui.add_enabled(!busy, |ui| {
+            if ui
+                .add(
+                    Button::new("Back")
+                        .small()
+                        .width(ui.available_width()),
+                )
+                .clicked
+            {
+                cancel_twofa = true;
+            }
+        });
+    } else {
+        ui.add_enabled(!busy, |ui| {
+            ui.add(
+                Segmented::new(
+                    &mut modal.secret_mode,
+                    &["Device Passcode", "Recovery Key (28-char)"],
+                )
+                .width(ui.available_width()),
+            );
+        });
+
+        let hint = if is_recovery_key {
+            "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+        } else {
+            "Device Passcode or iCloud Security Code"
+        };
+        let mut input_focused = false;
+        ui.add_enabled(!busy, |ui| {
+            let resp = ui.add(
+                TextEdit::new(&mut modal.secret_input)
+                    .hint(hint)
+                    .password()
+                    .width(ui.available_width()),
+            );
+            state.marks.set("icloud_unlock_secret_input", resp.rect);
+            input_focused = resp.focused;
+        });
+
+        let pw_hint = if state.pcs_recovery_needs_apple_password {
+            "Apple ID Password (required to refresh sign-in token)"
+        } else {
+            "Apple ID Password (required if signed in >10 min ago)"
+        };
+        let mut pw_focused = false;
+        ui.add_enabled(!busy, |ui| {
+            let resp = ui.add(
+                TextEdit::new(&mut modal.apple_password_input)
+                    .hint(pw_hint)
+                    .password()
+                    .width(ui.available_width()),
+            );
+            state
+                .marks
+                .set("icloud_unlock_apple_password_input", resp.rect);
+            pw_focused = resp.focused;
+        });
+
+        ui.caption(
+            "Required by Apple to authorize Keychain unlock (0 attempts used if expired). Never logged, saved, or retried automatically.",
+        );
+
+        // ---- Status / Error / Live Sync Progress ----
+        if state.pcs_recovery_running || (modal.awaiting_sync_close && state.cloudkit_sync_status.1) {
+            let (_, _, ref sync_txt) = state.cloudkit_sync_status;
+            let status = if state.pcs_recovery_running {
+                "Unlocking iCloud Keychain Escrow…"
+            } else {
+                sync_txt.as_str()
+            };
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                ui.add(Spinner::new().size(16.0));
+                ui.strong(status);
+            });
+            ui.add(
+                ProgressBar::new(if state.pcs_recovery_running { 0.45 } else { 0.78 })
+                    .height(6.0)
+                    .tint(tokens.imessage_blue_solid),
+            );
+        } else if let Some((ok, msg)) = state.pcs_recovery_result.clone() {
+            let c = if ok {
+                tokens.pq3_verified_pill_fg
+            } else if state.pcs_recovery_needs_apple_password {
+                tokens.imessage_blue_solid
+            } else {
+                tokens.destructive_red
+            };
+            paint_banner(&mut ui, &msg, c);
+        }
+
+        // ---- Action Row ----
+        let pw_satisfied = !state.pcs_recovery_needs_apple_password
+            || !modal.apple_password_input.trim().is_empty();
+        let can_submit = !busy && !modal.secret_input.trim().is_empty() && pw_satisfied;
+        let enter_submit =
+            can_submit && (input_focused || pw_focused) && ui.ctx.input.take_key(Key::Enter);
+        ui.space(2.0);
+        ui.add_enabled(can_submit, |ui| {
+            let btn = ui.add(
+                Button::new("Unlock & Sync History")
+                    .icon(Icon::Check)
+                    .prominent()
+                    .width(ui.available_width()),
+            );
+            state.marks.set("icloud_unlock_submit_btn", btn.rect);
+            if btn.clicked || enter_submit {
+                submit_unlock = true;
+            }
+        });
+    }
 
     // ---- Side Effects ----
     if retry_devices {
@@ -371,25 +518,55 @@ pub fn paint_icloud_unlock_modal(
         state.escrow_error = None;
         backend.send(BackendCommand::ListEscrowDevices);
     }
-    if submit_unlock || enter_submit {
+    if cancel_twofa {
+        wipe_buffer(&mut modal.twofa_code_input);
+        state.pcs_recovery_needs_twofa = false;
+        state.pcs_recovery_result = None;
+        backend.send(BackendCommand::CancelPcsRecoveryAuth);
+    }
+    if submit_twofa {
+        let code = modal.twofa_code_input.trim().to_owned();
+        wipe_buffer(&mut modal.twofa_code_input);
+        modal.awaiting_sync_close = true;
+        state.pcs_recovery_running = true;
+        state.pcs_recovery_result = None;
+        backend.send(BackendCommand::RecoverPcsAndSync {
+            record_id: None,
+            secret: String::new(),
+            is_recovery_key,
+            apple_id_password: None,
+            twofa_code: Some(code),
+        });
+    }
+    if submit_unlock {
         let record_id = state
             .escrow_devices
             .get(modal.selected_device_idx)
             .map(|d| d.record_id.clone());
         let secret = modal.secret_input.clone();
+        let apple_id_password = (!modal.apple_password_input.trim().is_empty())
+            .then(|| modal.apple_password_input.clone());
         modal.clear_secret();
         modal.awaiting_sync_close = true;
         state.pcs_recovery_running = true;
         state.pcs_recovery_result = None;
+        state.pcs_recovery_needs_apple_password = false;
         backend.send(BackendCommand::RecoverPcsAndSync {
             record_id,
             secret,
             is_recovery_key,
+            apple_id_password,
+            twofa_code: None,
         });
     }
     if close_now {
+        if state.pcs_recovery_needs_twofa {
+            backend.send(BackendCommand::CancelPcsRecoveryAuth);
+        }
         modal.reset_on_close();
         state.icloud_unlock_open = false;
+        state.pcs_recovery_needs_apple_password = false;
+        state.pcs_recovery_needs_twofa = false;
     }
 }
 

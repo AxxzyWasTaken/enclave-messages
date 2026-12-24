@@ -285,7 +285,14 @@ impl AuroraMessagesApp {
             } else if self.composer.close_popovers() {
                 handled = true;
             } else if self.state.icloud_unlock_open && !self.state.pcs_recovery_running {
+                if self.state.pcs_recovery_needs_twofa {
+                    if let BackendSlot::Ready(ref b) = self.backend {
+                        b.send(BackendCommand::CancelPcsRecoveryAuth);
+                    }
+                }
                 self.state.icloud_unlock_open = false;
+                self.state.pcs_recovery_needs_apple_password = false;
+                self.state.pcs_recovery_needs_twofa = false;
                 self.sidebar_modals.icloud_unlock.reset_on_close();
                 handled = true;
             } else if self.state.setup_wizard_open {

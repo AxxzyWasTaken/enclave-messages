@@ -25,7 +25,9 @@ use imsg::ids::{
     AuthSignatureMaterial, BaaSigner, IdsAuthMaterial, IdsClient, RemoteBaaSigner,
     build_register_request, device_ua, local_hardware_serial,
 };
-use imsg::keychain_recovery::{list_escrow_devices, recover_messages3_pcs_key};
+use imsg::keychain_recovery::{
+    is_pet_reauth_required, list_escrow_devices, recover_messages3_pcs_key_with_pet,
+};
 use imsg::message_ops::{
     AttachmentXml, GroupPhotoPayload, MessageEffect, ParticipantChange, Reaction, ReactionPayload,
     RenamePayload, RichTextRun, TypingPayload, UrlPreviewPayload,
@@ -113,6 +115,43 @@ impl PendingTwoFa {
         }
         self.password.clear();
         self.email.clear();
+    }
+}
+
+/// Pending Escrow PCS recovery auth state held briefly in RAM while waiting for
+/// a 6-digit Apple 2FA verification code during GSA PET refresh.
+///
+/// Both the Apple ID password and device passcode (`RecoverySecret: ZeroizeOnDrop`)
+/// are wiped immediately upon completion, cancellation, or drop, and `client.json`
+/// on disk is never overwritten until 2FA + MME login succeed.
+#[derive(Default)]
+struct PendingPcsRecoveryAuth {
+    email: String,
+    apple_id_password: String,
+    record_id: Option<String>,
+    escrow_secret: Option<RecoverySecret>,
+    client: Option<Client>,
+}
+
+impl Drop for PendingPcsRecoveryAuth {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl PendingPcsRecoveryAuth {
+    fn clear(&mut self) {
+        wipe_string(&mut self.apple_id_password);
+        self.email.clear();
+        self.record_id = None;
+        self.escrow_secret = None;
+        self.client = None;
+    }
+
+    fn is_active(&self) -> bool {
+        !self.email.is_empty()
+            && !self.apple_id_password.is_empty()
+            && self.escrow_secret.is_some()
     }
 }
 
@@ -240,6 +279,7 @@ struct BackendWorker {
     user_typing: bool,
     auto_sync_icloud: bool,
     pending_2fa: PendingTwoFa,
+    pending_pcs_auth: PendingPcsRecoveryAuth,
 
     bundle: Option<CourierBundle>,
     needs_setup: bool,
@@ -293,6 +333,7 @@ impl BackendWorker {
             user_typing: false,
             auto_sync_icloud: ui_prefs.auto_sync_icloud,
             pending_2fa: PendingTwoFa::default(),
+            pending_pcs_auth: PendingPcsRecoveryAuth::default(),
             bundle: None,
             needs_setup: false,
             reconnect_attempt: 0,
@@ -697,7 +738,18 @@ impl BackendWorker {
                 record_id,
                 secret,
                 is_recovery_key,
-            } => self.cmd_recover_pcs_and_sync(record_id, secret, is_recovery_key),
+                apple_id_password,
+                twofa_code,
+            } => self.cmd_recover_pcs_and_sync(
+                record_id,
+                secret,
+                is_recovery_key,
+                apple_id_password,
+                twofa_code,
+            ),
+            BackendCommand::CancelPcsRecoveryAuth => {
+                self.pending_pcs_auth.clear();
+            }
             BackendCommand::RunDoctorCheck { verify_live_ids } => {
                 let mut report = compute_doctor_report(&self.state_dir, false);
                 if verify_live_ids {
@@ -2116,36 +2168,45 @@ impl BackendWorker {
         }
     }
 
-    fn cmd_recover_pcs_and_sync(
-        &mut self,
-        record_id: Option<String>,
-        mut secret: String,
-        is_recovery_key: bool,
-    ) {
-        let is_empty = secret.trim().is_empty();
-        if is_empty {
-            wipe_string(&mut secret);
-            self.emit(BackendEvent::PcsRecoveryFinished {
-                ok: false,
-                message: "Passcode or recovery key cannot be empty".to_owned(),
-            });
-            return;
-        }
-
-        // Convert immediately into ZeroizeOnDrop RecoverySecret and wipe raw String.
-        let recovery_secret = if is_recovery_key {
-            RecoverySecret::RecoveryKey(secret.clone())
-        } else {
-            RecoverySecret::Passcode(secret.clone())
+    fn resolve_apple_id_email(&self) -> Option<String> {
+        let clean = |raw: &str| -> Option<String> {
+            let trimmed = raw.trim();
+            let stripped = trimmed.strip_prefix("mailto:").unwrap_or(trimmed).trim();
+            (!stripped.is_empty()).then(|| stripped.to_owned())
         };
-        wipe_string(&mut secret);
+        if let Some(email) = load_imsg_config(&self.state_dir)
+            .apple_id_email
+            .as_deref()
+            .and_then(clean)
+        {
+            return Some(email);
+        }
+        if let Some(handle) = self.self_handle.as_deref().and_then(clean) {
+            if handle.contains('@') {
+                return Some(handle);
+            }
+        }
+        std::env::var("APPLE_ID_EMAIL")
+            .ok()
+            .as_deref()
+            .and_then(clean)
+    }
 
+    fn finish_pcs_recovery(
+        &mut self,
+        client: &mut Client,
+        ani: &mut dyn AnisetteProvider,
+        email: &str,
+        record_id: Option<String>,
+        recovery_secret: RecoverySecret,
+        had_apple_password: bool,
+    ) {
         // Single-shot Escrow SRP recovery — NEVER retried automatically on failure!
         let res = (|| -> ImsgResult<()> {
-            let (mut client, mut ani, _mme_token) = ensure_mme_client(&self.state_dir)?;
-            let mut key_bytes = recover_messages3_pcs_key(
-                &mut client,
-                &mut *ani,
+            let mut key_bytes = recover_messages3_pcs_key_with_pet(
+                client,
+                ani,
+                Some(email),
                 record_id,
                 recovery_secret,
             )?;
@@ -2169,18 +2230,302 @@ impl BackendWorker {
                 self.emit(BackendEvent::PcsRecoveryFinished {
                     ok: true,
                     message: "iCloud Keychain unlocked — syncing past chats…".to_owned(),
+                    needs_apple_password: false,
+                    needs_twofa: false,
                 });
                 self.cmd_cloudkit_sync();
             }
             Err(err) => {
-                let msg = format!("{err}");
+                let needs_pw = is_pet_reauth_required(&err);
+                let msg = if needs_pw && !had_apple_password {
+                    "Apple requires a fresh Apple ID sign-in token to unlock Keychain Escrow (0 passcode attempts used). Enter your Apple ID password below and try again.".to_owned()
+                } else if needs_pw {
+                    format!("{err} (0 passcode attempts used)")
+                } else {
+                    format!("{err}")
+                };
                 self.emit(BackendEvent::PcsRecoveryFinished {
                     ok: false,
                     message: msg.clone(),
+                    needs_apple_password: needs_pw,
+                    needs_twofa: false,
                 });
-                self.emit(BackendEvent::Toast {
-                    is_warning: true,
-                    message: format!("iCloud unlock failed: {msg}"),
+                if !needs_pw {
+                    self.emit(BackendEvent::Toast {
+                        is_warning: true,
+                        message: format!("iCloud unlock failed: {msg}"),
+                    });
+                }
+            }
+        }
+    }
+
+    fn cmd_recover_pcs_and_sync(
+        &mut self,
+        record_id: Option<String>,
+        mut secret: String,
+        is_recovery_key: bool,
+        mut apple_id_password: Option<String>,
+        twofa_code: Option<String>,
+    ) {
+        let cleaned_twofa = twofa_code
+            .as_deref()
+            .map(|c| c.chars().filter(|ch| !ch.is_whitespace()).collect::<String>())
+            .filter(|c| !c.is_empty());
+
+        // Path 1: Complete an in-progress GSA PET refresh that triggered Apple 2FA.
+        if let Some(code) = cleaned_twofa {
+            wipe_string(&mut secret);
+            if let Some(ref mut pw) = apple_id_password {
+                wipe_string(pw);
+            }
+            if !self.pending_pcs_auth.is_active() {
+                self.pending_pcs_auth.clear();
+                self.emit(BackendEvent::PcsRecoveryFinished {
+                    ok: false,
+                    message: "Verification session expired — enter your device passcode and Apple ID password again (0 passcode attempts used).".to_owned(),
+                    needs_apple_password: true,
+                    needs_twofa: false,
+                });
+                return;
+            }
+
+            let email = self.pending_pcs_auth.email.clone();
+            let mut client = match self.pending_pcs_auth.client.take() {
+                Some(c) => c,
+                None => match load_client(&self.state_dir) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        self.pending_pcs_auth.clear();
+                        self.emit(BackendEvent::PcsRecoveryFinished {
+                            ok: false,
+                            message: format!("Apple ID sign-in session unavailable: {err} (0 passcode attempts used)"),
+                            needs_apple_password: true,
+                            needs_twofa: false,
+                        });
+                        return;
+                    }
+                },
+            };
+
+            let step_res: ImsgResult<Box<dyn AnisetteProvider>> = (|| {
+                let (headers, adi_identifier) = device_identity(&self.state_dir)?;
+                let mut ani = anisette(&self.state_dir, &adi_identifier)?;
+                client.submit_2fa(&code, &mut *ani)?;
+                thread::sleep(Duration::from_secs(1));
+                let outcome =
+                    client.login(&email, &self.pending_pcs_auth.apple_id_password, &mut *ani)?;
+                if outcome == AuthOutcome::NeedsTwoFactor {
+                    return Err(IMessageError::TwoFactorRejected(
+                        "2FA still required after code submission".into(),
+                    ));
+                }
+                client.mme_login(&email, &headers.unique_device_id, &mut *ani)?;
+                client.save_state(&client_state_path(&self.state_dir))?;
+                Ok(ani)
+            })();
+
+            match step_res {
+                Ok(mut ani) => {
+                    let pending_record_id = self.pending_pcs_auth.record_id.take();
+                    let pending_secret = self.pending_pcs_auth.escrow_secret.take();
+                    // Wipe Apple ID password immediately before contacting Escrow Proxy.
+                    self.pending_pcs_auth.clear();
+                    if let Some(recovery_secret) = pending_secret {
+                        self.finish_pcs_recovery(
+                            &mut client,
+                            &mut *ani,
+                            &email,
+                            pending_record_id,
+                            recovery_secret,
+                            true,
+                        );
+                    } else {
+                        self.emit(BackendEvent::PcsRecoveryFinished {
+                            ok: false,
+                            message: "Passcode buffer was cleared — please re-enter your device passcode (0 passcode attempts used).".to_owned(),
+                            needs_apple_password: false,
+                            needs_twofa: false,
+                        });
+                    }
+                }
+                Err(err) => {
+                    // Retain pending_pcs_auth + client so the user can retry the 6-digit code
+                    // without re-entering Apple ID password or device passcode.
+                    self.pending_pcs_auth.client = Some(client);
+                    self.emit(BackendEvent::PcsRecoveryFinished {
+                        ok: false,
+                        message: format!(
+                            "2FA verification failed: {err} (0 passcode attempts used)"
+                        ),
+                        needs_apple_password: false,
+                        needs_twofa: true,
+                    });
+                }
+            }
+            return;
+        }
+
+        // Path 2: Fresh recovery submission (optionally refreshing GSA PET with apple_id_password).
+        self.pending_pcs_auth.clear();
+        let is_empty = secret.trim().is_empty();
+        if is_empty {
+            wipe_string(&mut secret);
+            if let Some(ref mut pw) = apple_id_password {
+                wipe_string(pw);
+            }
+            self.emit(BackendEvent::PcsRecoveryFinished {
+                ok: false,
+                message: "Passcode or recovery key cannot be empty".to_owned(),
+                needs_apple_password: false,
+                needs_twofa: false,
+            });
+            return;
+        }
+
+        // Convert immediately into ZeroizeOnDrop RecoverySecret and wipe raw String.
+        let recovery_secret = if is_recovery_key {
+            RecoverySecret::RecoveryKey(secret.clone())
+        } else {
+            RecoverySecret::Passcode(secret.clone())
+        };
+        wipe_string(&mut secret);
+
+        let Some(email) = self.resolve_apple_id_email() else {
+            if let Some(ref mut pw) = apple_id_password {
+                wipe_string(pw);
+            }
+            self.emit(BackendEvent::PcsRecoveryFinished {
+                ok: false,
+                message: "Missing Apple ID email in config.json — sign in via Setup first."
+                    .to_owned(),
+                needs_apple_password: false,
+                needs_twofa: false,
+            });
+            return;
+        };
+
+        let mut pw_opt = apple_id_password.take();
+        let has_pw = pw_opt.as_deref().is_some_and(|p| !p.trim().is_empty());
+
+        if has_pw {
+            let mut pw = pw_opt.take().unwrap_or_default();
+            if !self.state_dir.join("direct-state.json").exists() {
+                if let Err(err) = provision_adi(&self.state_dir) {
+                    wipe_string(&mut pw);
+                    self.emit(BackendEvent::PcsRecoveryFinished {
+                        ok: false,
+                        message: format!(
+                            "ADI provisioning failed: {err} (0 passcode attempts used)"
+                        ),
+                        needs_apple_password: true,
+                        needs_twofa: false,
+                    });
+                    return;
+                }
+            }
+
+            let login_res = login_with_reprovision_retry(&self.state_dir, &email, &pw);
+            match login_res {
+                Ok((mut client, outcome, headers, mut ani)) => {
+                    let mut cfg = load_imsg_config(&self.state_dir);
+                    if cfg.apple_id_email.as_deref().is_none_or(|e| e.trim().is_empty()) {
+                        cfg.apple_id_email = Some(email.clone());
+                        let _ = save_imsg_config(&self.state_dir, &cfg);
+                    }
+
+                    if outcome == AuthOutcome::NeedsTwoFactor {
+                        if let Err(err) = client.trigger_2fa(&mut *ani) {
+                            wipe_string(&mut pw);
+                            self.emit(BackendEvent::PcsRecoveryFinished {
+                                ok: false,
+                                message: format!(
+                                    "Failed to trigger Apple 2FA prompt: {err} (0 passcode attempts used)"
+                                ),
+                                needs_apple_password: true,
+                                needs_twofa: false,
+                            });
+                            return;
+                        }
+                        self.pending_pcs_auth.email = email;
+                        self.pending_pcs_auth.apple_id_password = pw;
+                        self.pending_pcs_auth.record_id = record_id;
+                        self.pending_pcs_auth.escrow_secret = Some(recovery_secret);
+                        self.pending_pcs_auth.client = Some(client);
+                        self.emit(BackendEvent::PcsRecoveryFinished {
+                            ok: false,
+                            message: "Apple sent a 6-digit verification code to your trusted device (0 passcode attempts used). Enter the code below to continue.".to_owned(),
+                            needs_apple_password: false,
+                            needs_twofa: true,
+                        });
+                        return;
+                    }
+
+                    // Wipe Apple ID password immediately once GSA login succeeded.
+                    wipe_string(&mut pw);
+                    let mme_res = (|| -> ImsgResult<()> {
+                        client.mme_login(&email, &headers.unique_device_id, &mut *ani)?;
+                        client.save_state(&client_state_path(&self.state_dir))?;
+                        Ok(())
+                    })();
+                    if let Err(err) = mme_res {
+                        self.emit(BackendEvent::PcsRecoveryFinished {
+                            ok: false,
+                            message: format!(
+                                "iCloud session refresh failed: {err} (0 passcode attempts used)"
+                            ),
+                            needs_apple_password: true,
+                            needs_twofa: false,
+                        });
+                        return;
+                    }
+
+                    self.finish_pcs_recovery(
+                        &mut client,
+                        &mut *ani,
+                        &email,
+                        record_id,
+                        recovery_secret,
+                        true,
+                    );
+                }
+                Err(err) => {
+                    wipe_string(&mut pw);
+                    self.emit(BackendEvent::PcsRecoveryFinished {
+                        ok: false,
+                        message: format!(
+                            "Apple ID sign-in failed: {err} (0 passcode attempts used)"
+                        ),
+                        needs_apple_password: true,
+                        needs_twofa: false,
+                    });
+                }
+            }
+            return;
+        }
+
+        if let Some(ref mut pw) = pw_opt {
+            wipe_string(pw);
+        }
+
+        match ensure_mme_client(&self.state_dir) {
+            Ok((mut client, mut ani, _mme_token)) => {
+                self.finish_pcs_recovery(
+                    &mut client,
+                    &mut *ani,
+                    &email,
+                    record_id,
+                    recovery_secret,
+                    false,
+                );
+            }
+            Err(err) => {
+                let needs_pw = is_pet_reauth_required(&err);
+                self.emit(BackendEvent::PcsRecoveryFinished {
+                    ok: false,
+                    message: format!("{err}"),
+                    needs_apple_password: needs_pw,
+                    needs_twofa: false,
                 });
             }
         }

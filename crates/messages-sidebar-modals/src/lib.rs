@@ -453,10 +453,90 @@ mod tests {
         }
         assert!(state.marks.get("icloud_unlock_modal").is_some());
         assert!(state.marks.get("icloud_unlock_secret_input").is_some());
+        assert!(state.marks.get("icloud_unlock_apple_password_input").is_some());
         assert!(state.marks.get("icloud_unlock_submit_btn").is_some());
+        let modal_rect = state.marks.get("icloud_unlock_modal").unwrap();
+        let submit_rect = state.marks.get("icloud_unlock_submit_btn").unwrap();
+        assert!(
+            submit_rect.max.y <= modal_rect.max.y - 8.0,
+            "submit button ({:?}) must fit inside modal ({:?}) without clipping",
+            submit_rect,
+            modal_rect
+        );
         assert!(
             !ctx.wants_repaint(),
             "settled iCloud Unlock modal must not leak continuous repaints at idle"
+        );
+
+        // Worst-case height: 3 devices + needs_apple_password banner must fit without clipping
+        // and settle to 0 idle repaints.
+        state.escrow_devices.push(messages_types::EscrowDeviceSummary {
+            record_id: "SHA256:ipad-pro-test".to_owned(),
+            label: "com.apple.icdp.record.SHA256:ipad-pro-test".to_owned(),
+            device_name: Some("iPad Pro (M4)".to_owned()),
+            numeric_passcode: Some(true),
+            passcode_length: Some(6),
+            remaining_attempts: Some(10),
+            silent_attempt_allowed: false,
+        });
+        state.apply_backend_event(messages_types::BackendEvent::PcsRecoveryFinished {
+            ok: false,
+            message: "Apple requires a fresh Apple ID sign-in token to unlock Keychain Escrow (0 passcode attempts used). Enter your Apple ID password below and try again.".to_owned(),
+            needs_apple_password: true,
+            needs_twofa: false,
+        });
+        for frame in 90..140 {
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, frame as f64 / 60.0, &[]);
+            paint_icloud_unlock_modal(
+                &mut ctx,
+                &mut bundle.icloud_unlock,
+                &mut state,
+                &backend,
+                &tok,
+                &gl,
+                viewport,
+            );
+            ctx.end_frame();
+        }
+        let pw_submit = state.marks.get("icloud_unlock_submit_btn").unwrap();
+        assert!(
+            pw_submit.max.y <= modal_rect.max.y - 4.0,
+            "3-device + banner submit button ({:?}) must fit inside modal ({:?})",
+            pw_submit,
+            modal_rect
+        );
+        assert!(
+            !ctx.wants_repaint(),
+            "3-device + needs_apple_password modal must not leak continuous repaints at idle"
+        );
+
+        // Transition to inline 2FA step and confirm 2FA input fits and settles to 0 idle repaints.
+        state.apply_backend_event(messages_types::BackendEvent::PcsRecoveryFinished {
+            ok: false,
+            message: "Apple sent a 6-digit verification code to your trusted device (0 passcode attempts used).".to_owned(),
+            needs_apple_password: false,
+            needs_twofa: true,
+        });
+        assert!(state.pcs_recovery_needs_twofa);
+        for frame in 140..200 {
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, frame as f64 / 60.0, &[]);
+            paint_icloud_unlock_modal(
+                &mut ctx,
+                &mut bundle.icloud_unlock,
+                &mut state,
+                &backend,
+                &tok,
+                &gl,
+                viewport,
+            );
+            ctx.end_frame();
+        }
+        assert!(state.marks.get("icloud_unlock_twofa_input").is_some());
+        let twofa_submit = state.marks.get("icloud_unlock_submit_btn").unwrap();
+        assert!(twofa_submit.max.y <= modal_rect.max.y - 8.0);
+        assert!(
+            !ctx.wants_repaint(),
+            "settled iCloud Unlock 2FA step must not leak continuous repaints at idle"
         );
     }
 }

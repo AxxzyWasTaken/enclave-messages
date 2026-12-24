@@ -559,11 +559,20 @@ impl BackendHandle for MockBackend {
                 });
             }
 
-            BackendCommand::RecoverPcsAndSync { secret, .. } => {
-                if secret.trim().is_empty() {
+            BackendCommand::RecoverPcsAndSync {
+                secret,
+                twofa_code,
+                ..
+            } => {
+                let has_twofa = twofa_code
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty());
+                if !has_twofa && secret.trim().is_empty() {
                     self.emit(BackendEvent::PcsRecoveryFinished {
                         ok: false,
                         message: "Passcode or recovery key cannot be empty".to_owned(),
+                        needs_apple_password: false,
+                        needs_twofa: false,
                     });
                 } else {
                     inner.doctor.pcs_messages3_present = true;
@@ -571,6 +580,8 @@ impl BackendHandle for MockBackend {
                     self.emit(BackendEvent::PcsRecoveryFinished {
                         ok: true,
                         message: "iCloud Keychain unlocked — syncing past chats".to_owned(),
+                        needs_apple_password: false,
+                        needs_twofa: false,
                     });
                     self.emit(BackendEvent::CloudKitSyncProgress {
                         synced_messages: 42,
@@ -579,6 +590,8 @@ impl BackendHandle for MockBackend {
                     });
                 }
             }
+
+            BackendCommand::CancelPcsRecoveryAuth => {}
 
             BackendCommand::RunDoctorCheck { verify_live_ids } => {
                 if verify_live_ids {

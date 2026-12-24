@@ -235,6 +235,8 @@ pub struct UiState {
     pub escrow_error: Option<String>,
     pub pcs_recovery_running: bool,
     pub pcs_recovery_result: Option<(bool, String)>,
+    pub pcs_recovery_needs_apple_password: bool,
+    pub pcs_recovery_needs_twofa: bool,
     pub marks: Marks,
 }
 
@@ -282,6 +284,8 @@ impl Default for UiState {
             escrow_error: None,
             pcs_recovery_running: false,
             pcs_recovery_result: None,
+            pcs_recovery_needs_apple_password: false,
+            pcs_recovery_needs_twofa: false,
             marks: Marks::default(),
         }
     }
@@ -562,8 +566,15 @@ impl UiState {
                 self.escrow_devices = devices;
                 self.escrow_error = error;
             }
-            BackendEvent::PcsRecoveryFinished { ok, message } => {
+            BackendEvent::PcsRecoveryFinished {
+                ok,
+                message,
+                needs_apple_password,
+                needs_twofa,
+            } => {
                 self.pcs_recovery_running = false;
+                self.pcs_recovery_needs_apple_password = needs_apple_password;
+                self.pcs_recovery_needs_twofa = needs_twofa;
                 if ok {
                     self.doctor.pcs_messages3_present = true;
                 }

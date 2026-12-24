@@ -138,7 +138,13 @@ pub enum BackendCommand {
         record_id: Option<String>,
         secret: String,
         is_recovery_key: bool,
+        /// Optional Apple ID password to mint a fresh GSA PET token when the cached PET expired (~10 min).
+        apple_id_password: Option<String>,
+        /// Optional 6-digit Apple 2FA verification code to finish an in-progress PET refresh.
+        twofa_code: Option<String>,
     },
+    /// Clear any pending in-RAM PCS recovery re-auth / 2FA state immediately when the modal closes.
+    CancelPcsRecoveryAuth,
     RunDoctorCheck { verify_live_ids: bool },
     SetupProvisionAdi,
     SetupSignIn { email: String, password: String },
@@ -282,6 +288,12 @@ pub enum BackendEvent {
     PcsRecoveryFinished {
         ok: bool,
         message: String,
+        /// True when Apple rejected `SRP_INIT` with 401 / -3001 (expired PET, 0 passcode attempts used)
+        /// and an Apple ID password is needed to mint a fresh PET.
+        needs_apple_password: bool,
+        /// True when refreshing the GSA PET triggered Apple trusted-device 2FA (0 attempts used);
+        /// the modal should collect the 6-digit code and resubmit with `twofa_code`.
+        needs_twofa: bool,
     },
     DoctorUpdated(DoctorReport),
     SetupStepChanged(SetupStep),
