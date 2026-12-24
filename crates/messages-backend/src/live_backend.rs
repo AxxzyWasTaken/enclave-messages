@@ -339,6 +339,13 @@ impl BackendHandle for LiveImsgBackend {
     }
 }
 
+fn is_recoverable_send_transport_error(err: &IMessageError) -> bool {
+    matches!(
+        err,
+        IMessageError::Apns(_) | IMessageError::Network(_) | IMessageError::Io(_)
+    )
+}
+
 /// Resolve the `imsg` state directory matching `imsg` CLI conventions seamlessly:
 /// explicit override -> `IMSG_STATE_DIR` -> `LIVE_STATE_DIR` -> existing `~/.imsg-state` ->
 /// `LocalStore::default_state_dir()` (`$XDG_DATA_HOME/imsg` or `~/.local/share/imsg`).
@@ -1616,6 +1623,21 @@ impl BackendWorker {
         Ok(targets)
     }
 
+    /// If `err` is a recoverable APNs transport error, attempt one fast in-place courier
+    /// reconnect and return `true` when the courier is connected and ready for a single
+    /// clean retry.
+    fn reconnect_for_send_retry(&mut self, stage: &str, err: &IMessageError) -> bool {
+        if !is_recoverable_send_transport_error(err) {
+            return false;
+        }
+        let err_str = err.to_string();
+        log::warn!(
+            "SendMessage {stage} hit transport error ({err_str}); reconnecting for single retry"
+        );
+        self.handle_transport_drop(&err_str);
+        self.bundle.is_some()
+    }
+
     fn cmd_send_message(&mut self, req: SendMessageReq) {
         let Some(handle) = self.self_handle.clone() else {
             log::warn!(
@@ -1694,18 +1716,36 @@ impl BackendWorker {
                     let key = random_32_bytes();
                     let prepared = prepare_attachment(&data, key);
                     let agent = imsg::mmcs::mmcs_agent();
-                    let msg_id = random_positive_i32();
                     let uploaded = {
-                        let bundle = self.bundle.as_mut().ok_or_else(|| {
-                            IMessageError::Network("APNs courier disconnected".into())
-                        })?;
-                        upload_attachment(
-                            &mut bundle.messenger.courier,
-                            &agent,
-                            &mmcs_cfg,
-                            &prepared,
-                            msg_id,
-                        )?
+                        let mut attempt = 0u8;
+                        loop {
+                            let msg_id = random_positive_i32();
+                            let upload_res = match self.bundle.as_mut() {
+                                Some(bundle) => upload_attachment(
+                                    &mut bundle.messenger.courier,
+                                    &agent,
+                                    &mmcs_cfg,
+                                    &prepared,
+                                    msg_id,
+                                ),
+                                None => Err(IMessageError::Network(
+                                    "APNs courier disconnected".into(),
+                                )),
+                            };
+                            match upload_res {
+                                Ok(up) => break up,
+                                Err(err)
+                                    if attempt == 0
+                                        && self.reconnect_for_send_retry(
+                                            "attachment upload",
+                                            &err,
+                                        ) =>
+                                {
+                                    attempt = 1;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
                     };
                     let dims = parse_image_dimensions(&data);
                     let xml = AttachmentXml {
@@ -1761,43 +1801,76 @@ impl BackendWorker {
                 msg.reply_to_part = req.reply_to_part;
                 msg.effect = req.effect.as_ref().map(|e| e.as_id().to_owned());
 
-                let bundle = self
-                    .bundle
-                    .as_mut()
-                    .ok_or_else(|| IMessageError::Network("APNs courier disconnected".into()))?;
-                let signer = IdSigningKey::Rsa {
-                    key: &bundle.ids_key,
-                    cert_der: &bundle.ids_cert,
+                let wire_guid = {
+                    let mut attempt = 0u8;
+                    loop {
+                        let send_res = match self.bundle.as_mut() {
+                            Some(bundle) => {
+                                let signer = IdSigningKey::Rsa {
+                                    key: &bundle.ids_key,
+                                    cert_der: &bundle.ids_cert,
+                                };
+                                bundle.messenger.send_with_5032_retry(
+                                    &msg,
+                                    &norm_recipients,
+                                    &signer,
+                                    Duration::from_secs(4),
+                                )
+                            }
+                            None => Err(IMessageError::Network(
+                                "APNs courier disconnected".into(),
+                            )),
+                        };
+                        match send_res {
+                            Ok(guid) => break guid,
+                            Err(err)
+                                if attempt == 0
+                                    && self.reconnect_for_send_retry("attachment send", &err) =>
+                            {
+                                attempt = 1;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
                 };
-                let wire_guid = bundle.messenger.send_with_5032_retry(
-                    &msg,
-                    &norm_recipients,
-                    &signer,
-                    Duration::from_secs(4),
-                )?;
                 Ok((wire_guid, stored_atts, None))
             } else if let Some(url) = &req.url_preview {
-                let targets = self.resolve_targets(&norm_recipients)?;
-                let payload = UrlPreviewPayload {
-                    url: url.clone(),
-                    original_url: Some(url.clone()),
-                    title: (!req.text.trim().is_empty()).then(|| req.text.clone()),
-                    summary: None,
-                    site_name: url
-                        .strip_prefix("https://")
-                        .or_else(|| url.strip_prefix("http://"))
-                        .and_then(|s| s.split('/').next())
-                        .map(str::to_owned),
-                    image_data: None,
-                    participants: participants.clone(),
-                    group_id: Some(group_id.clone()),
-                    group_name: req.group_name.clone(),
+                let mut attempt = 0u8;
+                let (wire_guid, payload) = loop {
+                    let send_res = (|| -> ImsgResult<(String, UrlPreviewPayload)> {
+                        let targets = self.resolve_targets(&norm_recipients)?;
+                        let payload = UrlPreviewPayload {
+                            url: url.clone(),
+                            original_url: Some(url.clone()),
+                            title: (!req.text.trim().is_empty()).then(|| req.text.clone()),
+                            summary: None,
+                            site_name: url
+                                .strip_prefix("https://")
+                                .or_else(|| url.strip_prefix("http://"))
+                                .and_then(|s| s.split('/').next())
+                                .map(str::to_owned),
+                            image_data: None,
+                            participants: participants.clone(),
+                            group_id: Some(group_id.clone()),
+                            group_name: req.group_name.clone(),
+                        };
+                        let bundle = self.bundle.as_mut().ok_or_else(|| {
+                            IMessageError::Network("APNs courier disconnected".into())
+                        })?;
+                        let wire_guid = bundle.messenger.send_url_preview(&payload, &targets)?;
+                        Ok((wire_guid, payload))
+                    })();
+                    match send_res {
+                        Ok(res) => break res,
+                        Err(err)
+                            if attempt == 0
+                                && self.reconnect_for_send_retry("url preview send", &err) =>
+                        {
+                            attempt = 1;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 };
-                let bundle = self
-                    .bundle
-                    .as_mut()
-                    .ok_or_else(|| IMessageError::Network("APNs courier disconnected".into()))?;
-                let wire_guid = bundle.messenger.send_url_preview(&payload, &targets)?;
                 Ok((
                     wire_guid,
                     Vec::new(),
@@ -1820,20 +1893,38 @@ impl BackendWorker {
                 msg.reply_to_part = req.reply_to_part;
                 msg.effect = req.effect.as_ref().map(|e| e.as_id().to_owned());
 
-                let bundle = self
-                    .bundle
-                    .as_mut()
-                    .ok_or_else(|| IMessageError::Network("APNs courier disconnected".into()))?;
-                let signer = IdSigningKey::Rsa {
-                    key: &bundle.ids_key,
-                    cert_der: &bundle.ids_cert,
+                let wire_guid = {
+                    let mut attempt = 0u8;
+                    loop {
+                        let send_res = match self.bundle.as_mut() {
+                            Some(bundle) => {
+                                let signer = IdSigningKey::Rsa {
+                                    key: &bundle.ids_key,
+                                    cert_der: &bundle.ids_cert,
+                                };
+                                bundle.messenger.send_with_5032_retry(
+                                    &msg,
+                                    &norm_recipients,
+                                    &signer,
+                                    Duration::from_secs(4),
+                                )
+                            }
+                            None => Err(IMessageError::Network(
+                                "APNs courier disconnected".into(),
+                            )),
+                        };
+                        match send_res {
+                            Ok(guid) => break guid,
+                            Err(err)
+                                if attempt == 0
+                                    && self.reconnect_for_send_retry("text send", &err) =>
+                            {
+                                attempt = 1;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
                 };
-                let wire_guid = bundle.messenger.send_with_5032_retry(
-                    &msg,
-                    &norm_recipients,
-                    &signer,
-                    Duration::from_secs(4),
-                )?;
                 Ok((wire_guid, Vec::new(), None))
             }
         })();
@@ -1877,6 +1968,7 @@ impl BackendWorker {
                 }
                 // Confirm BEFORE upserting so UiState renames the optimistic `client_temp_guid`
                 // bubble to `wire_guid` in-place (zero duplicate bubble!).
+                let confirmed_guid = stored.guid.clone();
                 self.emit(BackendEvent::MessageSendConfirmed {
                     chat_id: chat_id.clone(),
                     client_temp_guid: req.client_temp_guid,
@@ -1887,6 +1979,21 @@ impl BackendWorker {
                     message: item,
                     is_new_incoming: false,
                 });
+
+                // If the courier became poisoned while awaiting the post-send c=255
+                // confirmation, reconnect immediately now that the delivered message is
+                // safely persisted to store.json.
+                if self
+                    .bundle
+                    .as_ref()
+                    .is_some_and(|b| b.messenger.courier.is_poisoned())
+                {
+                    log::warn!(
+                        "APNs courier poisoned during post-send confirmation (guid={}); reconnecting",
+                        guid_prefix(&confirmed_guid)
+                    );
+                    self.handle_transport_drop("APNs courier stream desynced after send");
+                }
             }
             Err(err) => {
                 let err_str = err.to_string();
@@ -1894,10 +2001,7 @@ impl BackendWorker {
                     "SendMessage failed (guid={}): {err_str}",
                     guid_prefix(&req.client_temp_guid)
                 );
-                if matches!(
-                    err,
-                    IMessageError::Apns(_) | IMessageError::Network(_) | IMessageError::Io(_)
-                ) {
+                if is_recoverable_send_transport_error(&err) && self.bundle.is_some() {
                     self.handle_transport_drop(&err_str);
                 }
                 self.emit(BackendEvent::MessageSendFailed {
@@ -7361,5 +7465,44 @@ mod tests {
         let proj_orphan = project_message_item(&orphan_msg, None, None, Vec::new());
         assert_eq!(proj_orphan.reply_to_guid.as_deref(), Some(parent_uuid));
         assert_eq!(proj_orphan.text.as_deref(), Some("Attachment unavailable"));
+    }
+
+    #[test]
+    fn recoverable_send_transport_error_classification_and_retry_helper() {
+        assert!(is_recoverable_send_transport_error(&IMessageError::Apns(
+            "packed kcache index 39 out of range".into()
+        )));
+        assert!(is_recoverable_send_transport_error(&IMessageError::Network(
+            "courier EOF".into()
+        )));
+        assert!(is_recoverable_send_transport_error(&IMessageError::Io(
+            io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe")
+        )));
+        assert!(!is_recoverable_send_transport_error(&IMessageError::Protocol(
+            "peer requires PQ3/Tetra".into()
+        )));
+        assert!(!is_recoverable_send_transport_error(&IMessageError::Auth(
+            "expired token".into()
+        )));
+        assert!(!is_recoverable_send_transport_error(&IMessageError::Storage(
+            "missing attachment file".into()
+        )));
+
+        // Non-transport error must never trigger a reconnect or drop a worker.
+        let dir = temp_dir("send-retry-classify");
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, _event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+        assert!(
+            !worker.reconnect_for_send_retry("text send", &IMessageError::Protocol("bad".into()))
+        );
+        assert_eq!(worker.reconnect_attempt, 0);
+        // Disconnected worker hitting a transport error enters backoff and reports not ready to retry.
+        assert!(
+            !worker.reconnect_for_send_retry("text send", &IMessageError::Network("eof".into()))
+        );
+        assert_eq!(worker.reconnect_attempt, 1);
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
