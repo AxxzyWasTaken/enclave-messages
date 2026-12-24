@@ -1,14 +1,15 @@
 //! Shared layout, avatar, formatting, search, and recipient-chip helpers for sidebar & modals.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use messages_theme::{AvatarPainter, ImageRole, TextureCache, TextureState};
 use messages_types::{
     BackendCommand, BackendHandle, ChatSummary, ContactEntry, ReachabilityState, ThemeTokens,
     UiState, normalize_handle, pretty_handle,
 };
-use rust_glass::prelude::{Color, Context, ImageId, Rect, Ui, Vec2, vec2};
+use rust_glass::prelude::{Color, Context, ImageId, Rect, Ui, Vec2, rect, vec2};
 
 /// A single full-text message search hit returned by [`filter_chats_and_messages`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -501,5 +502,52 @@ pub fn modal_card_stroke(tokens: &ThemeTokens) -> Color {
         Color::rgba(1.0, 1.0, 1.0, 0.11)
     } else {
         Color::rgba(0.0, 0.0, 0.0, 0.08)
+    }
+}
+
+/// Open a locally cached attachment file with the system default handler
+/// (`xdg-open` on Linux, `open` on macOS), detached with null stdio.
+pub fn open_local_file(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(target_os = "macos"))]
+    let program = "xdg-open";
+
+    if let Err(err) = Command::new(program)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        log::warn!("Failed to open {} with {program}: {err}", path.display());
+    }
+}
+
+/// Companion thumbnail path generated for downloaded videos (`<video>.thumb.png`).
+pub fn video_thumbnail_path(video_path: &Path) -> PathBuf {
+    let mut os = video_path.as_os_str().to_os_string();
+    os.push(".thumb.png");
+    PathBuf::from(os)
+}
+
+/// Compute normalized UV coordinates (`0..=1`) that center-crop an image of size
+/// `(img_w, img_h)` to cover a destination rectangle of size `(target_w, target_h)`.
+pub fn cover_crop_uv(img_w: u32, img_h: u32, target_w: f32, target_h: f32) -> Rect {
+    if img_w == 0 || img_h == 0 || target_w <= 0.0 || target_h <= 0.0 {
+        return rect(0.0, 0.0, 1.0, 1.0);
+    }
+    let img_aspect = img_w as f32 / img_h as f32;
+    let dst_aspect = target_w / target_h;
+    if (img_aspect - dst_aspect).abs() < 0.001 {
+        rect(0.0, 0.0, 1.0, 1.0)
+    } else if img_aspect > dst_aspect {
+        let u_span = dst_aspect / img_aspect;
+        let u_pad = (1.0 - u_span) * 0.5;
+        rect(u_pad, 0.0, u_span, 1.0)
+    } else {
+        let v_span = img_aspect / dst_aspect;
+        let v_pad = (1.0 - v_span) * 0.5;
+        rect(0.0, v_pad, 1.0, v_span)
     }
 }

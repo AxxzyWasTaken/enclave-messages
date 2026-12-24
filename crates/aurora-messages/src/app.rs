@@ -296,7 +296,9 @@ impl AuroraMessagesApp {
             let mut handled = false;
             if self.state.lightbox_target.take().is_some() {
                 handled = true;
-            } else if self.state.active_tapback_target.take().is_some() {
+            } else if self.state.active_tapback_target.take().is_some()
+                || self.tapback_overlay.details_target.is_some()
+            {
                 self.tapback_overlay.reset();
                 handled = true;
             } else if self.composer.close_popovers() {

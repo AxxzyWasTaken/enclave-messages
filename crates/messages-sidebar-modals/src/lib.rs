@@ -10,7 +10,10 @@ pub mod settings_modal;
 pub mod setup_wizard;
 pub mod sidebar;
 
-pub use group_info::{GroupInfoState, paint_group_info_sheet};
+pub use group_info::{
+    GroupInfoState, GroupInfoTab, SharedDocumentItem, SharedGallery, SharedLinkItem,
+    SharedMediaItem, SharedMediaKind, collect_shared_gallery, paint_group_info_sheet,
+};
 pub use header::{
     AutocompleteCandidate, HeaderState, build_autocomplete_candidates, paint_header_capsule,
 };
@@ -25,7 +28,9 @@ pub use messages_theme::{AvatarPainter, MsgIcon, TextureCache};
 pub use messages_types::{BackendHandle, GlassPresets, ThemeTokens, UiState};
 pub use settings_modal::{SettingsModalState, paint_settings_modal};
 pub use setup_wizard::{SetupWizardState, paint_setup_wizard};
-pub use sidebar::{SidebarState, paint_sidebar};
+pub use sidebar::{
+    SidebarFilter, SidebarState, filtered_chat_indices, paint_sidebar, unread_chat_count,
+};
 
 /// Convenience state bundle owning all sidebar & modal controller states for the app shell.
 #[derive(Clone, Debug, Default)]
@@ -537,6 +542,318 @@ mod tests {
         assert!(
             !ctx.wants_repaint(),
             "settled iCloud Unlock 2FA step must not leak continuous repaints at idle"
+        );
+    }
+
+    #[test]
+    fn shared_gallery_splits_media_links_docs_newest_first_and_excludes_audio() {
+        use messages_types::{DeliveryStatus, MessageItem, ParsedBalloon, StoredAttachment};
+
+        let make_msg = |guid: &str, ts: u64| MessageItem {
+            guid: guid.to_owned(),
+            chat_id: MOCK_GROUP_CHAT.to_owned(),
+            sender: MOCK_ALICE_CHAT.to_owned(),
+            is_from_me: false,
+            text: None,
+            subject: None,
+            rich_runs: Vec::new(),
+            timestamp_ns: Some(ts),
+            verified_pq3: true,
+            reply_to_guid: None,
+            effect: None,
+            is_audio_message: false,
+            audio_peaks: None,
+            attachments: Vec::new(),
+            balloon: None,
+            link_preview_image_path: None,
+            active_reactions: Vec::new(),
+            edits: Vec::new(),
+            unsent: false,
+            delivery: DeliveryStatus::Delivered,
+            read_by: Vec::new(),
+        };
+
+        let mut old_photo = make_msg("M-PHOTO-OLD", 1_000);
+        old_photo.attachments.push(StoredAttachment {
+            guid: "ATT-PHOTO-OLD".to_owned(),
+            filename: Some("sunset.heic".to_owned()),
+            mime_type: Some("image/heic".to_owned()),
+            size: Some(420_000),
+            ..Default::default()
+        });
+
+        let mut voice_note = make_msg("M-AUDIO-1", 2_000);
+        voice_note.is_audio_message = true;
+        voice_note.attachments.push(StoredAttachment {
+            guid: "ATT-VOICE-1".to_owned(),
+            filename: Some("Audio Message.caf".to_owned()),
+            mime_type: None,
+            uti: Some("com.apple.coreaudio-format".to_owned()),
+            size: Some(32_000),
+            ..Default::default()
+        });
+
+        let mut audio_file = make_msg("M-AUDIO-2", 2_500);
+        audio_file.attachments.push(StoredAttachment {
+            guid: "ATT-AUDIO-2".to_owned(),
+            filename: Some("track.m4a".to_owned()),
+            mime_type: Some("audio/mp4".to_owned()),
+            uti: Some("public.mpeg-4-audio".to_owned()),
+            size: Some(1_200_000),
+            ..Default::default()
+        });
+
+        let mut doc_msg = make_msg("M-DOC-1", 3_000);
+        doc_msg.attachments.push(StoredAttachment {
+            guid: "ATT-PDF-1".to_owned(),
+            filename: Some("specs.pdf".to_owned()),
+            mime_type: Some("application/pdf".to_owned()),
+            size: Some(850_000),
+            mmcs_url: Some("cloudkit:pdf-1".to_owned()),
+            ..Default::default()
+        });
+
+        let (_backend, mock_state) = seeded_mock();
+        let mut preview_balloon = mock_state
+            .messages_by_chat
+            .get(MOCK_GROUP_CHAT)
+            .and_then(|msgs| {
+                msgs.iter()
+                    .find_map(|m| match &m.balloon {
+                        Some(ParsedBalloon::UrlPreview(p)) => Some(p.clone()),
+                        _ => None,
+                    })
+            })
+            .expect("mock group chat should include a UrlPreview balloon");
+        preview_balloon.url = "https://aurora.example.org/docs/guide".to_owned();
+        preview_balloon.title = Some("Aurora Guide".to_owned());
+        preview_balloon.site_name = Some("Aurora".to_owned());
+
+        let mut link_balloon_msg = make_msg("M-LINK-1", 4_000);
+        link_balloon_msg.text = Some("Check out https://aurora.example.org/docs/guide".to_owned());
+        link_balloon_msg.balloon = Some(ParsedBalloon::UrlPreview(preview_balloon));
+
+        let mut text_link_msg = make_msg("M-LINK-2", 5_000);
+        text_link_msg.text = Some("Also see (https://www.kernel.org/releases.html).".to_owned());
+
+        let mut new_video = make_msg("M-VID-NEW", 6_000);
+        new_video.attachments.push(StoredAttachment {
+            guid: "ATT-VID-NEW".to_owned(),
+            filename: Some("demo.mov".to_owned()),
+            mime_type: Some("video/quicktime".to_owned()),
+            size: Some(12_500_000),
+            mmcs_url: Some("cloudkit:vid-1".to_owned()),
+            ..Default::default()
+        });
+
+        let mut unsent_photo = make_msg("M-UNSENT", 7_000);
+        unsent_photo.unsent = true;
+        unsent_photo.attachments.push(StoredAttachment {
+            guid: "ATT-UNSENT".to_owned(),
+            filename: Some("deleted.png".to_owned()),
+            mime_type: Some("image/png".to_owned()),
+            ..Default::default()
+        });
+
+        let gallery = collect_shared_gallery(&[
+            old_photo,
+            voice_note,
+            audio_file,
+            doc_msg,
+            link_balloon_msg,
+            text_link_msg,
+            new_video,
+            unsent_photo,
+        ]);
+
+        // Media contains newest video then older photo; unsent & audio excluded.
+        assert_eq!(gallery.media.len(), 2);
+        assert_eq!(gallery.media[0].att_guid, "ATT-VID-NEW");
+        assert_eq!(gallery.media[0].kind, SharedMediaKind::Video);
+        assert_eq!(gallery.media[1].att_guid, "ATT-PHOTO-OLD");
+        assert_eq!(gallery.media[1].kind, SharedMediaKind::Photo);
+
+        // Documents contains only specs.pdf; audio attachments excluded.
+        assert_eq!(gallery.documents.len(), 1);
+        assert_eq!(gallery.documents[0].att_guid, "ATT-PDF-1");
+        assert_eq!(gallery.documents[0].filename, "specs.pdf");
+
+        // Links sorted newest-first, balloon + inline text URL deduplicated.
+        assert_eq!(gallery.links.len(), 2);
+        assert_eq!(gallery.links[0].url, "https://www.kernel.org/releases.html");
+        assert_eq!(gallery.links[0].domain, "kernel.org");
+        assert_eq!(gallery.links[1].url, "https://aurora.example.org/docs/guide");
+        assert_eq!(gallery.links[1].title, "Aurora Guide");
+        assert_eq!(gallery.links[1].domain, "aurora.example.org");
+        assert_eq!(gallery.links_and_docs_count(), 3);
+    }
+
+    #[test]
+    fn group_info_all_three_tabs_settle_and_auto_download_cloud_photos() {
+        use messages_types::StoredAttachment;
+
+        let (backend, mut state) = seeded_mock();
+        state.selected_chat_id = Some(MOCK_GROUP_CHAT.to_owned());
+        if let Some(msgs) = state.messages_by_chat.get_mut(MOCK_GROUP_CHAT) {
+            if let Some(first) = msgs.first_mut() {
+                first.attachments.push(StoredAttachment {
+                    guid: "ATT-CLOUD-PHOTO".to_owned(),
+                    filename: Some("cloud.jpg".to_owned()),
+                    mime_type: Some("image/jpeg".to_owned()),
+                    mmcs_url: Some("cloudkit:photo-record".to_owned()),
+                    has_cloud_asset: Some(true),
+                    ..Default::default()
+                });
+                first.attachments.push(StoredAttachment {
+                    guid: "ATT-NO-CLOUD-PHOTO".to_owned(),
+                    filename: Some("missing.jpg".to_owned()),
+                    mime_type: Some("image/jpeg".to_owned()),
+                    mmcs_url: Some("cloudkit:empty".to_owned()),
+                    has_cloud_asset: Some(false),
+                    ..Default::default()
+                });
+            }
+        }
+        state.group_info_open = true;
+
+        let mut sheet = GroupInfoState::new();
+        let mut textures = TextureCache::new(None);
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let viewport = rect(0.0, 0.0, 1180.0, 780.0);
+        let mut ctx = Context::new();
+        ctx.theme.dark = true;
+
+        // First frame syncs chat_id on Info tab, then test Media and LinksAndDocs tabs too.
+        for (tab_idx, tab) in [
+            GroupInfoTab::Info,
+            GroupInfoTab::Media,
+            GroupInfoTab::LinksAndDocs,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Render one frame after chat sync, then switch tab and settle.
+            if tab_idx > 0 {
+                sheet.active_tab = tab;
+            }
+            for step in 0..45 {
+                let t = (tab_idx * 45 + step) as f64 / 60.0;
+                ctx.begin_frame(vec2(1180.0, 780.0), 2.0, t, &[]);
+                paint_group_info_sheet(
+                    &mut ctx,
+                    &mut sheet,
+                    &mut state,
+                    &backend,
+                    &mut textures,
+                    &tok,
+                    &gl,
+                    viewport,
+                );
+                ctx.end_frame();
+            }
+            assert!(
+                !ctx.wants_repaint(),
+                "group info tab {:?} must settle to zero idle repaints",
+                tab
+            );
+        }
+
+        assert!(state.marks.get("group_info_tab_info").is_some());
+        assert!(state.marks.get("group_info_tab_media").is_some());
+        assert!(state.marks.get("group_info_tab_links_docs").is_some());
+        assert!(
+            state.auto_download_requested.contains("ATT-CLOUD-PHOTO"),
+            "cloud photo should be auto-requested once"
+        );
+        assert!(
+            !state.auto_download_requested.contains("ATT-NO-CLOUD-PHOTO"),
+            "photo with has_cloud_asset == Some(false) must not auto-download"
+        );
+    }
+
+    #[test]
+    fn sidebar_unread_filter_filters_chats_and_handles_empty_state() {
+        let (backend, mut state) = seeded_mock();
+        let mut sidebar = SidebarState::new();
+        sidebar.now_unix_s = Some(1_798_062_120);
+        assert_eq!(sidebar.filter, SidebarFilter::All);
+
+        // Configure deterministic unread counts: exactly 2 unread chats.
+        for chat in &mut state.chats {
+            chat.unread_count = if chat.id == MOCK_ALICE_CHAT || chat.id == MOCK_GROUP_CHAT {
+                2
+            } else {
+                0
+            };
+        }
+        assert_eq!(unread_chat_count(&state.chats), 2);
+        let all_ids = filtered_chat_indices(&state.chats, SidebarFilter::All);
+        let unread_ids = filtered_chat_indices(&state.chats, SidebarFilter::Unread);
+        assert_eq!(all_ids.len(), state.chats.len());
+        assert_eq!(unread_ids.len(), 2);
+        for &idx in &unread_ids {
+            assert!(state.chats[idx].unread_count > 0);
+        }
+
+        let mut textures = TextureCache::new(None);
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let sidebar_rect = rect(12.0, 12.0, 300.0, 756.0);
+        let mut ctx = Context::new();
+        ctx.theme.dark = true;
+
+        // Render in Unread mode with 2 unread chats
+        sidebar.filter = SidebarFilter::Unread;
+        state.marks.0.clear();
+        for frame in 0..45 {
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, frame as f64 / 60.0, &[]);
+            paint_sidebar(
+                &mut ctx,
+                &mut sidebar,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok,
+                &gl,
+                sidebar_rect,
+            );
+            ctx.end_frame();
+        }
+        assert!(state.marks.get("sidebar_filter_all").is_some());
+        assert!(state.marks.get("sidebar_filter_unread").is_some());
+        assert!(state.marks.get(&format!("chat_row_{MOCK_ALICE_CHAT}")).is_some());
+        assert!(state.marks.get(&format!("chat_row_{MOCK_GROUP_CHAT}")).is_some());
+        assert!(state.marks.get(&format!("chat_row_{MOCK_JORDAN_CHAT}")).is_none());
+        assert!(state.marks.get("sidebar_unread_empty").is_none());
+        assert!(!ctx.wants_repaint());
+
+        // Clear all unread counts and confirm clean "You're all caught up" empty state
+        for chat in &mut state.chats {
+            chat.unread_count = 0;
+        }
+        assert_eq!(unread_chat_count(&state.chats), 0);
+        assert!(filtered_chat_indices(&state.chats, SidebarFilter::Unread).is_empty());
+        state.marks.0.clear();
+        for frame in 45..90 {
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, frame as f64 / 60.0, &[]);
+            paint_sidebar(
+                &mut ctx,
+                &mut sidebar,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok,
+                &gl,
+                sidebar_rect,
+            );
+            ctx.end_frame();
+        }
+        assert!(state.marks.get("sidebar_unread_empty").is_some());
+        assert!(state.marks.get(&format!("chat_row_{MOCK_ALICE_CHAT}")).is_none());
+        assert!(
+            !ctx.wants_repaint(),
+            "empty Unread filter state must settle to zero idle repaints"
         );
     }
 }

@@ -11,9 +11,13 @@
 //! - Debounced outgoing typing indicator (`SetTyping { is_typing: true/false }` with `4.0s` idle
 //!   deadline and `45s` refresh cap, 0% idle CPU)
 
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use messages_theme::{ImageRole, MsgIcon, TextureCache, TextureState, paint_icon};
 use messages_types::{
@@ -23,6 +27,7 @@ use messages_types::{
 use rust_glass::Waker;
 use rust_glass::animation::{Spring, Tuning};
 use rust_glass::context::Cursor;
+use rust_glass::input::Key;
 use rust_glass::prelude::{
     Color, Corner, Glass, Icon, Id, Order, Panel, Rect, Sense, TextEdit, TextStyle, Ui, Weight,
     rect, vec2,
@@ -31,6 +36,10 @@ use rust_glass::prelude::{
 use crate::composer_edit::ComposerEditState;
 use crate::media_cards::{format_bytes, truncate_ellipsis};
 use crate::message_row::{effect_display_name, is_screen_effect};
+
+/// Maximum image payload read from the system clipboard on `Ctrl+V` (`32 MiB`).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+static CLIPBOARD_PASTE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const LONG_PRESS_THRESHOLD_S: f64 = 0.38;
 const TYPING_IDLE_TIMEOUT_S: f64 = 4.0;
@@ -82,6 +91,7 @@ pub struct ComposerState {
     send_press_started: Option<f64>,
     send_long_press_fired: bool,
     focus_requested: bool,
+    input_focused: bool,
     last_chat_key: Option<String>,
     typing_active: bool,
     typing_last_keystroke_s: f64,
@@ -106,6 +116,7 @@ impl Default for ComposerState {
             send_press_started: None,
             send_long_press_fired: false,
             focus_requested: false,
+            input_focused: false,
             last_chat_key: None,
             typing_active: false,
             typing_last_keystroke_s: 0.0,
@@ -662,6 +673,27 @@ pub fn paint_composer_capsule(
                 "iMessage"
             };
 
+            // On `Ctrl+V` while the composer input is focused, attempt clipboard image paste
+            // before falling through to plain text paste (never polled per-frame).
+            let has_ctrl_v = ui.ctx.input.keys.iter().any(|(k, m)| {
+                *k == Key::Char('v') && (m.command || m.ctrl) && !m.alt
+            });
+            let mut image_pasted_this_frame = false;
+            if has_ctrl_v && (composer.input_focused || request_focus)
+                && let Some(att) = try_paste_clipboard_image()
+            {
+                let draft = state.active_draft_mut();
+                if !draft.staged_files.contains(&att.path) {
+                    draft.staged_files.push(att.path);
+                }
+                ui.ctx.input.keys.retain(|(k, m)| {
+                    !(*k == Key::Char('v') && (m.command || m.ctrl) && !m.alt)
+                });
+                ui.ctx.input.text.clear();
+                ui.ctx.request_repaint();
+                image_pasted_this_frame = true;
+            }
+
             let edit_out = {
                 let draft = state.active_draft_mut();
                 composer.edit.show(
@@ -675,6 +707,19 @@ pub fn paint_composer_capsule(
                     tokens,
                 )
             };
+            composer.input_focused = edit_out.focused;
+            if has_ctrl_v && !image_pasted_this_frame && edit_out.focused
+                && let Some(att) = try_paste_clipboard_image()
+            {
+                let draft = state.active_draft_mut();
+                if !draft.staged_files.contains(&att.path) {
+                    draft.staged_files.push(att.path);
+                }
+                ui.ctx.input.keys.retain(|(k, m)| {
+                    !(*k == Key::Char('v') && (m.command || m.ctrl) && !m.alt)
+                });
+                ui.ctx.request_repaint();
+            }
 
             text_changed_this_frame = edit_out.changed;
             if edit_out.toggle_bold {
@@ -943,9 +988,10 @@ fn paint_plus_popover(
     anchor: Rect,
     viewport: Rect,
 ) {
-    let items: [(&str, Icon, usize); 5] = [
+    let items: [(&str, Icon, usize); 6] = [
         ("Photos & Videos…", Icon::Photo, 0),
         ("Attach File…", Icon::Folder, 1),
+        ("Paste Image", Icon::Copy, 5),
         ("Send with Effect…", Icon::Star, 2),
         ("Rich Text & Effects", Icon::Pencil, 3),
         ("Toggle Subject Line", Icon::Layers, 4),
@@ -1019,6 +1065,16 @@ fn paint_plus_popover(
                     4 => {
                         let d = state.active_draft_mut();
                         d.show_subject = !d.show_subject;
+                    }
+                    5 => {
+                        if let Some(att) = try_paste_clipboard_image() {
+                            let d = state.active_draft_mut();
+                            if !d.staged_files.contains(&att.path) {
+                                d.staged_files.push(att.path);
+                            }
+                        } else {
+                            pui.ctx.toast(Some(Icon::Photo), "No image on clipboard");
+                        }
                     }
                     _ => {}
                 }
@@ -1458,5 +1514,206 @@ fn guess_mime_type(filename: &str) -> Option<&'static str> {
         "caf" => Some("audio/x-caf"),
         "m4a" => Some("audio/mp4"),
         _ => Some("application/octet-stream"),
+    }
+}
+
+/// Select the preferred image MIME type from `wl-paste --list-types` output.
+pub fn select_clipboard_image_mime(list_types: &str) -> Option<&'static str> {
+    let mut has_jpeg = false;
+    let mut has_webp = false;
+    for raw in list_types.lines() {
+        let mime = raw.trim();
+        if mime.eq_ignore_ascii_case("image/png") {
+            return Some("image/png");
+        }
+        if mime.eq_ignore_ascii_case("image/jpeg") {
+            has_jpeg = true;
+        } else if mime.eq_ignore_ascii_case("image/webp") {
+            has_webp = true;
+        }
+    }
+    if has_jpeg {
+        Some("image/jpeg")
+    } else if has_webp {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn is_valid_image_magic(mime_type: &str, bytes: &[u8]) -> bool {
+    match mime_type {
+        "image/png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "image/jpeg" => bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => !bytes.is_empty(),
+    }
+}
+
+fn read_bounded_stdout(cmd: &mut Command, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let mut buf = Vec::new();
+    let read_res = stdout.take((max_bytes + 1) as u64).read_to_end(&mut buf);
+    if read_res.is_err() || buf.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() || buf.is_empty() {
+        return None;
+    }
+    Some(buf)
+}
+
+fn read_clipboard_image_bytes() -> Option<(&'static str, Vec<u8>)> {
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if has_wayland {
+        let list_out = Command::new("wl-paste")
+            .arg("--list-types")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !list_out.status.success() {
+            return None;
+        }
+        let mime = select_clipboard_image_mime(&String::from_utf8_lossy(&list_out.stdout))?;
+        let bytes = read_bounded_stdout(
+            Command::new("wl-paste").args(["--type", mime]),
+            MAX_CLIPBOARD_IMAGE_BYTES,
+        )?;
+        if !is_valid_image_magic(mime, &bytes) {
+            return None;
+        }
+        Some((mime, bytes))
+    } else {
+        let bytes = read_bounded_stdout(
+            Command::new("xclip").args(["-selection", "clipboard", "-t", "image/png", "-o"]),
+            MAX_CLIPBOARD_IMAGE_BYTES,
+        )?;
+        if !is_valid_image_magic("image/png", &bytes) {
+            return None;
+        }
+        Some(("image/png", bytes))
+    }
+}
+
+/// Private staging directory for clipboard-pasted images (`$XDG_CACHE_HOME/aurora-messages/clipboard`
+/// or `~/.cache/aurora-messages/clipboard`).
+pub fn clipboard_staging_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("aurora-messages").join("clipboard"));
+    }
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("aurora-messages")
+            .join("clipboard"),
+    )
+}
+
+/// Write captured clipboard image bytes into `dir` (`0700` on Unix) as `pasted_<unix_ms>.<ext>`
+/// with `0600` Unix permissions and construct an [`OutgoingAttachment`].
+pub fn stage_clipboard_image_bytes(
+    dir: &Path,
+    mime_type: &str,
+    bytes: &[u8],
+) -> std::io::Result<OutgoingAttachment> {
+    if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "clipboard image payload is empty or exceeds 32 MiB limit",
+        ));
+    }
+    if !is_valid_image_magic(mime_type, bytes) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "clipboard payload does not match image signature",
+        ));
+    }
+
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+
+    let ext = match mime_type {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        _ => "png",
+    };
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let mut attempt = 0u64;
+    let (path, filename, mut file) = loop {
+        let filename = if attempt == 0 {
+            format!("pasted_{unix_ms}.{ext}")
+        } else {
+            let seq = CLIPBOARD_PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("pasted_{unix_ms}_{seq}.{ext}")
+        };
+        let path = dir.join(&filename);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(f) => break (path, filename, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    file.write_all(bytes)?;
+    file.flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok(OutgoingAttachment {
+        path,
+        filename,
+        mime_type: Some(mime_type.to_owned()),
+        size_bytes: bytes.len() as u64,
+    })
+}
+
+/// Attempt to read an image from the Wayland (`wl-paste`) or X11 (`xclip`) clipboard,
+/// write it into the private `0700` staging directory as a `0600` file, and return the
+/// resulting [`OutgoingAttachment`].
+pub fn try_paste_clipboard_image() -> Option<OutgoingAttachment> {
+    let (mime, bytes) = read_clipboard_image_bytes()?;
+    let dir = clipboard_staging_dir()?;
+    match stage_clipboard_image_bytes(&dir, mime, &bytes) {
+        Ok(att) => Some(att),
+        Err(err) => {
+            log::warn!("Failed to stage pasted clipboard image: {err}");
+            None
+        }
     }
 }

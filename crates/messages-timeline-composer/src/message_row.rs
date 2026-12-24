@@ -330,8 +330,15 @@ fn paint_message_item(
         } else {
             row_rect.min.x + content_left + group_indent
         };
-        let (pill_rect, sec) =
-            paint_audio_waveform_pill(ui, item, vec2(bx, row_rect.min.y), ctx.audio, ctx.tokens);
+        let (pill_rect, sec) = paint_audio_waveform_pill(
+            ui,
+            item,
+            vec2(bx, row_rect.min.y),
+            ctx.audio,
+            ctx.state,
+            ctx.backend,
+            ctx.tokens,
+        );
         main_bubble_rect = Some(pill_rect);
         tapback_anchor_rect = Some(pill_rect);
         secondary_clicked |= sec;
@@ -718,7 +725,8 @@ fn paint_message_item(
 
         // Sculpted bubble-corner Tapback badges anchored to the top rendered media/bubble rect.
         let badge_anchor = tapback_anchor_rect.unwrap_or(brect);
-        paint_bubble_tapback_badges(ui, item, badge_anchor, ctx.state, ctx.backend, ctx.tokens);
+        let badge_consumed =
+            paint_bubble_tapback_badges(ui, item, badge_anchor, ctx.state, ctx.backend, ctx.tokens);
 
         // Hover reaction trigger pill beside the bubble (`>= 0.20s` hover or pointer on pill).
         let trigger_cx = if item.is_from_me {
@@ -774,7 +782,7 @@ fn paint_message_item(
         }
 
         // Right-click or double-click opens the Floating Liquid Glass Tapback Pill Bar + Context Menu.
-        if secondary_clicked {
+        if !badge_consumed && secondary_clicked {
             ctx.state.active_tapback_target = Some((item.guid.clone(), brect));
             ui.ctx.request_repaint();
         }

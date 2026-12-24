@@ -507,6 +507,9 @@ pub fn paint_timeline(
 ) {
     let now_s = ui.ctx.time;
 
+    // Reap any finished audio playback subprocess even if the user scrolled its row off-screen.
+    timeline.audio.poll_child();
+
     // Sync any newly requested screen effect from UiState into ScreenEffectsEngine.
     if let Some((fx, started)) = state.active_screen_effect.clone() {
         if (now_s - started) < 0.05 && !effects.is_active(now_s) {

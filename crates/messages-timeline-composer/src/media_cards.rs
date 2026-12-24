@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use messages_theme::{ImageRole, MsgIcon, TextureCache, TextureState, paint_icon};
 use messages_types::{
@@ -15,13 +15,22 @@ use rust_glass::prelude::{
     Color, Corner, Icon, Id, Rect, Sense, TextStyle, Ui, Vec2, Weight, rect, vec2,
 };
 
-/// Silent visual playback & scrub state for interactive Audio Message waveform pills.
-/// Never opens an audio sink or auto-plays; advances only while explicitly toggled by the user.
-#[derive(Clone, Debug, Default)]
+/// Playback & scrub state for interactive Audio Message waveform pills.
+/// Audio playback is strictly user-initiated on click (never on idle or during tests)
+/// and owns any active `mpv`/`ffplay` child process so [`Drop`] always reaps it cleanly.
+#[derive(Debug, Default)]
 pub struct AudioPlaybackState {
     pub playing_guid: Option<String>,
     pub progress_by_guid: HashMap<String, f32>,
+    pub duration_by_guid: HashMap<String, f32>,
+    child: Option<Child>,
     last_tick_s: f64,
+}
+
+impl Drop for AudioPlaybackState {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl AudioPlaybackState {
@@ -35,11 +44,51 @@ impl AudioPlaybackState {
         self.playing_guid.as_deref() == Some(guid)
     }
 
-    /// Toggle play/pause on explicit user click.
+    /// Cached probed duration in seconds for `guid`, if available.
+    pub fn duration(&self, guid: &str) -> Option<f32> {
+        self.duration_by_guid.get(guid).copied()
+    }
+
+    /// Returns `true` when an external playback subprocess is currently active.
+    pub fn has_active_process(&self) -> bool {
+        self.child.is_some()
+    }
+
+    /// Stop active audio playback immediately, killing and reaping any child process.
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.playing_guid = None;
+    }
+
+    /// Poll any active child process via `try_wait()`. Returns `true` if the child exited
+    /// and playback was reset to idle.
+    pub fn poll_child(&mut self) -> bool {
+        let exited = match self.child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(_)) | Err(_) => true,
+                Ok(None) => false,
+            },
+            None => return false,
+        };
+        if exited {
+            self.child = None;
+            if let Some(guid) = self.playing_guid.take() {
+                self.progress_by_guid.insert(guid, 0.0);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Toggle visual play/pause without spawning a subprocess.
     pub fn toggle(&mut self, guid: &str, now_s: f64) {
         if self.playing_guid.as_deref() == Some(guid) {
-            self.playing_guid = None;
+            self.stop();
         } else {
+            self.stop();
             self.playing_guid = Some(guid.to_owned());
             self.last_tick_s = now_s;
             let entry = self.progress_by_guid.entry(guid.to_owned()).or_insert(0.0);
@@ -49,14 +98,42 @@ impl AudioPlaybackState {
         }
     }
 
+    /// Toggle play/pause on explicit user click, probing duration via `ffprobe` and
+    /// spawning `mpv` (falling back to `ffplay`) when `path` is provided.
+    pub fn toggle_with_path(&mut self, guid: &str, path: Option<&Path>, now_s: f64) {
+        if self.playing_guid.as_deref() == Some(guid) {
+            self.stop();
+            return;
+        }
+        self.stop();
+        if let Some(audio_path) = path {
+            if !self.duration_by_guid.contains_key(guid)
+                && let Some(secs) = probe_audio_duration(audio_path)
+            {
+                self.duration_by_guid.insert(guid.to_owned(), secs);
+            }
+            self.child = spawn_audio_player(audio_path);
+        }
+        self.playing_guid = Some(guid.to_owned());
+        self.last_tick_s = now_s;
+        let entry = self.progress_by_guid.entry(guid.to_owned()).or_insert(0.0);
+        if *entry >= 0.99 {
+            *entry = 0.0;
+        }
+    }
+
     /// Set normalized playhead directly from scrubbing.
     pub fn set_progress(&mut self, guid: &str, frac: f32) {
         self.progress_by_guid
             .insert(guid.to_owned(), frac.clamp(0.0, 1.0));
     }
 
-    /// Advance active visual playhead for `guid` if playing, returning `true` while advancing.
+    /// Advance active playhead for `guid` if playing, polling any active child process first.
+    /// Returns `true` while playback is still running and the UI should repaint.
     pub fn advance(&mut self, guid: &str, now_s: f64, duration_s: f32) -> bool {
+        if self.poll_child() {
+            return false;
+        }
         if self.playing_guid.as_deref() != Some(guid) {
             return false;
         }
@@ -64,12 +141,124 @@ impl AudioPlaybackState {
         self.last_tick_s = now_s;
         let entry = self.progress_by_guid.entry(guid.to_owned()).or_insert(0.0);
         *entry += dt / duration_s.max(1.0);
+        if self.child.is_some() {
+            if *entry > 0.99 {
+                *entry = 0.99;
+            }
+            return true;
+        }
         if *entry >= 1.0 {
             *entry = 0.0;
             self.playing_guid = None;
             return false;
         }
         true
+    }
+}
+
+/// Returns `true` when `att` represents a playable audio attachment (`.amr`, `.caf`, `.m4a`, `.mp3`, `.ogg`, `.wav`).
+pub fn is_audio_attachment(att: &StoredAttachment) -> bool {
+    if let Some(mime) = att.mime_type.as_deref()
+        && mime.starts_with("audio/")
+    {
+        return true;
+    }
+    if let Some(uti) = att.uti.as_deref() {
+        let l = uti.to_ascii_lowercase();
+        if l.contains("audio")
+            || l.contains("coreaudio")
+            || l.contains("amr")
+            || l.contains("mp3")
+            || l.contains("wav")
+            || l.contains("ogg")
+        {
+            return true;
+        }
+    }
+    if let Some(name) = att.filename.as_deref() {
+        let lower = name.to_ascii_lowercase();
+        return lower.ends_with(".amr")
+            || lower.ends_with(".caf")
+            || lower.ends_with(".m4a")
+            || lower.ends_with(".mp3")
+            || lower.ends_with(".ogg")
+            || lower.ends_with(".wav");
+    }
+    false
+}
+
+/// Parse floating-point duration output (in seconds) returned by `ffprobe`.
+pub fn parse_ffprobe_duration(output: &str) -> Option<f32> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let secs: f32 = trimmed.parse().ok()?;
+    if secs.is_finite() && secs > 0.0 {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
+/// Format a duration in seconds as `"M:SS"` (e.g. `14.2` -> `"0:14"`, `75.0` -> `"1:15"`).
+pub fn format_duration_secs(secs: f32) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{mins}:{rem:02}")
+}
+
+fn probe_audio_duration(path: &Path) -> Option<f32> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_ffprobe_duration(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn spawn_audio_player(path: &Path) -> Option<Child> {
+    match Command::new("mpv")
+        .args(["--no-video", "--really-quiet"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => Some(child),
+        Err(mpv_err) => {
+            match Command::new("ffplay")
+                .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => Some(child),
+                Err(ffplay_err) => {
+                    log::warn!(
+                        "Failed to start audio playback for {} (mpv: {mpv_err}; ffplay: {ffplay_err})",
+                        path.display()
+                    );
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -831,7 +1020,9 @@ pub fn paint_file_card(
     (card_rect, resp.secondary_clicked)
 }
 
-/// Paint an interactive 36-bar scrubbable Audio Message waveform pill (`248 × 48 pt`).
+/// Paint an interactive 36-bar scrubbable Audio Message waveform pill (`252 × 48 pt`).
+/// Supports real playback via `mpv`/`ffplay`, on-demand attachment downloads when not yet
+/// cached on disk, `"Downloading…"` progress, and `"Not in iCloud"` unavailable states.
 /// Returns `(pill_rect, secondary_clicked)`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_audio_waveform_pill(
@@ -839,24 +1030,50 @@ pub fn paint_audio_waveform_pill(
     msg: &MessageItem,
     origin: Vec2,
     audio: &mut AudioPlaybackState,
+    state: &UiState,
+    backend: &dyn BackendHandle,
     tokens: &ThemeTokens,
 ) -> (Rect, bool) {
     let w = 252.0f32;
     let h = 48.0f32;
     let pill_rect = Rect::from_min_size(origin, vec2(w, h));
 
-    let duration_label = msg
+    let audio_att = msg
+        .attachments
+        .iter()
+        .find(|a| is_audio_attachment(a))
+        .or_else(|| msg.attachments.first());
+    let ready_path = audio_att
+        .and_then(|a| a.local_path.as_deref())
+        .map(PathBuf::from)
+        .filter(|p| p.exists());
+    let download_progress = audio_att.and_then(|a| state.downloading_attachments.get(&a.guid).copied());
+    let is_downloading = ready_path.is_none() && download_progress.is_some();
+    let is_unavailable = ready_path.is_none()
+        && !is_downloading
+        && audio_att.is_some_and(|a| a.has_cloud_asset == Some(false));
+    let needs_download = ready_path.is_none() && audio_att.is_some() && !is_downloading && !is_unavailable;
+
+    let text_duration_label = msg
         .text
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("0:14");
-    let duration_s = parse_duration_secs(duration_label).unwrap_or(14.0);
+    let duration_s = audio
+        .duration(&msg.guid)
+        .or_else(|| parse_duration_secs(text_duration_label))
+        .unwrap_or(14.0);
 
     if audio.advance(&msg.guid, ui.ctx.time, duration_s) {
         ui.ctx.request_repaint();
     }
     let playing = audio.is_playing(&msg.guid);
     let progress = audio.progress(&msg.guid);
+
+    // Register pill-level hover hit area FIRST so Play button and waveform scrubber sit on top
+    // of the pill in hit-testing order and receive clicks/drags cleanly.
+    let card_id = ui.make_id(("audio_pill", &msg.guid));
+    let card_resp = ui.interact(card_id, pill_rect, Sense::Hover);
 
     // Bubble shell.
     let fill = if msg.is_from_me {
@@ -866,56 +1083,122 @@ pub fn paint_audio_waveform_pill(
     };
     ui.painter().fill(pill_rect, Corner::Capsule, fill);
 
-    // Leading 32×32 circular Play/Pause button.
+    // Leading 32×32 circular Play/Pause/Download button.
     let play_rect = Rect::from_center_size(
         vec2(pill_rect.min.x + 24.0, pill_rect.center().y),
         vec2(32.0, 32.0),
     );
     let play_id = ui.make_id(("audio_play", &msg.guid));
-    let play_resp = ui.interact(play_id, play_rect, Sense::Click);
-    if play_resp.hovered {
+    let play_sense = if is_downloading || is_unavailable {
+        Sense::Hover
+    } else {
+        Sense::Click
+    };
+    let play_resp = ui.interact(play_id, play_rect, play_sense);
+    let play_interactive = !is_downloading && !is_unavailable;
+    if play_resp.hovered && play_interactive {
         ui.ctx.cursor = Cursor::Pointer;
     }
     let play_bg = if msg.is_from_me {
-        Color::white(if play_resp.hovered { 0.30 } else { 0.22 })
+        let alpha = if !play_interactive {
+            0.14
+        } else if play_resp.hovered {
+            0.30
+        } else {
+            0.22
+        };
+        Color::white(alpha)
+    } else if !play_interactive {
+        tokens.imessage_blue_solid.fade(0.45)
     } else {
         tokens.imessage_blue_solid
     };
     ui.painter().fill(play_rect, Corner::Capsule, play_bg);
+    let (btn_icon, icon_offset) = if playing {
+        (Icon::Pause, Vec2::ZERO)
+    } else if needs_download || is_downloading {
+        (Icon::Download, Vec2::ZERO)
+    } else {
+        (Icon::Play, vec2(1.0, 0.0))
+    };
     ui.painter().icon(
-        play_rect.center() + vec2(if playing { 0.0 } else { 1.0 }, 0.0),
+        play_rect.center() + icon_offset,
         14.0,
-        if playing { Icon::Pause } else { Icon::Play },
-        Color::WHITE,
+        btn_icon,
+        if play_interactive {
+            Color::WHITE
+        } else {
+            Color::white(0.60)
+        },
     );
-    if play_resp.clicked {
-        audio.toggle(&msg.guid, ui.ctx.time);
-        ui.ctx.request_repaint();
+    if play_resp.clicked && play_interactive {
+        if let Some(path) = ready_path.as_deref() {
+            audio.toggle_with_path(&msg.guid, Some(path), ui.ctx.time);
+            ui.ctx.request_repaint();
+        } else if let Some(att) = audio_att {
+            backend.send(BackendCommand::DownloadAttachment {
+                chat_id: msg.chat_id.clone(),
+                msg_guid: msg.guid.clone(),
+                attachment_guid: att.guid.clone(),
+            });
+            ui.ctx.request_repaint();
+        } else {
+            audio.toggle(&msg.guid, ui.ctx.time);
+            ui.ctx.request_repaint();
+        }
     }
 
-    // 36 normalized waveform bars (`width = 2.5 pt`, `gap = 2.0 pt`).
+    // Trailing duration or download/availability status label.
+    let trailing_label = if is_downloading {
+        "Downloading…".to_owned()
+    } else if is_unavailable {
+        "Not in iCloud".to_owned()
+    } else if let Some(probed) = audio.duration(&msg.guid) {
+        format_duration_secs(probed)
+    } else {
+        text_duration_label.to_owned()
+    };
+    let dur_fg = if msg.is_from_me {
+        tokens.outgoing_text_secondary
+    } else {
+        tokens.incoming_text_secondary
+    };
+    let dur_layout = ui.layout_text(&trailing_label, &TextStyle::new(11.5).weight(Weight::Medium));
+
+    // 36 normalized waveform bars (`width = 2.5 pt`, `gap = 2.0 pt`), trimmed cleanly if a longer status label is visible.
     let wave_x0 = play_rect.max.x + 10.0;
-    let bar_count = 36usize;
     let bar_w = 2.5f32;
     let bar_gap = 2.0f32;
+    let max_wave_w = (pill_rect.max.x - dur_layout.size.x - 16.0 - wave_x0).max(20.0);
+    let bar_count = (((max_wave_w + bar_gap) / (bar_w + bar_gap)).floor() as usize).clamp(8, 36);
     let wave_w = bar_count as f32 * (bar_w + bar_gap) - bar_gap;
     let wave_rect = Rect::from_min_size(
         vec2(wave_x0, pill_rect.min.y + 8.0),
         vec2(wave_w, h - 16.0),
     );
     let scrub_id = ui.make_id(("audio_scrub", &msg.guid));
-    let scrub_resp = ui.interact(scrub_id, wave_rect, Sense::Drag);
-    if scrub_resp.hovered {
+    let scrub_resp = ui.interact(
+        scrub_id,
+        wave_rect,
+        if play_interactive && !needs_download {
+            Sense::Drag
+        } else {
+            Sense::Hover
+        },
+    );
+    if scrub_resp.hovered && play_interactive && !needs_download {
         ui.ctx.cursor = Cursor::Pointer;
     }
-    if (scrub_resp.pressed || scrub_resp.held)
+    if play_interactive
+        && !needs_download
+        && (scrub_resp.pressed || scrub_resp.held)
         && let Some(ptr) = scrub_resp.pointer
     {
         let frac = ((ptr.x - wave_rect.min.x) / wave_rect.width().max(1.0)).clamp(0.0, 1.0);
         audio.set_progress(&msg.guid, frac);
     }
 
-    let fallback_peaks = fallback_waveform(&msg.guid, bar_count);
+    let fallback_peaks = fallback_waveform(&msg.guid, 36);
     let peaks: &[f32] = msg
         .audio_peaks
         .as_deref()
@@ -928,19 +1211,27 @@ pub fn paint_audio_waveform_pill(
         tokens.imessage_blue_solid
     };
     let idle_bar_color = if msg.is_from_me {
-        Color::white(0.45)
+        Color::white(if is_unavailable { 0.25 } else { 0.45 })
     } else {
-        tokens.incoming_text_secondary.fade(0.55)
+        tokens
+            .incoming_text_secondary
+            .fade(if is_unavailable { 0.32 } else { 0.55 })
     };
 
+    let display_progress = if is_downloading {
+        download_progress.unwrap_or(0.0).clamp(0.0, 1.0)
+    } else {
+        progress
+    };
     let cy = pill_rect.center().y;
     for i in 0..bar_count {
         let frac = i as f32 / bar_count as f32;
-        let peak = peaks[i % peaks.len()].clamp(0.15, 1.0);
+        let peak_idx = (i * peaks.len()) / bar_count.max(1);
+        let peak = peaks[peak_idx % peaks.len()].clamp(0.15, 1.0);
         let bh = (6.0 + peak * 20.0).min(26.0);
         let bx = wave_x0 + i as f32 * (bar_w + bar_gap);
         let br = Rect::from_min_size(vec2(bx, cy - bh * 0.5), vec2(bar_w, bh));
-        let col = if frac <= progress {
+        let col = if frac <= display_progress && (playing || is_downloading || progress > 0.0) {
             active_bar_color
         } else {
             idle_bar_color
@@ -948,13 +1239,6 @@ pub fn paint_audio_waveform_pill(
         ui.painter().fill(br, Corner::Capsule, col);
     }
 
-    // Trailing duration label (`"0:14"`).
-    let dur_fg = if msg.is_from_me {
-        tokens.outgoing_text_secondary
-    } else {
-        tokens.incoming_text_secondary
-    };
-    let dur_layout = ui.layout_text(duration_label, &TextStyle::new(11.5).weight(Weight::Medium));
     ui.painter().text(
         vec2(
             pill_rect.max.x - dur_layout.size.x - 12.0,
@@ -964,9 +1248,10 @@ pub fn paint_audio_waveform_pill(
         dur_fg,
     );
 
-    let card_id = ui.make_id(("audio_pill", &msg.guid));
-    let card_resp = ui.interact(card_id, pill_rect, Sense::Hover);
-    (pill_rect, card_resp.secondary_clicked || scrub_resp.secondary_clicked)
+    (
+        pill_rect,
+        card_resp.secondary_clicked || play_resp.secondary_clicked || scrub_resp.secondary_clicked,
+    )
 }
 
 /// Paint a Rich URL preview or iOS 26 Ecosystem Balloon (`ParsedBalloon`).

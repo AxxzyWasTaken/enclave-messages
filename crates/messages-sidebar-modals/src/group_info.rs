@@ -1,25 +1,380 @@
-//! Floating Liquid Glass Group & Contact Info Sheet: avatar/group photo editor, quick actions,
-//! PQ3/Tetra ML-KEM per-device security inspector, participant management, and shared media grid.
+//! Floating Liquid Glass Group & Contact Info Sheet: header avatar/title, 3-tab Tahoe pill
+//! switcher (`Info` / `Media` / `Links & Docs`), PQ3/Tetra ML-KEM per-device security inspector,
+//! participant management, and shared media/links/documents gallery.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use messages_theme::{AvatarPainter, ImageRole, MsgIcon, TextureCache, paint_icon};
+use messages_theme::{AvatarPainter, ImageRole, MsgIcon, TextureCache, TextureState, paint_icon};
 use messages_types::{
-    BackendCommand, BackendHandle, ContactEntry, EncryptionTier, GlassPresets, ParsedBalloon,
-    StoredPeerDevice, ThemeTokens, UiState, normalize_handle, pretty_handle,
+    BackendCommand, BackendHandle, ContactEntry, EncryptionTier, GlassPresets, MessageItem,
+    ParsedBalloon, StoredAttachment, StoredPeerDevice, ThemeTokens, UiState, normalize_handle,
+    pretty_handle,
 };
 use rust_glass::context::{Cursor, HostCommand};
 use rust_glass::input::Key;
 use rust_glass::prelude::{
-    Align, Button, Color, Context, Corner, Glass, Icon, Id, Order, Rect, ScrollArea, Segmented,
-    Sense, TextEdit, TextStyle, Ui, Vec2, Weight, rect, vec2,
+    Button, Color, Context, Corner, Glass, Icon, Id, Order, Rect, ScrollArea, Sense, TextEdit,
+    TextStyle, Ui, Vec2, Weight, vec2,
 };
 
 use crate::helpers::{
-    color_seed_for, find_contact, format_bytes, modal_card_fill, modal_card_stroke,
-    paint_chat_avatar, truncate_chars, try_texture,
+    color_seed_for, cover_crop_uv, find_contact, format_bytes, modal_card_fill, modal_card_stroke,
+    open_local_file, paint_chat_avatar, truncate_chars, try_texture, video_thumbnail_path,
 };
+
+/// Active top-level tab inside the Group / Contact Info sheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GroupInfoTab {
+    #[default]
+    Info,
+    Media,
+    LinksAndDocs,
+}
+
+/// Media category inside the Info sheet's shared `Media` grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedMediaKind {
+    Photo,
+    Video,
+}
+
+/// A shared photo or video item collected from a conversation's messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedMediaItem {
+    pub msg_guid: String,
+    pub chat_id: String,
+    pub att_guid: String,
+    pub kind: SharedMediaKind,
+    pub filename: String,
+    pub size: Option<u64>,
+    pub local_path: Option<PathBuf>,
+    pub mmcs_url: Option<String>,
+    pub has_cloud_asset: Option<bool>,
+    pub timestamp_ns: Option<u64>,
+}
+
+/// A shared link collected from `ParsedBalloon::UrlPreview` or inline message URLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedLinkItem {
+    pub msg_guid: String,
+    pub title: String,
+    pub domain: String,
+    pub url: String,
+    pub timestamp_ns: Option<u64>,
+}
+
+/// A shared non-media, non-audio document attachment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedDocumentItem {
+    pub msg_guid: String,
+    pub chat_id: String,
+    pub att_guid: String,
+    pub filename: String,
+    pub size: Option<u64>,
+    pub local_path: Option<PathBuf>,
+    pub mmcs_url: Option<String>,
+    pub has_cloud_asset: Option<bool>,
+    pub timestamp_ns: Option<u64>,
+}
+
+/// Aggregated shared gallery items for a conversation, ordered newest-first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedGallery {
+    pub media: Vec<SharedMediaItem>,
+    pub links: Vec<SharedLinkItem>,
+    pub documents: Vec<SharedDocumentItem>,
+}
+
+impl SharedGallery {
+    /// Total count of shared links and documents combined.
+    pub fn links_and_docs_count(&self) -> usize {
+        self.links.len() + self.documents.len()
+    }
+}
+
+/// Returns `true` when `att` represents an image attachment.
+pub fn is_image_attachment(att: &StoredAttachment) -> bool {
+    if let Some(mime) = att.mime_type.as_deref() {
+        if mime.to_ascii_lowercase().starts_with("image/") {
+            return true;
+        }
+    }
+    if let Some(uti) = att.uti.as_deref() {
+        let l = uti.to_ascii_lowercase();
+        if l.contains("heic")
+            || l.contains("heif")
+            || l.contains("jpeg")
+            || l.contains("png")
+            || l.contains("gif")
+            || l.contains("webp")
+            || l.contains("tiff")
+            || l.contains("bmp")
+            || l == "public.image"
+        {
+            return true;
+        }
+    }
+    if let Some(name) = att.filename.as_deref() {
+        let lower = name.to_ascii_lowercase();
+        return lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".heic")
+            || lower.ends_with(".heif")
+            || lower.ends_with(".bmp")
+            || lower.ends_with(".tif")
+            || lower.ends_with(".tiff");
+    }
+    false
+}
+
+/// Returns `true` when `att` represents an audio attachment or voice note.
+pub fn is_audio_attachment(att: &StoredAttachment) -> bool {
+    if let Some(mime) = att.mime_type.as_deref() {
+        if mime.to_ascii_lowercase().starts_with("audio/") {
+            return true;
+        }
+    }
+    if let Some(uti) = att.uti.as_deref() {
+        let l = uti.to_ascii_lowercase();
+        if l.contains("audio")
+            || l.contains("coreaudio")
+            || l.contains("mp3")
+            || l.contains("aac")
+            || l.contains("opus")
+            || l.contains("waveform")
+            || l.contains("aiff")
+            || l.contains("amr")
+        {
+            return true;
+        }
+    }
+    if let Some(name) = att.filename.as_deref() {
+        let lower = name.to_ascii_lowercase();
+        return lower.ends_with(".caf")
+            || lower.ends_with(".m4a")
+            || lower.ends_with(".mp3")
+            || lower.ends_with(".wav")
+            || lower.ends_with(".aac")
+            || lower.ends_with(".ogg")
+            || lower.ends_with(".opus")
+            || lower.ends_with(".amr")
+            || lower.ends_with(".aiff")
+            || lower.ends_with(".flac");
+    }
+    false
+}
+
+/// Returns `true` when `att` represents a video attachment (excluding audio-only MPEG-4).
+pub fn is_video_attachment(att: &StoredAttachment) -> bool {
+    if is_audio_attachment(att) {
+        return false;
+    }
+    if let Some(mime) = att.mime_type.as_deref() {
+        if mime.to_ascii_lowercase().starts_with("video/") {
+            return true;
+        }
+    }
+    if let Some(uti) = att.uti.as_deref() {
+        let l = uti.to_ascii_lowercase();
+        if l.contains("movie")
+            || l.contains("quicktime")
+            || l.contains("video")
+            || (l.contains("mpeg-4") && !l.contains("audio"))
+        {
+            return true;
+        }
+    }
+    if let Some(name) = att.filename.as_deref() {
+        let lower = name.to_ascii_lowercase();
+        return lower.ends_with(".mov")
+            || lower.ends_with(".mp4")
+            || lower.ends_with(".m4v")
+            || lower.ends_with(".webm")
+            || lower.ends_with(".mkv")
+            || lower.ends_with(".avi")
+            || lower.ends_with(".3gp");
+    }
+    false
+}
+
+/// Extract a clean display domain (without scheme, path, port, or `www.`) from a URL.
+pub fn extract_url_domain(url: &str) -> String {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    host.strip_prefix("www.").unwrap_or(host).to_owned()
+}
+
+/// Extract `http://` and `https://` URLs from plain message text.
+pub fn extract_urls_from_text(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for raw_token in text.split_whitespace() {
+        let token = raw_token.trim_start_matches(['(', '[', '<', '"', '\'']);
+        let lower = token.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            continue;
+        }
+        let cleaned = token.trim_end_matches(['.', ',', '!', '?', ';', ':', ')', ']', '>', '"', '\'']);
+        let domain = extract_url_domain(cleaned);
+        if !domain.is_empty() && (domain.contains('.') || domain.eq_ignore_ascii_case("localhost")) {
+            urls.push(cleaned.to_owned());
+        }
+    }
+    urls
+}
+
+/// Collect shared photos, videos, links, and documents from `messages`, sorted newest-first,
+/// skipping unsent messages and excluding audio messages / voice notes.
+pub fn collect_shared_gallery(messages: &[MessageItem]) -> SharedGallery {
+    // Sort message indices newest-first (descending timestamp, then descending original index).
+    let mut order: Vec<usize> = (0..messages.len()).collect();
+    order.sort_by(|&a, &b| {
+        messages[b]
+            .timestamp_ns
+            .unwrap_or(0)
+            .cmp(&messages[a].timestamp_ns.unwrap_or(0))
+            .then_with(|| b.cmp(&a))
+    });
+
+    let mut gallery = SharedGallery::default();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+
+    for idx in order {
+        let m = &messages[idx];
+        if m.unsent {
+            continue;
+        }
+
+        // Attachments: split into Photo, Video, or Document; exclude all audio messages/attachments.
+        for att in &m.attachments {
+            if is_image_attachment(att) {
+                gallery.media.push(SharedMediaItem {
+                    msg_guid: m.guid.clone(),
+                    chat_id: m.chat_id.clone(),
+                    att_guid: att.guid.clone(),
+                    kind: SharedMediaKind::Photo,
+                    filename: att.filename.clone().unwrap_or_else(|| "Photo".to_owned()),
+                    size: att.size,
+                    local_path: att.local_path.as_deref().map(PathBuf::from),
+                    mmcs_url: att.mmcs_url.clone(),
+                    has_cloud_asset: att.has_cloud_asset,
+                    timestamp_ns: m.timestamp_ns,
+                });
+            } else if is_audio_attachment(att) || m.is_audio_message {
+                continue;
+            } else if is_video_attachment(att) {
+                gallery.media.push(SharedMediaItem {
+                    msg_guid: m.guid.clone(),
+                    chat_id: m.chat_id.clone(),
+                    att_guid: att.guid.clone(),
+                    kind: SharedMediaKind::Video,
+                    filename: att.filename.clone().unwrap_or_else(|| "Video".to_owned()),
+                    size: att.size,
+                    local_path: att.local_path.as_deref().map(PathBuf::from),
+                    mmcs_url: att.mmcs_url.clone(),
+                    has_cloud_asset: att.has_cloud_asset,
+                    timestamp_ns: m.timestamp_ns,
+                });
+            } else {
+                gallery.documents.push(SharedDocumentItem {
+                    msg_guid: m.guid.clone(),
+                    chat_id: m.chat_id.clone(),
+                    att_guid: att.guid.clone(),
+                    filename: att
+                        .filename
+                        .clone()
+                        .unwrap_or_else(|| "Attachment".to_owned()),
+                    size: att.size,
+                    local_path: att.local_path.as_deref().map(PathBuf::from),
+                    mmcs_url: att.mmcs_url.clone(),
+                    has_cloud_asset: att.has_cloud_asset,
+                    timestamp_ns: m.timestamp_ns,
+                });
+            }
+        }
+
+        // Shared Links: URL preview balloons first, then any additional inline http(s) URLs in text.
+        if let Some(ParsedBalloon::UrlPreview(preview)) = &m.balloon {
+            let raw_url = if !preview.url.trim().is_empty() {
+                preview.url.trim()
+            } else {
+                preview.original_url.as_deref().unwrap_or("").trim()
+            };
+            let lower = raw_url.to_ascii_lowercase();
+            if (lower.starts_with("https://") || lower.starts_with("http://"))
+                && seen_urls.insert(raw_url.to_owned())
+            {
+                let domain = extract_url_domain(raw_url);
+                let title = preview
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        preview
+                            .site_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if !domain.is_empty() {
+                            domain.clone()
+                        } else {
+                            raw_url.to_owned()
+                        }
+                    });
+                let display_domain = if domain.is_empty() {
+                    raw_url.to_owned()
+                } else {
+                    domain
+                };
+                gallery.links.push(SharedLinkItem {
+                    msg_guid: m.guid.clone(),
+                    title,
+                    domain: display_domain,
+                    url: raw_url.to_owned(),
+                    timestamp_ns: m.timestamp_ns,
+                });
+            }
+        }
+
+        if let Some(text) = m.text.as_deref() {
+            let cleaned = text.replace('\u{FFFC}', " ");
+            for url in extract_urls_from_text(&cleaned) {
+                if seen_urls.insert(url.clone()) {
+                    let domain = extract_url_domain(&url);
+                    let title = if !domain.is_empty() {
+                        domain.clone()
+                    } else {
+                        url.clone()
+                    };
+                    gallery.links.push(SharedLinkItem {
+                        msg_guid: m.guid.clone(),
+                        title,
+                        domain,
+                        url,
+                        timestamp_ns: m.timestamp_ns,
+                    });
+                }
+            }
+        }
+    }
+
+    gallery
+}
 
 /// Persistent UI controller state for the Group & Contact Info Liquid Glass sheet.
 #[derive(Clone, Debug, Default)]
@@ -34,8 +389,8 @@ pub struct GroupInfoState {
     synced_chat_id: Option<String>,
     /// Set of participant URIs whose cryptographic device cards are expanded.
     pub expanded_participants: HashSet<String>,
-    /// Shared gallery tab (`0 = Photos`, `1 = Files`, `2 = Links`).
-    pub media_tab: usize,
+    /// Active top-level tab (`Info`, `Media`, or `LinksAndDocs`).
+    pub active_tab: GroupInfoTab,
 }
 
 impl GroupInfoState {
@@ -70,6 +425,7 @@ pub fn paint_group_info_sheet(
     // Sync editable fields & default-expand first participant with devices whenever chat changes.
     if sheet.synced_chat_id.as_deref() != Some(chat.id.as_str()) {
         sheet.synced_chat_id = Some(chat.id.clone());
+        sheet.active_tab = GroupInfoTab::Info;
         sheet.add_participant_input.clear();
         sheet.expanded_participants.clear();
         if chat.is_group {
@@ -116,6 +472,9 @@ pub fn paint_group_info_sheet(
     let mut close_sheet = dim_resp.clicked || ctx.input.take_key(Key::Escape);
     let mut open_search_in_chat = false;
     let mut open_lightbox: Option<(String, String, PathBuf)> = None;
+    let mut open_local_paths: Vec<PathBuf> = Vec::new();
+    let mut download_cmds: Vec<(String, String, String)> = Vec::new();
+    let mut auto_download_cmds: Vec<(String, String, String)> = Vec::new();
     let mut remove_participant_uri: Option<String> = None;
     let mut add_participant_now = false;
     let mut refresh_pq3 = false;
@@ -126,59 +485,7 @@ pub fn paint_group_info_sheet(
     let mut toggle_mute = false;
     let mut toggle_pin = false;
 
-    // Collect shared media from active messages up front
-    let active_msgs = state.active_messages().to_vec();
-    let mut shared_photos: Vec<(String, String, PathBuf, String)> = Vec::new();
-    let mut shared_files: Vec<(String, String, String, u64, Option<PathBuf>)> = Vec::new();
-    let mut shared_links: Vec<(String, String)> = Vec::new();
-
-    for m in &active_msgs {
-        if m.unsent {
-            continue;
-        }
-        for att in &m.attachments {
-            let is_img = att
-                .mime_type
-                .as_deref()
-                .is_some_and(|mt| mt.starts_with("image/"))
-                || att.filename.as_deref().is_some_and(|n| {
-                    let lower = n.to_ascii_lowercase();
-                    lower.ends_with(".png")
-                        || lower.ends_with(".jpg")
-                        || lower.ends_with(".jpeg")
-                        || lower.ends_with(".webp")
-                        || lower.ends_with(".gif")
-                });
-            if is_img {
-                if let Some(lp) = att.local_path.as_deref() {
-                    shared_photos.push((
-                        m.guid.clone(),
-                        att.guid.clone(),
-                        PathBuf::from(lp),
-                        att.filename
-                            .clone()
-                            .unwrap_or_else(|| "Photo".to_owned()),
-                    ));
-                }
-            } else {
-                shared_files.push((
-                    m.guid.clone(),
-                    att.guid.clone(),
-                    att.filename
-                        .clone()
-                        .unwrap_or_else(|| "Attachment".to_owned()),
-                    att.size.unwrap_or(0),
-                    att.local_path.as_deref().map(PathBuf::from),
-                ));
-            }
-        }
-        if let Some(ParsedBalloon::UrlPreview(url)) = &m.balloon {
-            shared_links.push((
-                url.title.clone().unwrap_or_else(|| url.url.clone()),
-                url.url.clone(),
-            ));
-        }
-    }
+    let gallery = collect_shared_gallery(state.active_messages());
 
     let inner = sheet_rect.shrink(18.0);
     let mut ui = Ui::new(ctx, layer, id, inner);
@@ -206,7 +513,10 @@ pub fn paint_group_info_sheet(
     if close_resp.hovered {
         ui.ctx.cursor = Cursor::Pointer;
     }
-    let close_bg = ui.surface.fill_color().fade(if close_resp.hovered { 1.1 } else { 0.7 });
+    let close_bg = ui
+        .surface
+        .fill_color()
+        .fade(if close_resp.hovered { 1.1 } else { 0.7 });
     let close_fg = ui.surface.text_color();
     ui.painter().fill(close_r, Corner::Capsule, close_bg);
     ui.painter().icon(close_r.center(), 13.0, Icon::Close, close_fg);
@@ -214,480 +524,525 @@ pub fn paint_group_info_sheet(
         close_sheet = true;
     }
 
-    let scroll_h = (ui.available_height() - ui.spacing).max(120.0);
+    // ---- Compact Hero Avatar + Title / Subtitle (both 1:1 and Group chats) ----
+    let hero_w = ui.available_width();
+    let hero_r = ui.allocate(vec2(hero_w, 96.0));
+    let av_rect = Rect::from_center_size(vec2(hero_r.center().x, hero_r.min.y + 30.0), Vec2::splat(58.0));
+    paint_chat_avatar(&mut ui, textures, state, &chat, av_rect, tokens);
+    let title_str = truncate_chars(&chat.display_title, 32);
+    let title_l = ui.layout_text(&title_str, &TextStyle::new(15.5).weight(Weight::Semibold));
+    let title_c = ui.surface.text_color();
+    ui.painter().text(
+        vec2(hero_r.center().x - title_l.size.x * 0.5, av_rect.max.y + 5.0),
+        &title_l,
+        title_c,
+    );
+    let subtitle_str = if chat.is_group {
+        if chat.participants.len() == 1 {
+            "1 participant".to_owned()
+        } else {
+            format!("{} participants", chat.participants.len())
+        }
+    } else {
+        chat.participants
+            .first()
+            .map(|u| pretty_handle(u))
+            .unwrap_or_default()
+    };
+    if !subtitle_str.is_empty() {
+        let sub_l = ui.layout_text(&truncate_chars(&subtitle_str, 38), &TextStyle::new(11.5));
+        let sub_c = ui.surface.secondary_color();
+        ui.painter().text(
+            vec2(
+                hero_r.center().x - sub_l.size.x * 0.5,
+                av_rect.max.y + 5.0 + title_l.size.y + 1.0,
+            ),
+            &sub_l,
+            sub_c,
+        );
+    }
+
+    // ---- Tahoe Surface-Filled 3-Tab Segmented Control (zero Glass-on-Glass) ----
+    let tab_w = ui.available_width();
+    let tab_bar_r = ui.allocate(vec2(tab_w, 34.0));
+    let track_bg = ui.surface.fill_color();
+    ui.painter().fill(tab_bar_r, Corner::Capsule, track_bg);
+
+    let media_label = if gallery.media.is_empty() {
+        "Media".to_owned()
+    } else {
+        format!("Media ({})", gallery.media.len())
+    };
+    let links_docs_count = gallery.links_and_docs_count();
+    let links_docs_label = if links_docs_count == 0 {
+        "Links & Docs".to_owned()
+    } else {
+        format!("Links & Docs ({links_docs_count})")
+    };
+    let tabs = [
+        (GroupInfoTab::Info, "Info".to_owned(), "group_info_tab_info"),
+        (GroupInfoTab::Media, media_label, "group_info_tab_media"),
+        (
+            GroupInfoTab::LinksAndDocs,
+            links_docs_label,
+            "group_info_tab_links_docs",
+        ),
+    ];
+    let seg_w = (tab_w - 6.0) / tabs.len() as f32;
+    for (idx, (tab_kind, label, mark_name)) in tabs.iter().enumerate() {
+        let seg_r = Rect::from_min_size(
+            vec2(tab_bar_r.min.x + 3.0 + idx as f32 * seg_w, tab_bar_r.min.y + 3.0),
+            vec2(seg_w, 28.0),
+        );
+        state.marks.set(*mark_name, seg_r);
+        let seg_resp = ui.interact(id.with(("info_tab", idx)), seg_r, Sense::Click);
+        if seg_resp.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        let active = sheet.active_tab == *tab_kind;
+        if active {
+            let pill_bg = if tokens.dark {
+                Color::white(0.22)
+            } else {
+                Color::WHITE
+            };
+            ui.painter().fill(seg_r, Corner::Capsule, pill_bg);
+        } else if seg_resp.hovered {
+            let hover_bg = ui.surface.fill_color().fade(0.65);
+            ui.painter().fill(seg_r, Corner::Capsule, hover_bg);
+        }
+        let fg = if active {
+            ui.surface.text_color()
+        } else {
+            ui.surface.secondary_color()
+        };
+        let tl = ui.layout_text(
+            label,
+            &TextStyle::new(12.0).weight(if active { Weight::Semibold } else { Weight::Medium }),
+        );
+        ui.painter().text_centered(seg_r, &tl, fg, 1.0);
+        if seg_resp.clicked && sheet.active_tab != *tab_kind {
+            sheet.active_tab = *tab_kind;
+            ui.ctx.request_repaint();
+        }
+    }
+
+    let scroll_h = ui.available_height().max(120.0);
+    let scroll_id = match sheet.active_tab {
+        GroupInfoTab::Info => "group_info_scroll_info",
+        GroupInfoTab::Media => "group_info_scroll_media",
+        GroupInfoTab::LinksAndDocs => "group_info_scroll_links_docs",
+    };
+
     ScrollArea::new()
-        .id("group_info_scroll")
+        .id(scroll_id)
         .height(scroll_h)
-        .insets(0.0, 14.0)
-        .fade(8.0, 16.0)
+        .insets(0.0, 12.0)
+        .fade(8.0, 14.0)
         .show(&mut ui, |ui| {
             ui.spacing = 12.0;
 
-            // ---- 1. Hero Avatar & Name / Photo Editor ----
-            let hero_w = ui.available_width();
-            let av_row = ui.allocate(vec2(hero_w, 80.0));
-            let av_rect = Rect::from_center_size(av_row.center(), Vec2::splat(76.0));
-            paint_chat_avatar(ui, textures, state, &chat, av_rect, tokens);
-
-            if chat.is_group {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing = 8.0;
-                    if ui.add(Button::new("Change Photo…").icon(Icon::Photo).small()).clicked {
-                        pick_group_photo = true;
-                    }
-                    if chat.group_photo_path.is_some()
-                        && ui.add(Button::new("Remove Photo").small().plain()).clicked
-                    {
-                        clear_group_photo = true;
-                    }
-                });
-
-                ui.horizontal(|ui| {
-                    ui.spacing = 8.0;
-                    let fw = (ui.available_width() - 78.0).max(140.0);
-                    let r = ui.add(
-                        TextEdit::new(&mut sheet.name_input)
-                            .hint("Group Name")
-                            .width(fw),
-                    );
-                    if r.focused && ui.ctx.input.take_key(Key::Enter) {
-                        save_group_name = true;
-                    }
-                    if ui.add(Button::new("Save").prominent().width(70.0)).clicked {
-                        save_group_name = true;
-                    }
-                });
-            } else {
-                let old_align = ui.align;
-                ui.align = Align::Center;
-                ui.subheading(&chat.display_title);
-                if let Some(uri) = chat.participants.first() {
-                    ui.caption(&pretty_handle(uri));
-                }
-                ui.align = old_align;
-
-                // Inline 1:1 Contact Name / Nickname editor card
-                let card_w = ui.available_width();
-                let card_r = ui.allocate(vec2(card_w, 108.0));
-                ui.painter().fill(card_r, Corner::Radius(16.0), modal_card_fill(tokens));
-                ui.painter().stroke(card_r, Corner::Radius(16.0), 1.0, modal_card_stroke(tokens));
-                ui.in_rect("contact_inline_editor", card_r.shrink(12.0), |ui| {
-                    ui.spacing = 8.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing = 8.0;
-                        let half = (ui.available_width() - 8.0) * 0.5;
-                        ui.add(TextEdit::new(&mut sheet.name_input).hint("Display Name").width(half));
-                        ui.add(
-                            TextEdit::new(&mut sheet.nickname_input)
-                                .hint("Nickname")
-                                .width(half),
+            match sheet.active_tab {
+                GroupInfoTab::Info => {
+                    // ---- 1. Quick Action Pill Buttons ----
+                    let is_muted = state.is_muted(&chat.id);
+                    let is_pinned = state.is_pinned(&chat.id);
+                    let qa_w = ui.available_width();
+                    let gap = 8.0_f32;
+                    let pill_w = ((qa_w - gap * 3.0) / 4.0).max(72.0);
+                    let qa_rect = ui.allocate(vec2(qa_w, 54.0));
+                    let quick_items = [
+                        (
+                            "qa_mute",
+                            if is_muted { "Alerts Off" } else { "Hide Alerts" },
+                            is_muted,
+                            QuickIcon::Bell,
+                        ),
+                        (
+                            "qa_pin",
+                            if is_pinned { "Pinned" } else { "Pin" },
+                            is_pinned,
+                            QuickIcon::Pin,
+                        ),
+                        ("qa_search", "Search", false, QuickIcon::Search),
+                        ("qa_pq3", "Refresh PQ3", false, QuickIcon::Pq3),
+                    ];
+                    for (idx, (key, label, active, icon_kind)) in quick_items.iter().enumerate() {
+                        let pr = Rect::from_min_size(
+                            vec2(qa_rect.min.x + idx as f32 * (pill_w + gap), qa_rect.min.y),
+                            vec2(pill_w, 52.0),
                         );
-                    });
-                    ui.horizontal_right(|ui| {
-                        if ui.add(Button::new("Save Contact").small().prominent()).clicked {
-                            save_contact = true;
+                        let resp = ui.interact(id.with(*key), pr, Sense::Click);
+                        if resp.hovered {
+                            ui.ctx.cursor = Cursor::Pointer;
                         }
-                    });
-                });
-            }
-
-            // ---- 2. Quick Action Pill Buttons ----
-            let is_muted = state.is_muted(&chat.id);
-            let is_pinned = state.is_pinned(&chat.id);
-            let qa_w = ui.available_width();
-            let gap = 8.0_f32;
-            let pill_w = ((qa_w - gap * 3.0) / 4.0).max(72.0);
-            let qa_rect = ui.allocate(vec2(qa_w, 54.0));
-            let quick_items = [
-                (
-                    "qa_mute",
-                    if is_muted { "Alerts Off" } else { "Hide Alerts" },
-                    is_muted,
-                    QuickIcon::Bell,
-                ),
-                (
-                    "qa_pin",
-                    if is_pinned { "Pinned" } else { "Pin" },
-                    is_pinned,
-                    QuickIcon::Pin,
-                ),
-                ("qa_search", "Search", false, QuickIcon::Search),
-                ("qa_pq3", "Refresh PQ3", false, QuickIcon::Pq3),
-            ];
-            for (idx, (key, label, active, icon_kind)) in quick_items.iter().enumerate() {
-                let pr = Rect::from_min_size(
-                    vec2(qa_rect.min.x + idx as f32 * (pill_w + gap), qa_rect.min.y),
-                    vec2(pill_w, 52.0),
-                );
-                let resp = ui.interact(id.with(*key), pr, Sense::Click);
-                if resp.hovered {
-                    ui.ctx.cursor = Cursor::Pointer;
-                }
-                let bg = if *active {
-                    tokens.imessage_blue_solid
-                } else if resp.hovered {
-                    ui.surface.strong_fill_color()
-                } else {
-                    modal_card_fill(tokens)
-                };
-                let fg = if *active {
-                    Color::WHITE
-                } else {
-                    ui.surface.text_color()
-                };
-                let icon_c = if *active {
-                    Color::WHITE
-                } else {
-                    tokens.imessage_blue_solid
-                };
-                ui.painter().fill(pr, Corner::Radius(14.0), bg);
-                ui.painter().stroke(pr, Corner::Radius(14.0), 1.0, modal_card_stroke(tokens));
-                let ic_center = vec2(pr.center().x, pr.min.y + 19.0);
-                match icon_kind {
-                    QuickIcon::Bell => {
-                        if is_muted {
-                            paint_icon(ui, ic_center, 16.0, MsgIcon::BellSlash, icon_c);
+                        let bg = if *active {
+                            tokens.imessage_blue_solid
+                        } else if resp.hovered {
+                            ui.surface.strong_fill_color()
                         } else {
-                            ui.painter().icon(ic_center, 16.0, Icon::Bell, icon_c);
-                        }
-                    }
-                    QuickIcon::Pin => paint_icon(ui, ic_center, 15.0, MsgIcon::Pin, icon_c),
-                    QuickIcon::Search => ui.painter().icon(ic_center, 16.0, Icon::Search, icon_c),
-                    QuickIcon::Pq3 => {
-                        paint_icon(ui, ic_center, 16.0, MsgIcon::ShieldCheckPq3, tokens.pq3_verified_pill_fg);
-                    }
-                }
-                let ll = ui.layout_text(label, &TextStyle::new(11.0).weight(Weight::Medium));
-                ui.painter().text(
-                    vec2(pr.center().x - ll.size.x * 0.5, pr.max.y - 18.0),
-                    &ll,
-                    fg,
-                );
-                if resp.clicked {
-                    match idx {
-                        0 => toggle_mute = true,
-                        1 => toggle_pin = true,
-                        2 => open_search_in_chat = true,
-                        3 => refresh_pq3 = true,
-                        _ => {}
-                    }
-                }
-            }
-
-            // ---- 3. Participants & PQ3 / Tetra Device Security Inspector ----
-            ui.horizontal(|ui| {
-                ui.strong(&format!("Participants ({})", chat.participants.len()));
-                let (enc_lbl, enc_bg, enc_fg) = match chat.encryption {
-                    EncryptionTier::Pq3Tetra => (
-                        "PQ3 / Tetra ML-KEM",
-                        tokens.pq3_verified_pill_bg,
-                        tokens.pq3_verified_pill_fg,
-                    ),
-                    EncryptionTier::NgmEc => (
-                        "NGM-EC P-256",
-                        tokens.imessage_blue_solid.alpha(0.16),
-                        tokens.imessage_blue_solid,
-                    ),
-                    EncryptionTier::LegacyPair => (
-                        "Legacy Pair",
-                        tokens.status_warning.alpha(0.18),
-                        tokens.status_warning,
-                    ),
-                    EncryptionTier::Unknown => (
-                        "Unverified",
-                        modal_card_fill(tokens),
-                        ui.surface.secondary_color(),
-                    ),
-                };
-                let el = ui.layout_text(enc_lbl, &TextStyle::new(10.5).weight(Weight::Semibold));
-                let br = ui.allocate(vec2(el.size.x + 18.0, 20.0));
-                ui.painter().fill(br, Corner::Capsule, enc_bg);
-                ui.painter().text_centered(br, &el, enc_fg, 1.0);
-            });
-
-            for uri in &chat.participants {
-                let devices: Vec<&StoredPeerDevice> = chat
-                    .peer_devices
-                    .iter()
-                    .filter(|d| &d.participant == uri)
-                    .collect();
-                let expanded = sheet.expanded_participants.contains(uri);
-                let name = state.display_name_for(uri);
-                let pretty = pretty_handle(uri);
-                let av_path = find_contact(state, uri).and_then(|c| c.avatar_path.as_deref());
-                let av_img = try_texture(ui.ctx, textures, av_path, ImageRole::Avatar);
-
-                let row_w = ui.available_width();
-                let row_r = ui.allocate(vec2(row_w, 48.0));
-                let row_resp = ui.interact(id.with(("part_row", uri)), row_r, Sense::Click);
-                if row_resp.hovered {
-                    ui.ctx.cursor = Cursor::Pointer;
-                }
-                let card_bg = if row_resp.hovered {
-                    ui.surface.fill_color()
-                } else {
-                    modal_card_fill(tokens)
-                };
-                ui.painter().fill(row_r, Corner::Radius(14.0), card_bg);
-                ui.painter()
-                    .stroke(row_r, Corner::Radius(14.0), 1.0, modal_card_stroke(tokens));
-
-                let av_r = Rect::from_min_size(
-                    vec2(row_r.min.x + 10.0, row_r.center().y - 16.0),
-                    Vec2::splat(32.0),
-                );
-                AvatarPainter::paint_avatar(ui, av_r, &name, uri, av_img, tokens);
-
-                let tc = ui.surface.text_color();
-                let sc = ui.surface.secondary_color();
-                let nl = ui.layout_text(
-                    &truncate_chars(&name, 22),
-                    &TextStyle::new(13.5).weight(Weight::Semibold),
-                );
-                let pl = ui.layout_text(&truncate_chars(&pretty, 26), &TextStyle::new(11.0));
-                ui.painter().text(vec2(av_r.max.x + 10.0, row_r.min.y + 7.0), &nl, tc);
-                ui.painter().text(vec2(av_r.max.x + 10.0, row_r.min.y + 25.0), &pl, sc);
-
-                // Device count pill + expand chevron (+ Remove button for groups with >= 3)
-                let mut rx = row_r.max.x - 10.0;
-                let chev_icon = if expanded {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                };
-                ui.painter()
-                    .icon(vec2(rx - 7.0, row_r.center().y), 13.0, chev_icon, sc);
-                rx -= 22.0;
-
-                if chat.is_group && chat.participants.len() >= 3 {
-                    let rm_r = Rect::from_center_size(vec2(rx - 11.0, row_r.center().y), Vec2::splat(22.0));
-                    let rm_resp = ui.interact(id.with(("rm_part", uri)), rm_r, Sense::Click);
-                    if rm_resp.hovered {
-                        ui.ctx.cursor = Cursor::Pointer;
-                        ui.painter().fill(rm_r, Corner::Capsule, tokens.destructive_red.alpha(0.18));
-                    }
-                    ui.painter().icon(rm_r.center(), 12.0, Icon::Minus, tokens.destructive_red);
-                    if rm_resp.clicked {
-                        remove_participant_uri = Some(uri.clone());
-                    }
-                    rx -= 28.0;
-                }
-
-                let dev_badge = if devices.is_empty() {
-                    "No keys".to_owned()
-                } else if devices.len() == 1 {
-                    "1 device".to_owned()
-                } else {
-                    format!("{} devices", devices.len())
-                };
-                let dl = ui.layout_text(&dev_badge, &TextStyle::new(11.0).weight(Weight::Medium));
-                let has_pq3 = devices.iter().any(|d| d.supports_tetra);
-                let d_bg = if has_pq3 {
-                    tokens.pq3_verified_pill_bg
-                } else {
-                    ui.surface.fill_color()
-                };
-                let d_fg = if has_pq3 {
-                    tokens.pq3_verified_pill_fg
-                } else {
-                    sc
-                };
-                let dr = Rect::from_min_size(
-                    vec2(rx - dl.size.x - 14.0, row_r.center().y - 10.0),
-                    vec2(dl.size.x + 14.0, 20.0),
-                );
-                ui.painter().fill(dr, Corner::Capsule, d_bg);
-                ui.painter().text_centered(dr, &dl, d_fg, 1.0);
-
-                if row_resp.clicked {
-                    if expanded {
-                        sheet.expanded_participants.remove(uri);
-                    } else {
-                        sheet.expanded_participants.insert(uri.clone());
-                    }
-                }
-
-                // Expanded PQ3/Tetra per-device cryptographic inspection cards
-                if expanded {
-                    if devices.is_empty() {
-                        ui.caption("  No cached IDS prekeys — click Refresh PQ3 to query.");
-                    } else {
-                        for (dev_idx, dev) in devices.iter().enumerate() {
-                            paint_peer_device_card(ui, dev, dev_idx + 1, tokens);
-                        }
-                    }
-                }
-            }
-
-            // Add participant bar for group chats
-            if chat.is_group {
-                ui.horizontal(|ui| {
-                    ui.spacing = 8.0;
-                    let fw = (ui.available_width() - 86.0).max(140.0);
-                    let r = ui.add(
-                        TextEdit::new(&mut sheet.add_participant_input)
-                            .hint("Add email or phone…")
-                            .width(fw),
-                    );
-                    if r.focused && ui.ctx.input.take_key(Key::Enter) {
-                        add_participant_now = true;
-                    }
-                    if ui.add(Button::new("Add").icon(Icon::Plus).small().width(78.0)).clicked {
-                        add_participant_now = true;
-                    }
-                });
-            }
-
-            ui.separator();
-
-            // ---- 4. Shared Media / Files / Links Gallery ----
-            let tab_w = ui.available_width();
-            ui.add(Segmented::new(&mut sheet.media_tab, &["Photos", "Files", "Links"]).width(tab_w));
-
-            match sheet.media_tab {
-                0 => {
-                    if shared_photos.is_empty() {
-                        ui.caption("No shared photos in this conversation yet.");
-                    } else {
-                        let grid_w = ui.available_width();
-                        let col_gap = 8.0_f32;
-                        let cols = 3usize;
-                        let cell_size = ((grid_w - col_gap * 2.0) / cols as f32).max(60.0);
-                        let rows = shared_photos.len().div_ceil(cols);
-                        let grid_h = rows as f32 * cell_size + (rows.saturating_sub(1)) as f32 * col_gap;
-                        let grid_rect = ui.allocate(vec2(grid_w, grid_h));
-
-                        for (idx, (msg_guid, att_guid, path, _fname)) in shared_photos.iter().enumerate() {
-                            let c = idx % cols;
-                            let r = idx / cols;
-                            let cell = Rect::from_min_size(
-                                vec2(
-                                    grid_rect.min.x + c as f32 * (cell_size + col_gap),
-                                    grid_rect.min.y + r as f32 * (cell_size + col_gap),
-                                ),
-                                Vec2::splat(cell_size),
-                            );
-                            let resp = ui.interact(
-                                id.with(("shared_photo", att_guid)),
-                                cell,
-                                Sense::Click,
-                            );
-                            if resp.hovered {
-                                ui.ctx.cursor = Cursor::Pointer;
+                            modal_card_fill(tokens)
+                        };
+                        let fg = if *active {
+                            Color::WHITE
+                        } else {
+                            ui.surface.text_color()
+                        };
+                        let icon_c = if *active {
+                            Color::WHITE
+                        } else {
+                            tokens.imessage_blue_solid
+                        };
+                        ui.painter().fill(pr, Corner::Radius(14.0), bg);
+                        ui.painter()
+                            .stroke(pr, Corner::Radius(14.0), 1.0, modal_card_stroke(tokens));
+                        let ic_center = vec2(pr.center().x, pr.min.y + 19.0);
+                        match icon_kind {
+                            QuickIcon::Bell => {
+                                if is_muted {
+                                    paint_icon(ui, ic_center, 16.0, MsgIcon::BellSlash, icon_c);
+                                } else {
+                                    ui.painter().icon(ic_center, 16.0, Icon::Bell, icon_c);
+                                }
                             }
-                            let img = try_texture(ui.ctx, textures, Some(path.as_path()), ImageRole::TimelineThumb);
-                            if let Some(img_id) = img {
-                                ui.painter().image(
-                                    cell,
-                                    Corner::Radius(12.0),
-                                    img_id,
-                                    rect(0.0, 0.0, 1.0, 1.0),
-                                    Color::WHITE,
+                            QuickIcon::Pin => paint_icon(ui, ic_center, 15.0, MsgIcon::Pin, icon_c),
+                            QuickIcon::Search => {
+                                ui.painter().icon(ic_center, 16.0, Icon::Search, icon_c);
+                            }
+                            QuickIcon::Pq3 => {
+                                paint_icon(
+                                    ui,
+                                    ic_center,
+                                    16.0,
+                                    MsgIcon::ShieldCheckPq3,
+                                    tokens.pq3_verified_pill_fg,
+                                );
+                            }
+                        }
+                        let ll = ui.layout_text(label, &TextStyle::new(11.0).weight(Weight::Medium));
+                        ui.painter().text(
+                            vec2(pr.center().x - ll.size.x * 0.5, pr.max.y - 18.0),
+                            &ll,
+                            fg,
+                        );
+                        if resp.clicked {
+                            match idx {
+                                0 => toggle_mute = true,
+                                1 => toggle_pin = true,
+                                2 => open_search_in_chat = true,
+                                3 => refresh_pq3 = true,
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    // ---- 2. Group Name/Photo Editor OR 1:1 Inline Contact Card Editor ----
+                    if chat.is_group {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing = 8.0;
+                            if ui.add(Button::new("Change Photo…").icon(Icon::Photo).small()).clicked
+                            {
+                                pick_group_photo = true;
+                            }
+                            if chat.group_photo_path.is_some()
+                                && ui.add(Button::new("Remove Photo").small().plain()).clicked
+                            {
+                                clear_group_photo = true;
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.spacing = 8.0;
+                            let fw = (ui.available_width() - 78.0).max(140.0);
+                            let r = ui.add(
+                                TextEdit::new(&mut sheet.name_input)
+                                    .hint("Group Name")
+                                    .width(fw),
+                            );
+                            if r.focused && ui.ctx.input.take_key(Key::Enter) {
+                                save_group_name = true;
+                            }
+                            if ui.add(Button::new("Save").prominent().width(70.0)).clicked {
+                                save_group_name = true;
+                            }
+                        });
+                    } else {
+                        let card_w = ui.available_width();
+                        let card_r = ui.allocate(vec2(card_w, 108.0));
+                        ui.painter()
+                            .fill(card_r, Corner::Radius(16.0), modal_card_fill(tokens));
+                        ui.painter().stroke(
+                            card_r,
+                            Corner::Radius(16.0),
+                            1.0,
+                            modal_card_stroke(tokens),
+                        );
+                        ui.in_rect("contact_inline_editor", card_r.shrink(12.0), |ui| {
+                            ui.spacing = 8.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing = 8.0;
+                                let half = (ui.available_width() - 8.0) * 0.5;
+                                ui.add(
+                                    TextEdit::new(&mut sheet.name_input)
+                                        .hint("Display Name")
+                                        .width(half),
+                                );
+                                ui.add(
+                                    TextEdit::new(&mut sheet.nickname_input)
+                                        .hint("Nickname")
+                                        .width(half),
+                                );
+                            });
+                            ui.horizontal_right(|ui| {
+                                if ui.add(Button::new("Save Contact").small().prominent()).clicked {
+                                    save_contact = true;
+                                }
+                            });
+                        });
+                    }
+
+                    // ---- 3. Participants & PQ3 / Tetra Device Security Inspector ----
+                    ui.horizontal(|ui| {
+                        ui.strong(&format!("Participants ({})", chat.participants.len()));
+                        let (enc_lbl, enc_bg, enc_fg) = match chat.encryption {
+                            EncryptionTier::Pq3Tetra => (
+                                "PQ3 / Tetra ML-KEM",
+                                tokens.pq3_verified_pill_bg,
+                                tokens.pq3_verified_pill_fg,
+                            ),
+                            EncryptionTier::NgmEc => (
+                                "NGM-EC P-256",
+                                tokens.imessage_blue_solid.alpha(0.16),
+                                tokens.imessage_blue_solid,
+                            ),
+                            EncryptionTier::LegacyPair => (
+                                "Legacy Pair",
+                                tokens.status_warning.alpha(0.18),
+                                tokens.status_warning,
+                            ),
+                            EncryptionTier::Unknown => (
+                                "Unverified",
+                                modal_card_fill(tokens),
+                                ui.surface.secondary_color(),
+                            ),
+                        };
+                        let el = ui
+                            .layout_text(enc_lbl, &TextStyle::new(10.5).weight(Weight::Semibold));
+                        let br = ui.allocate(vec2(el.size.x + 18.0, 20.0));
+                        ui.painter().fill(br, Corner::Capsule, enc_bg);
+                        ui.painter().text_centered(br, &el, enc_fg, 1.0);
+                    });
+
+                    for uri in &chat.participants {
+                        let devices: Vec<&StoredPeerDevice> = chat
+                            .peer_devices
+                            .iter()
+                            .filter(|d| &d.participant == uri)
+                            .collect();
+                        let expanded = sheet.expanded_participants.contains(uri);
+                        let name = state.display_name_for(uri);
+                        let pretty = pretty_handle(uri);
+                        let av_path =
+                            find_contact(state, uri).and_then(|c| c.avatar_path.as_deref());
+                        let av_img = try_texture(ui.ctx, textures, av_path, ImageRole::Avatar);
+
+                        let row_w = ui.available_width();
+                        let row_r = ui.allocate(vec2(row_w, 48.0));
+                        let row_resp =
+                            ui.interact(id.with(("part_row", uri)), row_r, Sense::Click);
+                        if row_resp.hovered {
+                            ui.ctx.cursor = Cursor::Pointer;
+                        }
+                        let card_bg = if row_resp.hovered {
+                            ui.surface.fill_color()
+                        } else {
+                            modal_card_fill(tokens)
+                        };
+                        ui.painter().fill(row_r, Corner::Radius(14.0), card_bg);
+                        ui.painter().stroke(
+                            row_r,
+                            Corner::Radius(14.0),
+                            1.0,
+                            modal_card_stroke(tokens),
+                        );
+
+                        let av_r = Rect::from_min_size(
+                            vec2(row_r.min.x + 10.0, row_r.center().y - 16.0),
+                            Vec2::splat(32.0),
+                        );
+                        AvatarPainter::paint_avatar(ui, av_r, &name, uri, av_img, tokens);
+
+                        let tc = ui.surface.text_color();
+                        let sc = ui.surface.secondary_color();
+                        let nl = ui.layout_text(
+                            &truncate_chars(&name, 22),
+                            &TextStyle::new(13.5).weight(Weight::Semibold),
+                        );
+                        let pl =
+                            ui.layout_text(&truncate_chars(&pretty, 26), &TextStyle::new(11.0));
+                        ui.painter()
+                            .text(vec2(av_r.max.x + 10.0, row_r.min.y + 7.0), &nl, tc);
+                        ui.painter()
+                            .text(vec2(av_r.max.x + 10.0, row_r.min.y + 25.0), &pl, sc);
+
+                        let mut rx = row_r.max.x - 10.0;
+                        let chev_icon = if expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        };
+                        ui.painter()
+                            .icon(vec2(rx - 7.0, row_r.center().y), 13.0, chev_icon, sc);
+                        rx -= 22.0;
+
+                        if chat.is_group && chat.participants.len() >= 3 {
+                            let rm_r = Rect::from_center_size(
+                                vec2(rx - 11.0, row_r.center().y),
+                                Vec2::splat(22.0),
+                            );
+                            let rm_resp =
+                                ui.interact(id.with(("rm_part", uri)), rm_r, Sense::Click);
+                            if rm_resp.hovered {
+                                ui.ctx.cursor = Cursor::Pointer;
+                                ui.painter().fill(
+                                    rm_r,
+                                    Corner::Capsule,
+                                    tokens.destructive_red.alpha(0.18),
+                                );
+                            }
+                            ui.painter().icon(
+                                rm_r.center(),
+                                12.0,
+                                Icon::Minus,
+                                tokens.destructive_red,
+                            );
+                            if rm_resp.clicked {
+                                remove_participant_uri = Some(uri.clone());
+                            }
+                            rx -= 28.0;
+                        }
+
+                        let dev_badge = if devices.is_empty() {
+                            "No keys".to_owned()
+                        } else if devices.len() == 1 {
+                            "1 device".to_owned()
+                        } else {
+                            format!("{} devices", devices.len())
+                        };
+                        let dl = ui
+                            .layout_text(&dev_badge, &TextStyle::new(11.0).weight(Weight::Medium));
+                        let has_pq3 = devices.iter().any(|d| d.supports_tetra);
+                        let d_bg = if has_pq3 {
+                            tokens.pq3_verified_pill_bg
+                        } else {
+                            ui.surface.fill_color()
+                        };
+                        let d_fg = if has_pq3 {
+                            tokens.pq3_verified_pill_fg
+                        } else {
+                            sc
+                        };
+                        let dr = Rect::from_min_size(
+                            vec2(rx - dl.size.x - 14.0, row_r.center().y - 10.0),
+                            vec2(dl.size.x + 14.0, 20.0),
+                        );
+                        ui.painter().fill(dr, Corner::Capsule, d_bg);
+                        ui.painter().text_centered(dr, &dl, d_fg, 1.0);
+
+                        if row_resp.clicked {
+                            if expanded {
+                                sheet.expanded_participants.remove(uri);
+                            } else {
+                                sheet.expanded_participants.insert(uri.clone());
+                            }
+                        }
+
+                        if expanded {
+                            if devices.is_empty() {
+                                ui.caption(
+                                    "  No cached IDS prekeys — click Refresh PQ3 to query.",
                                 );
                             } else {
-                                let ph_c = ui.surface.secondary_color();
-                                ui.painter().fill(cell, Corner::Radius(12.0), modal_card_fill(tokens));
-                                ui.painter().icon(cell.center(), 22.0, Icon::Photo, ph_c);
-                            }
-                            if resp.hovered {
-                                ui.painter().stroke(
-                                    cell,
-                                    Corner::Radius(12.0),
-                                    2.0,
-                                    tokens.imessage_blue_solid,
-                                );
-                            }
-                            if resp.clicked {
-                                open_lightbox = Some((msg_guid.clone(), att_guid.clone(), path.clone()));
-                            }
-                        }
-                    }
-                }
-                1 => {
-                    if shared_files.is_empty() {
-                        ui.caption("No shared files in this conversation yet.");
-                    } else {
-                        for (msg_guid, att_guid, fname, size, local_path) in &shared_files {
-                            let fw = ui.available_width();
-                            let fr = ui.allocate(vec2(fw, 46.0));
-                            let resp = ui.interact(id.with(("shared_file", att_guid)), fr, Sense::Click);
-                            if resp.hovered {
-                                ui.ctx.cursor = Cursor::Pointer;
-                            }
-                            ui.painter().fill(fr, Corner::Radius(12.0), modal_card_fill(tokens));
-                            ui.painter().icon(
-                                vec2(fr.min.x + 22.0, fr.center().y),
-                                18.0,
-                                Icon::Folder,
-                                tokens.imessage_blue_solid,
-                            );
-                            let tc = ui.surface.text_color();
-                            let sc = ui.surface.secondary_color();
-                            let nl = ui.layout_text(
-                                &truncate_chars(fname, 28),
-                                &TextStyle::new(13.0).weight(Weight::Medium),
-                            );
-                            let sl = ui.layout_text(&format_bytes(*size), &TextStyle::new(11.0));
-                            ui.painter().text(vec2(fr.min.x + 42.0, fr.min.y + 6.0), &nl, tc);
-                            ui.painter().text(vec2(fr.min.x + 42.0, fr.min.y + 24.0), &sl, sc);
-                            if local_path.is_none() {
-                                ui.painter().icon(
-                                    vec2(fr.max.x - 20.0, fr.center().y),
-                                    16.0,
-                                    Icon::Download,
-                                    tokens.imessage_blue_solid,
-                                );
-                                if resp.clicked {
-                                    backend.send(BackendCommand::DownloadAttachment {
-                                        chat_id: chat.id.clone(),
-                                        msg_guid: msg_guid.clone(),
-                                        attachment_guid: att_guid.clone(),
-                                    });
+                                for (dev_idx, dev) in devices.iter().enumerate() {
+                                    paint_peer_device_card(ui, dev, dev_idx + 1, tokens);
                                 }
                             }
                         }
                     }
-                }
-                _ => {
-                    if shared_links.is_empty() {
-                        ui.caption("No shared links in this conversation yet.");
-                    } else {
-                        for (idx, (title, url)) in shared_links.iter().enumerate() {
-                            let lw = ui.available_width();
-                            let lr = ui.allocate(vec2(lw, 46.0));
-                            let resp = ui.interact(id.with(("shared_link", idx)), lr, Sense::Click);
-                            if resp.hovered {
-                                ui.ctx.cursor = Cursor::Pointer;
+
+                    // Add participant bar for group chats
+                    if chat.is_group {
+                        ui.horizontal(|ui| {
+                            ui.spacing = 8.0;
+                            let fw = (ui.available_width() - 86.0).max(140.0);
+                            let r = ui.add(
+                                TextEdit::new(&mut sheet.add_participant_input)
+                                    .hint("Add email or phone…")
+                                    .width(fw),
+                            );
+                            if r.focused && ui.ctx.input.take_key(Key::Enter) {
+                                add_participant_now = true;
                             }
-                            ui.painter().fill(lr, Corner::Radius(12.0), modal_card_fill(tokens));
-                            ui.painter().icon(
-                                vec2(lr.min.x + 22.0, lr.center().y),
-                                16.0,
-                                Icon::Link,
-                                tokens.imessage_blue_solid,
-                            );
-                            let tc = ui.surface.text_color();
-                            let tl = ui.layout_text(
-                                &truncate_chars(title, 34),
-                                &TextStyle::new(13.0).weight(Weight::Medium),
-                            );
-                            let ul = ui.layout_text(&truncate_chars(url, 40), &TextStyle::new(11.0));
-                            ui.painter().text(vec2(lr.min.x + 40.0, lr.min.y + 6.0), &tl, tc);
-                            ui.painter().text(
-                                vec2(lr.min.x + 40.0, lr.min.y + 24.0),
-                                &ul,
-                                tokens.imessage_blue_solid,
-                            );
-                            if resp.clicked {
-                                ui.ctx.host_commands.push(HostCommand::OpenUrl(url.clone()));
+                            if ui
+                                .add(Button::new("Add").icon(Icon::Plus).small().width(78.0))
+                                .clicked
+                            {
+                                add_participant_now = true;
                             }
-                        }
+                        });
                     }
+                }
+
+                GroupInfoTab::Media => {
+                    paint_shared_media_tab(
+                        ui,
+                        id,
+                        &gallery.media,
+                        state,
+                        textures,
+                        tokens,
+                        &mut open_lightbox,
+                        &mut open_local_paths,
+                        &mut download_cmds,
+                        &mut auto_download_cmds,
+                    );
+                }
+
+                GroupInfoTab::LinksAndDocs => {
+                    paint_links_and_docs_tab(
+                        ui,
+                        id,
+                        &gallery.links,
+                        &gallery.documents,
+                        state,
+                        tokens,
+                        &mut open_local_paths,
+                        &mut download_cmds,
+                    );
                 }
             }
         });
 
     // Apply deferred actions outside UI borrow
+    for (chat_id, msg_guid, att_guid) in auto_download_cmds {
+        if state.auto_download_requested.insert(att_guid.clone()) {
+            backend.send(BackendCommand::DownloadAttachment {
+                chat_id,
+                msg_guid,
+                attachment_guid: att_guid,
+            });
+        }
+    }
+    for (chat_id, msg_guid, att_guid) in download_cmds {
+        backend.send(BackendCommand::DownloadAttachment {
+            chat_id,
+            msg_guid,
+            attachment_guid: att_guid,
+        });
+    }
+    for path in open_local_paths {
+        open_local_file(&path);
+    }
     if toggle_mute {
         state.toggle_mute(&chat.id);
     }
@@ -808,9 +1163,547 @@ pub fn paint_group_info_sheet(
     if let Some(target) = open_lightbox {
         state.lightbox_target = Some(target);
         close_sheet = true;
+        ctx.request_repaint();
     }
     if close_sheet {
         state.group_info_open = false;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_shared_media_tab(
+    ui: &mut Ui,
+    sheet_id: Id,
+    media: &[SharedMediaItem],
+    state: &UiState,
+    textures: &mut TextureCache,
+    tokens: &ThemeTokens,
+    open_lightbox: &mut Option<(String, String, PathBuf)>,
+    open_local_paths: &mut Vec<PathBuf>,
+    download_cmds: &mut Vec<(String, String, String)>,
+    auto_download_cmds: &mut Vec<(String, String, String)>,
+) {
+    if media.is_empty() {
+        let empty_w = ui.available_width();
+        let empty_r = ui.allocate(vec2(empty_w, 150.0));
+        let sc = ui.surface.secondary_color();
+        ui.painter()
+            .icon(empty_r.center() - vec2(0.0, 18.0), 28.0, Icon::Photo, sc.fade(0.75));
+        let lbl = ui.layout_text(
+            "No shared photos or videos yet.",
+            &TextStyle::new(13.0).weight(Weight::Medium),
+        );
+        ui.painter().text(
+            vec2(empty_r.center().x - lbl.size.x * 0.5, empty_r.center().y + 10.0),
+            &lbl,
+            sc,
+        );
+        return;
+    }
+
+    let grid_w = ui.available_width();
+    let col_gap = 6.0_f32;
+    let cols = 3usize;
+    let cell_size = ((grid_w - col_gap * (cols as f32 - 1.0)) / cols as f32).max(78.0);
+    let rows = media.len().div_ceil(cols);
+    let grid_h = rows as f32 * cell_size + (rows.saturating_sub(1)) as f32 * col_gap;
+    let grid_rect = ui.allocate(vec2(grid_w, grid_h));
+
+    for (idx, item) in media.iter().enumerate() {
+        let c = idx % cols;
+        let r = idx / cols;
+        let cell = Rect::from_min_size(
+            vec2(
+                grid_rect.min.x + c as f32 * (cell_size + col_gap),
+                grid_rect.min.y + r as f32 * (cell_size + col_gap),
+            ),
+            Vec2::splat(cell_size),
+        );
+
+        let ready_path = item.local_path.as_deref().filter(|p| p.exists());
+        let is_ready = ready_path.is_some();
+        let dl_progress = state.downloading_attachments.get(&item.att_guid).copied();
+        let is_downloading = !is_ready && dl_progress.is_some();
+        let is_unavailable = !is_ready
+            && !is_downloading
+            && (item.has_cloud_asset == Some(false) || item.mmcs_url.is_none());
+
+        let sense = if is_unavailable || is_downloading {
+            Sense::Hover
+        } else {
+            Sense::Click
+        };
+        let resp = ui.interact(sheet_id.with(("shared_media", &item.att_guid, idx)), cell, sense);
+        if resp.hovered && !is_unavailable && !is_downloading {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+
+        let radius = Corner::Radius(10.0);
+
+        match item.kind {
+            SharedMediaKind::Photo => {
+                // Auto-request undownloaded cloud photos when visible in the grid.
+                if !is_ready
+                    && !is_downloading
+                    && item.has_cloud_asset != Some(false)
+                    && item.mmcs_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                    && !state.auto_download_requested.contains(&item.att_guid)
+                    && ui.clip.intersects(&cell)
+                    && auto_download_cmds.len() < 6
+                {
+                    auto_download_cmds.push((
+                        item.chat_id.clone(),
+                        item.msg_guid.clone(),
+                        item.att_guid.clone(),
+                    ));
+                }
+
+                let tex_state = match ready_path {
+                    Some(p) => textures.get_or_request(ui.ctx, p, ImageRole::TimelineThumb),
+                    None => TextureState::Pending,
+                };
+
+                match tex_state {
+                    TextureState::Ready(entry) => {
+                        let uv = cover_crop_uv(entry.width, entry.height, cell.width(), cell.height());
+                        ui.painter()
+                            .image(cell, radius, entry.image_id, uv, Color::WHITE);
+                        ui.painter().stroke(
+                            cell,
+                            radius,
+                            0.75,
+                            if tokens.dark {
+                                Color::white(0.10)
+                            } else {
+                                Color::black(0.08)
+                            },
+                        );
+                    }
+                    TextureState::Pending | TextureState::Failed => {
+                        let sc = ui.surface.secondary_color();
+                        ui.painter().fill(cell, radius, modal_card_fill(tokens));
+                        ui.painter().stroke(cell, radius, 1.0, modal_card_stroke(tokens));
+                        let icon_y = if is_unavailable {
+                            cell.center().y - 10.0
+                        } else {
+                            cell.center().y
+                        };
+                        ui.painter().icon(
+                            vec2(cell.center().x, icon_y),
+                            22.0,
+                            Icon::Photo,
+                            if is_unavailable { sc.fade(0.55) } else { sc },
+                        );
+                        if is_unavailable {
+                            let lbl = ui.layout_text(
+                                "Not in iCloud",
+                                &TextStyle::new(9.5).weight(Weight::Medium),
+                            );
+                            ui.painter().text(
+                                vec2(cell.center().x - lbl.size.x * 0.5, cell.center().y + 8.0),
+                                &lbl,
+                                sc.fade(0.75),
+                            );
+                        } else if let Some(frac) = dl_progress.filter(|_| is_downloading) {
+                            paint_tile_progress_bar(ui, cell, frac, tokens);
+                        }
+                    }
+                }
+
+                if resp.hovered && !is_unavailable && !is_downloading {
+                    ui.painter()
+                        .stroke(cell, radius, 2.0, tokens.imessage_blue_solid);
+                }
+
+                if resp.clicked && !is_unavailable && !is_downloading {
+                    if let Some(p) = ready_path {
+                        *open_lightbox = Some((
+                            item.msg_guid.clone(),
+                            item.att_guid.clone(),
+                            p.to_path_buf(),
+                        ));
+                    } else {
+                        download_cmds.push((
+                            item.chat_id.clone(),
+                            item.msg_guid.clone(),
+                            item.att_guid.clone(),
+                        ));
+                    }
+                }
+            }
+
+            SharedMediaKind::Video => {
+                let thumb_path = ready_path
+                    .map(video_thumbnail_path)
+                    .filter(|p| p.exists());
+                let tex_state = match thumb_path.as_deref() {
+                    Some(p) => textures.get_or_request(ui.ctx, p, ImageRole::TimelineThumb),
+                    None => TextureState::Pending,
+                };
+
+                match tex_state {
+                    TextureState::Ready(entry) => {
+                        let uv = cover_crop_uv(entry.width, entry.height, cell.width(), cell.height());
+                        ui.painter()
+                            .image(cell, radius, entry.image_id, uv, Color::WHITE);
+                        ui.painter().fill(cell, radius, Color::black(0.22));
+                    }
+                    _ => {
+                        let (top_c, bot_c) = if is_unavailable {
+                            if tokens.dark {
+                                (Color::hex(0x191A1F), Color::hex(0x131418))
+                            } else {
+                                (Color::hex(0x373942), Color::hex(0x282A31))
+                            }
+                        } else if tokens.dark {
+                            (Color::hex(0x232530), Color::hex(0x121318))
+                        } else {
+                            (Color::hex(0x323542), Color::hex(0x1C1E26))
+                        };
+                        ui.painter()
+                            .gradient(cell, radius, top_c, bot_c, vec2(0.0, 1.0));
+                    }
+                }
+                ui.painter().stroke(
+                    cell,
+                    radius,
+                    0.75,
+                    Color::white(if is_unavailable { 0.08 } else { 0.14 }),
+                );
+
+                // Circular Play / Download badge
+                if !is_unavailable {
+                    let hovered_action = resp.hovered && !is_downloading;
+                    let badge_d = if hovered_action { 34.0 } else { 30.0 };
+                    let badge_r = Rect::from_center_size(
+                        cell.center() - vec2(0.0, 4.0),
+                        Vec2::splat(badge_d),
+                    );
+                    ui.painter().fill(
+                        badge_r,
+                        Corner::Capsule,
+                        Color::black(if hovered_action { 0.66 } else { 0.52 }),
+                    );
+                    ui.painter().stroke(
+                        badge_r,
+                        Corner::Capsule,
+                        1.0,
+                        Color::white(if is_downloading { 0.22 } else { 0.34 }),
+                    );
+                    let glyph = if is_ready { Icon::Play } else { Icon::Download };
+                    let offset = if is_ready { vec2(1.5, 0.0) } else { Vec2::ZERO };
+                    ui.painter().icon(
+                        badge_r.center() + offset,
+                        14.0,
+                        glyph,
+                        if is_downloading {
+                            Color::white(0.55)
+                        } else {
+                            Color::WHITE
+                        },
+                    );
+                }
+
+                // Bottom size / status overlay pill
+                let overlay_text = if is_unavailable {
+                    "Not in iCloud".to_owned()
+                } else if is_downloading {
+                    "Downloading…".to_owned()
+                } else if let Some(sz) = item.size {
+                    format_bytes(sz)
+                } else {
+                    "Video".to_owned()
+                };
+                let ol = ui.layout_text(&overlay_text, &TextStyle::new(9.5).weight(Weight::Medium));
+                let pill_w = (ol.size.x + 10.0).min(cell.width() - 8.0);
+                let pill_bottom = if is_downloading { 13.0 } else { 5.0 };
+                let pill_r = Rect::from_min_size(
+                    vec2(cell.max.x - pill_w - 4.0, cell.max.y - 16.0 - pill_bottom),
+                    vec2(pill_w, 16.0),
+                );
+                ui.painter().fill(
+                    pill_r,
+                    Corner::Capsule,
+                    Color::black(if is_unavailable { 0.45 } else { 0.58 }),
+                );
+                ui.painter().text_centered(
+                    pill_r,
+                    &ol,
+                    if is_unavailable {
+                        Color::white(0.70)
+                    } else {
+                        Color::WHITE
+                    },
+                    1.0,
+                );
+
+                if let Some(frac) = dl_progress.filter(|_| is_downloading) {
+                    paint_tile_progress_bar(ui, cell, frac, tokens);
+                }
+
+                if resp.hovered && !is_unavailable && !is_downloading {
+                    ui.painter()
+                        .stroke(cell, radius, 2.0, tokens.imessage_blue_solid);
+                }
+
+                if resp.clicked && !is_unavailable && !is_downloading {
+                    if let Some(p) = ready_path {
+                        open_local_paths.push(p.to_path_buf());
+                    } else {
+                        download_cmds.push((
+                            item.chat_id.clone(),
+                            item.msg_guid.clone(),
+                            item.att_guid.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn paint_tile_progress_bar(ui: &mut Ui, cell: Rect, frac: f32, tokens: &ThemeTokens) {
+    let track = Rect::from_min_size(
+        vec2(cell.min.x + 6.0, cell.max.y - 8.0),
+        vec2((cell.width() - 12.0).max(16.0), 3.5),
+    );
+    let fill_w = (track.width() * frac.clamp(0.08, 1.0)).max(6.0);
+    let fill = Rect::from_min_size(track.min, vec2(fill_w, track.height()));
+    ui.painter().fill(track, Corner::Capsule, Color::white(0.22));
+    ui.painter()
+        .fill(fill, Corner::Capsule, tokens.imessage_blue_solid);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_links_and_docs_tab(
+    ui: &mut Ui,
+    sheet_id: Id,
+    links: &[SharedLinkItem],
+    documents: &[SharedDocumentItem],
+    state: &UiState,
+    tokens: &ThemeTokens,
+    open_local_paths: &mut Vec<PathBuf>,
+    download_cmds: &mut Vec<(String, String, String)>,
+) {
+    if links.is_empty() && documents.is_empty() {
+        let empty_w = ui.available_width();
+        let empty_r = ui.allocate(vec2(empty_w, 150.0));
+        let sc = ui.surface.secondary_color();
+        ui.painter()
+            .icon(empty_r.center() - vec2(0.0, 18.0), 26.0, Icon::Link, sc.fade(0.75));
+        let lbl = ui.layout_text(
+            "No shared links or documents yet.",
+            &TextStyle::new(13.0).weight(Weight::Medium),
+        );
+        ui.painter().text(
+            vec2(empty_r.center().x - lbl.size.x * 0.5, empty_r.center().y + 10.0),
+            &lbl,
+            sc,
+        );
+        return;
+    }
+
+    let hdr_style = TextStyle::new(11.0).weight(Weight::Semibold);
+    let hdr_color = ui.surface.secondary_color();
+
+    // ---- Section 1: Shared Links ----
+    ui.styled_text(
+        &format!("SHARED LINKS ({})", links.len()),
+        hdr_style.clone(),
+        hdr_color,
+    );
+    if links.is_empty() {
+        ui.caption("No shared links in this conversation.");
+    } else {
+        for (idx, link) in links.iter().enumerate() {
+            let lw = ui.available_width();
+            let lr = ui.allocate(vec2(lw, 52.0));
+            let resp = ui.interact(sheet_id.with(("shared_link", idx)), lr, Sense::Click);
+            if resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let bg = if resp.hovered {
+                ui.surface.fill_color()
+            } else {
+                modal_card_fill(tokens)
+            };
+            ui.painter().fill(lr, Corner::Radius(12.0), bg);
+            ui.painter()
+                .stroke(lr, Corner::Radius(12.0), 1.0, modal_card_stroke(tokens));
+
+            let badge_r = Rect::from_min_size(
+                vec2(lr.min.x + 10.0, lr.center().y - 16.0),
+                Vec2::splat(32.0),
+            );
+            ui.painter().fill(
+                badge_r,
+                Corner::Radius(9.0),
+                tokens.imessage_blue_solid.alpha(0.16),
+            );
+            ui.painter()
+                .icon(badge_r.center(), 15.0, Icon::Link, tokens.imessage_blue_solid);
+
+            let tc = ui.surface.text_color();
+            let sc = ui.surface.secondary_color();
+            let tl = ui.layout_text(
+                &truncate_chars(&link.title, 34),
+                &TextStyle::new(13.0).weight(Weight::Medium),
+            );
+            let dl = ui.layout_text(&truncate_chars(&link.domain, 38), &TextStyle::new(11.5));
+            ui.painter()
+                .text(vec2(badge_r.max.x + 10.0, lr.min.y + 8.0), &tl, tc);
+            ui.painter().text(
+                vec2(badge_r.max.x + 10.0, lr.min.y + 27.0),
+                &dl,
+                tokens.imessage_blue_solid,
+            );
+            ui.painter()
+                .icon(vec2(lr.max.x - 16.0, lr.center().y), 12.0, Icon::ChevronRight, sc);
+
+            if resp.clicked {
+                ui.ctx.host_commands.push(HostCommand::OpenUrl(link.url.clone()));
+            }
+        }
+    }
+
+    ui.space(4.0);
+
+    // ---- Section 2: Documents ----
+    ui.styled_text(
+        &format!("DOCUMENTS ({})", documents.len()),
+        hdr_style,
+        hdr_color,
+    );
+    if documents.is_empty() {
+        ui.caption("No shared documents in this conversation.");
+    } else {
+        for (idx, doc) in documents.iter().enumerate() {
+            let ready_path = doc.local_path.as_deref().filter(|p| p.exists());
+            let is_ready = ready_path.is_some();
+            let dl_progress = state.downloading_attachments.get(&doc.att_guid).copied();
+            let is_downloading = !is_ready && dl_progress.is_some();
+            let is_unavailable = !is_ready
+                && !is_downloading
+                && (doc.has_cloud_asset == Some(false) || doc.mmcs_url.is_none());
+
+            let fw = ui.available_width();
+            let fr = ui.allocate(vec2(fw, 54.0));
+            let sense = if is_unavailable || is_downloading {
+                Sense::Hover
+            } else {
+                Sense::Click
+            };
+            let resp = ui.interact(
+                sheet_id.with(("shared_doc", &doc.att_guid, idx)),
+                fr,
+                sense,
+            );
+            let interactive_hover = resp.hovered && !is_unavailable && !is_downloading;
+            if interactive_hover {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let bg = if interactive_hover {
+                ui.surface.fill_color()
+            } else {
+                modal_card_fill(tokens)
+            };
+            ui.painter().fill(fr, Corner::Radius(12.0), bg);
+            ui.painter()
+                .stroke(fr, Corner::Radius(12.0), 1.0, modal_card_stroke(tokens));
+
+            // Colored extension badge (`PDF`, `ZIP`, `DOC`, etc.)
+            let ext = doc
+                .filename
+                .rsplit('.')
+                .next()
+                .filter(|e| e.len() <= 4 && !e.is_empty())
+                .unwrap_or("FILE")
+                .to_ascii_uppercase();
+            let ext_color = match ext.as_str() {
+                "PDF" => Color::hex(0xFF3B30),
+                "ZIP" | "TAR" | "GZ" | "XZ" => Color::hex(0xFF9500),
+                "DOC" | "DOCX" | "TXT" | "MD" | "RS" => Color::hex(0x007AFF),
+                _ => Color::hex(0x636366),
+            };
+            let badge_r = Rect::from_min_size(
+                vec2(fr.min.x + 10.0, fr.center().y - 17.0),
+                Vec2::splat(34.0),
+            );
+            ui.painter()
+                .fill(badge_r, Corner::Radius(9.0), ext_color.alpha(0.18));
+            let ext_l = ui.layout_text(&ext, &TextStyle::new(9.5).weight(Weight::Bold));
+            ui.painter().text_centered(badge_r, &ext_l, ext_color, 1.0);
+
+            // Right status badge pill
+            let (status_lbl, status_bg, status_fg) = if is_ready {
+                (
+                    "Ready".to_owned(),
+                    tokens.pq3_verified_pill_bg,
+                    tokens.pq3_verified_pill_fg,
+                )
+            } else if is_downloading {
+                let pct = (dl_progress.unwrap_or(0.0).clamp(0.0, 1.0) * 100.0).round() as u32;
+                (
+                    if pct > 0 && pct < 100 {
+                        format!("{pct}%")
+                    } else {
+                        "Downloading…".to_owned()
+                    },
+                    tokens.imessage_blue_solid.alpha(0.16),
+                    tokens.imessage_blue_solid,
+                )
+            } else if is_unavailable {
+                (
+                    "Not in iCloud".to_owned(),
+                    ui.surface.fill_color(),
+                    ui.surface.secondary_color(),
+                )
+            } else {
+                (
+                    "Download".to_owned(),
+                    tokens.imessage_blue_solid.alpha(0.16),
+                    tokens.imessage_blue_solid,
+                )
+            };
+            let st_l = ui.layout_text(&status_lbl, &TextStyle::new(10.5).weight(Weight::Semibold));
+            let st_w = st_l.size.x + 16.0;
+            let st_r = Rect::from_min_size(
+                vec2(fr.max.x - 10.0 - st_w, fr.center().y - 10.0),
+                vec2(st_w, 20.0),
+            );
+            ui.painter().fill(st_r, Corner::Capsule, status_bg);
+            ui.painter().text_centered(st_r, &st_l, status_fg, 1.0);
+
+            // Filename + formatted size
+            let text_x = badge_r.max.x + 10.0;
+            let max_text_w = (st_r.min.x - 8.0 - text_x).max(40.0);
+            let max_chars = ((max_text_w / 7.2).floor() as usize).max(8);
+            let tc = ui.surface.text_color();
+            let sc = ui.surface.secondary_color();
+            let nl = ui.layout_text(
+                &truncate_chars(&doc.filename, max_chars),
+                &TextStyle::new(13.0).weight(Weight::Medium),
+            );
+            let size_str = doc
+                .size
+                .map(format_bytes)
+                .unwrap_or_else(|| "Document".to_owned());
+            let sl = ui.layout_text(&size_str, &TextStyle::new(11.0));
+            ui.painter().text(vec2(text_x, fr.min.y + 9.0), &nl, tc);
+            ui.painter().text(vec2(text_x, fr.min.y + 28.0), &sl, sc);
+
+            if resp.clicked && !is_unavailable && !is_downloading {
+                if let Some(p) = ready_path {
+                    open_local_paths.push(p.to_path_buf());
+                } else {
+                    download_cmds.push((
+                        doc.chat_id.clone(),
+                        doc.msg_guid.clone(),
+                        doc.att_guid.clone(),
+                    ));
+                }
+            }
+        }
     }
 }
 

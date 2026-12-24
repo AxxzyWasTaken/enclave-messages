@@ -12,6 +12,38 @@ use rust_glass::prelude::{
     Color, Corner, Glass, Icon, Id, Order, Rect, Sense, TextStyle, Ui, Weight, vec2,
 };
 
+use crate::media_cards::truncate_ellipsis;
+
+/// Sentinel prefix stored in `UiState::active_tapback_target` when the user clicks a bubble's
+/// Tapback badge cluster to inspect reactors in the Tapback Details Popover (instead of opening
+/// the full Tapback reaction bar + context menu).
+pub(crate) const TAPBACK_DETAILS_PREFIX: &str = "__tapback_details__:";
+
+/// Target state for the floating Liquid Glass Tapback Details Popover.
+#[derive(Clone, Debug)]
+pub struct TapbackDetailsTarget {
+    pub chat_id: String,
+    pub msg_guid: String,
+    pub anchor_rect: Rect,
+    pub reactions: Vec<ActiveReaction>,
+    pub is_from_me: bool,
+}
+
+/// Returns `true` when `entry` belongs to the local user (either `is_from_me` or matching `self_handle`).
+pub fn is_own_reaction(entry: &ActiveReaction, self_handle: Option<&str>) -> bool {
+    if entry.is_from_me {
+        return true;
+    }
+    if let Some(me) = self_handle {
+        let norm_me = messages_types::normalize_handle(me);
+        let norm_sender = messages_types::normalize_handle(&entry.sender);
+        if !norm_me.is_empty() && norm_sender.eq_ignore_ascii_case(&norm_me) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The 6 classic Apple Tapback reactions in canonical bar order.
 pub const CLASSIC_TAPBACKS: [Reaction; 6] = [
     Reaction::Heart,
@@ -97,8 +129,10 @@ pub fn dispatch_toggle_reaction(
 
 /// Paint sculpted bubble-corner Tapback badges overlapping the top corner of `bubble_rect`.
 ///
-/// Clicking any badge opens the floating Tapback overlay / reactor inspector for `msg` (or
-/// directly toggles the local user's reaction on Shift+click).
+/// Clicking any badge opens the floating Liquid Glass Tapback Details Popover listing every
+/// reactor on `msg` (or directly toggles the primary reaction on Shift+click).
+/// Returns `true` when the badge cluster consumed a pointer interaction so the parent bubble
+/// does not treat the click as a bubble interaction.
 pub fn paint_bubble_tapback_badges(
     ui: &mut Ui,
     msg: &MessageItem,
@@ -106,13 +140,13 @@ pub fn paint_bubble_tapback_badges(
     state: &mut UiState,
     backend: &dyn BackendHandle,
     tokens: &ThemeTokens,
-) {
+) -> bool {
     if msg.active_reactions.is_empty() || msg.unsent {
-        return;
+        return false;
     }
     let groups = group_reactions(&msg.active_reactions);
     if groups.is_empty() {
-        return;
+        return false;
     }
 
     let badge_d = 22.0f32;
@@ -139,6 +173,9 @@ pub fn paint_bubble_tapback_badges(
     };
 
     let cluster_rect = Rect::from_min_size(vec2(cluster_x, cluster_y), vec2(cluster_w, badge_d));
+    state
+        .marks
+        .set(format!("tapback_badge_{}", msg.guid), cluster_rect);
     let badge_id = ui.make_id(("tapback_badge", &msg.guid));
     let resp = ui.interact(badge_id, cluster_rect, Sense::Click);
     if resp.hovered {
@@ -220,20 +257,27 @@ pub fn paint_bubble_tapback_badges(
             // Quick-toggle the primary reaction directly.
             dispatch_toggle_reaction(state, backend, msg, groups[0].reaction.clone());
         } else {
-            // Open the floating Liquid Glass Tapback Pill Bar + reactor breakdown for this message.
-            state.active_tapback_target = Some((msg.guid.clone(), bubble_rect));
+            // Open the floating Liquid Glass Tapback Details Popover for this message.
+            state.active_tapback_target =
+                Some((format!("{TAPBACK_DETAILS_PREFIX}{}", msg.guid), cluster_rect));
             ui.ctx.request_repaint();
         }
     }
+
+    resp.clicked || resp.pressed || resp.secondary_clicked
 }
 
-/// Persistent UI state for the Floating Liquid Glass Tapback Pill Bar & Context Menu overlay.
+/// Persistent UI state for the Floating Liquid Glass Tapback Pill Bar, Details Popover & Context Menu overlay.
 #[derive(Default)]
 pub struct TapbackOverlayState {
     last_target_guid: Option<String>,
     born_frame: u64,
     emoji_picker_open: bool,
     reactors_expanded: bool,
+    /// Active Tapback Details popover target (listing every active reaction on a bubble).
+    pub details_target: Option<TapbackDetailsTarget>,
+    details_born_frame: u64,
+    details_last_guid: Option<String>,
     /// Pending bubble effect replay trigger requested from context menu (`guid`).
     pub replay_effect_req: Option<String>,
 }
@@ -244,14 +288,16 @@ impl TapbackOverlayState {
         Self::default()
     }
 
-    /// Close any open emoji sub-picker when the overlay closes.
+    /// Close any open emoji sub-picker and Tapback Details popover when the overlay closes.
     pub fn reset(&mut self) {
         self.last_target_guid = None;
         self.emoji_picker_open = false;
         self.reactors_expanded = false;
+        self.details_target = None;
+        self.details_last_guid = None;
     }
 
-    /// Render the floating Liquid Glass Tapback overlay if `state.active_tapback_target` is set.
+    /// Render the floating Liquid Glass Tapback overlay or Details Popover if active.
     pub fn paint(
         &mut self,
         ui: &mut Ui,
@@ -265,8 +311,8 @@ impl TapbackOverlayState {
     }
 }
 
-/// Render the Floating Liquid Glass Tapback Pill Bar, optional custom emoji picker grid,
-/// reactor summary, and message context menu in `Order::Popup` above all other layers.
+/// Render the Floating Liquid Glass Tapback Pill Bar, Tapback Details Popover, optional custom
+/// emoji picker grid, and message context menu in `Order::Popup` above all other layers.
 pub fn paint_tapback_overlay(
     ui: &mut Ui,
     overlay: &mut TapbackOverlayState,
@@ -276,10 +322,53 @@ pub fn paint_tapback_overlay(
     glass: &GlassPresets,
     viewport: Rect,
 ) {
+    // Handle Tapback Details Popover opened via clicking a bubble's Tapback badge cluster.
+    if let Some((raw_target, anchor_rect)) = state.active_tapback_target.clone()
+        && let Some(msg_guid) = raw_target.strip_prefix(TAPBACK_DETAILS_PREFIX)
+    {
+        let Some(chat_id) = state.selected_chat_id.clone() else {
+            state.active_tapback_target = None;
+            overlay.reset();
+            return;
+        };
+        let Some(msg) = state.message_by_guid(&chat_id, msg_guid).cloned() else {
+            state.active_tapback_target = None;
+            overlay.reset();
+            return;
+        };
+        if msg.active_reactions.is_empty() {
+            state.active_tapback_target = None;
+            overlay.reset();
+            return;
+        }
+        if overlay.details_last_guid.as_deref() != Some(msg_guid) {
+            overlay.details_last_guid = Some(msg_guid.to_owned());
+            overlay.details_born_frame = ui.ctx.frame;
+        }
+        overlay.details_target = Some(TapbackDetailsTarget {
+            chat_id,
+            msg_guid: msg.guid,
+            anchor_rect,
+            reactions: msg.active_reactions,
+            is_from_me: msg.is_from_me,
+        });
+        paint_tapback_details_popover(ui, overlay, state, backend, tokens, glass, viewport);
+        return;
+    }
+
     let Some((target_guid, anchor_rect)) = state.active_tapback_target.clone() else {
+        // Also support programmatic opening directly via `overlay.details_target`.
+        if overlay.details_target.is_some() {
+            paint_tapback_details_popover(ui, overlay, state, backend, tokens, glass, viewport);
+            return;
+        }
         overlay.reset();
         return;
     };
+
+    // Normal Tapback Pill Bar + Context Menu is active; close any separate details popover.
+    overlay.details_target = None;
+    overlay.details_last_guid = None;
 
     // Detect newly opened target so the opening click does not immediately dismiss it.
     if overlay.last_target_guid.as_deref() != Some(target_guid.as_str()) {
@@ -687,19 +776,259 @@ pub fn paint_tapback_overlay(
         }
     }
 
-    // Dismiss on Escape or clicking outside the pill/menu/emoji popover (ignoring the opening frame).
+    // Dismiss on Escape or clicking outside the pill/menu/emoji popover (ignoring the opening frame for pointer clicks).
     let young = ui.ctx.frame <= overlay.born_frame + 1;
-    if !young {
-        if ui.ctx.input.take_key(rust_glass::input::Key::Escape)
-            || ui.ctx.pressed_outside(interactive_union)
-        {
-            should_close = true;
-        }
+    if ui.ctx.input.take_key(rust_glass::input::Key::Escape)
+        || (!young && ui.ctx.pressed_outside(interactive_union))
+    {
+        should_close = true;
     }
 
     if should_close {
         state.active_tapback_target = None;
         overlay.reset();
+        ui.ctx.request_repaint();
+    }
+}
+
+/// Render the floating Liquid Glass Tapback Details Popover (`Order::Popup`, `glass.tapback_bar`)
+/// listing every active reaction on the target message, its reactor's display name, and a compact
+/// `"Remove"` button on the local user's own reaction(s).
+#[allow(clippy::too_many_arguments)]
+fn paint_tapback_details_popover(
+    ui: &mut Ui,
+    overlay: &mut TapbackOverlayState,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    tokens: &ThemeTokens,
+    glass: &GlassPresets,
+    viewport: Rect,
+) {
+    let Some(details) = overlay.details_target.clone() else {
+        return;
+    };
+    if details.reactions.is_empty() {
+        overlay.details_target = None;
+        overlay.details_last_guid = None;
+        if state
+            .active_tapback_target
+            .as_ref()
+            .is_some_and(|(g, _)| g.starts_with(TAPBACK_DETAILS_PREFIX))
+        {
+            state.active_tapback_target = None;
+        }
+        return;
+    }
+
+    if overlay.details_last_guid.as_deref() != Some(details.msg_guid.as_str()) {
+        overlay.details_last_guid = Some(details.msg_guid.clone());
+        overlay.details_born_frame = ui.ctx.frame;
+    }
+
+    let pop_id = Id::new(("tapback_details_popover", &details.msg_guid));
+    let appear = ui.ctx.animate_bool(
+        pop_id.with("appear"),
+        true,
+        Tuning::new(0.24, 0.80),
+    );
+    let scale = 0.92 + 0.08 * appear;
+
+    // Sort own reactions first so the user's own reaction + Remove button sit prominently at the top.
+    let self_handle = state.self_handle.as_deref();
+    let mut entries: Vec<(ActiveReaction, bool)> = details
+        .reactions
+        .iter()
+        .map(|r| (r.clone(), is_own_reaction(r, self_handle)))
+        .collect();
+    entries.sort_by_key(|(_, is_mine)| !*is_mine);
+
+    let pop_w = 252.0f32;
+    let header_h = 26.0f32;
+    let row_h = 34.0f32;
+    let max_visible_rows = entries.len().min(8);
+    let pop_h = 16.0 + header_h + max_visible_rows as f32 * row_h;
+
+    let preferred_y = details.anchor_rect.min.y - pop_h - 8.0;
+    let pop_y = if preferred_y < viewport.min.y + 12.0 {
+        (details.anchor_rect.max.y + 8.0).min((viewport.max.y - pop_h - 12.0).max(viewport.min.y + 12.0))
+    } else {
+        preferred_y
+    };
+    let preferred_x = if details.is_from_me {
+        details.anchor_rect.max.x - pop_w
+    } else {
+        details.anchor_rect.min.x
+    };
+    let pop_x = preferred_x.clamp(viewport.min.x + 12.0, (viewport.max.x - pop_w - 12.0).max(12.0));
+    let pop_rect = Rect::from_min_size(vec2(pop_x, pop_y), vec2(pop_w, pop_h))
+        .scale_from_center(scale, scale);
+
+    state.marks.set("tapback_details_popover", pop_rect);
+
+    let layer = ui.ctx.layer(Id::new("tapback_details_popup_layer"), Order::Popup);
+    ui.ctx.interact(
+        pop_id.with("block"),
+        pop_rect,
+        Rect::EVERYTHING,
+        layer,
+        Sense::Hover,
+    );
+
+    let mut g = Glass::new(pop_rect, Corner::Radius(20.0), glass.tapback_bar).presence(appear);
+    let surf = ui.ctx.prepare_glass(pop_id.with("glass"), &mut g, true);
+    ui.ctx.painter(layer, Rect::EVERYTHING).glass(&g);
+
+    let mut should_close = false;
+    let mut remove_reaction: Option<Reaction> = None;
+    {
+        let mut pui = Ui::new(ui.ctx, layer, pop_id.with("ui"), pop_rect.shrink(8.0));
+        pui.surface = surf.surface();
+        pui.spacing = 0.0;
+
+        // Header row (`Reactions` / `Reactions (N)`).
+        let hdr_rect = pui.allocate(vec2(pui.available_width(), header_h));
+        let hdr_text = if entries.len() == 1 {
+            "Reactions".to_owned()
+        } else {
+            format!("Reactions ({})", entries.len())
+        };
+        let hdr_layout = pui.layout_text(&hdr_text, &TextStyle::new(11.5).weight(Weight::Semibold));
+        let sec_col = pui.surface.secondary_color();
+        let sep_col = pui.surface.separator_color();
+        pui.painter().text(
+            vec2(hdr_rect.min.x + 8.0, hdr_rect.center().y - hdr_layout.size.y * 0.5),
+            &hdr_layout,
+            sec_col,
+        );
+        pui.painter().line(
+            vec2(hdr_rect.min.x + 6.0, hdr_rect.max.y - 1.0),
+            vec2(hdr_rect.max.x - 6.0, hdr_rect.max.y - 1.0),
+            1.0,
+            sep_col,
+        );
+
+        let text_col = pui.surface.text_color();
+        for (idx, (entry, is_mine)) in entries.iter().take(max_visible_rows).enumerate() {
+            let rrect = pui.allocate(vec2(pui.available_width(), row_h));
+            let icon_d = 24.0f32;
+            let icon_rect = Rect::from_center_size(
+                vec2(rrect.min.x + 18.0, rrect.center().y),
+                vec2(icon_d, icon_d),
+            );
+            let badge_bg = if *is_mine {
+                tokens.tapback_badge_mine_bg
+            } else {
+                tokens.tapback_badge_peer_bg
+            };
+            pui.painter().fill(icon_rect, Corner::Capsule, badge_bg);
+            if !*is_mine {
+                pui.painter().stroke(
+                    icon_rect,
+                    Corner::Capsule,
+                    0.75,
+                    if tokens.dark {
+                        Color::white(0.12)
+                    } else {
+                        Color::black(0.08)
+                    },
+                );
+            }
+            paint_tapback_glyph(
+                &mut pui,
+                icon_rect.center(),
+                14.0,
+                &entry.reaction,
+                *is_mine,
+                tokens,
+            );
+
+            let mut right_edge = rrect.max.x - 8.0;
+            if *is_mine {
+                let rm_layout =
+                    pui.layout_text("Remove", &TextStyle::new(11.5).weight(Weight::Semibold));
+                let rm_w = rm_layout.size.x + 14.0;
+                let rm_rect = Rect::from_min_size(
+                    vec2(rrect.max.x - rm_w - 4.0, rrect.center().y - 11.0),
+                    vec2(rm_w, 22.0),
+                );
+                state.marks.set("tapback_details_remove_btn", rm_rect);
+                let rm_id = pop_id.with(("remove_reaction", idx));
+                let rm_resp = pui.interact(rm_id, rm_rect, Sense::Click);
+                if rm_resp.hovered {
+                    pui.ctx.cursor = Cursor::Pointer;
+                }
+                pui.painter().fill(
+                    rm_rect,
+                    Corner::Capsule,
+                    tokens
+                        .destructive_red
+                        .alpha(if rm_resp.hovered { 0.24 } else { 0.14 }),
+                );
+                pui.painter()
+                    .text_centered(rm_rect, &rm_layout, tokens.destructive_red, 1.0);
+                if rm_resp.clicked {
+                    remove_reaction = Some(entry.reaction.clone());
+                }
+                right_edge = rm_rect.min.x - 8.0;
+            }
+
+            let display_name = if *is_mine {
+                "You".to_owned()
+            } else {
+                state.display_name_for(&entry.sender)
+            };
+            let max_chars = ((right_edge - (icon_rect.max.x + 10.0)) / 7.5).max(6.0) as usize;
+            let name_label = truncate_ellipsis(&display_name, max_chars);
+            let nl = pui.layout_text(&name_label, &TextStyle::new(13.0).weight(Weight::Medium));
+            pui.painter().text(
+                vec2(icon_rect.max.x + 10.0, rrect.center().y - nl.size.y * 0.5),
+                &nl,
+                text_col,
+            );
+        }
+    }
+
+    if let Some(reaction) = remove_reaction {
+        let (recipients, group_id) = state
+            .chats
+            .iter()
+            .find(|c| c.id == details.chat_id)
+            .map(|c| (c.participants.clone(), c.group_id.clone()))
+            .unwrap_or_else(|| (vec![details.chat_id.clone()], None));
+        let target_text = state
+            .message_by_guid(&details.chat_id, &details.msg_guid)
+            .and_then(|m| m.text.clone())
+            .unwrap_or_default();
+        backend.send(BackendCommand::SendReaction {
+            chat_id: details.chat_id,
+            recipients,
+            group_id,
+            target_guid: details.msg_guid,
+            target_part: 0,
+            target_text,
+            reaction,
+            enable: false,
+        });
+        should_close = true;
+    }
+
+    let young = ui.ctx.frame <= overlay.details_born_frame + 1;
+    if ui.ctx.input.take_key(rust_glass::input::Key::Escape)
+        || (!young && ui.ctx.pressed_outside(pop_rect))
+    {
+        should_close = true;
+    }
+
+    if should_close {
+        overlay.details_target = None;
+        overlay.details_last_guid = None;
+        if state
+            .active_tapback_target
+            .as_ref()
+            .is_some_and(|(g, _)| g.starts_with(TAPBACK_DETAILS_PREFIX))
+        {
+            state.active_tapback_target = None;
+        }
         ui.ctx.request_repaint();
     }
 }

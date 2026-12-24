@@ -19,9 +19,45 @@ use crate::helpers::{
     find_contact, first_name_label, paint_chat_avatar, truncate_chars,
 };
 
+/// Conversation list filter mode for the left sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarFilter {
+    #[default]
+    All,
+    Unread,
+}
+
+/// Count conversations with at least one unread message.
+pub fn unread_chat_count(chats: &[ChatSummary]) -> usize {
+    chats.iter().filter(|c| c.unread_count > 0).count()
+}
+
+/// Return indices into `chats` sorted newest-first and filtered by `filter`.
+pub fn filtered_chat_indices(chats: &[ChatSummary], filter: SidebarFilter) -> Vec<usize> {
+    let mut indices: Vec<usize> = chats
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| match filter {
+            SidebarFilter::All => true,
+            SidebarFilter::Unread => c.unread_count > 0,
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    indices.sort_by(|&a, &b| {
+        chats[b]
+            .last_message_ns
+            .unwrap_or(0)
+            .cmp(&chats[a].last_message_ns.unwrap_or(0))
+            .then_with(|| chats[a].id.cmp(&chats[b].id))
+    });
+    indices
+}
+
 /// Persistent UI controller state for the floating Liquid Glass left sidebar.
 #[derive(Clone, Debug, Default)]
 pub struct SidebarState {
+    /// Active conversation list filter (`All` vs `Unread`).
+    pub filter: SidebarFilter,
     /// Optional deterministic Unix timestamp (seconds) for relative time labels in QA snapshots.
     pub now_unix_s: Option<u64>,
     /// Set to `true` by the app shell (e.g. `Ctrl+K` / `Ctrl+F`) to focus the sidebar search bar.
@@ -411,21 +447,86 @@ pub fn paint_sidebar(
                         }
                     });
             } else {
-                // ---- Normal Mode: Pinned 3×3 Grid + Virtualized 64pt Conversation List ----
-                let pinned_chats: Vec<(usize, ChatSummary)> = state
-                    .pinned_chat_ids
-                    .iter()
-                    .take(9)
-                    .enumerate()
-                    .filter_map(|(pin_idx, pid)| {
-                        state
-                            .chats
-                            .iter()
-                            .find(|c| &c.id == pid)
-                            .cloned()
-                            .map(|c| (pin_idx, c))
-                    })
-                    .collect();
+                // ---- Normal Mode: Compact All / Unread Tahoe Filter Pill ----
+                let unread_total = unread_chat_count(&state.chats);
+                let filter_w = ui.available_width();
+                let filter_r = ui.allocate(vec2(filter_w, 28.0));
+                let track_bg = ui.surface.fill_color();
+                ui.painter().fill(filter_r, Corner::Capsule, track_bg);
+
+                let unread_label = if unread_total > 0 {
+                    format!("Unread ({unread_total})")
+                } else {
+                    "Unread".to_owned()
+                };
+                let filter_items = [
+                    (SidebarFilter::All, "All".to_owned(), "sidebar_filter_all"),
+                    (SidebarFilter::Unread, unread_label, "sidebar_filter_unread"),
+                ];
+                let seg_w = (filter_w - 4.0) * 0.5;
+                for (idx, (mode, label, mark_name)) in filter_items.iter().enumerate() {
+                    let seg_r = Rect::from_min_size(
+                        vec2(filter_r.min.x + 2.0 + idx as f32 * seg_w, filter_r.min.y + 2.0),
+                        vec2(seg_w, 24.0),
+                    );
+                    state.marks.set(*mark_name, seg_r);
+                    let seg_resp =
+                        ui.interact(Id::new(("sidebar_filter_pill", idx)), seg_r, Sense::Click);
+                    if seg_resp.hovered {
+                        ui.ctx.cursor = Cursor::Pointer;
+                    }
+                    let active = sidebar.filter == *mode;
+                    if active {
+                        let pill_bg = if tokens.dark {
+                            Color::white(0.22)
+                        } else {
+                            Color::WHITE
+                        };
+                        ui.painter().fill(seg_r, Corner::Capsule, pill_bg);
+                    } else if seg_resp.hovered {
+                        let hover_bg = ui.surface.fill_color().fade(0.65);
+                        ui.painter().fill(seg_r, Corner::Capsule, hover_bg);
+                    }
+                    let fg = if active {
+                        ui.surface.text_color()
+                    } else {
+                        ui.surface.secondary_color()
+                    };
+                    let tl = ui.layout_text(
+                        label,
+                        &TextStyle::new(12.0).weight(if active {
+                            Weight::Semibold
+                        } else {
+                            Weight::Medium
+                        }),
+                    );
+                    ui.painter().text_centered(seg_r, &tl, fg, 1.0);
+                    if seg_resp.clicked && sidebar.filter != *mode {
+                        sidebar.filter = *mode;
+                        ui.ctx.request_repaint();
+                    }
+                }
+
+                // ---- Pinned 3×3 Grid (shown in All mode) + Virtualized 64pt Conversation List ----
+                let pinned_chats: Vec<(usize, ChatSummary)> = if sidebar.filter == SidebarFilter::All
+                {
+                    state
+                        .pinned_chat_ids
+                        .iter()
+                        .take(9)
+                        .enumerate()
+                        .filter_map(|(pin_idx, pid)| {
+                            state
+                                .chats
+                                .iter()
+                                .find(|c| &c.id == pid)
+                                .cloned()
+                                .map(|c| (pin_idx, c))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
                 if !pinned_chats.is_empty() {
                     let avail_w = ui.available_width();
@@ -624,15 +725,46 @@ pub fn paint_sidebar(
 
                 // ---- Virtualized 64pt Conversation List ----
                 let list_h = (ui.available_height() - 32.0).max(64.0);
-                let mut sorted_indices: Vec<usize> = (0..state.chats.len()).collect();
-                sorted_indices.sort_by(|&a, &b| {
-                    state.chats[b]
-                        .last_message_ns
-                        .unwrap_or(0)
-                        .cmp(&state.chats[a].last_message_ns.unwrap_or(0))
-                        .then_with(|| state.chats[a].id.cmp(&state.chats[b].id))
-                });
+                let sorted_indices = filtered_chat_indices(&state.chats, sidebar.filter);
 
+                if sidebar.filter == SidebarFilter::Unread && sorted_indices.is_empty() {
+                    let empty_w = ui.available_width();
+                    let empty_r = ui.allocate(vec2(empty_w, list_h));
+                    state.marks.set("sidebar_unread_empty", empty_r);
+                    let center = vec2(
+                        empty_r.center().x,
+                        (empty_r.min.y + empty_r.height() * 0.36).max(empty_r.min.y + 42.0),
+                    );
+                    let badge_r = Rect::from_center_size(center - vec2(0.0, 22.0), Vec2::splat(36.0));
+                    ui.painter().fill(
+                        badge_r,
+                        Corner::Capsule,
+                        tokens.imessage_blue_solid.alpha(0.16),
+                    );
+                    ui.painter().icon(
+                        badge_r.center(),
+                        18.0,
+                        Icon::Check,
+                        tokens.imessage_blue_solid,
+                    );
+                    let title_l = ui.layout_text(
+                        "You're all caught up",
+                        &TextStyle::new(14.0).weight(Weight::Semibold),
+                    );
+                    let sub_l = ui.layout_text("No unread conversations.", &TextStyle::new(12.0));
+                    let tc = ui.surface.text_color();
+                    let sc = ui.surface.secondary_color();
+                    ui.painter().text(
+                        vec2(center.x - title_l.size.x * 0.5, center.y + 4.0),
+                        &title_l,
+                        tc,
+                    );
+                    ui.painter().text(
+                        vec2(center.x - sub_l.size.x * 0.5, center.y + 24.0),
+                        &sub_l,
+                        sc,
+                    );
+                } else {
                 let row_h = 64.0_f32;
                 let prev_spacing = ui.spacing;
                 ui.spacing = 2.0;
@@ -913,6 +1045,7 @@ pub fn paint_sidebar(
                         }
                     });
                 ui.spacing = prev_spacing;
+                }
             }
 
             // ---- 4. Compact Bottom Connection / Doctor Status Pill ----

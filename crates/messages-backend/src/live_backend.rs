@@ -3161,6 +3161,17 @@ impl BackendWorker {
                         message: "Apple requested IDS registration refresh".to_owned(),
                     });
                 }
+                ReceivedEvent::DecodeError {
+                    command,
+                    outer_keys,
+                    error,
+                } => {
+                    log::warn!(
+                        "Wire decode error (cmd={command}, keys={:?}): {error}",
+                        outer_keys
+                    );
+                    append_redacted_wire_error(&self.state_dir, command, &outer_keys, &error);
+                }
                 _ => {}
             }
         }
@@ -4973,6 +4984,45 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Append a secret-free wire decode diagnostic (command code, sorted top-level plist key names,
+/// and error summary — never message text or handles) to `<state_dir>/wire_errors.log` (`0600`).
+fn append_redacted_wire_error(state_dir: &Path, command: i64, outer_keys: &[String], error: &str) {
+    let path = state_dir.join("wire_errors.log");
+    const MAX_LOG_BYTES: u64 = 256 * 1024;
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() >= MAX_LOG_BYTES)
+        .unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&path) {
+        use std::io::Write as _;
+        let keys = outer_keys.join(",");
+        let safe_err: String = error
+            .chars()
+            .take(240)
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        let _ = writeln!(
+            file,
+            "[{}] cmd={} keys=[{}] err={}",
+            now_unix_secs(),
+            command,
+            keys,
+            safe_err
+        );
+    }
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -6334,6 +6384,7 @@ fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<CourierBundle> {
     }
 
     let mut messenger = Messenger::new(courier, msg_id, handle.to_owned())?;
+    messenger.set_mmcs_config(build_mmcs_config(dir));
     if let Some(ngm) = NgmIdentity::load_json(&dir.join("ngm_identity.json"))? {
         messenger.set_ngm(ngm);
     }
