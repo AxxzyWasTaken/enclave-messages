@@ -28,7 +28,9 @@ use crate::media_cards::{
 };
 use crate::tapback_ui::paint_bubble_tapback_badges;
 use crate::video_player::InlineVideoState;
-use crate::virtual_list::HIGHLIGHT_PULSE_DURATION_S;
+use crate::virtual_list::{
+    DRAG_REPLY_SETTLE_EPS_PT, DRAG_REPLY_THRESHOLD_PT, DragReplyState, HIGHLIGHT_PULSE_DURATION_S,
+};
 
 const ROW_PAD_X: f32 = 18.0;
 const GROUP_AVATAR_SIZE: f32 = 28.0;
@@ -59,6 +61,9 @@ pub struct MessageRowContext<'a> {
     pub bubble_effect_replays: &'a mut HashMap<String, f64>,
     pub hover_since: &'a mut Option<(String, f64)>,
     pub last_effect_origin: &'a mut Option<Rect>,
+    pub drag_reply: &'a mut DragReplyState,
+    pub unoccluded_top_y: f32,
+    pub unoccluded_bottom_y: f32,
 }
 
 /// Paint one [`TimelineRow`] inside the virtualized timeline `Ui`.
@@ -202,6 +207,10 @@ fn paint_message_item(
     }
 
     // 2. Group incoming sender name label (`First`/`Solo`).
+    let drag_offset_x = ctx.drag_reply.offset_for(&item.guid);
+    let row_left = content_left + group_indent + drag_offset_x;
+    let row_right = content_right + drag_offset_x;
+
     if show_sender_label {
         let sender_name = ctx.state.display_name_for(&item.sender);
         let l = ui.layout_text(&sender_name, &TextStyle::new(11.5).weight(Weight::Medium));
@@ -221,8 +230,8 @@ fn paint_message_item(
             item,
             parent_guid,
             avail_w,
-            content_left + group_indent,
-            content_right,
+            row_left,
+            row_right,
             bubble_max_w,
             ctx,
         ));
@@ -245,9 +254,9 @@ fn paint_message_item(
             let bh = (measured.y + BUBBLE_PAD_Y * 2.0).max(32.0);
             let row_rect = ui.allocate(vec2(avail_w, bh + 3.0));
             let bx = if item.is_from_me {
-                row_rect.min.x + content_right - bw
+                row_rect.min.x + row_right - bw
             } else {
-                row_rect.min.x + content_left + group_indent
+                row_rect.min.x + row_left
             };
             let brect = Rect::from_min_size(vec2(bx, row_rect.min.y), vec2(bw, bh));
             ctx.bubbles.paint_bubble(
@@ -295,6 +304,8 @@ fn paint_message_item(
     let mut tapback_anchor_rect: Option<Rect> = None;
     let mut secondary_clicked = false;
     let mut bubble_hovered = false;
+    let mut bubble_pressed = false;
+    let mut media_or_card_active = false;
 
     let image_atts: Vec<_> = item
         .attachments
@@ -342,9 +353,9 @@ fn paint_message_item(
     if item.is_audio_message {
         let row_rect = ui.allocate(vec2(avail_w, 48.0));
         let bx = if item.is_from_me {
-            row_rect.min.x + content_right - 252.0
+            row_rect.min.x + row_right - 252.0
         } else {
-            row_rect.min.x + content_left + group_indent
+            row_rect.min.x + row_left
         };
         let (pill_rect, sec) = paint_audio_waveform_pill(
             ui,
@@ -369,9 +380,9 @@ fn paint_message_item(
             let est_size = estimate_photo_size(ui, ctx.textures, att, photo_w_cap);
             let row_rect = ui.allocate(vec2(avail_w, est_size.y + 3.0));
             let px = if item.is_from_me {
-                row_rect.min.x + content_right - est_size.x
+                row_rect.min.x + row_right - est_size.x
             } else {
-                row_rect.min.x + content_left + group_indent
+                row_rect.min.x + row_left
             };
             let (prect, sec) = paint_inline_photo(
                 ui,
@@ -385,6 +396,8 @@ fn paint_message_item(
                 ctx.textures,
                 ctx.tokens,
             );
+            media_or_card_active |=
+                ui.ctx.is_active(ui.make_id(("inline_photo", &item.guid, &att.guid)));
             if first_photo_rect.is_none() {
                 first_photo_rect = Some(prect);
             }
@@ -404,9 +417,9 @@ fn paint_message_item(
             let est_size = estimate_video_size(ui, ctx.textures, ctx.video, att, vid_w_cap);
             let row_rect = ui.allocate(vec2(avail_w, est_size.y + 3.0));
             let vx = if item.is_from_me {
-                row_rect.min.x + content_right - est_size.x
+                row_rect.min.x + row_right - est_size.x
             } else {
-                row_rect.min.x + content_left + group_indent
+                row_rect.min.x + row_left
             };
             let dl_progress = ctx.state.downloading_attachments.get(&att.guid).copied();
             let (vrect, sec) = paint_video_card(
@@ -422,6 +435,8 @@ fn paint_message_item(
                 ctx.textures,
                 ctx.tokens,
             );
+            media_or_card_active |=
+                ui.ctx.is_active(ui.make_id(("video_card", &item.guid, &att.guid)));
             if tapback_anchor_rect.is_none() {
                 tapback_anchor_rect = Some(vrect);
             }
@@ -436,9 +451,9 @@ fn paint_message_item(
         if let Some(balloon) = &item.balloon {
             let card_w = bubble_max_w.clamp(240.0, 296.0);
             let bx_preview = if item.is_from_me {
-                ui.max_rect.min.x + content_right - card_w
+                ui.max_rect.min.x + row_right - card_w
             } else {
-                ui.max_rect.min.x + content_left + group_indent
+                ui.max_rect.min.x + row_left
             };
             let y0 = ui.next_pos().y;
             let (crect, sec) = paint_balloon_card(
@@ -451,6 +466,8 @@ fn paint_message_item(
                 ctx.textures,
                 ctx.tokens,
             );
+            media_or_card_active |= ui.ctx.is_active(ui.make_id(("url_card", &item.guid)))
+                || ui.ctx.is_active(ui.make_id(("balloon_card", &item.guid)));
             ui.allocate(vec2(avail_w, crect.height() + 3.0));
             if tapback_anchor_rect.is_none() {
                 tapback_anchor_rect = Some(crect);
@@ -507,13 +524,14 @@ fn paint_message_item(
             let layout = ui.layout_text(emoji_str, &TextStyle::new(font_sz));
             let row_rect = ui.allocate(vec2(avail_w, layout.size.y + 4.0));
             let ex = if item.is_from_me {
-                row_rect.min.x + content_right - layout.size.x - 2.0
+                row_rect.min.x + row_right - layout.size.x - 2.0
             } else {
-                row_rect.min.x + content_left + group_indent + 2.0
+                row_rect.min.x + row_left + 2.0
             };
             let erect = Rect::from_min_size(vec2(ex, row_rect.min.y + 2.0), layout.size);
             let resp = ui.interact(bubble_id, erect, Sense::Click);
             bubble_hovered |= resp.hovered;
+            bubble_pressed |= resp.pressed;
             secondary_clicked |= resp.secondary_clicked || resp.double_clicked;
             ctx.bubbles
                 .paint_jumbo_emoji(ui, erect, emoji_str, count, item.is_from_me);
@@ -579,9 +597,9 @@ fn paint_message_item(
 
             let row_rect = ui.allocate(vec2(avail_w, bh));
             let bx = if item.is_from_me {
-                row_rect.min.x + content_right - bw
+                row_rect.min.x + row_right - bw
             } else {
-                row_rect.min.x + content_left + group_indent
+                row_rect.min.x + row_left
             };
             let base_brect = Rect::from_min_size(vec2(bx, row_rect.min.y), vec2(bw, bh));
 
@@ -595,6 +613,7 @@ fn paint_message_item(
 
             let resp = ui.interact(bubble_id, brect, Sense::Click);
             bubble_hovered |= resp.hovered;
+            bubble_pressed |= resp.pressed;
             secondary_clicked |= resp.secondary_clicked || resp.double_clicked;
 
             ctx.bubbles.paint_bubble(
@@ -658,6 +677,8 @@ fn paint_message_item(
                     ctx.backend,
                     ctx.tokens,
                 );
+                media_or_card_active |=
+                    ui.ctx.is_active(ui.make_id(("file_card", &item.guid, &att.guid)));
                 secondary_clicked |= sec;
                 cur_y += 64.0;
             }
@@ -746,6 +767,41 @@ fn paint_message_item(
         let badge_consumed =
             paint_bubble_tapback_badges(ui, item, badge_anchor, ctx.state, ctx.backend, ctx.tokens);
 
+        // Register horizontal drag-to-reply candidate on primary mouse press inside the bubble
+        // (excluding tapback badges, interactive sub-controls like audio/video buttons, and modals).
+        let drag_allowed_modal_free = ctx.state.active_tapback_target.is_none()
+            && ctx.state.lightbox_target.is_none()
+            && !ctx.state.group_info_open
+            && !ctx.state.settings_open
+            && !ctx.state.setup_wizard_open
+            && !ctx.state.icloud_unlock_open;
+        if ui.ctx.input.pressed
+            && !ui.ctx.input.double_clicked
+            && !badge_consumed
+            && drag_allowed_modal_free
+            && let Some(ptr) = ui.ctx.input.pointer
+            && brect.intersect(ui.clip).contains(ptr)
+        {
+            let unoccluded = ptr.y >= ctx.unoccluded_top_y
+                && ptr.y <= ctx.unoccluded_bottom_y
+                && !ctx
+                    .state
+                    .marks
+                    .get("composer_capsule")
+                    .is_some_and(|r| r.contains(ptr));
+            let bubble_owned =
+                bubble_pressed || media_or_card_active || (!ui.ctx.any_active() && unoccluded);
+            if bubble_owned {
+                ctx.drag_reply
+                    .begin_candidate(item.guid.clone(), item.is_from_me, ptr);
+            }
+        }
+
+        // Reveal crisp 28×28 pt circular reply badge in the vacated margin while dragging/snapping back.
+        if drag_offset_x.abs() > DRAG_REPLY_SETTLE_EPS_PT {
+            paint_drag_reply_badge(ui, item, brect, drag_offset_x, ctx);
+        }
+
         // Hover reaction trigger pill beside the bubble (`>= 0.20s` hover or pointer on pill).
         let trigger_cx = if item.is_from_me {
             brect.min.x - 18.0
@@ -758,7 +814,10 @@ fn paint_message_item(
             .input
             .pointer
             .is_some_and(|p| brect.expand2(vec2(32.0, 6.0)).contains(p));
-        if bubble_hovered || ptr_near {
+        if !ctx.drag_reply.is_engaged()
+            && drag_offset_x.abs() <= DRAG_REPLY_SETTLE_EPS_PT
+            && (bubble_hovered || ptr_near)
+        {
             match ctx.hover_since {
                 Some((g, _)) if g == &item.guid => {}
                 _ => *ctx.hover_since = Some((item.guid.clone(), ui.ctx.time)),
@@ -820,6 +879,64 @@ fn paint_message_item(
     // 10. Inter- or intra-cluster vertical spacing (`2pt` inside cluster, `12pt` across senders).
     ui.space(vertical_gap_after_cluster(cluster));
     ui.opacity = saved_opacity;
+}
+
+fn paint_drag_reply_badge(
+    ui: &mut Ui,
+    item: &MessageItem,
+    brect: Rect,
+    drag_offset_x: f32,
+    ctx: &mut MessageRowContext<'_>,
+) {
+    let abs_off = drag_offset_x.abs();
+    let progress = (abs_off / DRAG_REPLY_THRESHOLD_PT).clamp(0.0, 1.0);
+    let armed = abs_off >= DRAG_REPLY_THRESHOLD_PT;
+    let scale = 0.55 + 0.45 * progress;
+    let diameter = 28.0 * scale;
+    let alpha = progress;
+
+    let badge_cx = if item.is_from_me {
+        // Vacated margin on the right of the outgoing bubble.
+        let rest_right = brect.max.x - drag_offset_x;
+        rest_right - (abs_off * 0.5).min(22.0)
+    } else {
+        // Vacated margin on the left of the incoming bubble.
+        let rest_left = brect.min.x - drag_offset_x;
+        rest_left + (abs_off * 0.5).min(22.0)
+    };
+    let badge_rect =
+        Rect::from_center_size(vec2(badge_cx, brect.center().y), Vec2::splat(diameter));
+    ctx.state
+        .marks
+        .set(format!("drag_reply_badge_{}", item.guid), badge_rect);
+
+    let (fill, stroke, icon_color) = if armed {
+        (
+            ctx.tokens.imessage_blue_solid.fade(alpha),
+            Color::white(0.24 * alpha),
+            Color::WHITE.fade(alpha),
+        )
+    } else {
+        (
+            ctx.tokens.tapback_badge_peer_bg.fade(alpha),
+            if ctx.tokens.dark {
+                Color::white(0.14 * alpha)
+            } else {
+                Color::black(0.08 * alpha)
+            },
+            ctx.tokens.incoming_text_secondary.fade(alpha),
+        )
+    };
+
+    ui.painter().fill(badge_rect, Corner::Capsule, fill);
+    ui.painter().stroke(badge_rect, Corner::Capsule, 0.75, stroke);
+    paint_icon(
+        ui,
+        badge_rect.center(),
+        14.0 * scale,
+        MsgIcon::ReplyCurve,
+        icon_color,
+    );
 }
 
 fn paint_unsent_tombstone(

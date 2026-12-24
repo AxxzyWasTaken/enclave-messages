@@ -37,6 +37,9 @@ use crate::composer_edit::ComposerEditState;
 use crate::media_cards::{format_bytes, truncate_ellipsis};
 use crate::message_row::{effect_display_name, is_screen_effect};
 
+/// Stable widget ID for the floating multiline composer input field.
+pub const COMPOSER_INPUT_ID: &str = "composer_multiline_edit";
+
 /// Maximum image payload read from the system clipboard on `Ctrl+V` (`32 MiB`).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 static CLIPBOARD_PASTE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -138,6 +141,11 @@ impl ComposerState {
     /// Programmatically focus the multiline composer input on the next frame.
     pub fn request_focus(&mut self) {
         self.focus_requested = true;
+    }
+
+    /// Returns `true` when the multiline composer input currently holds keyboard focus.
+    pub fn is_focused(&self) -> bool {
+        self.input_focused
     }
 
     /// Current animated height of the floating compose capsule (in points).
@@ -666,7 +674,7 @@ pub fn paint_composer_capsule(
                 vec2(input_w, row_h),
             );
             state.marks.set("composer_input", input_rect);
-            let input_id = Id::new("composer_multiline_edit");
+            let input_id = Id::new(COMPOSER_INPUT_ID);
             let hint = if draft_snapshot.editing_guid.is_some() {
                 "Edit message…"
             } else {

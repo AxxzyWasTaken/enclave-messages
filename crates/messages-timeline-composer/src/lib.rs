@@ -16,8 +16,9 @@ pub use clustering::{
     needs_date_divider, same_cluster, vertical_gap_after_cluster,
 };
 pub use composer::{
-    ComposerState, MAX_CLIPBOARD_IMAGE_BYTES, clipboard_staging_dir, paint_composer_capsule,
-    select_clipboard_image_mime, stage_clipboard_image_bytes, try_paste_clipboard_image,
+    COMPOSER_INPUT_ID, ComposerState, MAX_CLIPBOARD_IMAGE_BYTES, clipboard_staging_dir,
+    paint_composer_capsule, select_clipboard_image_mime, stage_clipboard_image_bytes,
+    try_paste_clipboard_image,
 };
 pub use composer_edit::{ComposerEditOutput, ComposerEditState, selection_rects};
 pub use media_cards::{
@@ -37,8 +38,10 @@ pub use video_player::{
     format_video_time, parse_ffprobe_video_meta, parse_fps, probe_video_meta,
 };
 pub use virtual_list::{
-    HeightIndex, HIGHLIGHT_PULSE_DURATION_S, TIMELINE_MAX_COLUMN_W, TIMELINE_SCROLL_ID,
-    TimelineState, estimate_row_height, paint_timeline,
+    DRAG_REPLY_ENGAGE_PT, DRAG_REPLY_MAX_OFFSET_PT, DRAG_REPLY_RUBBER_FACTOR,
+    DRAG_REPLY_SETTLE_EPS_PT, DRAG_REPLY_THRESHOLD_PT, DragReplyState, HeightIndex,
+    HIGHLIGHT_PULSE_DURATION_S, TIMELINE_MAX_COLUMN_W, TIMELINE_SCROLL_ID, TimelineState,
+    drag_reply_damped_offset, estimate_row_height, paint_timeline,
 };
 
 #[cfg(test)]
@@ -855,5 +858,362 @@ mod integration_tests {
         }
         assert_eq!(backend.cmds.lock().unwrap().len(), 1);
         assert!(!ctx.wants_repaint());
+    }
+
+    struct DragReplyHarness {
+        backend: MockBackend,
+        state: UiState,
+        ctx: Context,
+        timeline: TimelineState,
+        composer: ComposerState,
+        overlay: TapbackOverlayState,
+        textures: TextureCache,
+        bubbles: BubblePainter,
+        effects: ScreenEffectsEngine,
+        tok: ThemeTokens,
+        glass: GlassPresets,
+        stage: rust_glass::prelude::Rect,
+        time: f64,
+    }
+
+    impl DragReplyHarness {
+        fn new() -> Self {
+            let backend = MockBackend::with_base_unix_s(1_798_062_120);
+            let mut state = UiState::new();
+            drain(&backend, &mut state);
+            let mut h = Self {
+                backend,
+                state,
+                ctx: Context::new(),
+                timeline: TimelineState::new(),
+                composer: ComposerState::new(),
+                overlay: TapbackOverlayState::new(),
+                textures: TextureCache::new(None),
+                bubbles: BubblePainter::new(),
+                effects: ScreenEffectsEngine::new(),
+                tok: tokens(true),
+                glass: glass_presets(true, QualityPreset::Balanced, 0.35),
+                stage: rect(324.0, 0.0, 1180.0, 780.0),
+                time: 0.0,
+            };
+            // Settle initial layout & bottom-pin.
+            for _ in 0..16 {
+                h.step(&[]);
+            }
+            h
+        }
+
+        fn step(&mut self, evs: &[rust_glass::input::Event]) {
+            self.time += 1.0 / 60.0;
+            self.ctx
+                .begin_frame(vec2(1180.0, 780.0), 2.0, self.time, evs);
+            let viewport = self.ctx.screen;
+            let layer = self.ctx.layer(rust_glass::Id::new("stage"), Order::Content);
+            let mut ui = Ui::new(
+                &mut self.ctx,
+                layer,
+                rust_glass::Id::new("stage_ui"),
+                self.stage,
+            );
+            let ch = paint_composer_capsule(
+                &mut ui,
+                &mut self.composer,
+                &mut self.state,
+                &self.backend,
+                &mut self.textures,
+                &self.tok,
+                &self.glass,
+                self.stage,
+            );
+            paint_timeline(
+                &mut ui,
+                &mut self.timeline,
+                &mut self.state,
+                &self.backend,
+                &mut self.textures,
+                &mut self.bubbles,
+                &mut self.effects,
+                &self.tok,
+                &self.glass,
+                self.stage,
+                80.0,
+                ch + 24.0,
+            );
+            paint_tapback_overlay(
+                &mut ui,
+                &mut self.overlay,
+                &mut self.state,
+                &self.backend,
+                &self.tok,
+                &self.glass,
+                viewport,
+            );
+            self.ctx.end_frame();
+        }
+
+        fn find_visible_bubble(&self, is_from_me: bool) -> (String, rust_glass::prelude::Rect) {
+            let messages = self.state.active_messages();
+            let mut candidates: Vec<(String, rust_glass::prelude::Rect)> = messages
+                .iter()
+                .filter(|m| m.is_from_me == is_from_me && !m.unsent && !m.is_audio_message)
+                .filter_map(|m| {
+                    let r = self.state.marks.get(&format!("bubble_{}", m.guid))?;
+                    let c = r.center();
+                    if c.y >= self.stage.min.y + 92.0 && c.y <= self.stage.max.y - 110.0 {
+                        Some((m.guid.clone(), r))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.0.cmp(&b.0));
+            candidates
+                .into_iter()
+                .next()
+                .expect("expected a visible non-unsent bubble in Alice's chat")
+        }
+    }
+
+    #[test]
+    fn drag_reply_damped_offset_respects_direction_threshold_and_rubber_band_cap() {
+        // Incoming pulls right (+), rejects left.
+        assert_eq!(drag_reply_damped_offset(-20.0, false), 0.0);
+        assert!((drag_reply_damped_offset(25.0, false) - 25.0).abs() < 1e-4);
+        assert!((drag_reply_damped_offset(42.0, false) - 42.0).abs() < 1e-4);
+        assert!((drag_reply_damped_offset(52.0, false) - (42.0 + 10.0 * 0.28)).abs() < 1e-4);
+        assert_eq!(drag_reply_damped_offset(200.0, false), 58.0);
+
+        // Outgoing pulls left (-), rejects right.
+        assert_eq!(drag_reply_damped_offset(20.0, true), 0.0);
+        assert!((drag_reply_damped_offset(-25.0, true) + 25.0).abs() < 1e-4);
+        assert!((drag_reply_damped_offset(-42.0, true) + 42.0).abs() < 1e-4);
+        assert!((drag_reply_damped_offset(-52.0, true) + (42.0 + 10.0 * 0.28)).abs() < 1e-4);
+        assert_eq!(drag_reply_damped_offset(-200.0, true), -58.0);
+    }
+
+    #[test]
+    fn vertical_scroll_drag_does_not_engage_drag_to_reply() {
+        use rust_glass::input::Event;
+
+        let mut h = DragReplyHarness::new();
+        let (guid, brect) = h.find_visible_bubble(false);
+        let start = brect.center();
+
+        h.step(&[Event::PointerMoved(start)]);
+        h.step(&[Event::PointerDown]);
+        h.step(&[Event::PointerMoved(start + vec2(8.0, 40.0))]);
+
+        assert!(
+            !h.timeline.is_drag_reply_engaged(),
+            "vertical drag (dx=8, dy=40) must NOT engage drag-to-reply"
+        );
+        assert_eq!(h.timeline.drag_reply_offset(&guid), 0.0);
+
+        h.step(&[Event::PointerUp]);
+        h.step(&[]);
+
+        assert!(
+            h.state
+                .active_draft()
+                .and_then(|d| d.reply_to_guid.as_deref())
+                .is_none(),
+            "vertical drag must not set composer reply target"
+        );
+    }
+
+    #[test]
+    fn incoming_bubble_drag_right_past_threshold_arms_sets_reply_and_settles_with_zero_idle_repaints()
+    {
+        use rust_glass::input::Event;
+
+        let mut h = DragReplyHarness::new();
+        let (guid, brect) = h.find_visible_bubble(false);
+        let start = brect.center();
+        let rest_min_x = brect.min.x;
+
+        h.step(&[Event::PointerMoved(start)]);
+        h.step(&[Event::PointerDown]);
+        // Drag right by 50 pt (> 42 pt threshold).
+        h.step(&[Event::PointerMoved(start + vec2(50.0, 2.0))]);
+
+        assert!(h.timeline.is_drag_reply_engaged());
+        assert!(h.timeline.is_drag_reply_armed());
+        let expected_off = drag_reply_damped_offset(50.0, false);
+        assert!((h.timeline.drag_reply_offset(&guid) - expected_off).abs() < 0.01);
+        let shifted = h.state.marks.get(&format!("bubble_{guid}")).unwrap();
+        assert!(
+            (shifted.min.x - (rest_min_x + expected_off)).abs() < 0.5,
+            "incoming bubble must translate right by drag_offset_x"
+        );
+        assert!(h.state.marks.get(&format!("drag_reply_badge_{guid}")).is_some());
+
+        // Release while armed -> triggers Reply target & focuses composer input.
+        h.step(&[Event::PointerUp]);
+        assert_eq!(
+            h.state
+                .active_draft()
+                .and_then(|d| d.reply_to_guid.as_deref()),
+            Some(guid.as_str())
+        );
+
+        // Snap-back spring itself must settle strictly to 0.0 quickly (~140 ms).
+        for _ in 0..20 {
+            h.step(&[]);
+        }
+        assert_eq!(
+            h.timeline.drag_reply_offset(&guid),
+            0.0,
+            "drag offset must settle strictly to 0.0 within ~140 ms"
+        );
+        assert!(
+            !h.timeline.drag_reply.is_animating(),
+            "drag snap-back animation must be completely finished"
+        );
+        assert!(
+            h.composer.is_focused(),
+            "composer input must be focused after armed drag-to-reply release"
+        );
+
+        // Allow composer banner height & scrollbar auto-hide fade (~1.5s) to finish, then verify 0 idle repaints.
+        for _ in 0..140 {
+            h.step(&[]);
+        }
+        assert!(
+            !h.ctx.wants_repaint(),
+            "settled drag-to-reply must produce 0 idle repaints"
+        );
+    }
+
+    #[test]
+    fn outgoing_bubble_drag_left_past_threshold_arms_sets_reply_and_settles_with_zero_idle_repaints()
+    {
+        use rust_glass::input::Event;
+
+        let mut h = DragReplyHarness::new();
+        let (guid, brect) = h.find_visible_bubble(true);
+        let start = brect.center();
+        let rest_max_x = brect.max.x;
+
+        h.step(&[Event::PointerMoved(start)]);
+        h.step(&[Event::PointerDown]);
+        // Drag left by -52 pt (< -42 pt threshold).
+        h.step(&[Event::PointerMoved(start + vec2(-52.0, -3.0))]);
+
+        assert!(h.timeline.is_drag_reply_engaged());
+        assert!(h.timeline.is_drag_reply_armed());
+        let expected_off = drag_reply_damped_offset(-52.0, true);
+        assert!(expected_off <= -DRAG_REPLY_THRESHOLD_PT);
+        assert!((h.timeline.drag_reply_offset(&guid) - expected_off).abs() < 0.01);
+        let shifted = h.state.marks.get(&format!("bubble_{guid}")).unwrap();
+        assert!(
+            (shifted.max.x - (rest_max_x + expected_off)).abs() < 0.5,
+            "outgoing bubble must translate left by drag_offset_x"
+        );
+
+        h.step(&[Event::PointerUp]);
+        assert_eq!(
+            h.state
+                .active_draft()
+                .and_then(|d| d.reply_to_guid.as_deref()),
+            Some(guid.as_str())
+        );
+
+        for _ in 0..20 {
+            h.step(&[]);
+        }
+        assert_eq!(h.timeline.drag_reply_offset(&guid), 0.0);
+        assert!(!h.timeline.drag_reply.is_animating());
+        assert!(
+            h.composer.is_focused(),
+            "composer input must be focused after outgoing drag-to-reply release"
+        );
+
+        for _ in 0..140 {
+            h.step(&[]);
+        }
+        assert!(
+            !h.ctx.wants_repaint(),
+            "settled outgoing drag-to-reply must produce 0 idle repaints"
+        );
+    }
+
+    #[test]
+    fn drag_released_below_threshold_snaps_back_without_setting_reply_target() {
+        use rust_glass::input::Event;
+
+        let mut h = DragReplyHarness::new();
+        let (guid, brect) = h.find_visible_bubble(false);
+        let start = brect.center();
+
+        h.step(&[Event::PointerMoved(start)]);
+        h.step(&[Event::PointerDown]);
+        // Drag right by 25 pt (engaged >= 10 pt, below 42 pt threshold).
+        h.step(&[Event::PointerMoved(start + vec2(25.0, 1.0))]);
+
+        assert!(h.timeline.is_drag_reply_engaged());
+        assert!(!h.timeline.is_drag_reply_armed());
+        assert!((h.timeline.drag_reply_offset(&guid) - 25.0).abs() < 0.01);
+
+        h.step(&[Event::PointerUp]);
+        assert!(
+            h.state
+                .active_draft()
+                .and_then(|d| d.reply_to_guid.as_deref())
+                .is_none(),
+            "releasing below 42 pt threshold must NOT set reply target"
+        );
+
+        for _ in 0..60 {
+            h.step(&[]);
+        }
+        assert_eq!(h.timeline.drag_reply_offset(&guid), 0.0);
+        assert!(!h.timeline.drag_reply.is_animating());
+        assert!(
+            !h.ctx.wants_repaint(),
+            "sub-threshold snap-back must settle with 0 idle repaints"
+        );
+    }
+
+    #[test]
+    fn escape_and_chat_switch_cancel_drag_to_reply_cleanly() {
+        use rust_glass::input::{Event, Key, Modifiers};
+
+        let mut h = DragReplyHarness::new();
+        let (guid, brect) = h.find_visible_bubble(false);
+        let start = brect.center();
+
+        // 1. Armed drag cancelled by Escape does not trigger reply and snaps back cleanly.
+        h.step(&[Event::PointerMoved(start)]);
+        h.step(&[Event::PointerDown]);
+        h.step(&[Event::PointerMoved(start + vec2(50.0, 0.0))]);
+        assert!(h.timeline.is_drag_reply_armed());
+
+        h.step(&[Event::Modifiers(Modifiers::default()), Event::Key(Key::Escape)]);
+        assert!(!h.timeline.is_drag_reply_engaged());
+        assert!(
+            h.state
+                .active_draft()
+                .and_then(|d| d.reply_to_guid.as_deref())
+                .is_none()
+        );
+        h.step(&[Event::PointerUp]);
+        for _ in 0..60 {
+            h.step(&[]);
+        }
+        assert_eq!(h.timeline.drag_reply_offset(&guid), 0.0);
+        assert!(!h.ctx.wants_repaint());
+
+        // 2. Chat switch cancels an active drag immediately in sync_rows.
+        h.step(&[Event::PointerMoved(start)]);
+        h.step(&[Event::PointerDown]);
+        h.step(&[Event::PointerMoved(start + vec2(30.0, 0.0))]);
+        assert!(h.timeline.is_drag_reply_engaged());
+
+        h.state.selected_chat_id = Some(MOCK_GROUP_CHAT.to_owned());
+        h.backend.request_chat_history(MOCK_GROUP_CHAT);
+        drain(&h.backend, &mut h.state);
+        h.step(&[]);
+        assert!(!h.timeline.is_drag_reply_engaged());
+        assert_eq!(h.timeline.drag_reply_offset(&guid), 0.0);
     }
 }

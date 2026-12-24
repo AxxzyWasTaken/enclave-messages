@@ -17,6 +17,7 @@ use messages_types::{
 };
 use rust_glass::animation::{Spring, Tuning};
 use rust_glass::context::Cursor;
+use rust_glass::input::Key;
 use rust_glass::prelude::{
     Align, Button, Color, Corner, Glass, Icon, Id, Order, Rect, ScrollArea, Sense, Spinner,
     TextStyle, Ui, Vec2, Weight, vec2,
@@ -24,6 +25,7 @@ use rust_glass::prelude::{
 use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
 
 use crate::clustering::{build_timeline_rows, vertical_gap_after_cluster};
+use crate::composer::COMPOSER_INPUT_ID;
 use crate::media_cards::AudioPlaybackState;
 use crate::message_row::{MessageRowContext, paint_timeline_row};
 use crate::video_player::InlineVideoState;
@@ -38,6 +40,226 @@ const PIN_BOTTOM_THRESHOLD_PT: f32 = 38.0;
 pub const HIGHLIGHT_PULSE_DURATION_S: f64 = 1.4;
 /// ScrollArea identifier inside the timeline stage.
 pub const TIMELINE_SCROLL_ID: &str = "timeline";
+/// Minimum horizontal pointer movement (points) in the reply direction to engage drag-to-reply.
+pub const DRAG_REPLY_ENGAGE_PT: f32 = 10.0;
+/// Horizontal bubble translation (points) at which drag-to-reply arms and triggers on release.
+pub const DRAG_REPLY_THRESHOLD_PT: f32 = 42.0;
+/// Maximum rubber-banded horizontal bubble translation (points) during drag-to-reply.
+pub const DRAG_REPLY_MAX_OFFSET_PT: f32 = 58.0;
+/// Rubber-band damping slope applied past [`DRAG_REPLY_THRESHOLD_PT`].
+pub const DRAG_REPLY_RUBBER_FACTOR: f32 = 0.28;
+/// Snap-back settle threshold (points); below this offset the spring snaps strictly to `0.0`.
+pub const DRAG_REPLY_SETTLE_EPS_PT: f32 = 0.25;
+
+/// Compute the rubber-banded horizontal drag-to-reply offset for a raw pointer X delta.
+///
+/// Incoming bubbles (`!is_from_me`) pull right (`> 0`), outgoing bubbles (`is_from_me`) pull
+/// left (`< 0`). Past `42 pt`, motion damps by `0.28` and caps at `±58 pt`.
+pub fn drag_reply_damped_offset(raw_dx: f32, is_from_me: bool) -> f32 {
+    let directed = if is_from_me { -raw_dx } else { raw_dx };
+    if directed <= 0.0 {
+        return 0.0;
+    }
+    let mag = if directed <= DRAG_REPLY_THRESHOLD_PT {
+        directed
+    } else {
+        (DRAG_REPLY_THRESHOLD_PT + (directed - DRAG_REPLY_THRESHOLD_PT) * DRAG_REPLY_RUBBER_FACTOR)
+            .min(DRAG_REPLY_MAX_OFFSET_PT)
+    };
+    if is_from_me { -mag } else { mag }
+}
+
+/// Active or snapping-back horizontal drag-to-reply state for message bubbles.
+#[derive(Clone, Debug, Default)]
+pub struct DragReplyState {
+    active: Option<ActiveDragReply>,
+    snap_back: Option<SnapBackDragReply>,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveDragReply {
+    guid: String,
+    is_from_me: bool,
+    start_pointer: Vec2,
+    engaged: bool,
+    offset_x: f32,
+}
+
+#[derive(Clone, Debug)]
+struct SnapBackDragReply {
+    guid: String,
+    spring: Spring,
+}
+
+impl DragReplyState {
+    /// Record a primary-press drag candidate on a non-unsent message bubble.
+    pub fn begin_candidate(&mut self, guid: String, is_from_me: bool, start_pointer: Vec2) {
+        self.active = Some(ActiveDragReply {
+            guid,
+            is_from_me,
+            start_pointer,
+            engaged: false,
+            offset_x: 0.0,
+        });
+    }
+
+    /// Immediately clear all active drag and snap-back state (e.g. on chat switch).
+    pub fn cancel(&mut self) {
+        self.active = None;
+        self.snap_back = None;
+    }
+
+    /// Cancel an active drag without triggering reply, smoothly snapping back if displaced.
+    pub fn cancel_with_snap_back(&mut self) {
+        if let Some(a) = self.active.take()
+            && a.engaged
+            && a.offset_x.abs() > DRAG_REPLY_SETTLE_EPS_PT
+        {
+            self.snap_back = Some(SnapBackDragReply {
+                guid: a.guid,
+                spring: Spring::new(a.offset_x),
+            });
+        }
+    }
+
+    /// Current horizontal translation offset in points for `guid` (`0.0` when idle).
+    pub fn offset_for(&self, guid: &str) -> f32 {
+        if let Some(a) = &self.active
+            && a.engaged
+            && a.guid == guid
+        {
+            return a.offset_x;
+        }
+        if let Some(sb) = &self.snap_back
+            && sb.guid == guid
+        {
+            return sb.spring.value;
+        }
+        0.0
+    }
+
+    /// Returns `true` while a horizontal drag-to-reply gesture is actively engaged.
+    pub fn is_engaged(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.engaged)
+    }
+
+    /// Returns `true` when the currently engaged drag has crossed the `42 pt` reply threshold.
+    pub fn is_armed(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.engaged && a.offset_x.abs() >= DRAG_REPLY_THRESHOLD_PT)
+    }
+
+    /// Returns `true` while a post-release snap-back spring is still settling.
+    pub fn is_animating(&self) -> bool {
+        self.snap_back.is_some()
+    }
+
+    /// Advance drag detection, armed reply trigger on release, Escape cancellation,
+    /// and critically-damped `~140 ms` snap-back animation (0 idle repaints once settled).
+    pub(crate) fn update(&mut self, ui: &mut Ui, state: &mut UiState) {
+        let modal_open = state.active_tapback_target.is_some()
+            || state.lightbox_target.is_some()
+            || state.group_info_open
+            || state.settings_open
+            || state.setup_wizard_open
+            || state.icloud_unlock_open;
+
+        // Cancel cleanly on Escape, modal appearance, or window focus loss.
+        if self.active.is_some()
+            && (modal_open
+                || !ui.ctx.input.focused
+                || ui.ctx.input.take_key(Key::Escape))
+        {
+            let was_engaged = self.is_engaged();
+            self.cancel_with_snap_back();
+            if was_engaged || self.snap_back.is_some() {
+                ui.ctx.request_repaint();
+            }
+        }
+
+        // Advance active drag candidate / engaged gesture.
+        if let Some(mut active) = self.active.take() {
+            let wheeled = ui.ctx.input.scroll.y.abs() > 0.01;
+            if !active.engaged && wheeled {
+                // Wheel scroll cancels an unengaged drag candidate immediately.
+            } else {
+                let mut cancelled_vertical = false;
+                if let Some(ptr) = ui.ctx.input.pointer {
+                    let delta = ptr - active.start_pointer;
+                    let directed_dx = if active.is_from_me { -delta.x } else { delta.x };
+                    if !active.engaged {
+                        if directed_dx >= DRAG_REPLY_ENGAGE_PT && delta.x.abs() > 1.5 * delta.y.abs()
+                        {
+                            active.engaged = true;
+                            active.offset_x = drag_reply_damped_offset(delta.x, active.is_from_me);
+                            if self
+                                .snap_back
+                                .as_ref()
+                                .is_some_and(|sb| sb.guid == active.guid)
+                            {
+                                self.snap_back = None;
+                            }
+                            ui.ctx.grab(Id::new("timeline_drag_reply"));
+                            ui.ctx.request_repaint();
+                        } else if delta.y.abs() >= DRAG_REPLY_ENGAGE_PT
+                            && delta.x.abs() <= 1.5 * delta.y.abs()
+                        {
+                            // Directional lock: vertical scroll/drag never morphs into horizontal reply.
+                            cancelled_vertical = true;
+                        }
+                    } else {
+                        let next_off = drag_reply_damped_offset(delta.x, active.is_from_me);
+                        if (next_off - active.offset_x).abs() > 0.01 {
+                            ui.ctx.request_repaint();
+                        }
+                        active.offset_x = next_off;
+                    }
+                }
+
+                if !cancelled_vertical {
+                    if ui.ctx.input.released || !ui.ctx.input.down {
+                        if active.engaged {
+                            if active.offset_x.abs() >= DRAG_REPLY_THRESHOLD_PT {
+                                let draft = state.active_draft_mut();
+                                draft.editing_guid = None;
+                                draft.reply_to_guid = Some(active.guid.clone());
+                                ui.ctx.set_focus(Some(Id::new(COMPOSER_INPUT_ID)));
+                            }
+                            if active.offset_x.abs() > DRAG_REPLY_SETTLE_EPS_PT {
+                                self.snap_back = Some(SnapBackDragReply {
+                                    guid: active.guid,
+                                    spring: Spring::new(active.offset_x),
+                                });
+                            }
+                            ui.ctx.request_repaint();
+                        }
+                    } else {
+                        if active.engaged {
+                            ui.ctx.cursor = Cursor::Grab;
+                        }
+                        self.active = Some(active);
+                    }
+                }
+            }
+        }
+
+        // Critically-damped ~140ms return spring; requests repaint ONLY while |offset| > 0.25pt.
+        if let Some(sb) = &mut self.snap_back {
+            let moving = sb.spring.step_within(
+                0.0,
+                ui.ctx.tuning(Tuning::new(0.115, 1.0)),
+                ui.ctx.dt,
+                DRAG_REPLY_SETTLE_EPS_PT,
+            );
+            if moving && sb.spring.value.abs() > DRAG_REPLY_SETTLE_EPS_PT {
+                ui.ctx.request_repaint();
+            } else {
+                self.snap_back = None;
+            }
+        }
+    }
+}
 
 /// Prefix-sum variable-height index enabling `O(log N)` visible-window slicing.
 #[derive(Clone, Debug, Default)]
@@ -285,6 +507,8 @@ pub struct TimelineState {
     pub last_effect_origin: Option<Rect>,
     /// Tracks hover start time per bubble guid for delayed reaction trigger reveal.
     hover_since: Option<(String, f64)>,
+    /// Horizontal mouse drag-to-reply gesture & spring snap-back state.
+    pub drag_reply: DragReplyState,
 }
 
 impl TimelineState {
@@ -339,6 +563,21 @@ impl TimelineState {
     /// Access the currently cached flattened [`TimelineRow`] slice.
     pub fn rows(&self) -> &[TimelineRow] {
         &self.rows
+    }
+
+    /// Current horizontal drag-to-reply offset in points for `guid` (`0.0` when idle).
+    pub fn drag_reply_offset(&self, guid: &str) -> f32 {
+        self.drag_reply.offset_for(guid)
+    }
+
+    /// Returns `true` while a horizontal drag-to-reply gesture is actively engaged.
+    pub fn is_drag_reply_engaged(&self) -> bool {
+        self.drag_reply.is_engaged()
+    }
+
+    /// Returns `true` when the currently engaged drag-to-reply has passed the `42 pt` arming threshold.
+    pub fn is_drag_reply_armed(&self) -> bool {
+        self.drag_reply.is_armed()
     }
 
     /// Paint the virtualized chat timeline inside `stage_rect`.
@@ -450,6 +689,7 @@ impl TimelineState {
             self.unread_while_scrolled_up = 0;
             self.jump_spring = None;
             self.hover_since = None;
+            self.drag_reply.cancel();
             self.last_message_count = messages.len();
             self.last_typers_key = typers_key;
             self.last_column_w = column_width;
@@ -578,6 +818,7 @@ pub fn paint_timeline(
 
     // Empty / new-chat placeholder when no messages exist yet.
     if timeline.rows.is_empty() {
+        timeline.drag_reply.cancel();
         let signed_in = !matches!(state.connection, ConnectionState::NeedsSetup(_));
         if !state.composing_new_chat
             && signed_in
@@ -639,6 +880,10 @@ pub fn paint_timeline(
         }
     }
 
+    // Advance horizontal drag-to-reply gesture & snap-back spring before painting rows
+    // so bubble offsets and reply badge feedback update with zero 1-frame lag.
+    timeline.drag_reply.update(ui, state);
+
     // Check Slam camera-shake offset for active bubble slam replays.
     let shake_y = compute_slam_shake(timeline, now_s, ui.ctx.theme.reduce_motion);
     if shake_y.abs() > 0.01 {
@@ -661,7 +906,8 @@ pub fn paint_timeline(
         // Read existing scroll offset before applying any jump/pin adjustments.
         let mut cur_y = scroll_offset(ui, TIMELINE_SCROLL_ID).y;
         let user_wheeled = ui.ctx.input.scroll.y.abs() > 0.01;
-        let user_scrolling = user_wheeled || ui.ctx.input.down;
+        let user_scrolling =
+            user_wheeled || (ui.ctx.input.down && !timeline.drag_reply.is_engaged());
         if user_wheeled {
             timeline.jump_spring = None;
             timeline.pending_scroll_to_bottom = false;
@@ -778,6 +1024,9 @@ pub fn paint_timeline(
                     bubble_effect_replays: &mut timeline.bubble_effect_replays,
                     hover_since: &mut timeline.hover_since,
                     last_effect_origin: &mut timeline.last_effect_origin,
+                    drag_reply: &mut timeline.drag_reply,
+                    unoccluded_top_y: stage_rect.min.y + header_inset,
+                    unoccluded_bottom_y: stage_rect.max.y - compose_inset,
                 };
 
                 for (offset, row) in visible_slice.iter().enumerate() {
