@@ -30,10 +30,11 @@ pub struct SidebarState {
     pub requested_settings_tab: Option<usize>,
     /// Pending local-delete confirmation `(chat_id, display_title)`.
     pub pending_delete_chat: Option<(String, String)>,
-    /// Quick inline Contact Editor modal target `(uri, display_name, nickname)`.
+    /// Quick inline Contact Editor modal target `(uri, display_name, nickname, avatar_path)`.
     pub editing_contact_uri: Option<String>,
     pub editing_contact_name: String,
     pub editing_contact_nickname: String,
+    pub editing_contact_avatar: Option<std::path::PathBuf>,
     /// Active drag-reorder source index inside `state.pinned_chat_ids`.
     dragging_pin_index: Option<usize>,
     /// Cached widget id of the search `TextEdit` for keyboard focus routing.
@@ -985,6 +986,7 @@ pub fn paint_sidebar(
                     .unwrap_or_else(|| pretty_handle(&uri));
                 sidebar.editing_contact_nickname =
                     existing.and_then(|c| c.nickname.clone()).unwrap_or_default();
+                sidebar.editing_contact_avatar = existing.and_then(|c| c.avatar_path.clone());
                 sidebar.editing_contact_uri = Some(uri);
             }
             SidebarAction::CopyHandle(uri) => {
@@ -1054,6 +1056,29 @@ pub fn paint_sidebar(
                     .hint("Short nickname")
                     .width(ui.available_width()),
             );
+            ui.space(4.0);
+            ui.label("Profile Photo");
+            ui.horizontal(|ui| {
+                if ui.add(Button::new("Choose Photo…")).clicked {
+                    if let Some(picked) = rfd::FileDialog::new()
+                        .set_title("Choose Contact Photo")
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                        .pick_file()
+                    {
+                        sidebar.editing_contact_avatar = Some(picked);
+                    }
+                }
+                if sidebar.editing_contact_avatar.is_some()
+                    && ui.add(Button::new("Clear")).clicked
+                {
+                    sidebar.editing_contact_avatar = None;
+                }
+            });
+            if let Some(ref p) = sidebar.editing_contact_avatar {
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                    ui.caption(fname);
+                }
+            }
             ui.space(6.0);
             ui.horizontal_right(|ui| {
                 if ui.add(Button::new("Cancel")).clicked {
@@ -1077,7 +1102,7 @@ pub fn paint_sidebar(
                         Some(n.to_owned())
                     }
                 },
-                avatar_path: existing.as_ref().and_then(|e| e.avatar_path.clone()),
+                avatar_path: sidebar.editing_contact_avatar.clone(),
                 color_seed: existing
                     .map(|e| e.color_seed)
                     .unwrap_or_else(|| color_seed_for(&uri)),

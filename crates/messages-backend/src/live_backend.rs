@@ -2609,6 +2609,23 @@ impl BackendWorker {
             return;
         }
 
+        // Auto-repair stores polluted by the legacy `[0x32, 0x00]` -> `"2"` empty-sender bug
+        // so historical outgoing messages & 1:1 chats re-sync cleanly without re-entering passcode.
+        if self.store.has_corrupt_placeholder_senders() {
+            self.store.reset_cloud_history_for_resync();
+            let _ = std::fs::remove_file(self.state_dir.join("sync_token"));
+            let _ = self.store.save();
+            self.emit(BackendEvent::CloudKitSyncProgress {
+                synced_messages: 0,
+                running: true,
+                status_text: "Repairing & re-syncing iCloud chats cleanly...".into(),
+            });
+            self.emit(BackendEvent::Toast {
+                is_warning: false,
+                message: "Repairing & re-syncing iCloud chat history cleanly...".into(),
+            });
+        }
+
         // Migrate legacy standalone sync_token file into LocalStore if needed.
         if self.store.sync_token(MSG_ZONE).is_none() {
             if let Ok(legacy) = std::fs::read(self.state_dir.join("sync_token")) {
@@ -2648,12 +2665,19 @@ impl BackendWorker {
 
                 for chat_id in &summary.touched_chat_ids {
                     self.deleted_chat_ids.remove(chat_id);
-                    if let Some(chat) = self.project_chat_by_id(chat_id) {
-                        self.emit(BackendEvent::GroupMetadataUpdated { chat });
-                    }
-                    let messages = self.project_chat_messages(chat_id);
+                }
+                self.emit_all_chat_summaries();
+                // Eagerly refresh message lists for the most recent chats (others load on demand).
+                let top_chats: Vec<String> = self
+                    .project_all_chats()
+                    .into_iter()
+                    .take(8)
+                    .map(|c| c.id)
+                    .collect();
+                for chat_id in top_chats {
+                    let messages = self.project_chat_messages(&chat_id);
                     self.emit(BackendEvent::ChatMessagesLoaded {
-                        chat_id: chat_id.clone(),
+                        chat_id,
                         messages,
                     });
                 }
@@ -3146,9 +3170,17 @@ pub fn project_chat_summary(
         .participants
         .iter()
         .filter(|p| {
+            let trimmed = p.trim();
+            if trimmed.is_empty()
+                || trimmed == "2"
+                || trimmed == "2\0"
+                || trimmed.chars().any(|c| c.is_control())
+            {
+                return false;
+            }
             self_norm
                 .as_deref()
-                .is_none_or(|me| !normalize_handle(p).eq_ignore_ascii_case(me))
+                .is_none_or(|me| !normalize_handle(trimmed).eq_ignore_ascii_case(me))
         })
         .cloned()
         .collect();

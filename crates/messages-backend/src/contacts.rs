@@ -232,12 +232,14 @@ impl ContactsStore {
         let mut fn_name: Option<String> = None;
         let mut n_name: Option<String> = None;
         let mut nickname: Option<String> = None;
+        let mut photo_bytes: Option<(Vec<u8>, &'static str)> = None;
         let mut handles: Vec<String> = Vec::new();
 
         let flush_card = |store: &mut ContactsStore,
                           fn_name: &mut Option<String>,
                           n_name: &mut Option<String>,
                           nickname: &mut Option<String>,
+                          photo_bytes: &mut Option<(Vec<u8>, &'static str)>,
                           handles: &mut Vec<String>|
          -> usize {
             let display = fn_name
@@ -245,12 +247,16 @@ impl ContactsStore {
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| n_name.take().filter(|s| !s.trim().is_empty()));
             let nick = nickname.take().filter(|s| !s.trim().is_empty());
+            let photo = photo_bytes.take();
             let mut count = 0usize;
             for raw_handle in handles.drain(..) {
                 let norm = normalize_handle(&raw_handle);
                 if norm.is_empty() {
                     continue;
                 }
+                let saved_avatar = photo.as_ref().and_then(|(bytes, ext)| {
+                    store.save_avatar_bytes(&norm, bytes, ext).ok()
+                });
                 let existing = store.entries.get(&norm).cloned();
                 let final_name = display
                     .clone()
@@ -262,7 +268,8 @@ impl ContactsStore {
                     nickname: nick
                         .clone()
                         .or_else(|| existing.as_ref().and_then(|e| e.nickname.clone())),
-                    avatar_path: existing.as_ref().and_then(|e| e.avatar_path.clone()),
+                    avatar_path: saved_avatar
+                        .or_else(|| existing.as_ref().and_then(|e| e.avatar_path.clone())),
                     color_seed: existing
                         .as_ref()
                         .map(|e| e.color_seed)
@@ -285,6 +292,7 @@ impl ContactsStore {
                 fn_name = None;
                 n_name = None;
                 nickname = None;
+                photo_bytes = None;
                 handles.clear();
                 continue;
             }
@@ -295,6 +303,7 @@ impl ContactsStore {
                         &mut fn_name,
                         &mut n_name,
                         &mut nickname,
+                        &mut photo_bytes,
                         &mut handles,
                     );
                 }
@@ -389,6 +398,13 @@ impl ContactsStore {
                         handles.push(cleaned.to_owned());
                     }
                 }
+                "PHOTO" => {
+                    if photo_bytes.is_none() {
+                        if let Some(parsed_photo) = decode_vcard_photo(&params, raw_val) {
+                            photo_bytes = Some(parsed_photo);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -403,6 +419,111 @@ impl ContactsStore {
         self.save()?;
         Ok(count)
     }
+
+    fn save_avatar_bytes(&self, uri: &str, bytes: &[u8], ext: &str) -> io::Result<PathBuf> {
+        let avatars_dir = self.state_dir.join("avatars");
+        ensure_dir_0700(&avatars_dir)?;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in uri.as_bytes() {
+            h ^= u64::from(b.to_ascii_lowercase());
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let path = avatars_dir.join(format!("avatar_{h:016x}.{ext}"));
+        write_atomic_0600(&path, bytes)?;
+        Ok(path)
+    }
+}
+
+fn decode_vcard_photo(params: &[&str], raw_val: &str) -> Option<(Vec<u8>, &'static str)> {
+    let trimmed = raw_val.trim();
+    let (data_b64, hint_ext) = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(',')?;
+        if !meta.to_ascii_lowercase().contains(";base64") {
+            return None;
+        }
+        let ext = if meta.to_ascii_lowercase().contains("png") {
+            "png"
+        } else if meta.to_ascii_lowercase().contains("webp") {
+            "webp"
+        } else if meta.to_ascii_lowercase().contains("gif") {
+            "gif"
+        } else {
+            "jpg"
+        };
+        (payload, ext)
+    } else {
+        let is_b64 = params.iter().any(|p| {
+            let up = p.trim().to_ascii_uppercase();
+            up == "BASE64" || up == "ENCODING=B" || up == "ENCODING=BASE64" || up == "B"
+        });
+        if !is_b64 {
+            return None;
+        }
+        let ext = if params
+            .iter()
+            .any(|p| p.trim().to_ascii_uppercase().contains("PNG"))
+        {
+            "png"
+        } else if params
+            .iter()
+            .any(|p| p.trim().to_ascii_uppercase().contains("WEBP"))
+        {
+            "webp"
+        } else if params
+            .iter()
+            .any(|p| p.trim().to_ascii_uppercase().contains("GIF"))
+        {
+            "gif"
+        } else {
+            "jpg"
+        };
+        (trimmed, ext)
+    };
+    let bytes = decode_base64_loose(data_b64)?;
+    if bytes.len() < 16 || bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let ext = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "webp"
+    } else if bytes.starts_with(b"GIF8") {
+        "gif"
+    } else {
+        hint_ext
+    };
+    Some((bytes, ext))
+}
+
+fn decode_base64_loose(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Unfold RFC 6350 / RFC 2426 folded lines (CRLF/LF followed by a single space or tab).

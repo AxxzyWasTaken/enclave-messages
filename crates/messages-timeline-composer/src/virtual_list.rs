@@ -211,6 +211,7 @@ pub struct TimelineState {
     last_message_count: usize,
     last_typers_key: String,
     last_column_w: f32,
+    last_content_fingerprint: u64,
     last_total_content_h: f32,
     pinned_to_bottom: bool,
     scroll_initialized: bool,
@@ -314,6 +315,52 @@ impl TimelineState {
 
         let width_changed = (self.last_column_w - column_width).abs() > 2.0;
 
+        // Lightweight O(1)+tail fingerprint so huge chats (10k–100k+ messages)
+        // never rebuild all `TimelineRow`s every frame at 120 Hz.
+        let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut fp, messages.len() as u64);
+        mix(&mut fp, (column_width * 0.5) as u64);
+        if let Some(c) = active_chat {
+            mix(&mut fp, u64::from(c.is_group));
+            mix(&mut fp, c.display_title.len() as u64);
+        }
+        for b in typers_key.bytes() {
+            mix(&mut fp, u64::from(b));
+        }
+        // Sample first message + last 128 messages (covers live edits, reactions,
+        // delivery/read receipts, retractions, and new messages in O(1)).
+        let sample_start = messages.len().saturating_sub(128);
+        let first_iter = if sample_start > 0 { &messages[..1] } else { &messages[..0] };
+        for m in first_iter.iter().chain(messages[sample_start..].iter()) {
+            mix(&mut fp, m.timestamp_ns.unwrap_or(0));
+            mix(&mut fp, u64::from(m.is_from_me));
+            mix(&mut fp, u64::from(m.unsent));
+            mix(&mut fp, m.text.as_ref().map_or(0, |s| s.len() as u64));
+            mix(&mut fp, m.edits.len() as u64);
+            mix(&mut fp, m.active_reactions.len() as u64);
+            mix(&mut fp, m.read_by.len() as u64);
+            mix(&mut fp, m.attachments.len() as u64);
+            for a in &m.attachments {
+                mix(&mut fp, u64::from(a.local_path.is_some()));
+            }
+            let deliv_tag = match m.delivery {
+                messages_types::DeliveryStatus::Sending => 1,
+                messages_types::DeliveryStatus::Sent => 2,
+                messages_types::DeliveryStatus::Delivered => 3,
+                messages_types::DeliveryStatus::Read { .. } => 4,
+                messages_types::DeliveryStatus::Played { .. } => 5,
+                messages_types::DeliveryStatus::Failed => 6,
+            };
+            mix(&mut fp, deliv_tag);
+            for b in m.guid.bytes().take(8) {
+                mix(&mut fp, u64::from(b));
+            }
+        }
+
         if chat_changed {
             self.active_chat_id = chat_id.map(str::to_owned);
             self.pinned_to_bottom = true;
@@ -325,10 +372,16 @@ impl TimelineState {
             self.last_message_count = messages.len();
             self.last_typers_key = typers_key;
             self.last_column_w = column_width;
+            self.last_content_fingerprint = fp;
             self.rows = build_timeline_rows(active_chat, messages, &typers);
             self.index.reset(&self.rows, column_width);
             return;
         }
+
+        if fp == self.last_content_fingerprint && !width_changed {
+            return;
+        }
+        self.last_content_fingerprint = fp;
 
         let prev_msg_count = self.last_message_count;
         let msg_grew = messages.len() > prev_msg_count;
