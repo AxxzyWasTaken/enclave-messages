@@ -163,7 +163,10 @@ pub fn paint_inline_photo(
     let mut target_size = vec2(max_w.min(264.0), 186.0);
 
     let local_path = att.local_path.as_deref().map(PathBuf::from);
+    let cloud_unavailable = local_path.is_none()
+        && (att.has_cloud_asset == Some(false) || att.mmcs_url.is_none());
     if local_path.is_none()
+        && !cloud_unavailable
         && att
             .mmcs_url
             .as_deref()
@@ -263,10 +266,11 @@ pub fn paint_inline_photo(
                 Icon::Photo,
                 tokens.incoming_text_secondary,
             );
-            let caption = att
-                .filename
-                .as_deref()
-                .unwrap_or("Loading photo…");
+            let caption = if cloud_unavailable {
+                "Not uploaded to iCloud"
+            } else {
+                att.filename.as_deref().unwrap_or("Loading photo…")
+            };
             let cl = ui.layout_text(caption, &TextStyle::new(11.5).weight(Weight::Medium));
             ui.painter().text(
                 vec2(

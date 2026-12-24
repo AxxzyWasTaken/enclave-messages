@@ -3727,7 +3727,6 @@ impl BackendWorker {
             .messages_for_chat(chat_id)
             .into_iter()
             .rev()
-            .take(4000)
             .flat_map(|m| {
                 let mg = m.guid.clone();
                 m.attachments.iter().filter_map(move |a| {
