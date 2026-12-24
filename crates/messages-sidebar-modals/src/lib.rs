@@ -1,5 +1,5 @@
 //! Floating Liquid Glass sidebar, header & `"To:"` bar, Group Info inspector, Lightbox,
-//! Settings modal, and 4-step Setup Wizard for Aurora Messages.
+//! Settings modal, and 4-step Setup Wizard for Enclave.
 
 pub mod group_info;
 pub mod header;
@@ -625,12 +625,12 @@ mod tests {
                     })
             })
             .expect("mock group chat should include a UrlPreview balloon");
-        preview_balloon.url = "https://aurora.example.org/docs/guide".to_owned();
-        preview_balloon.title = Some("Aurora Guide".to_owned());
-        preview_balloon.site_name = Some("Aurora".to_owned());
+        preview_balloon.url = "https://enclave.example.org/docs/guide".to_owned();
+        preview_balloon.title = Some("Enclave Guide".to_owned());
+        preview_balloon.site_name = Some("Enclave".to_owned());
 
         let mut link_balloon_msg = make_msg("M-LINK-1", 4_000);
-        link_balloon_msg.text = Some("Check out https://aurora.example.org/docs/guide".to_owned());
+        link_balloon_msg.text = Some("Check out https://enclave.example.org/docs/guide".to_owned());
         link_balloon_msg.balloon = Some(ParsedBalloon::UrlPreview(preview_balloon));
 
         let mut text_link_msg = make_msg("M-LINK-2", 5_000);
@@ -682,9 +682,9 @@ mod tests {
         assert_eq!(gallery.links.len(), 2);
         assert_eq!(gallery.links[0].url, "https://www.kernel.org/releases.html");
         assert_eq!(gallery.links[0].domain, "kernel.org");
-        assert_eq!(gallery.links[1].url, "https://aurora.example.org/docs/guide");
-        assert_eq!(gallery.links[1].title, "Aurora Guide");
-        assert_eq!(gallery.links[1].domain, "aurora.example.org");
+        assert_eq!(gallery.links[1].url, "https://enclave.example.org/docs/guide");
+        assert_eq!(gallery.links[1].title, "Enclave Guide");
+        assert_eq!(gallery.links[1].domain, "enclave.example.org");
         assert_eq!(gallery.links_and_docs_count(), 3);
     }
 

@@ -1,4 +1,4 @@
-//! Aurora Messages — macOS 26 Tahoe Liquid Glass iMessage client for Linux on Apple Silicon.
+//! Enclave — macOS 26 Tahoe Liquid Glass iMessage client for Linux on Apple Silicon.
 
 mod app;
 mod qa_harness;
@@ -9,21 +9,22 @@ use std::process::ExitCode;
 use messages_types::MockBackend;
 use rust_glass::prelude::{Options, run};
 
-use crate::app::AuroraMessagesApp;
+use crate::app::EnclaveApp;
 
 const HELP_TEXT: &str = "\
-Aurora Messages — Pure-Rust macOS 26 Tahoe Liquid Glass iMessage client
+Enclave — Pure-Rust macOS 26 Tahoe Liquid Glass iMessage client
 
 USAGE:
-    aurora-messages [OPTIONS]
+    enclave-messages [OPTIONS]
 
 OPTIONS:
-    --setup                Open straight into the guided visual Setup Wizard
-    --daemon               Run headless zero-GPU background sync & notification daemon
-    --mock                 Run interactive desktop window backed by offline MockBackend
-    --state-dir <PATH>     Override imsg state directory (default: ~/.local/share/imsg)
-    --qa-capture <DIR>     Run 12-shot headless Visual QA capture & exit-gate assertions
-    -h, --help             Print this help message
+    --setup                    Open straight into the guided visual Setup Wizard
+    --daemon                   Run headless zero-GPU background sync & notification daemon
+    --mock                     Run interactive desktop window backed by offline MockBackend
+    --state-dir <PATH>         Override imsg state directory (default: ~/.local/share/imsg)
+    --qa-capture <DIR>         Run 12-shot headless Visual QA capture & exit-gate assertions
+    --showcase-frames <DIR>    Export headless stills & animated 30fps showcase PNG sequences
+    -h, --help                 Print this help message
 ";
 
 #[derive(Default)]
@@ -33,6 +34,7 @@ struct CliArgs {
     mock: bool,
     state_dir: Option<PathBuf>,
     qa_capture: Option<PathBuf>,
+    showcase_frames: Option<PathBuf>,
     show_help: bool,
 }
 
@@ -57,6 +59,12 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
                     .ok_or_else(|| "--qa-capture requires a <DIR> argument".to_owned())?;
                 args.qa_capture = Some(PathBuf::from(val));
             }
+            "--showcase-frames" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--showcase-frames requires a <DIR> argument".to_owned())?;
+                args.showcase_frames = Some(PathBuf::from(val));
+            }
             other => {
                 return Err(format!("unknown argument '{other}' (run with --help)"));
             }
@@ -67,7 +75,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
 
 fn init_logging() {
     let env = env_logger::Env::default()
-        .default_filter_or("warn,aurora_messages=info,messages_backend=info");
+        .default_filter_or("warn,enclave_messages=info,messages_backend=info");
     env_logger::Builder::from_env(env).init();
 }
 
@@ -109,7 +117,7 @@ fn main() -> ExitCode {
         return match messages_backend::run_sync_daemon(cli.state_dir) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("aurora-messages --daemon failed: {err}");
+                eprintln!("enclave-messages --daemon failed: {err}");
                 ExitCode::FAILURE
             }
         };
@@ -128,17 +136,27 @@ fn main() -> ExitCode {
         };
     }
 
+    if let Some(dir) = cli.showcase_frames {
+        return match qa_harness::run_showcase_frames(&dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("SHOWCASE FRAMES FAILED: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let app = if cli.mock {
-        log::info!("Starting Aurora Messages in interactive --mock mode");
-        AuroraMessagesApp::with_backend(Box::new(MockBackend::new()), cli.state_dir, true, false)
+        log::info!("Starting Enclave in interactive --mock mode");
+        EnclaveApp::with_backend(Box::new(MockBackend::new()), cli.state_dir, true, false)
             .with_setup_wizard(cli.open_setup)
     } else {
-        log::info!("Starting Aurora Messages in live aurora-imsg mode");
-        AuroraMessagesApp::new_live(cli.state_dir).with_setup_wizard(cli.open_setup)
+        log::info!("Starting Enclave in live enclave-imsg mode");
+        EnclaveApp::new_live(cli.state_dir).with_setup_wizard(cli.open_setup)
     };
 
     let options = Options {
-        title: "Aurora Messages".to_owned(),
+        title: "Enclave".to_owned(),
         size: (1180.0, 800.0),
         min_size: (620.0, 460.0),
         vsync: true,
@@ -150,7 +168,7 @@ fn main() -> ExitCode {
     match run(options, app) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("aurora-messages failed: {err}");
+            eprintln!("enclave-messages failed: {err}");
             ExitCode::FAILURE
         }
     }
@@ -162,7 +180,7 @@ mod tests {
 
     #[test]
     fn cli_parser_handles_all_flags() {
-        let def = parse_args(["aurora-messages".into()]).unwrap();
+        let def = parse_args(["enclave-messages".into()]).unwrap();
         assert!(
             !def.open_setup
                 && !def.daemon
@@ -170,10 +188,11 @@ mod tests {
                 && !def.show_help
                 && def.state_dir.is_none()
                 && def.qa_capture.is_none()
+                && def.showcase_frames.is_none()
         );
 
         let setup = parse_args([
-            "aurora-messages".into(),
+            "enclave-messages".into(),
             "--setup".into(),
             "--state-dir".into(),
             "/tmp/imsg-setup".into(),
@@ -184,7 +203,7 @@ mod tests {
         assert_eq!(setup.state_dir, Some(PathBuf::from("/tmp/imsg-setup")));
 
         let daemon = parse_args([
-            "aurora-messages".into(),
+            "enclave-messages".into(),
             "--daemon".into(),
             "--state-dir".into(),
             "/tmp/imsg-daemon".into(),
@@ -195,7 +214,7 @@ mod tests {
         assert_eq!(daemon.state_dir, Some(PathBuf::from("/tmp/imsg-daemon")));
 
         let mock = parse_args([
-            "aurora-messages".into(),
+            "enclave-messages".into(),
             "--mock".into(),
             "--state-dir".into(),
             "/tmp/imsg-test".into(),
@@ -205,13 +224,24 @@ mod tests {
         assert_eq!(mock.state_dir, Some(PathBuf::from("/tmp/imsg-test")));
 
         let qa = parse_args([
-            "aurora-messages".into(),
+            "enclave-messages".into(),
             "--qa-capture".into(),
             "/tmp/qa-out".into(),
         ])
         .unwrap();
         assert_eq!(qa.qa_capture, Some(PathBuf::from("/tmp/qa-out")));
 
-        assert!(parse_args(["aurora-messages".into(), "--bogus".into()]).is_err());
+        let showcase = parse_args([
+            "enclave-messages".into(),
+            "--showcase-frames".into(),
+            "/tmp/showcase-out".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            showcase.showcase_frames,
+            Some(PathBuf::from("/tmp/showcase-out"))
+        );
+
+        assert!(parse_args(["enclave-messages".into(), "--bogus".into()]).is_err());
     }
 }

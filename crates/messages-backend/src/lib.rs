@@ -1,4 +1,4 @@
-//! Live `aurora-imsg` backend worker, MMCS attachment manager, CloudKit sync, contacts,
+//! Live `enclave-imsg` backend worker, MMCS attachment manager, CloudKit sync, contacts,
 //! and Wayland desktop notifications.
 
 pub mod contacts;

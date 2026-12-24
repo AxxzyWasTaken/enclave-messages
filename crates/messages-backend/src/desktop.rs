@@ -307,7 +307,7 @@ impl DesktopNotifier {
         }
 
         let summary = if title.trim().is_empty() {
-            "Aurora Messages"
+            "Enclave"
         } else {
             title.trim()
         };
@@ -315,7 +315,7 @@ impl DesktopNotifier {
 
         // Primary: pure-Rust zbus D-Bus notification (no audio hints).
         let zbus_res = notify_rust::Notification::new()
-            .appname("Aurora Messages")
+            .appname("Enclave")
             .summary(summary)
             .body(&body)
             .timeout(notify_rust::Timeout::Milliseconds(5_000))
@@ -332,7 +332,7 @@ impl DesktopNotifier {
 
     fn fallback_notify_send(summary: &str, body: &str) -> bool {
         match Command::new("notify-send")
-            .arg("--app-name=Aurora Messages")
+            .arg("--app-name=Enclave")
             .arg("--expire-time=5000")
             .arg("--")
             .arg(summary)
@@ -357,7 +357,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let (_, id) = imsg::messages::random_uuid();
-        let dir = std::env::temp_dir().join(format!("aurora-msg-desktop-{name}-{}", &id[..8]));
+        let dir = std::env::temp_dir().join(format!("enclave-msg-desktop-{name}-{}", &id[..8]));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

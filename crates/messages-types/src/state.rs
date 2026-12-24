@@ -174,7 +174,7 @@ pub struct DoctorReport {
     pub push_valid_days: Option<i64>,
     pub ids_cert_valid_days: Option<i64>,
     pub pq3_fingerprint: Option<String>,
-    pub aurora_sep_available: bool,
+    pub sep_available: bool,
     pub live_ids_verified: Option<bool>,
     pub pcs_messages3_present: bool,
 }

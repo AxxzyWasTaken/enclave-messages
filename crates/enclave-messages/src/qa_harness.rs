@@ -1,9 +1,15 @@
 //! Deterministic 12-shot Headless Visual QA suite & automated exit-gate assertions
 //! driven via [`rust_glass::headless::Headless`] + [`MockBackend`].
 
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use image::ImageEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use messages_types::{
     AppearanceMode, MOCK_ALICE_CHAT, MOCK_GROUP_CHAT, MessageEffect, MockBackend, SetupStep,
 };
@@ -12,13 +18,14 @@ use rust_glass::headless::Headless;
 use rust_glass::input::{Event, Key, Modifiers};
 use rust_glass::prelude::{Rect, Vec2, vec2};
 
-use crate::app::AuroraMessagesApp;
+use crate::app::EnclaveApp;
 
 const QA_WIDTH_PX: u32 = 2360;
 const QA_HEIGHT_PX: u32 = 1560;
 const QA_SCALE: f32 = 2.0;
 const QA_BASE_UNIX_S: u64 = 1_798_062_120;
 const DT: f64 = 1.0 / 60.0;
+const SHOWCASE_DT: f64 = 1.0 / 30.0;
 
 struct PixelMetrics {
     mean_luma: f32,
@@ -31,7 +38,7 @@ struct PixelMetrics {
 
 struct QaRig {
     host: Headless,
-    app: AuroraMessagesApp,
+    app: EnclaveApp,
     alice_photo_path: PathBuf,
 }
 
@@ -40,7 +47,7 @@ impl QaRig {
         let host = Headless::new(QA_WIDTH_PX, QA_HEIGHT_PX, QA_SCALE)?;
         let mock = MockBackend::with_base_unix_s(QA_BASE_UNIX_S);
         let alice_photo_path = mock.alice_photo_path();
-        let mut app = AuroraMessagesApp::with_backend(Box::new(mock), None, true, true);
+        let mut app = EnclaveApp::with_backend(Box::new(mock), None, true, true);
         app.sidebar_modals.sidebar.now_unix_s = Some(QA_BASE_UNIX_S);
         let mut rig = Self {
             host,
@@ -56,6 +63,92 @@ impl QaRig {
     fn step(&mut self, events: &[Event]) {
         self.host.step(&mut self.app, DT, events);
     }
+
+    fn step_dt(&mut self, dt: f64, events: &[Event]) {
+        self.host.step(&mut self.app, dt, events);
+    }
+
+    fn save_png_fast_bytes(path: &Path, pixels: &[u8]) -> Result<(), String> {
+        let file = File::create(path)
+            .map_err(|e| format!("failed creating {}: {e}", path.display()))?;
+        let writer = BufWriter::with_capacity(256 * 1024, file);
+        let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
+        encoder
+            .write_image(pixels, QA_WIDTH_PX, QA_HEIGHT_PX, image::ExtendedColorType::Rgba8)
+            .map_err(|e| format!("failed encoding {}: {e}", path.display()))
+    }
+}
+
+/// Bounded multi-threaded PNG encoder so headless frame dumps overlap disk/zlib work with GPU rendering.
+struct AsyncPngWriter {
+    tx: Option<mpsc::SyncSender<(PathBuf, Vec<u8>)>>,
+    error: Arc<Mutex<Option<String>>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl AsyncPngWriter {
+    fn new(threads: usize) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<(PathBuf, Vec<u8>)>(threads.max(2) + 2);
+        let rx = Arc::new(Mutex::new(rx));
+        let error = Arc::new(Mutex::new(None));
+        let mut workers = Vec::with_capacity(threads);
+        for i in 0..threads {
+            let rx_c = Arc::clone(&rx);
+            let err_c = Arc::clone(&error);
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("enclave-png-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = rx_c.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        let Ok((path, pixels)) = job else {
+                            break;
+                        };
+                        if let Err(err) = QaRig::save_png_fast_bytes(&path, &pixels) {
+                            let mut slot = err_c.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                        }
+                    }
+                })
+            {
+                workers.push(h);
+            }
+        }
+        Self {
+            tx: Some(tx),
+            error,
+            workers,
+        }
+    }
+
+    fn enqueue(&self, path: PathBuf, pixels: Vec<u8>) -> Result<(), String> {
+        if let Some(err) = self.error.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Err(err);
+        }
+        if let Some(tx) = &self.tx {
+            tx.send((path, pixels))
+                .map_err(|_| "PNG writer worker exited unexpectedly".to_owned())?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        drop(self.tx.take());
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+        if let Some(err) = self.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl QaRig {
 
     fn wait_frames(&mut self, frames: usize) {
         for _ in 0..frames {
@@ -278,7 +371,7 @@ pub fn run_qa_capture(out_dir: &Path) -> Result<(), String> {
 
     let mut rig = QaRig::new()?;
     let mut report = format!(
-        "Aurora Messages Headless Visual QA Report\nRenderer: {}\nResolution: {}x{} ({:.1}x Retina, {}x{} pt)\n\n",
+        "Enclave Headless Visual QA Report\nRenderer: {}\nResolution: {}x{} ({:.1}x Retina, {}x{} pt)\n\n",
         rig.host.describe(),
         QA_WIDTH_PX,
         QA_HEIGHT_PX,
@@ -380,7 +473,7 @@ pub fn run_qa_capture(out_dir: &Path) -> Result<(), String> {
     )?;
 
     // -----------------------------------------------------------------------
-    // Shot 04: 4-person Group Chat (Aurora Kernel Team) — Light Mode
+    // Shot 04: 4-person Group Chat (Silicon Linux Team) — Light Mode
     //          (2x2 collage, sender avatars, photo, 36-bar audio, PDF, URL, Poll, 3-dot typing)
     // -----------------------------------------------------------------------
     rig.app.state.appearance = AppearanceMode::Light;
@@ -469,7 +562,7 @@ pub fn run_qa_capture(out_dir: &Path) -> Result<(), String> {
         draft.reply_to_guid = Some("MSG-ALICE-02".to_owned());
         draft.show_subject = true;
         draft.subject = Some("M4 Max Tahoe Milestone".to_owned());
-        draft.staged_files = vec![photo, PathBuf::from("aurora_m4max_report.pdf")];
+        draft.staged_files = vec![photo, PathBuf::from("m4max_notes.pdf")];
         draft.show_rich_toolbar = true;
         draft.active_bold = true;
         draft.active_italic = true;
@@ -499,7 +592,7 @@ pub fn run_qa_capture(out_dir: &Path) -> Result<(), String> {
         draft.active_bold = false;
         draft.active_italic = false;
         draft.active_text_effect = None;
-        draft.text = "Shipping Aurora Messages with Tahoe Liquid Glass! 🎉".to_owned();
+        draft.text = "Shipping Enclave with Tahoe Liquid Glass! 🎉".to_owned();
     }
     rig.settle(1.0);
     // Long-press on `send_button` for > 0.38s (26 frames @ 60 Hz) to open Send-with-Effect picker.
@@ -693,5 +786,315 @@ pub fn run_qa_capture(out_dir: &Path) -> Result<(), String> {
     std::fs::write(&report_path, &report)
         .map_err(|e| format!("failed writing {}: {e}", report_path.display()))?;
     print!("{report}");
+    Ok(())
+}
+
+/// Export offline Enclave stills and live-motion 30fps PNG sequences at full 2x Retina
+/// (`2360x1560`) using [`MockBackend`]:
+/// - `stills/`: `dark.png`, `light.png`, `tapback.png`, `replies.png`, `group_pq3.png`,
+///   `setup_sep.png`, `group_media.png`
+/// - `clip_scroll/` (`000.png`..`089.png`): smooth eased scroll refracting bubbles & photo
+///   behind the Liquid Glass header capsule
+/// - `clip_confetti/` (`000.png`..`074.png`): live Confetti particle physics @ 30fps
+/// - `clip_lightbox/` (`000.png`..`044.png`): live spring-physics Lightbox morph @ 30fps
+pub fn run_showcase_frames(out_dir: &Path) -> Result<(), String> {
+    let t_start = Instant::now();
+    let stills_dir = out_dir.join("stills");
+    let scroll_dir = out_dir.join("clip_scroll");
+    let confetti_dir = out_dir.join("clip_confetti");
+    let lightbox_dir = out_dir.join("clip_lightbox");
+
+    for d in [&stills_dir, &scroll_dir, &confetti_dir, &lightbox_dir] {
+        std::fs::create_dir_all(d)
+            .map_err(|e| format!("failed to create showcase dir {}: {e}", d.display()))?;
+    }
+
+    let mut rig = QaRig::new()?;
+    let writer = AsyncPngWriter::new(4);
+    let stage_center = vec2(740.0, 390.0);
+    let alice_row_mark = format!("chat_row_{MOCK_ALICE_CHAT}");
+    let group_row_mark = format!("chat_row_{MOCK_GROUP_CHAT}");
+
+    // -----------------------------------------------------------------------
+    // 1. Stills (7 clean Enclave-branded 2x Retina PNGs)
+    // -----------------------------------------------------------------------
+    // light.png
+    rig.app.state.appearance = AppearanceMode::Light;
+    rig.app.state.selected_chat_id = Some(MOCK_ALICE_CHAT.to_owned());
+    rig.app.timeline.scroll_to_bottom();
+    rig.wait_frames(4);
+    rig.wait_for_textures();
+    rig.move_offscreen();
+    rig.settle(1.0);
+    writer.enqueue(stills_dir.join("light.png"), rig.host.pixels())?;
+
+    // dark.png
+    rig.app.state.appearance = AppearanceMode::Dark;
+    rig.wait_frames(3);
+    rig.move_offscreen();
+    rig.settle(1.0);
+    writer.enqueue(stills_dir.join("dark.png"), rig.host.pixels())?;
+
+    // group_media.png (4-person Silicon Linux Team, Light Mode)
+    rig.app.state.appearance = AppearanceMode::Light;
+    rig.click_mark(&group_row_mark)?;
+    rig.wait_frames(4);
+    rig.wait_for_textures();
+    rig.move_offscreen();
+    rig.wait_frames(18);
+    writer.enqueue(stills_dir.join("group_media.png"), rig.host.pixels())?;
+
+    // group_pq3.png (Group Info PQ3/Tetra Inspector Sheet, Dark Mode)
+    rig.app.state.appearance = AppearanceMode::Dark;
+    rig.wait_frames(4);
+    rig.wait_for_textures();
+    rig.click_mark("header_info_btn")?;
+    rig.move_offscreen();
+    rig.wait_frames(4);
+    rig.wait_for_textures();
+    rig.wait_frames(22);
+    if rig.app.state.marks.get("group_info_sheet").is_none() {
+        return Err("showcase stills/group_pq3.png: group_info_sheet mark missing".to_owned());
+    }
+    writer.enqueue(stills_dir.join("group_pq3.png"), rig.host.pixels())?;
+    rig.send_key(Modifiers::default(), Key::Escape);
+    rig.settle(0.6);
+
+    // tapback.png (Floating Liquid Glass Tapback Popover, Dark Mode)
+    rig.click_mark(&alice_row_mark)?;
+    rig.wait_frames(4);
+    rig.wait_for_textures();
+    rig.step(&[Event::PointerMoved(stage_center)]);
+    rig.step(&[Event::Scroll(vec2(0.0, 340.0))]);
+    rig.settle(0.8);
+    let target_mark = if rig.app.state.marks.get("bubble_photo").is_some() {
+        "bubble_photo"
+    } else {
+        "bubble_MSG-ME-LAST"
+    };
+    rig.right_click_mark(target_mark)?;
+    rig.move_offscreen();
+    rig.settle(0.8);
+    if rig.app.state.marks.get("tapback_bar").is_none() {
+        return Err("showcase stills/tapback.png: tapback_bar mark missing".to_owned());
+    }
+    writer.enqueue(stills_dir.join("tapback.png"), rig.host.pixels())?;
+    rig.send_key(Modifiers::default(), Key::Escape);
+    rig.settle(0.5);
+
+    // replies.png (Multiline Rich Composer + Inline Reply + Staged Chips, Dark Mode)
+    rig.app.timeline.scroll_to_bottom();
+    rig.wait_frames(4);
+    {
+        let photo = rig.alice_photo_path.clone();
+        let draft = rig.app.state.active_draft_mut();
+        draft.text = "Testing 4-line auto-grown Liquid Glass composer on M4 Max!\n\
+                      Inline Reply banner, Subject line, staged photo + PDF chips,\n\
+                      Rich Text formatting (Bold, Italic, Explode text effect),\n\
+                      all springing smoothly at locked 120 Hz."
+            .to_owned();
+        draft.reply_to_guid = Some("MSG-ALICE-02".to_owned());
+        draft.show_subject = true;
+        draft.subject = Some("M4 Max Tahoe Milestone".to_owned());
+        draft.staged_files = vec![photo, PathBuf::from("m4max_notes.pdf")];
+        draft.show_rich_toolbar = true;
+        draft.active_bold = true;
+        draft.active_italic = true;
+        draft.active_text_effect = Some("explode".to_owned());
+    }
+    rig.wait_frames(4);
+    rig.wait_for_textures();
+    rig.move_offscreen();
+    rig.settle(0.8);
+    writer.enqueue(stills_dir.join("replies.png"), rig.host.pixels())?;
+    {
+        let draft = rig.app.state.active_draft_mut();
+        draft.clear_after_send();
+        draft.show_subject = false;
+        draft.show_rich_toolbar = false;
+        draft.active_bold = false;
+        draft.active_italic = false;
+        draft.active_text_effect = None;
+    }
+    rig.settle(0.5);
+
+    // setup_sep.png (Enclave Setup Wizard + Apple Silicon SEP Attestation Banner, Dark Mode)
+    rig.app.state.setup_wizard_open = true;
+    rig.app.sidebar_modals.setup_wizard.step_override = Some(SetupStep::TwoFactorCode {
+        email: "me@example.com".to_owned(),
+        error: None,
+    });
+    rig.app.sidebar_modals.setup_wizard.two_fa_code = "482916".to_owned();
+    rig.wait_frames(4);
+    rig.move_offscreen();
+    rig.settle(0.8);
+    if rig.app.state.marks.get("setup_wizard_card").is_none() {
+        return Err("showcase stills/setup_sep.png: setup_wizard_card mark missing".to_owned());
+    }
+    writer.enqueue(stills_dir.join("setup_sep.png"), rig.host.pixels())?;
+    rig.app.state.setup_wizard_open = false;
+    rig.app.sidebar_modals.setup_wizard.step_override = None;
+    rig.settle(0.5);
+
+    // -----------------------------------------------------------------------
+    // 2. clip_scroll/ (90 frames @ 30fps = 3.0s)
+    //    Smooth cosine-eased scroll through the 1:1 Dark chat so the blue
+    //    gradient cluster & colorful photo glide and refract behind the
+    //    floating Liquid Glass header capsule.
+    // -----------------------------------------------------------------------
+    rig.app.state.appearance = AppearanceMode::Dark;
+    rig.app.state.selected_chat_id = Some(MOCK_ALICE_CHAT.to_owned());
+    // Temporarily append 3 brief demo messages so the timeline has enough scroll travel
+    // for the vivid Northern Lights photo to glide completely through the Liquid Glass header.
+    let added_scroll_msgs = {
+        let msgs = rig
+            .app
+            .state
+            .messages_by_chat
+            .entry(MOCK_ALICE_CHAT.to_owned())
+            .or_default();
+        let template = msgs.last().cloned();
+        let mut count = 0usize;
+        if let Some(base) = template {
+            for (idx, (from_me, text)) in [
+                (false, "Just watched the photo refract through the top glass capsule!"),
+                (true, "Pure Rust + Vulkan — 2 passes while scrolling, 0% idle CPU."),
+                (false, "Ship it! Hardware SEP BAA + PQ3 feels native on Linux."),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut m = base.clone();
+                m.guid = format!("SHOWCASE-SCROLL-{idx}");
+                m.is_from_me = from_me;
+                m.sender = if from_me {
+                    messages_types::MOCK_SELF_HANDLE.to_owned()
+                } else {
+                    MOCK_ALICE_CHAT.to_owned()
+                };
+                m.text = Some(text.to_owned());
+                m.timestamp_ns = base
+                    .timestamp_ns
+                    .map(|t| t.saturating_add(((idx as u64) + 1) * 18_000_000_000));
+                m.active_reactions.clear();
+                m.edits.clear();
+                m.attachments.clear();
+                m.reply_to_guid = None;
+                m.unsent = false;
+                msgs.push(m);
+                count += 1;
+            }
+        }
+        count
+    };
+    rig.app.timeline.scroll_to_bottom();
+    rig.wait_frames(4);
+    rig.wait_for_textures();
+    rig.move_offscreen();
+    rig.settle(0.6);
+
+    let max_scroll = rig.app.timeline.max_scroll().max(1.0);
+    // Warm up at the top of the thread so row heights & textures are ready before frame 0.
+    rig.app.timeline.set_forced_scroll_y(Some(0.0));
+    rig.wait_frames(4);
+    rig.wait_for_textures();
+    // Re-read refined max_scroll after measuring top rows as well.
+    let max_scroll = rig.app.timeline.max_scroll().max(max_scroll);
+
+    const SCROLL_FRAMES: usize = 90;
+    for frame in 0..SCROLL_FRAMES {
+        let u = frame as f32 / (SCROLL_FRAMES - 1) as f32;
+        // Smooth ease-in-out S-curve: 0.0 -> max_scroll across 3.0s so bubbles & photo
+        // glide steadily upward right behind the floating Liquid Glass header capsule.
+        let eased = 0.5 - 0.5 * (u * std::f32::consts::PI).cos();
+        let y = eased * max_scroll;
+        rig.app.timeline.set_forced_scroll_y(Some(y));
+        rig.step_dt(SHOWCASE_DT, &[]);
+        writer.enqueue(scroll_dir.join(format!("{frame:03}.png")), rig.host.pixels())?;
+    }
+    rig.app.timeline.set_forced_scroll_y(None);
+    if added_scroll_msgs > 0
+        && let Some(msgs) = rig.app.state.messages_by_chat.get_mut(MOCK_ALICE_CHAT)
+    {
+        let keep = msgs.len().saturating_sub(added_scroll_msgs);
+        msgs.truncate(keep);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. clip_confetti/ (75 frames @ 30fps = 2.5s)
+    //    Live Confetti screen effect particle physics & refraction @ 30fps.
+    // -----------------------------------------------------------------------
+    rig.app.timeline.scroll_to_bottom();
+    rig.wait_frames(4);
+    rig.move_offscreen();
+    rig.settle(0.6);
+
+    let effect_start = rig.host.ctx.time;
+    rig.app
+        .effects
+        .trigger(MessageEffect::Confetti, effect_start);
+    rig.app.state.active_screen_effect = Some((MessageEffect::Confetti, effect_start));
+
+    const CONFETTI_FRAMES: usize = 75;
+    for frame in 0..CONFETTI_FRAMES {
+        rig.step_dt(SHOWCASE_DT, &[]);
+        writer.enqueue(confetti_dir.join(format!("{frame:03}.png")), rig.host.pixels())?;
+    }
+    rig.app.effects.clear();
+    rig.app.state.active_screen_effect = None;
+
+    // -----------------------------------------------------------------------
+    // 4. clip_lightbox/ (45 frames @ 30fps = 1.5s)
+    //    Click inline photo and record the real spring-physics Lightbox morph.
+    // -----------------------------------------------------------------------
+    rig.app.timeline.scroll_to_bottom();
+    rig.wait_frames(4);
+    rig.wait_for_textures();
+    rig.step(&[Event::PointerMoved(stage_center)]);
+    rig.step(&[Event::Scroll(vec2(0.0, 340.0))]);
+    rig.move_offscreen();
+    rig.settle(0.6);
+
+    let photo_pt = rig.mark_center("inline_photo_1")?;
+    const LIGHTBOX_FRAMES: usize = 45;
+    const LEAD_IN_FRAMES: usize = 4;
+    for frame in 0..LIGHTBOX_FRAMES {
+        if frame < LEAD_IN_FRAMES {
+            rig.step_dt(SHOWCASE_DT, &[]);
+        } else if frame == LEAD_IN_FRAMES {
+            // Keep PointerUp at `photo_pt` (without moving offscreen in the same frame)
+            // so `ctx.interact` registers the real click on the inline photo.
+            rig.step_dt(0.001, &[Event::PointerMoved(photo_pt)]);
+            rig.step_dt(0.001, &[Event::PointerDown]);
+            rig.step_dt(SHOWCASE_DT - 0.002, &[Event::PointerUp]);
+            // Give the background texture thread a brief moment to finish decoding the tiny local PNG
+            // so the full-res image uploads seamlessly as the morph begins.
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while rig.app.textures.stats().pending_jobs > 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        } else if frame == LEAD_IN_FRAMES + 1 {
+            rig.step_dt(SHOWCASE_DT, &[Event::PointerMoved(vec2(-50.0, -50.0))]);
+        } else {
+            rig.step_dt(SHOWCASE_DT, &[]);
+        }
+        writer.enqueue(lightbox_dir.join(format!("{frame:03}.png")), rig.host.pixels())?;
+    }
+
+    writer.finish()?;
+
+    if rig.app.state.marks.get("lightbox_close_btn").is_none() {
+        return Err("showcase clip_lightbox: lightbox_close_btn mark missing at end of clip".to_owned());
+    }
+
+    println!(
+        "Enclave Showcase Frames complete in {:.2}s -> {} (stills=7, clip_scroll={}, clip_confetti={}, clip_lightbox={}, max_scroll={:.1}pt)",
+        t_start.elapsed().as_secs_f64(),
+        out_dir.display(),
+        SCROLL_FRAMES,
+        CONFETTI_FRAMES,
+        LIGHTBOX_FRAMES,
+        max_scroll,
+    );
     Ok(())
 }

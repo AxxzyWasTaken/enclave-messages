@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Enclave
+GenericName=iMessage Client
+Comment=Native Liquid Glass iMessage client for Apple Silicon Linux
+Exec=/usr/local/bin/enclave-messages
+Icon=enclave-messages
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=iMessage;Messages;Chat;SMS;Apple;Enclave;
+StartupWMClass=enclave-messages

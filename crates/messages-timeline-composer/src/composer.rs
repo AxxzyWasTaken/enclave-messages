@@ -1605,13 +1605,13 @@ fn read_clipboard_image_bytes() -> Option<(&'static str, Vec<u8>)> {
     }
 }
 
-/// Private staging directory for clipboard-pasted images (`$XDG_CACHE_HOME/aurora-messages/clipboard`
-/// or `~/.cache/aurora-messages/clipboard`).
+/// Private staging directory for clipboard-pasted images (`$XDG_CACHE_HOME/enclave-messages/clipboard`
+/// or `~/.cache/enclave-messages/clipboard`).
 pub fn clipboard_staging_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
         && !xdg.is_empty()
     {
-        return Some(PathBuf::from(xdg).join("aurora-messages").join("clipboard"));
+        return Some(PathBuf::from(xdg).join("enclave-messages").join("clipboard"));
     }
     let home = std::env::var_os("HOME")?;
     if home.is_empty() {
@@ -1620,7 +1620,7 @@ pub fn clipboard_staging_dir() -> Option<PathBuf> {
     Some(
         PathBuf::from(home)
             .join(".cache")
-            .join("aurora-messages")
+            .join("enclave-messages")
             .join("clipboard"),
     )
 }

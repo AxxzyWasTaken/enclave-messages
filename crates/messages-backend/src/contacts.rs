@@ -951,7 +951,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let (_, id) = imsg::messages::random_uuid();
-        let dir = std::env::temp_dir().join(format!("aurora-msg-contacts-{name}-{}", &id[..8]));
+        let dir = std::env::temp_dir().join(format!("enclave-msg-contacts-{name}-{}", &id[..8]));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

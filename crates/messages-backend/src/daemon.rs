@@ -1,4 +1,4 @@
-//! Zero-GPU background APNs sync & desktop notification daemon (`aurora-messages --daemon`)
+//! Zero-GPU background APNs sync & desktop notification daemon (`enclave-messages --daemon`)
 //! with zero-conflict GUI handoff (`gui_active.lock`, `daemon.lock`, `daemon.ctl`).
 
 use std::collections::{HashMap, HashSet};
@@ -958,7 +958,7 @@ fn run_sync_daemon_with_hooks(
     let _daemon_lock = open_lock_file_0600(&daemon_lock_path)?;
     if !flock_try_ex(&_daemon_lock)? {
         log::info!(
-            "aurora-messages daemon is already running for {}; exiting cleanly",
+            "enclave-messages daemon is already running for {}; exiting cleanly",
             state_dir.display()
         );
         return Ok(());
@@ -976,7 +976,7 @@ fn run_sync_daemon_with_hooks(
         let ctl_shared = shared.clone();
         let ctl_stop = stop.clone();
         let thread = thread::Builder::new()
-            .name("aurora-daemon-ctl".to_owned())
+            .name("enclave-daemon-ctl".to_owned())
             .spawn(move || {
                 for incoming in listener.incoming() {
                     let shutting_down = ctl_stop.load(Ordering::Acquire)
@@ -1011,7 +1011,7 @@ fn run_sync_daemon_with_hooks(
     };
 
     log::info!(
-        "Aurora Messages background sync daemon started (state_dir={})",
+        "Enclave background sync daemon started (state_dir={})",
         state_dir.display()
     );
 
@@ -1193,7 +1193,7 @@ fn run_sync_daemon_with_hooks(
         hook.store(false, Ordering::Release);
     }
 
-    log::info!("Aurora Messages background sync daemon stopped cleanly");
+    log::info!("Enclave background sync daemon stopped cleanly");
     Ok(())
 }
 
@@ -1206,7 +1206,7 @@ mod tests {
 
     fn temp_state_dir(name: &str) -> PathBuf {
         let (_, id) = random_uuid();
-        let dir = std::env::temp_dir().join(format!("aurora-msg-daemon-{name}-{}", &id[..8]));
+        let dir = std::env::temp_dir().join(format!("enclave-msg-daemon-{name}-{}", &id[..8]));
         let _ = std::fs::remove_dir_all(&dir);
         ensure_dir_0700(&dir).unwrap();
         dir

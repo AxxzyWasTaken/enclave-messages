@@ -966,20 +966,20 @@ fn paint_doctor_tab(
 ) {
     let doc = &state.doctor;
 
-    // Native Aurora SEP BAA Hardware Status hero banner
+    // Native Apple Silicon SEP BAA Hardware Status hero banner
     let banner_w = ui.available_width();
     let banner_r = ui.allocate(vec2(banner_w, 46.0));
-    let (b_bg, b_fg, b_text) = if doc.aurora_sep_available {
+    let (b_bg, b_fg, b_text) = if doc.sep_available {
         (
             tokens.pq3_verified_pill_bg,
             tokens.pq3_verified_pill_fg,
-            "Native Aurora SEP BAA Hardware Attestation Active",
+            "Native Apple Silicon SEP BAA Hardware Attestation Active",
         )
     } else {
         (
             tokens.status_warning.alpha(0.18),
             tokens.status_warning,
-            "Aurora SEP Socket Unavailable (Remote / Software BAA Mode)",
+            "Apple Silicon SEP Socket Unavailable (Remote / Software BAA Mode)",
         )
     };
     ui.painter().fill(banner_r, Corner::Radius(14.0), b_bg);

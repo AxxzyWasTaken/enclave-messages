@@ -1,5 +1,5 @@
 //! 4-step guided Liquid Glass first-run setup wizard: ClearADI provisioning, Apple ID sign-in,
-//! 6-digit 2FA verification, and handle selection + 1-click Aurora SEP BAA registration.
+//! 6-digit 2FA verification, and handle selection + 1-click Apple Silicon SEP BAA registration.
 
 use messages_theme::{MsgIcon, paint_icon};
 use messages_types::{
@@ -80,9 +80,9 @@ pub fn paint_setup_wizard(
 
     let sep_detected = match &step {
         SetupStep::AppleIdCredentials { sep_detected, .. } => {
-            *sep_detected || state.doctor.aurora_sep_available
+            *sep_detected || state.doctor.sep_available
         }
-        _ => state.doctor.aurora_sep_available,
+        _ => state.doctor.sep_available,
     };
 
     let id = Id::new("messages_setup_wizard");
@@ -131,7 +131,7 @@ pub fn paint_setup_wizard(
 
     let tc = ui.surface.text_color();
     let sc = ui.surface.secondary_color();
-    let title_l = ui.layout_text("Aurora Messages Setup", &TextStyle::new(19.0).weight(Weight::Bold));
+    let title_l = ui.layout_text("Enclave Setup", &TextStyle::new(19.0).weight(Weight::Bold));
     let sub_l = ui.layout_text(
         "Pure-Rust iMessage · PQ3 + Apple Silicon SEP",
         &TextStyle::new(12.0).weight(Weight::Medium),
@@ -160,14 +160,14 @@ pub fn paint_setup_wizard(
     // ---- 4-Step Horizontal Stepper ----
     paint_stepper(&mut ui, step_idx, tokens);
 
-    // ---- Native Aurora Silicon SEP Hardware Attestation Banner ----
+    // ---- Native Apple Silicon SEP Hardware Attestation Banner ----
     let sep_w = ui.available_width();
     let sep_r = ui.allocate(vec2(sep_w, 36.0));
     let (sep_bg, sep_fg, sep_msg) = if sep_detected {
         (
             tokens.pq3_verified_pill_bg,
             tokens.pq3_verified_pill_fg,
-            "Aurora Silicon SEP Hardware Attestation Detected",
+            "Apple Silicon SEP Hardware Attestation Detected",
         )
     } else {
         (
@@ -198,7 +198,7 @@ pub fn paint_setup_wizard(
         SetupStep::WelcomeProvision => {
             ui.subheading("Step 1 · Device Provisioning (ClearADI)");
             ui.secondary(
-                "Aurora Messages provisions a native ClearADI device identity directly in Rust and uses the M4 Max Secure Enclave Processor (SEP) for hardware-backed 3-year APNs & IDS BAA certificates.",
+                "Enclave provisions a native ClearADI device identity directly in Rust and uses the Apple Silicon Secure Enclave Processor (SEP) for hardware-backed 3-year APNs & IDS BAA certificates.",
             );
 
             if ui

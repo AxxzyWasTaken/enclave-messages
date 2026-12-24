@@ -1,6 +1,6 @@
-//! Live `aurora-imsg` backend worker (`LiveImsgBackend`), `LocalStore` projection,
+//! Live `enclave-imsg` backend worker (`LiveImsgBackend`), `LocalStore` projection,
 //! MMCS attachment transfers, CloudKit Messages-in-iCloud sync, Doctor diagnostics,
-//! and guided 4-step account setup with Aurora SEP BAA auto-detection.
+//! and guided 4-step account setup with Apple Silicon SEP BAA auto-detection.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -264,7 +264,7 @@ impl PendingPcsRecoveryAuth {
     }
 }
 
-/// Live `aurora-imsg` backend owning a dedicated worker thread, `LocalStore`, `ContactsStore`,
+/// Live `enclave-imsg` backend owning a dedicated worker thread, `LocalStore`, `ContactsStore`,
 /// APNs courier loop, MMCS attachment transfers, and desktop notifications.
 pub struct LiveImsgBackend {
     state_dir: PathBuf,
@@ -292,7 +292,7 @@ impl LiveImsgBackend {
         let worker_dir = state_dir.clone();
 
         let worker = thread::Builder::new()
-            .name("aurora-imsg-worker".to_owned())
+            .name("enclave-imsg-worker".to_owned())
             .spawn(move || {
                 let mut runner = BackendWorker::new(worker_dir, cmd_rx, event_tx, waker);
                 runner.run();
@@ -457,7 +457,7 @@ impl BackendWorker {
         let media_event_tx = event_tx.clone();
         let media_waker = waker.clone();
         let media_worker = thread::Builder::new()
-            .name("aurora-cloudkit-media".to_owned())
+            .name("enclave-cloudkit-media".to_owned())
             .spawn(move || {
                 run_cloudkit_media_worker(
                     media_dir,
@@ -1242,7 +1242,7 @@ impl BackendWorker {
         let bg_tx = self.bg_tx.clone();
         let email_opt = self.resolve_apple_id_email();
         let _ = thread::Builder::new()
-            .name("aurora-carddav-sync".to_owned())
+            .name("enclave-carddav-sync".to_owned())
             .spawn(move || {
                 match run_carddav_sync_task(&state_dir, email_opt.as_deref()) {
                     Ok((entries, vcard_count)) => {
@@ -1271,7 +1271,7 @@ impl BackendWorker {
         let state_dir = self.state_dir.clone();
         let bg_tx = self.bg_tx.clone();
         let _ = thread::Builder::new()
-            .name("aurora-alias-refresh".to_owned())
+            .name("enclave-alias-refresh".to_owned())
             .spawn(move || {
                 if let Ok(client) = load_client(&state_dir) {
                     if let (Ok(Some(auth)), Ok(Some(push))) = (
@@ -2347,7 +2347,7 @@ impl BackendWorker {
         let msg_for_bg = msg_guid.clone();
         let att_for_bg = attachment_guid.clone();
         let spawn_res = thread::Builder::new()
-            .name("aurora-mmcs-download".to_owned())
+            .name("enclave-mmcs-download".to_owned())
             .spawn(move || {
                 let res = finish_attachment_download(&att_xml, &mmcs_cfg, &auth).and_then(|bytes| {
                     let saved_path =
@@ -2423,7 +2423,7 @@ impl BackendWorker {
         let waker = self.waker.clone();
 
         let spawn_res = thread::Builder::new()
-            .name("aurora-apple-import".to_owned())
+            .name("enclave-apple-import".to_owned())
             .spawn(move || {
                 let mut opts = AppleImportOptions {
                     attachments_dir: None,
@@ -4181,7 +4181,7 @@ impl BackendWorker {
 // Public projection, diagnostics & attachment sanitization helpers
 // ---------------------------------------------------------------------------
 
-/// Compute a [`DoctorReport`] inspecting all `imsg` state artifacts and the Aurora SEP BAA socket.
+/// Compute a [`DoctorReport`] inspecting all `imsg` state artifacts and the Apple Silicon SEP BAA socket.
 pub fn compute_doctor_report(state_dir: &Path, verify_live_ids: bool) -> DoctorReport {
     let now_s = now_unix_secs();
     let adi_provisioned =
@@ -4205,7 +4205,7 @@ pub fn compute_doctor_report(state_dir: &Path, verify_live_ids: bool) -> DoctorR
         match PushIdentity::load_json(&state_dir.join("push_identity.json")) {
             Ok(Some(push)) => {
                 let mode = if push.is_aurora_sep_baa() {
-                    "aurora-sep-baa".to_owned()
+                    "apple-sep-baa".to_owned()
                 } else {
                     "albert-rsa".to_owned()
                 };
@@ -4231,7 +4231,7 @@ pub fn compute_doctor_report(state_dir: &Path, verify_live_ids: bool) -> DoctorR
             format!("PQ3-{prefix}")
         });
 
-    let aurora_sep_available = AuroraBaaClient::default_socket().is_available();
+    let sep_available = AuroraBaaClient::default_socket().is_available();
     let pcs_messages3_present = pcs_messages3_path(state_dir).exists();
 
     DoctorReport {
@@ -4244,7 +4244,7 @@ pub fn compute_doctor_report(state_dir: &Path, verify_live_ids: bool) -> DoctorR
         push_valid_days,
         ids_cert_valid_days,
         pq3_fingerprint,
-        aurora_sep_available,
+        sep_available,
         live_ids_verified: verify_live_ids.then_some(false),
         pcs_messages3_present,
     }
@@ -4596,7 +4596,7 @@ fn unescape_rust_debug_str(s: &str) -> String {
     out
 }
 
-/// Sanitize a message GUID for safe attachment filenames (matches `aurora-imsg`).
+/// Sanitize a message GUID for safe attachment filenames (matches `imsg`).
 pub fn sanitize_message_id(id: &str) -> String {
     let sanitized: String = id
         .chars()
@@ -4811,7 +4811,7 @@ fn decode_wav_pcm16_peaks(bytes: &[u8], bars: usize) -> Option<Vec<f32>> {
 }
 
 // ---------------------------------------------------------------------------
-// Internal aurora-imsg session, CloudKit, IDS & setup helpers
+// Internal imsg session, CloudKit, IDS & setup helpers
 // ---------------------------------------------------------------------------
 
 /// Decode persisted CloudKit balloon metadata (`URLBalloonProvider` `LPLinkMetadata`,
@@ -5279,13 +5279,13 @@ fn determine_setup_step(dir: &Path, doctor: &DoctorReport) -> SetupStep {
             }
             None => SetupStep::AppleIdCredentials {
                 adi_ready: true,
-                sep_detected: doctor.aurora_sep_available,
+                sep_detected: doctor.sep_available,
                 error: None,
             },
         },
         Err(_) => SetupStep::AppleIdCredentials {
             adi_ready: true,
-            sep_detected: doctor.aurora_sep_available,
+            sep_detected: doctor.sep_available,
             error: None,
         },
     }
@@ -6502,7 +6502,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let (_, id) = random_uuid();
-        let dir = std::env::temp_dir().join(format!("aurora-msg-backend-{name}-{}", &id[..8]));
+        let dir = std::env::temp_dir().join(format!("enclave-msg-backend-{name}-{}", &id[..8]));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -6989,11 +6989,11 @@ mod tests {
             0, 0, 0, 1,
         ];
         let balloon = ParsedBalloon::UrlPreview(UrlPreviewPayload {
-            url: "https://aurorasilicon.org/post".to_owned(),
-            original_url: Some("https://aurorasilicon.org/post".to_owned()),
-            title: Some("Aurora M4 Max Bringup Report".to_owned()),
+            url: "https://enclave.dev/post".to_owned(),
+            original_url: Some("https://enclave.dev/post".to_owned()),
+            title: Some("Enclave M4 Max Notes".to_owned()),
             summary: Some("Deep dive into native Linux support".to_owned()),
-            site_name: Some("aurorasilicon.org".to_owned()),
+            site_name: Some("enclave.dev".to_owned()),
             image_data: Some(fake_png.clone()),
             participants: Vec::new(),
             group_id: None,
@@ -7018,11 +7018,11 @@ mod tests {
 
         // Subsequent call with `image_data: None` still hits on-disk cache
         let balloon_no_bytes = ParsedBalloon::UrlPreview(UrlPreviewPayload {
-            url: "https://aurorasilicon.org/post".to_owned(),
+            url: "https://enclave.dev/post".to_owned(),
             original_url: None,
-            title: Some("Aurora M4 Max Bringup Report".to_owned()),
+            title: Some("Enclave M4 Max Notes".to_owned()),
             summary: None,
-            site_name: Some("aurorasilicon.org".to_owned()),
+            site_name: Some("enclave.dev".to_owned()),
             image_data: None,
             participants: Vec::new(),
             group_id: None,
@@ -7039,7 +7039,7 @@ mod tests {
             guid: "MSG-LP-42".to_owned(),
             chat_id: "mailto:alice@example.com".to_owned(),
             sender: "mailto:alice@example.com".to_owned(),
-            text: Some("https://aurorasilicon.org/post".to_owned()),
+            text: Some("https://enclave.dev/post".to_owned()),
             timestamp_ns: Some(1_798_062_500_000_000_000),
             ..Default::default()
         });
@@ -7047,7 +7047,7 @@ mod tests {
         balloons.insert("MSG-LP-42".to_owned(), balloon_no_bytes);
         let conv = store.get_conversation("mailto:alice@example.com").unwrap();
         let summary = project_chat_summary(conv, &store, &contacts, None, &balloons);
-        assert_eq!(summary.last_preview, "Aurora M4 Max Bringup Report");
+        assert_eq!(summary.last_preview, "Enclave M4 Max Notes");
 
         // Reconstructing AttachmentXml from persisted hex metadata works across restarts
         let persisted_att = StoredAttachment {

@@ -1,4 +1,4 @@
-//! Top-level [`AuroraMessagesApp`] implementing [`rust_glass::App`] for macOS 26 Tahoe Liquid Glass
+//! Top-level [`EnclaveApp`] implementing [`rust_glass::App`] for macOS 26 Tahoe Liquid Glass
 //! layout, keyboard shortcuts, drag-and-drop staging, preferences persistence, and backend wiring.
 
 use std::collections::HashSet;
@@ -37,7 +37,7 @@ enum BackendSlot {
 }
 
 /// Root application state owning all UI controllers, media caches, effects engine, and backend handle.
-pub struct AuroraMessagesApp {
+pub struct EnclaveApp {
     backend: BackendSlot,
     pub state: UiState,
     pub sidebar_modals: SidebarModalsState,
@@ -63,7 +63,7 @@ pub struct AuroraMessagesApp {
     last_header_inset: f32,
 }
 
-impl AuroraMessagesApp {
+impl EnclaveApp {
     /// Construct a live-mode application that starts [`LiveImsgBackend`] during [`App::setup`]
     /// with the real window [`rust_glass::Waker`] attached.
     pub fn new_live(state_dir: Option<PathBuf>) -> Self {
@@ -501,9 +501,9 @@ impl AuroraMessagesApp {
     }
 }
 
-impl App for AuroraMessagesApp {
+impl App for EnclaveApp {
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
-        window.set_title("Aurora Messages");
+        window.set_title("Enclave");
         if let Some(theme) = window.theme() {
             self.system_dark = matches!(theme, rust_glass::winit::window::Theme::Dark);
         }
@@ -656,9 +656,9 @@ impl App for AuroraMessagesApp {
 
         // 8. Conversation Stage: Composer (`Order::Bar`), Virtualized Timeline + Screen Effects (`Order::Content`),
         //    and Tapback Overlay (`Order::Popup`).
-        let stage_layer = ctx.layer(Id::new("aurora_stage_content"), Order::Content);
+        let stage_layer = ctx.layer(Id::new("enclave_stage_content"), Order::Content);
         {
-            let mut ui = Ui::new(ctx, stage_layer, Id::new("aurora_stage_ui"), stage_rect);
+            let mut ui = Ui::new(ctx, stage_layer, Id::new("enclave_stage_ui"), stage_rect);
 
             let compose_h = paint_composer_capsule(
                 &mut ui,
@@ -872,7 +872,7 @@ mod tests {
     use messages_types::{MOCK_ALICE_CHAT, MOCK_GROUP_CHAT};
     use rust_glass::input::{Event, Modifiers};
 
-    fn run_frame(app: &mut AuroraMessagesApp, ctx: &mut Context, size: (f32, f32), t: f64, ev: &[Event]) {
+    fn run_frame(app: &mut EnclaveApp, ctx: &mut Context, size: (f32, f32), t: f64, ev: &[Event]) {
         ctx.begin_frame(vec2(size.0, size.1), 2.0, t, ev);
         app.update(ctx, &FrameInfo::default());
         ctx.end_frame();
@@ -882,7 +882,7 @@ mod tests {
     fn global_shortcuts_escape_stack_and_file_drop_work() {
         let mock = MockBackend::with_base_unix_s(1_798_062_120);
         let photo = mock.alice_photo_path();
-        let mut app = AuroraMessagesApp::with_backend(Box::new(mock), None, true, true);
+        let mut app = EnclaveApp::with_backend(Box::new(mock), None, true, true);
         let mut ctx = Context::new();
         app.setup(&mut ctx);
 
@@ -896,7 +896,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Ctrl+2 switches to 2nd pinned chat (Aurora Kernel Team)
+        // Ctrl+2 switches to 2nd pinned chat (Silicon Linux Team)
         t += 0.016;
         run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Modifiers(ctrl), Event::Key(Key::Char('2'))]);
         assert_eq!(app.state.selected_chat_id.as_deref(), Some(MOCK_GROUP_CHAT));

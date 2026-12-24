@@ -1,13 +1,15 @@
-# Aurora Messages
+# Enclave (`enclave-messages`)
 
 [![Rust](https://img.shields.io/badge/Rust-2024%20%7C%201.90%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Renderer](https://img.shields.io/badge/UI-rust--glass%20Vulkan%20Liquid%20Glass-2ea043)](https://github.com/MasterKPG/rust-glass)
-[![Protocol](https://img.shields.io/badge/Backend-aurora--imsg%20SEP%20BAA%20%2B%20PQ3-007aff)](https://github.com/AxxzyWasTaken/aurora-imsg)
+[![Protocol](https://img.shields.io/badge/Backend-enclave--imsg%20SEP%20BAA%20%2B%20PQ3-007aff)](https://github.com/AxxzyWasTaken/enclave-imsg)
 
-**Native macOS 26 Tahoe-style Liquid Glass iMessage desktop app for Linux**, written in pure Rust on [`MasterKPG/rust-glass`](https://github.com/MasterKPG/rust-glass) and [`AxxzyWasTaken/aurora-imsg`](https://github.com/AxxzyWasTaken/aurora-imsg).
+**Native macOS 26 Tahoe-style Liquid Glass iMessage desktop app for Linux**, written in pure Rust on [`MasterKPG/rust-glass`](https://github.com/MasterKPG/rust-glass) and [`AxxzyWasTaken/enclave-imsg`](https://github.com/AxxzyWasTaken/enclave-imsg).
 
 Works natively on Apple Silicon Linux (**M1–M6**) with hardware **Secure Enclave BAA** attestation and **PQ3** post-quantum end-to-end encryption — **zero macOS VM, zero relay server, direct APNs + IDS**.
+
+*Independent community project for Apple Silicon Linux. Not affiliated with Apple Inc. or Aurora Silicon.*
 
 ---
 
@@ -17,9 +19,9 @@ Works natively on Apple Silicon Linux (**M1–M6**) with hardware **Secure Encla
 
 ### 1-on-1 Conversation — Dark & Light Liquid Glass
 
-![Aurora Messages Dark Mode](docs/screenshots/02_1on1_dark.png)
+![Enclave Dark Mode](docs/screenshots/02_1on1_dark.png)
 
-![Aurora Messages Light Mode](docs/screenshots/01_1on1_light.png)
+![Enclave Light Mode](docs/screenshots/01_1on1_light.png)
 
 ### Liquid Glass Popovers, Group Media, Composer, PQ3 & Setup Doctor
 
@@ -39,7 +41,7 @@ Works natively on Apple Silicon Linux (**M1–M6**) with hardware **Secure Encla
   - Real-time Vulkan refractive backdrop glass capsules, floating sidebar, modal sheets, and popovers.
   - Adaptive **Light**, **Dark**, and **Auto** system themes with customizable glass tint and **Ultra / Balanced / Reduced Transparency** quality presets.
   - Crisp 2× Retina HiDPI rendering, responsive compact sidebar layout (`< 740 pt`), and smooth Bezier message tails.
-- **Native Linux iMessage Backend (`aurora-imsg`):**
+- **Native Linux iMessage Backend (`enclave-imsg`):**
   - Direct APNs push connection, IDS handle reachability lookup, and **PQ3** post-quantum encryption.
   - Hardware **Secure Enclave BAA** attestation on Apple Silicon M1–M6 Linux — no macOS VM and no remote relay server.
   - Built-in first-run **Setup Wizard** (ADI provisioning, Apple ID sign-in, 2FA, handle registration), **CloudKit sync**, and live **Doctor** diagnostics.
@@ -66,7 +68,7 @@ Measured on **Apple M4 Max** running Linux with Mesa Borealis/Honeykrisp Vulkan 
 | **Active GPU passes** | `2` (3 when floating popover/modal glass sheets are open) |
 | **Idle CPU / GPU usage** | `0.00%` (event-driven waker redraws + partial-redraw tracking) |
 
-At startup, Aurora Messages automatically enables non-compliant Vulkan adapters for Borealis/Honeykrisp (`WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`) and opts out of game frame-generation implicit layers (`DISABLE_MAKO=1`, `DISABLE_LSFGVK=1`) unless you override them in your environment.
+At startup, Enclave automatically enables non-compliant Vulkan adapters for Borealis/Honeykrisp (`WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`) and opts out of game frame-generation implicit layers (`DISABLE_MAKO=1`, `DISABLE_LSFGVK=1`) unless you override them in your environment.
 
 ---
 
@@ -81,8 +83,8 @@ At startup, Aurora Messages automatically enables non-compliant Vulkan adapters 
 ### Build & Install
 
 ```bash
-git clone https://github.com/AxxzyWasTaken/aurora-messages.git
-cd aurora-messages
+git clone https://github.com/AxxzyWasTaken/enclave-messages.git
+cd enclave-messages
 
 # Installs binary, desktop entry, and icon to ~/.local (default)
 ./install.sh
@@ -95,32 +97,35 @@ sudo PREFIX=/usr/local ./install.sh
 
 ```bash
 # Launch live iMessage client (opens Setup Wizard on first run)
-aurora-messages
+enclave-messages
 
 # Try the full Liquid Glass UI offline with sample conversations
-aurora-messages --mock
+enclave-messages --mock
 
 # Override imsg state directory (default: ~/.local/share/imsg)
-aurora-messages --state-dir ~/.local/share/imsg-alt
+enclave-messages --state-dir ~/.local/share/imsg-alt
 
 # Run the 12-scenario headless Visual QA suite
-aurora-messages --qa-capture ./qa-renders
+enclave-messages --qa-capture ./qa-renders
+
+# Export headless stills and animated showcase frames (offline MockBackend)
+enclave-messages --showcase-frames ./showcase-frames
 ```
 
 ---
 
 ## Architecture
 
-Aurora Messages is structured as a 6-crate Rust workspace:
+Enclave is structured as a 6-crate Rust workspace:
 
 | Crate | Responsibility |
 | :--- | :--- |
 | `crates/messages-types` | Shared domain models, `UiState`, `BackendCommand` / `BackendEvent` protocol, `BackendHandle` trait, and offline `MockBackend`. |
 | `crates/messages-theme` | Tahoe Light/Dark design tokens, Liquid Glass presets, Bezier bubble/tail painter, iconography, rich-text layout, async LRU texture cache, and send-effects engine. |
-| `crates/messages-backend` | `LiveImsgBackend` integrating `aurora-imsg`, local message & preferences persistence, `.vcf` contacts store, and Linux desktop notifications. |
+| `crates/messages-backend` | `LiveImsgBackend` integrating `enclave-imsg`, local message & preferences persistence, `.vcf` contacts store, and Linux desktop notifications. |
 | `crates/messages-sidebar-modals` | Floating glass sidebar & pinned grid, conversation header & recipient token bar, Group Info / PQ3 sheet, zoomable lightbox, Settings & Doctor modal, and Setup Wizard. |
 | `crates/messages-timeline-composer` | Virtualized clustered message timeline, message rows, media cards, Tapback glass popover, multiline rich-text composer, and effect picker. |
-| `crates/aurora-messages` | Application entry point, `AuroraMessagesApp` (`rust_glass::App`), global shortcuts, Vulkan environment setup, and headless `--qa-capture` harness. |
+| `crates/enclave-messages` | Application entry point, `EnclaveApp` (`rust_glass::App`), global shortcuts, Vulkan environment setup, and headless `--qa-capture` / `--showcase-frames` harness. |
 
 ---
 
@@ -147,7 +152,7 @@ Aurora Messages is structured as a 6-crate Rust workspace:
 
 - [**MasterKPG/rust-glass**](https://github.com/MasterKPG/rust-glass) — Pure-Rust Vulkan Liquid Glass UI framework.
 - [**ehmo/imsg**](https://github.com/ehmo/imsg) — Upstream Rust iMessage protocol implementation.
-- [**AxxzyWasTaken/aurora-imsg**](https://github.com/AxxzyWasTaken/aurora-imsg) — Apple Silicon Linux SEP BAA + PQ3 fork powering the live backend.
+- [**AxxzyWasTaken/enclave-imsg**](https://github.com/AxxzyWasTaken/enclave-imsg) — Apple Silicon Linux SEP BAA + PQ3 fork powering the live backend.
 
 ## License
 

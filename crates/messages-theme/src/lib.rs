@@ -1,4 +1,4 @@
-//! Visual design system, custom painters, icons, effects, and texture cache for Aurora Messages.
+//! Visual design system, custom painters, icons, effects, and texture cache for Enclave.
 
 pub mod bubble;
 pub mod effects;
@@ -460,7 +460,7 @@ mod tests {
 
         // Write 4 distinct valid PNGs into a temp dir under ~/.cache or std::env::temp_dir
         let tmp_dir = std::env::temp_dir().join(format!(
-            "aurora-messages-theme-test-{}",
+            "enclave-messages-theme-test-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&tmp_dir);
@@ -601,7 +601,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let tmp_dir = std::env::temp_dir().join(format!(
-            "aurora-messages-theme-lru-{}",
+            "enclave-messages-theme-lru-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&tmp_dir);

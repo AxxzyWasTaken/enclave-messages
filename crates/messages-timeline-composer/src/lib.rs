@@ -1,5 +1,5 @@
 //! Virtualized chat timeline, message clustering, Tapback UI, media cards,
-//! and floating Liquid Glass multiline composer for Aurora Messages.
+//! and floating Liquid Glass multiline composer for Enclave.
 
 pub mod clustering;
 pub mod composer;
@@ -149,7 +149,7 @@ mod integration_tests {
         assert!(state.marks.get("tapback_bar").is_some());
         assert!(state.marks.get("tapback_context_menu").is_some());
 
-        // Switch to Aurora Kernel Team group chat and render audio/PDF/URL/Poll/typing rows.
+        // Switch to Silicon Linux Team group chat and render audio/PDF/URL/Poll/typing rows.
         state.active_tapback_target = None;
         state.selected_chat_id = Some(MOCK_GROUP_CHAT.to_owned());
         backend.request_chat_history(MOCK_GROUP_CHAT);
@@ -564,7 +564,7 @@ mod integration_tests {
             .unwrap()
             .as_nanos();
         let tmp_dir = std::env::temp_dir().join(format!(
-            "aurora_messages_clip_test_{}_{uniq}",
+            "enclave_messages_clip_test_{}_{uniq}",
             std::process::id()
         ));
 

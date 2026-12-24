@@ -524,7 +524,7 @@ impl InlineVideoState {
         let waker_bg = self.waker.clone();
 
         let decoder_thread = match thread::Builder::new()
-            .name("aurora-video-decode".to_owned())
+            .name("enclave-video-decode".to_owned())
             .spawn(move || {
                 decode_loop(
                     stdout,

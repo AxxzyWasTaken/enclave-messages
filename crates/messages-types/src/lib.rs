@@ -1,4 +1,4 @@
-//! Frozen shared type contracts and deterministic [`MockBackend`] for Aurora Messages.
+//! Frozen shared type contracts and deterministic [`MockBackend`] for Enclave.
 
 pub mod mock;
 pub mod protocol;
@@ -59,7 +59,7 @@ mod tests {
         let bytes = std::fs::read(&photo_path).expect("procedural PNG must exist");
         assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 
-        // Load Aurora Kernel Team group history
+        // Load Silicon Linux Team group history
         backend.request_chat_history(MOCK_GROUP_CHAT);
         drain_events(&backend, &mut state);
         let grp_msgs = state
@@ -176,7 +176,7 @@ mod tests {
             chat_id: MOCK_GROUP_CHAT.to_owned(),
             recipients: vec![],
             group_id: MOCK_GROUP_CHAT.to_owned(),
-            new_name: "Aurora GPU & Kernel".to_owned(),
+            new_name: "Silicon GPU & Kernel".to_owned(),
         });
         backend.send(BackendCommand::TriggerCloudKitSync);
         backend.send(BackendCommand::RunDoctorCheck {
@@ -190,7 +190,7 @@ mod tests {
                 .find(|c| c.id == MOCK_GROUP_CHAT)
                 .unwrap()
                 .display_title,
-            "Aurora GPU & Kernel"
+            "Silicon GPU & Kernel"
         );
         assert_eq!(state.cloudkit_sync_status.0, 42);
         assert_eq!(state.doctor.live_ids_verified, Some(true));

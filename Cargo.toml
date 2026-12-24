@@ -6,7 +6,7 @@ members = [
     "crates/messages-backend",
     "crates/messages-sidebar-modals",
     "crates/messages-timeline-composer",
-    "crates/aurora-messages",
+    "crates/enclave-messages",
 ]
 
 [workspace.package]

@@ -21,7 +21,7 @@ use crate::state::{
 
 pub const MOCK_SELF_HANDLE: &str = "mailto:me@example.com";
 pub const MOCK_ALICE_CHAT: &str = "mailto:alice@example.com";
-pub const MOCK_GROUP_CHAT: &str = "group:aurora-kernel-team";
+pub const MOCK_GROUP_CHAT: &str = "group:silicon-linux-team";
 pub const MOCK_MAYA_CHAT: &str = "mailto:maya@example.com";
 pub const MOCK_JORDAN_CHAT: &str = "tel:+14085550199";
 pub const MOCK_SAM_CHAT: &str = "mailto:sam@example.com";
@@ -59,11 +59,11 @@ impl MockBackend {
     pub fn with_base_unix_s(base_unix_s: u64) -> Self {
         let (tx, rx) = unbounded();
         let asset_dir = resolve_mock_asset_dir();
-        let alice_photo_path = asset_dir.join("aurora_m4max_glass.png");
+        let alice_photo_path = asset_dir.join("enclave_m4max_glass.png");
         let group_photo_path = asset_dir.join("honeykrisp_trace.png");
 
-        let _ = write_aurora_demo_png(&alice_photo_path, 280, 200, false);
-        let _ = write_aurora_demo_png(&group_photo_path, 280, 180, true);
+        let _ = write_demo_png(&alice_photo_path, 280, 200, false);
+        let _ = write_demo_png(&group_photo_path, 280, 180, true);
 
         let contacts = build_mock_contacts();
         let (chats, messages) = build_mock_chats_and_messages(
@@ -91,7 +91,7 @@ impl MockBackend {
             doctor: doctor.clone(),
         });
 
-        // Pre-seed live typing indicator in the Aurora Kernel Team group chat for QA scenario 04.
+        // Pre-seed live typing indicator in the Silicon Linux Team group chat for QA scenario 04.
         let _ = tx.send(BackendEvent::PeerTyping {
             chat_id: MOCK_GROUP_CHAT.to_owned(),
             sender: MOCK_JORDAN_CHAT.to_owned(),
@@ -134,7 +134,7 @@ impl MockBackend {
             .clone()
     }
 
-    /// Path to the procedural PNG asset used in the Aurora Kernel Team group thread.
+    /// Path to the procedural PNG asset used in the Silicon Linux Team group thread.
     pub fn group_photo_path(&self) -> PathBuf {
         self.inner
             .lock()
@@ -794,11 +794,11 @@ fn build_mock_doctor(asset_dir: &Path) -> DoctorReport {
         login_dsid: Some("1009842155".to_owned()),
         mme_present: true,
         ids_auth_valid_days: Some(342),
-        push_mode: Some("aurora-sep-baa".to_owned()),
+        push_mode: Some("apple-sep-baa".to_owned()),
         push_valid_days: Some(361),
         ids_cert_valid_days: Some(88),
         pq3_fingerprint: Some("PQ3-MLKEM768-4F9A:8B2C:1E70:9D44".to_owned()),
-        aurora_sep_available: true,
+        sep_available: true,
         live_ids_verified: Some(true),
         pcs_messages3_present: true,
     }
@@ -830,7 +830,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_ALICE_CHAT.to_owned(),
             sender: MOCK_ALICE_CHAT.to_owned(),
             is_from_me: false,
-            text: Some("Hey! Testing Aurora Messages on M4 Max Linux.".to_owned()),
+            text: Some("Hey! Testing Enclave on M4 Max Linux.".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(1320)),
@@ -992,7 +992,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: vec![StoredAttachment {
                 guid: "ATT-ALICE-PHOTO-1".to_owned(),
-                filename: Some("aurora_m4max_glass.png".to_owned()),
+                filename: Some("enclave_m4max_glass.png".to_owned()),
                 mime_type: Some("image/png".to_owned()),
                 uti: Some("public.png".to_owned()),
                 mmcs_url: None,
@@ -1150,7 +1150,7 @@ fn build_mock_chats_and_messages(
         },
     ];
 
-    // 2. Aurora Kernel Team (4-person Group Chat covering QA scenarios 04 & 10)
+    // 2. Silicon Linux Team (4-person Group Chat covering QA scenarios 04 & 10)
     let group_participants = vec![
         MOCK_ALICE_CHAT.to_owned(),
         MOCK_MAYA_CHAT.to_owned(),
@@ -1275,7 +1275,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: vec![StoredAttachment {
                 guid: "ATT-GRP-PDF-1".to_owned(),
-                filename: Some("aurora_pq3_architecture.pdf".to_owned()),
+                filename: Some("pq3_architecture.pdf".to_owned()),
                 mime_type: Some("application/pdf".to_owned()),
                 uti: Some("com.adobe.pdf".to_owned()),
                 mmcs_url: None,
@@ -1297,7 +1297,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_GROUP_CHAT.to_owned(),
             sender: MOCK_ALICE_CHAT.to_owned(),
             is_from_me: false,
-            text: Some("https://aurorasilicon.org/blog/m4-max-liquid-glass".to_owned()),
+            text: Some("https://enclave.dev/blog/m4-max-liquid-glass".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(480)),
@@ -1308,18 +1308,18 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: Some(ParsedBalloon::UrlPreview(UrlPreviewPayload {
-                url: "https://aurorasilicon.org/blog/m4-max-liquid-glass".to_owned(),
-                original_url: Some("https://aurorasilicon.org/blog/m4-max-liquid-glass".to_owned()),
-                title: Some("Aurora Silicon — Liquid Glass & PQ3 on M4 Max Linux".to_owned()),
+                url: "https://enclave.dev/blog/m4-max-liquid-glass".to_owned(),
+                original_url: Some("https://enclave.dev/blog/m4-max-liquid-glass".to_owned()),
+                title: Some("Enclave — Liquid Glass & PQ3 on M4 Max Linux".to_owned()),
                 summary: Some(
                     "Zero-idle Wayland rendering at 120 Hz with pure-Rust ML-KEM post-quantum iMessage."
                         .to_owned(),
                 ),
-                site_name: Some("aurorasilicon.org".to_owned()),
+                site_name: Some("enclave.dev".to_owned()),
                 image_data: None,
                 participants: group_participants.clone(),
                 group_id: Some(MOCK_GROUP_CHAT.to_owned()),
-                group_name: Some("Aurora Kernel Team".to_owned()),
+                group_name: Some("Silicon Linux Team".to_owned()),
             })),
             link_preview_image_path: None,
             active_reactions: Vec::new(),
@@ -1344,7 +1344,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: Some(ParsedBalloon::Poll(PollPayload {
-                poll_id: "poll-aurora-01".to_owned(),
+                poll_id: "poll-enclave-01".to_owned(),
                 question: "Next milestone focus?".to_owned(),
                 options: vec![
                     PollOption {
@@ -1538,7 +1538,7 @@ fn build_mock_chats_and_messages(
         },
         ChatSummary {
             id: MOCK_GROUP_CHAT.to_owned(),
-            display_title: "Aurora Kernel Team".to_owned(),
+            display_title: "Silicon Linux Team".to_owned(),
             participants: group_participants,
             is_group: true,
             group_id: Some(MOCK_GROUP_CHAT.to_owned()),
@@ -1653,13 +1653,13 @@ fn resolve_mock_asset_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir)
-        .join("aurora-messages-mock");
+        .join("enclave-messages-mock");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
 /// Generate a valid, vivid procedural RGBA PNG on disk using pure Rust (zero extra dependencies).
-pub fn write_aurora_demo_png(
+pub fn write_demo_png(
     path: &Path,
     width: u32,
     height: u32,
