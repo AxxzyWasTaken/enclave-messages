@@ -417,6 +417,7 @@ fn paint_message_item(
                 vid_w_cap,
                 dl_progress,
                 ctx.video,
+                ctx.state,
                 ctx.backend,
                 ctx.textures,
                 ctx.tokens,

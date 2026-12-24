@@ -554,15 +554,15 @@ pub fn run_qa_capture(out_dir: &Path) -> Result<(), String> {
     {
         let photo = rig.alice_photo_path.clone();
         let draft = rig.app.state.active_draft_mut();
-        draft.text = "Testing 4-line auto-grown Liquid Glass composer on M4 Max!\n\
-                      Inline Reply banner, Subject line, staged photo + PDF chips,\n\
-                      Rich Text formatting (Bold, Italic, Explode text effect),\n\
-                      all springing smoothly at locked 120 Hz."
+        draft.text = "Count me in for Saturday morning!\n\
+                      I can drive if everyone meets at my place around 8:30,\n\
+                      bring jackets since it gets windy by the water,\n\
+                      and we can stop for coffee on the way out."
             .to_owned();
         draft.reply_to_guid = Some("MSG-ALICE-02".to_owned());
         draft.show_subject = true;
-        draft.subject = Some("M4 Max Tahoe Milestone".to_owned());
-        draft.staged_files = vec![photo, PathBuf::from("m4max_notes.pdf")];
+        draft.subject = Some("Saturday Plans".to_owned());
+        draft.staged_files = vec![photo, PathBuf::from("trail_map.pdf")];
         draft.show_rich_toolbar = true;
         draft.active_bold = true;
         draft.active_italic = true;
@@ -592,7 +592,7 @@ pub fn run_qa_capture(out_dir: &Path) -> Result<(), String> {
         draft.active_bold = false;
         draft.active_italic = false;
         draft.active_text_effect = None;
-        draft.text = "Shipping Enclave with Tahoe Liquid Glass! 🎉".to_owned();
+        draft.text = "Happy birthday!! Have the best day ever 🎉".to_owned();
     }
     rig.settle(1.0);
     // Long-press on `send_button` for > 0.38s (26 frames @ 60 Hz) to open Send-with-Effect picker.
@@ -888,15 +888,15 @@ pub fn run_showcase_frames(out_dir: &Path) -> Result<(), String> {
     {
         let photo = rig.alice_photo_path.clone();
         let draft = rig.app.state.active_draft_mut();
-        draft.text = "Testing 4-line auto-grown Liquid Glass composer on M4 Max!\n\
-                      Inline Reply banner, Subject line, staged photo + PDF chips,\n\
-                      Rich Text formatting (Bold, Italic, Explode text effect),\n\
-                      all springing smoothly at locked 120 Hz."
+        draft.text = "Count me in for Saturday morning!\n\
+                      I can drive if everyone meets at my place around 8:30,\n\
+                      bring jackets since it gets windy by the water,\n\
+                      and we can stop for coffee on the way out."
             .to_owned();
         draft.reply_to_guid = Some("MSG-ALICE-02".to_owned());
         draft.show_subject = true;
-        draft.subject = Some("M4 Max Tahoe Milestone".to_owned());
-        draft.staged_files = vec![photo, PathBuf::from("m4max_notes.pdf")];
+        draft.subject = Some("Saturday Plans".to_owned());
+        draft.staged_files = vec![photo, PathBuf::from("trail_map.pdf")];
         draft.show_rich_toolbar = true;
         draft.active_bold = true;
         draft.active_italic = true;
@@ -957,9 +957,9 @@ pub fn run_showcase_frames(out_dir: &Path) -> Result<(), String> {
         let mut count = 0usize;
         if let Some(base) = template {
             for (idx, (from_me, text)) in [
-                (false, "Just watched the photo refract through the top glass capsule!"),
-                (true, "Pure Rust + Vulkan — 2 passes while scrolling, 0% idle CPU."),
-                (false, "Ship it! Hardware SEP BAA + PQ3 feels native on Linux."),
+                (false, "Just got here, walking in now!"),
+                (true, "We're at the corner table by the big window."),
+                (false, "Perfect, see you in a second!"),
             ]
             .into_iter()
             .enumerate()

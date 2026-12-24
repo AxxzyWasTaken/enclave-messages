@@ -560,6 +560,7 @@ pub fn paint_video_card(
     max_width: f32,
     download_progress: Option<f32>,
     video: &mut InlineVideoState,
+    state: &mut UiState,
     backend: &dyn BackendHandle,
     textures: &mut TextureCache,
     tokens: &ThemeTokens,
@@ -574,6 +575,24 @@ pub fn paint_video_card(
     let is_unavailable =
         !is_ready && !is_downloading && (att.has_cloud_asset == Some(false) || att.mmcs_url.is_none());
     let is_playing = is_ready && video.is_playing(&att.guid);
+
+    // Automatically download visible videos in the background (deduplicated per attachment GUID)
+    // so videos appear ready with poster thumbnails without requiring an extra click first.
+    if !is_ready
+        && !is_downloading
+        && !is_unavailable
+        && att
+            .mmcs_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("cloudkit:") || u.starts_with("https://"))
+        && state.auto_download_requested.insert(att.guid.clone())
+    {
+        backend.send(BackendCommand::DownloadAttachment {
+            chat_id: msg.chat_id.clone(),
+            msg_guid: msg.guid.clone(),
+            attachment_guid: att.guid.clone(),
+        });
+    }
 
     let thumb_path = ready_path
         .as_deref()

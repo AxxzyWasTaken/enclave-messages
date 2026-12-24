@@ -2894,6 +2894,58 @@ impl BackendWorker {
                         is_new_incoming: is_new && !is_from_me,
                     });
 
+                    // Automatically download incoming videos (and any images/audio not fetched inline)
+                    // on the non-blocking background MMCS downloader so media & thumbnails appear
+                    // immediately without stalling APNs or requiring a click first.
+                    for att in &stored.attachments {
+                        if att.local_path.is_some()
+                            || att.mmcs_url.as_deref().is_none_or(|u| u.is_empty())
+                        {
+                            continue;
+                        }
+                        let is_media = msg.is_audio_message
+                            || att.mime_type.as_deref().is_some_and(|m| {
+                                let lower = m.to_ascii_lowercase();
+                                lower.starts_with("image/")
+                                    || lower.starts_with("video/")
+                                    || lower.starts_with("audio/")
+                            })
+                            || att.uti.as_deref().is_some_and(|u| {
+                                let lower = u.to_ascii_lowercase();
+                                lower.contains("image")
+                                    || lower.contains("jpeg")
+                                    || lower.contains("png")
+                                    || lower.contains("heic")
+                                    || lower.contains("movie")
+                                    || lower.contains("video")
+                                    || lower.contains("mpeg-4")
+                                    || lower.contains("audio")
+                            })
+                            || att.filename.as_deref().is_some_and(|f| {
+                                let lower = f.to_ascii_lowercase();
+                                lower.ends_with(".heic")
+                                    || lower.ends_with(".heif")
+                                    || lower.ends_with(".jpg")
+                                    || lower.ends_with(".jpeg")
+                                    || lower.ends_with(".png")
+                                    || lower.ends_with(".gif")
+                                    || lower.ends_with(".webp")
+                                    || lower.ends_with(".mov")
+                                    || lower.ends_with(".mp4")
+                                    || lower.ends_with(".m4v")
+                                    || lower.ends_with(".webm")
+                                    || lower.ends_with(".caf")
+                                    || lower.ends_with(".m4a")
+                            });
+                        if is_media {
+                            self.cmd_download_attachment(
+                                chat_id.clone(),
+                                msg_guid.clone(),
+                                att.guid.clone(),
+                            );
+                        }
+                    }
+
                     if is_new
                         && !is_from_me
                         && !self.window_focused

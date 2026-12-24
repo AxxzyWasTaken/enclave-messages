@@ -88,10 +88,10 @@ mod tests {
         assert!(by_phone.matching_chat_ids.iter().any(|id| id == MOCK_JORDAN_CHAT));
 
         // 2. Full-text message search across messages_by_chat
-        let msg_res = filter_chats_and_messages(&state, "pq3", 50);
+        let msg_res = filter_chats_and_messages(&state, "weekend", 50);
         assert!(
             !msg_res.message_hits.is_empty(),
-            "expected full-text hits for 'pq3' in mock dataset"
+            "expected full-text hits for 'weekend' in mock dataset"
         );
         // Verify newest-first ordering and valid UTF-8 match highlight ranges
         for win in msg_res.message_hits.windows(2) {
@@ -101,7 +101,7 @@ mod tests {
             let (s, e) = hit.match_range;
             assert!(s < e && e <= hit.snippet.len());
             assert!(hit.snippet.is_char_boundary(s) && hit.snippet.is_char_boundary(e));
-            assert_eq!(hit.snippet[s..e].to_ascii_lowercase(), "pq3");
+            assert_eq!(hit.snippet[s..e].to_ascii_lowercase(), "weekend");
         }
 
         // 3. Respects max_msg_hits cap and empty query returns empty

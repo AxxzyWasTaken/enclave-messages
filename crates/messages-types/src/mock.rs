@@ -21,7 +21,7 @@ use crate::state::{
 
 pub const MOCK_SELF_HANDLE: &str = "mailto:me@example.com";
 pub const MOCK_ALICE_CHAT: &str = "mailto:alice@example.com";
-pub const MOCK_GROUP_CHAT: &str = "group:silicon-linux-team";
+pub const MOCK_GROUP_CHAT: &str = "group:weekend-plans";
 pub const MOCK_MAYA_CHAT: &str = "mailto:maya@example.com";
 pub const MOCK_JORDAN_CHAT: &str = "tel:+14085550199";
 pub const MOCK_SAM_CHAT: &str = "mailto:sam@example.com";
@@ -59,8 +59,8 @@ impl MockBackend {
     pub fn with_base_unix_s(base_unix_s: u64) -> Self {
         let (tx, rx) = unbounded();
         let asset_dir = resolve_mock_asset_dir();
-        let alice_photo_path = asset_dir.join("enclave_m4max_glass.png");
-        let group_photo_path = asset_dir.join("honeykrisp_trace.png");
+        let alice_photo_path = asset_dir.join("sunset_sky.png");
+        let group_photo_path = asset_dir.join("coast_overlook.png");
 
         let _ = write_demo_png(&alice_photo_path, 280, 200, false);
         let _ = write_demo_png(&group_photo_path, 280, 180, true);
@@ -830,7 +830,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_ALICE_CHAT.to_owned(),
             sender: MOCK_ALICE_CHAT.to_owned(),
             is_from_me: false,
-            text: Some("Hey! Testing Enclave on M4 Max Linux.".to_owned()),
+            text: Some("Hey! Are we still on for coffee later?".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(1320)),
@@ -853,7 +853,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_ALICE_CHAT.to_owned(),
             sender: MOCK_ALICE_CHAT.to_owned(),
             is_from_me: false,
-            text: Some("Liquid Glass at 120 Hz on Wayland looks unreal 🔥".to_owned()),
+            text: Some("That sunset from the rooftop looked unreal 🔥".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(1290)),
@@ -898,7 +898,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_ALICE_CHAT.to_owned(),
             sender: MOCK_SELF_HANDLE.to_owned(),
             is_from_me: true,
-            text: Some("Built pure-Rust PQ3 + WGPU Liquid Glass!".to_owned()),
+            text: Some("Just wrapped up early, heading over now!".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(900)),
@@ -921,7 +921,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_ALICE_CHAT.to_owned(),
             sender: MOCK_SELF_HANDLE.to_owned(),
             is_from_me: true,
-            text: Some("Two render passes while scrolling and 0% idle CPU.".to_owned()),
+            text: Some("Grabbing a table by the window before it fills up.".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(875)),
@@ -944,7 +944,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_ALICE_CHAT.to_owned(),
             sender: MOCK_SELF_HANDLE.to_owned(),
             is_from_me: true,
-            text: Some("Notice the viewport-anchored blue gradient across the cluster.".to_owned()),
+            text: Some("Let me know if you want an iced matcha or a cortado.".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(850)),
@@ -981,7 +981,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_ALICE_CHAT.to_owned(),
             sender: MOCK_ALICE_CHAT.to_owned(),
             is_from_me: false,
-            text: Some("Captured this straight off Honeykrisp Vulkan!".to_owned()),
+            text: Some("Took this on the walk over — the sky went crazy tonight!".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(620)),
@@ -992,7 +992,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: vec![StoredAttachment {
                 guid: "ATT-ALICE-PHOTO-1".to_owned(),
-                filename: Some("enclave_m4max_glass.png".to_owned()),
+                filename: Some("sunset_sky.png".to_owned()),
                 mime_type: Some("image/png".to_owned()),
                 uti: Some("public.png".to_owned()),
                 mmcs_url: None,
@@ -1019,7 +1019,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_ALICE_CHAT.to_owned(),
             sender: MOCK_SELF_HANDLE.to_owned(),
             is_from_me: true,
-            text: Some("Wait until you scroll that photo halfway under the header capsule!".to_owned()),
+            text: Some("Wait till you see the view from the east side too!".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(540)),
@@ -1043,7 +1043,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_ALICE_CHAT.to_owned(),
             sender: MOCK_SELF_HANDLE.to_owned(),
             is_from_me: true,
-            text: Some("Shipped the Liquid Glass renderer at locked 120 Hz on M4 Max.".to_owned()),
+            text: Some("Just parked right around the corner, see you in 5.".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(360)),
@@ -1058,12 +1058,12 @@ fn build_mock_chats_and_messages(
             active_reactions: Vec::new(),
             edits: vec![
                 StoredEdit {
-                    text: "Shipped the initial proto at 60 Hz.".to_owned(),
+                    text: "Leaving the apartment now, see you in 15.".to_owned(),
                     part_index: 0,
                     timestamp_ns: ns(now_s.saturating_sub(350)),
                 },
                 StoredEdit {
-                    text: "Shipped the Liquid Glass proto at 120 Hz.".to_owned(),
+                    text: "Almost there, stuck at the light.".to_owned(),
                     part_index: 0,
                     timestamp_ns: ns(now_s.saturating_sub(320)),
                 },
@@ -1130,7 +1130,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_ALICE_CHAT.to_owned(),
             sender: MOCK_SELF_HANDLE.to_owned(),
             is_from_me: true,
-            text: Some("Ready whenever you want to run the live APNs courier soak!".to_owned()),
+            text: Some("Order's in — grabbed us two croissants too!".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(45)),
@@ -1171,7 +1171,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_GROUP_CHAT.to_owned(),
             sender: MOCK_ALICE_CHAT.to_owned(),
             is_from_me: false,
-            text: Some("Morning team! Ready for the M4 Max compositor + PQ3 check?".to_owned()),
+            text: Some("Morning everyone! Still down for the coast drive on Saturday?".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(1600)),
@@ -1198,7 +1198,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_GROUP_CHAT.to_owned(),
             sender: MOCK_MAYA_CHAT.to_owned(),
             is_from_me: false,
-            text: Some("Latest Honeykrisp 120 Hz frame budget capture:".to_owned()),
+            text: Some("Found this trail overlook about 20 mins past the beach:".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(1420)),
@@ -1209,7 +1209,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: vec![StoredAttachment {
                 guid: "ATT-GRP-PHOTO-1".to_owned(),
-                filename: Some("honeykrisp_trace.png".to_owned()),
+                filename: Some("coast_overlook.png".to_owned()),
                 mime_type: Some("image/png".to_owned()),
                 uti: Some("public.png".to_owned()),
                 mmcs_url: None,
@@ -1264,7 +1264,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_GROUP_CHAT.to_owned(),
             sender: MOCK_SELF_HANDLE.to_owned(),
             is_from_me: true,
-            text: Some("Uploaded the PQ3 & Liquid Glass architecture notes.".to_owned()),
+            text: Some("Uploaded the weekend itinerary and trail map.".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(820)),
@@ -1275,7 +1275,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: vec![StoredAttachment {
                 guid: "ATT-GRP-PDF-1".to_owned(),
-                filename: Some("pq3_architecture.pdf".to_owned()),
+                filename: Some("weekend_itinerary.pdf".to_owned()),
                 mime_type: Some("application/pdf".to_owned()),
                 uti: Some("com.adobe.pdf".to_owned()),
                 mmcs_url: None,
@@ -1297,7 +1297,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_GROUP_CHAT.to_owned(),
             sender: MOCK_ALICE_CHAT.to_owned(),
             is_from_me: false,
-            text: Some("https://enclave.dev/blog/m4-max-liquid-glass".to_owned()),
+            text: Some("https://coastline.example/big-sur-guide".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(480)),
@@ -1308,18 +1308,18 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: Some(ParsedBalloon::UrlPreview(UrlPreviewPayload {
-                url: "https://enclave.dev/blog/m4-max-liquid-glass".to_owned(),
-                original_url: Some("https://enclave.dev/blog/m4-max-liquid-glass".to_owned()),
-                title: Some("Enclave — Liquid Glass & PQ3 on M4 Max Linux".to_owned()),
+                url: "https://coastline.example/big-sur-guide".to_owned(),
+                original_url: Some("https://coastline.example/big-sur-guide".to_owned()),
+                title: Some("Big Sur Weekend Guide — Best Stops & Coffee".to_owned()),
                 summary: Some(
-                    "Zero-idle Wayland rendering at 120 Hz with pure-Rust ML-KEM post-quantum iMessage."
+                    "Scenic overlooks, bakery stops, and sunset spots along Highway 1."
                         .to_owned(),
                 ),
-                site_name: Some("enclave.dev".to_owned()),
+                site_name: Some("coastline.example".to_owned()),
                 image_data: None,
                 participants: group_participants.clone(),
                 group_id: Some(MOCK_GROUP_CHAT.to_owned()),
-                group_name: Some("Silicon Linux Team".to_owned()),
+                group_name: Some("Weekend Plans".to_owned()),
             })),
             link_preview_image_path: None,
             active_reactions: Vec::new(),
@@ -1333,7 +1333,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_GROUP_CHAT.to_owned(),
             sender: MOCK_MAYA_CHAT.to_owned(),
             is_from_me: false,
-            text: Some("Next milestone focus?".to_owned()),
+            text: Some("Where should we grab dinner?".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(180)),
@@ -1344,22 +1344,22 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: Some(ParsedBalloon::Poll(PollPayload {
-                poll_id: "poll-enclave-01".to_owned(),
-                question: "Next milestone focus?".to_owned(),
+                poll_id: "poll-weekend-01".to_owned(),
+                question: "Where should we grab dinner?".to_owned(),
                 options: vec![
                     PollOption {
                         id: "opt-1".to_owned(),
-                        label: "Hardware SEP BAA".to_owned(),
+                        label: "Wood-fired pizza".to_owned(),
                         voters: vec![MOCK_ALICE_CHAT.to_owned(), MOCK_MAYA_CHAT.to_owned()],
                     },
                     PollOption {
                         id: "opt-2".to_owned(),
-                        label: "CloudKit Backlog Sync".to_owned(),
+                        label: "Ramen bar downtown".to_owned(),
                         voters: vec![MOCK_JORDAN_CHAT.to_owned()],
                     },
                     PollOption {
                         id: "opt-3".to_owned(),
-                        label: "iOS 26 Screen Effects".to_owned(),
+                        label: "Tacos by the pier".to_owned(),
                         voters: vec![MOCK_SELF_HANDLE.to_owned()],
                     },
                 ],
@@ -1381,22 +1381,22 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_MAYA_CHAT.to_owned(),
             sender: MOCK_MAYA_CHAT.to_owned(),
             is_from_me: false,
-            text: Some("All 12 headless QA captures passed on Lavapipe!".to_owned()),
-            subject: Some("QA Run".to_owned()),
+            text: Some("Got the cabin booked and the weather looks perfect!".to_owned()),
+            subject: Some("Saturday Trip".to_owned()),
             rich_runs: vec![
                 RichTextRun {
-                    text: "All 12 headless QA captures ".to_owned(),
+                    text: "Got the cabin booked and the weather looks ".to_owned(),
                     bold: false,
                     ..Default::default()
                 },
                 RichTextRun {
-                    text: "passed".to_owned(),
+                    text: "perfect".to_owned(),
                     bold: true,
                     effect: Some(TextEffect::Bloom),
                     ..Default::default()
                 },
                 RichTextRun {
-                    text: " on Lavapipe!".to_owned(),
+                    text: "!".to_owned(),
                     italic: true,
                     ..Default::default()
                 },
@@ -1421,7 +1421,7 @@ fn build_mock_chats_and_messages(
             chat_id: MOCK_MAYA_CHAT.to_owned(),
             sender: MOCK_SELF_HANDLE.to_owned(),
             is_from_me: true,
-            text: Some("Awesome — merging the workspace today.".to_owned()),
+            text: Some("Awesome — bringing the camera and snacks.".to_owned()),
             subject: None,
             rich_runs: Vec::new(),
             timestamp_ns: ns(now_s.saturating_sub(4000)),
@@ -1449,7 +1449,7 @@ fn build_mock_chats_and_messages(
         chat_id: MOCK_JORDAN_CHAT.to_owned(),
         sender: MOCK_JORDAN_CHAT.to_owned(),
         is_from_me: false,
-        text: Some("Did the SEP attestation socket come up cleanly after sleep?".to_owned()),
+        text: Some("Did you end up trying that new bakery on 4th?".to_owned()),
         subject: None,
         rich_runs: Vec::new(),
         timestamp_ns: ns(now_s.saturating_sub(7200)),
@@ -1474,7 +1474,7 @@ fn build_mock_chats_and_messages(
         chat_id: MOCK_SAM_CHAT.to_owned(),
         sender: MOCK_SAM_CHAT.to_owned(),
         is_from_me: false,
-        text: Some("Still on an older Mac here, NGM-EC fallback works smoothly.".to_owned()),
+        text: Some("Just landed! Text me whenever you're free to catch up.".to_owned()),
         subject: None,
         rich_runs: Vec::new(),
         timestamp_ns: ns(now_s.saturating_sub(86_400)),
@@ -1499,7 +1499,7 @@ fn build_mock_chats_and_messages(
         chat_id: MOCK_ELENA_CHAT.to_owned(),
         sender: MOCK_ELENA_CHAT.to_owned(),
         is_from_me: false,
-        text: Some("Can we review the Hyprland damage-tracking benchmarks tomorrow?".to_owned()),
+        text: Some("Are we still on for bouldering tomorrow evening?".to_owned()),
         subject: None,
         rich_runs: Vec::new(),
         timestamp_ns: ns(now_s.saturating_sub(172_800)),
@@ -1538,14 +1538,14 @@ fn build_mock_chats_and_messages(
         },
         ChatSummary {
             id: MOCK_GROUP_CHAT.to_owned(),
-            display_title: "Silicon Linux Team".to_owned(),
+            display_title: "Weekend Plans".to_owned(),
             participants: group_participants,
             is_group: true,
             group_id: Some(MOCK_GROUP_CHAT.to_owned()),
             group_version: 3,
             group_photo_path: None,
             last_message_ns: group_msgs.last().and_then(|m| m.timestamp_ns),
-            last_preview: "Maya: Poll: Next milestone focus?".to_owned(),
+            last_preview: "Maya: Poll: Where should we grab dinner?".to_owned(),
             unread_count: 2,
             encryption: EncryptionTier::Pq3Tetra,
             peer_devices: vec![
