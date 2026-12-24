@@ -1,0 +1,19 @@
+[Unit]
+Description=Aurora Messages Background Sync Daemon
+Documentation=https://github.com/AxxzyWasTaken/aurora-messages
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/aurora-messages --daemon
+Restart=on-failure
+RestartSec=5
+Nice=5
+IOSchedulingClass=best-effort
+MemoryHigh=128M
+MemoryMax=256M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

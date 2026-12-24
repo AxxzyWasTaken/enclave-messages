@@ -18,6 +18,7 @@ USAGE:
     aurora-messages [OPTIONS]
 
 OPTIONS:
+    --daemon               Run headless zero-GPU background sync & notification daemon
     --mock                 Run interactive desktop window backed by offline MockBackend
     --state-dir <PATH>     Override imsg state directory (default: ~/.local/share/imsg)
     --qa-capture <DIR>     Run 12-shot headless Visual QA capture & exit-gate assertions
@@ -26,6 +27,7 @@ OPTIONS:
 
 #[derive(Default)]
 struct CliArgs {
+    daemon: bool,
     mock: bool,
     state_dir: Option<PathBuf>,
     qa_capture: Option<PathBuf>,
@@ -38,6 +40,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => args.show_help = true,
+            "--daemon" => args.daemon = true,
             "--mock" => args.mock = true,
             "--state-dir" => {
                 let val = it
@@ -85,9 +88,6 @@ fn configure_vulkan_env() {
 }
 
 fn main() -> ExitCode {
-    configure_vulkan_env();
-    init_logging();
-
     let cli = match parse_args(std::env::args()) {
         Ok(c) => c,
         Err(err) => {
@@ -100,6 +100,20 @@ fn main() -> ExitCode {
         print!("{HELP_TEXT}");
         return ExitCode::SUCCESS;
     }
+
+    if cli.daemon {
+        init_logging();
+        return match messages_backend::run_sync_daemon(cli.state_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("aurora-messages --daemon failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    configure_vulkan_env();
+    init_logging();
 
     if let Some(dir) = cli.qa_capture {
         return match qa_harness::run_qa_capture(&dir) {
@@ -145,7 +159,24 @@ mod tests {
     #[test]
     fn cli_parser_handles_all_flags() {
         let def = parse_args(["aurora-messages".into()]).unwrap();
-        assert!(!def.mock && !def.show_help && def.state_dir.is_none() && def.qa_capture.is_none());
+        assert!(
+            !def.daemon
+                && !def.mock
+                && !def.show_help
+                && def.state_dir.is_none()
+                && def.qa_capture.is_none()
+        );
+
+        let daemon = parse_args([
+            "aurora-messages".into(),
+            "--daemon".into(),
+            "--state-dir".into(),
+            "/tmp/imsg-daemon".into(),
+        ])
+        .unwrap();
+        assert!(daemon.daemon);
+        assert!(!daemon.mock);
+        assert_eq!(daemon.state_dir, Some(PathBuf::from("/tmp/imsg-daemon")));
 
         let mock = parse_args([
             "aurora-messages".into(),

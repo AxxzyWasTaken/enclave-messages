@@ -9,7 +9,7 @@ usage() {
     cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
 
-Build and install Aurora Messages (binary, desktop entry, and icon).
+Build and install Aurora Messages (binary, desktop entry, icon, and systemd user service).
 
 Options:
   --prefix <DIR>   Installation prefix (default: $PREFIX or ~/.local; e.g. /usr/local)
@@ -87,6 +87,8 @@ APP_DIR="$PREFIX/share/applications"
 ICON_DIR="$PREFIX/share/icons/hicolor/scalable/apps"
 DESKTOP_DST="$APP_DIR/aurora-messages.desktop"
 ICON_DST="$ICON_DIR/aurora-messages.svg"
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+SERVICE_DST="$SYSTEMD_USER_DIR/aurora-messages.service"
 
 echo "==> Installing binary to $BIN_DST"
 install -Dm755 "$BIN_SRC" "$BIN_DST"
@@ -101,7 +103,17 @@ escape_desktop_exec() {
     printf '"%s"' "$s"
 }
 
+escape_systemd_exec() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//\$/\$\$}"
+    s="${s//%/%%}"
+    printf '"%s"' "$s"
+}
+
 EXEC_QUOTED="$(escape_desktop_exec "$BIN_DST")"
+SYSTEMD_EXEC_QUOTED="$(escape_systemd_exec "$BIN_DST")"
 
 echo "==> Installing desktop entry to $DESKTOP_DST"
 mkdir -p "$APP_DIR"
@@ -119,6 +131,19 @@ chmod 644 "$DESKTOP_DST"
 echo "==> Installing icon to $ICON_DST"
 install -Dm644 "$SCRIPT_DIR/data/aurora-messages.svg" "$ICON_DST"
 
+echo "==> Installing systemd user service to $SERVICE_DST"
+mkdir -p "$SYSTEMD_USER_DIR"
+{
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == ExecStart=* ]]; then
+            printf 'ExecStart=%s --daemon\n' "$SYSTEMD_EXEC_QUOTED"
+        else
+            printf '%s\n' "$line"
+        fi
+    done < "$SCRIPT_DIR/contrib/aurora-messages.service"
+} > "$SERVICE_DST"
+chmod 644 "$SERVICE_DST"
+
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
 fi
@@ -132,6 +157,11 @@ echo "Installed Aurora Messages:"
 echo "  Binary:  $BIN_DST"
 echo "  Desktop: $DESKTOP_DST"
 echo "  Icon:    $ICON_DST"
+echo "  Service: $SERVICE_DST"
+echo ""
+echo "To enable background sync & desktop notifications on login:"
+echo "  systemctl --user daemon-reload"
+echo "  systemctl --user enable --now aurora-messages.service"
 
 case ":$PATH:" in
     *":$PREFIX/bin:"*) ;;

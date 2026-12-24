@@ -66,13 +66,14 @@ use crate::contacts::{
     ContactsStore, color_seed_for_uri, detect_image_ext, format_handle_display,
     maybe_convert_heic_to_png,
 };
+use crate::daemon::GuiLeaseGuard;
 use crate::desktop::{DesktopNotifier, ensure_dir_0700, load_ui_prefs, write_atomic_0600};
 
 const MSG_ZONE: &str = "messageManateeZone";
 const ATTACHMENTS_DIRNAME: &str = "attachments";
 const DELETED_CHATS_FILENAME: &str = "deleted_chats.json";
 const APPLE_EPOCH_OFFSET_SECS: u64 = 978_307_200;
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(240);
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(240);
 const STORE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 const FAST_SYNC_MSG_PAGES: usize = 8;
 const FAST_SYNC_ATT_PAGES: usize = 12;
@@ -192,12 +193,12 @@ struct ImsgConfig {
 }
 
 /// Active APNs courier + IDS signing key bundle.
-struct CourierBundle {
-    lifecycle: CourierLifecycle,
-    messenger: Messenger,
-    ids_cert: Vec<u8>,
-    ids_key: RsaPrivateKey,
-    sep_baa_active: bool,
+pub(crate) struct CourierBundle {
+    pub(crate) lifecycle: CourierLifecycle,
+    pub(crate) messenger: Messenger,
+    pub(crate) ids_cert: Vec<u8>,
+    pub(crate) ids_key: RsaPrivateKey,
+    pub(crate) sep_baa_active: bool,
 }
 
 /// Pending Apple ID credentials held briefly in RAM during 2FA submission (cleared immediately after).
@@ -411,6 +412,9 @@ struct BackendWorker {
     next_reconnect_at: Option<Instant>,
     last_keepalive_at: Instant,
     shutdown: bool,
+    // Kept as the last field so APNs (`bundle`), `store`, and media worker drop before
+    // `gui_active.lock` is released back to any paused background sync daemon.
+    _gui_lease: Option<GuiLeaseGuard>,
 }
 
 impl BackendWorker {
@@ -421,6 +425,7 @@ impl BackendWorker {
         waker: Option<Waker>,
     ) -> Self {
         let _ = ensure_dir_0700(&state_dir);
+        let gui_lease = GuiLeaseGuard::acquire(&state_dir);
         let mut store = LocalStore::open(&state_dir).unwrap_or_else(|err| {
             log::warn!(
                 "Failed to open LocalStore at {}: {err}; starting with fresh store",
@@ -504,6 +509,7 @@ impl BackendWorker {
             next_reconnect_at: None,
             last_keepalive_at: Instant::now(),
             shutdown: false,
+            _gui_lease: gui_lease,
         }
     }
 
@@ -563,6 +569,12 @@ impl BackendWorker {
         }
     }
 
+    fn finish_shutdown(&mut self) {
+        self.flush_store_now();
+        self.bundle = None;
+        self.shutdown_media_worker();
+    }
+
     fn run(&mut self) {
         // 1. Compute Doctor report & emit InitialSnapshot IMMEDIATELY so UI paints instantaneously.
         let doctor = compute_doctor_report(&self.state_dir, false);
@@ -613,8 +625,7 @@ impl BackendWorker {
             while let Ok(msg) = self.cmd_rx.try_recv() {
                 self.handle_worker_msg(msg);
                 if self.shutdown {
-                    self.flush_store_now();
-                    self.shutdown_media_worker();
+                    self.finish_shutdown();
                     return;
                 }
             }
@@ -628,8 +639,7 @@ impl BackendWorker {
                     recv(self.cmd_rx) -> msg => match msg {
                         Ok(m) => self.handle_worker_msg(m),
                         Err(_) => {
-                            self.flush_store_now();
-                            self.shutdown_media_worker();
+                            self.finish_shutdown();
                             return;
                         }
                     },
@@ -656,8 +666,7 @@ impl BackendWorker {
                                 continue;
                             }
                             Err(_) => {
-                                self.flush_store_now();
-                                self.shutdown_media_worker();
+                                self.finish_shutdown();
                                 return;
                             }
                         },
@@ -726,8 +735,7 @@ impl BackendWorker {
                 }
             }
         }
-        self.flush_store_now();
-        self.shutdown_media_worker();
+        self.finish_shutdown();
     }
 
     fn attempt_connect(&mut self) {
@@ -4977,7 +4985,7 @@ fn reconstruct_attachment_xml(att: &StoredAttachment) -> Option<AttachmentXml> {
     })
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -4986,7 +4994,12 @@ fn now_unix_secs() -> u64 {
 
 /// Append a secret-free wire decode diagnostic (command code, sorted top-level plist key names,
 /// and error summary — never message text or handles) to `<state_dir>/wire_errors.log` (`0600`).
-fn append_redacted_wire_error(state_dir: &Path, command: i64, outer_keys: &[String], error: &str) {
+pub(crate) fn append_redacted_wire_error(
+    state_dir: &Path,
+    command: i64,
+    outer_keys: &[String],
+    error: &str,
+) {
     let path = state_dir.join("wire_errors.log");
     const MAX_LOG_BYTES: u64 = 256 * 1024;
     let truncate = std::fs::metadata(&path)
@@ -5030,7 +5043,7 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn now_unix_ns() -> u64 {
+pub(crate) fn now_unix_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -5038,7 +5051,7 @@ fn now_unix_ns() -> u64 {
 }
 
 /// Convert Apple Cocoa epoch nanoseconds (since 2001-01-01) to Unix epoch nanoseconds if needed.
-fn normalize_timestamp_ns(ts: u64) -> u64 {
+pub(crate) fn normalize_timestamp_ns(ts: u64) -> u64 {
     // Timestamps below 2017-07-14 in Unix ns (~1.5e18) are Apple Cocoa ns (~0.0..1.0e18).
     if ts > 0 && ts < 1_500_000_000_000_000_000 {
         ts.saturating_add(APPLE_EPOCH_OFFSET_SECS.saturating_mul(1_000_000_000))
@@ -5051,7 +5064,7 @@ fn days_remaining(not_after: u64, now_s: u64) -> i64 {
     (not_after as i64 - now_s as i64) / 86_400
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -5082,7 +5095,7 @@ fn hex_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn base64_encode_standard(input: &[u8]) -> String {
+pub(crate) fn base64_encode_standard(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -5186,7 +5199,7 @@ fn save_deleted_chats(dir: &Path, deleted: &HashSet<String>) -> io::Result<()> {
     write_atomic_0600(&dir.join(DELETED_CHATS_FILENAME), body.as_bytes())
 }
 
-fn resolve_handle_opt(dir: &Path) -> Option<String> {
+pub(crate) fn resolve_handle_opt(dir: &Path) -> Option<String> {
     if let Ok(h) = std::env::var("IMSG_HANDLE") {
         let trimmed = h.trim();
         if !trimmed.is_empty() {
@@ -5199,7 +5212,7 @@ fn resolve_handle_opt(dir: &Path) -> Option<String> {
         .map(|h| normalize_handle(&h))
 }
 
-fn has_courier_credentials(dir: &Path) -> bool {
+pub(crate) fn has_courier_credentials(dir: &Path) -> bool {
     let has_push = dir.join("push_identity.json").exists()
         || (dir.join("push_cert.der").exists() && dir.join("push_key.der").exists());
     has_push
@@ -5261,7 +5274,7 @@ fn insert_alias(set: &mut HashSet<String>, raw: &str) {
     }
 }
 
-fn load_self_aliases(dir: &Path, self_handle: Option<&str>) -> HashSet<String> {
+pub(crate) fn load_self_aliases(dir: &Path, self_handle: Option<&str>) -> HashSet<String> {
     let mut aliases = HashSet::new();
     let cfg = load_imsg_config(dir);
     for h in &cfg.confirmed_handles {
@@ -6328,7 +6341,7 @@ fn run_cloudkit_media_worker(
     }
 }
 
-fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<CourierBundle> {
+pub(crate) fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<CourierBundle> {
     let (push_cert, push_key, push_token, push_from_json, sep_baa_active) =
         if let Some(push) = PushIdentity::load_json(&dir.join("push_identity.json"))? {
             let is_sep = push.is_aurora_sep_baa();

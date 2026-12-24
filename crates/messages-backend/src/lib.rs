@@ -2,12 +2,17 @@
 //! and Wayland desktop notifications.
 
 pub mod contacts;
+pub mod daemon;
 pub mod desktop;
 pub mod live_backend;
 
 pub use contacts::{
     CONTACTS_FILENAME, ContactsStore, color_seed_for_uri, format_email_display,
     format_handle_display, format_phone_number,
+};
+pub use daemon::{
+    DAEMON_CTL_SOCKET_FILENAME, DAEMON_LOCK_FILENAME, GUI_ACTIVE_LOCK_FILENAME, GuiLeaseGuard,
+    is_gui_active, run_sync_daemon,
 };
 pub use desktop::{
     DesktopNotifier, PersistedUiPrefs, UI_STATE_FILENAME, load_ui_prefs, save_ui_prefs,
