@@ -15,8 +15,8 @@ use rust_glass::prelude::{
 };
 
 use crate::helpers::{
-    color_seed_for, compute_pinned_grid_layout, filter_chats_and_messages, find_contact,
-    first_name_label, paint_chat_avatar, truncate_chars,
+    SearchResults, color_seed_for, compute_pinned_grid_layout, filter_chats_and_messages,
+    find_contact, first_name_label, paint_chat_avatar, truncate_chars,
 };
 
 /// Persistent UI controller state for the floating Liquid Glass left sidebar.
@@ -39,6 +39,9 @@ pub struct SidebarState {
     dragging_pin_index: Option<usize>,
     /// Cached widget id of the search `TextEdit` for keyboard focus routing.
     search_field_id: Option<Id>,
+    /// Memoized sidebar search results keyed by `(query, chats, loaded_msgs, contacts)`.
+    cached_search_key: Option<(String, usize, usize, usize)>,
+    cached_search_results: SearchResults,
 }
 
 impl SidebarState {
@@ -253,7 +256,20 @@ pub fn paint_sidebar(
 
             // ---- 3. Search Results OR Pinned Grid + Virtualized Conversation List ----
             if !state.search_query.trim().is_empty() {
-                let results = filter_chats_and_messages(state, &state.search_query, 50);
+                let loaded_msgs: usize =
+                    state.messages_by_chat.values().map(Vec::len).sum();
+                let search_key = (
+                    state.search_query.clone(),
+                    state.chats.len(),
+                    loaded_msgs,
+                    state.contacts.len(),
+                );
+                if sidebar.cached_search_key.as_ref() != Some(&search_key) {
+                    sidebar.cached_search_results =
+                        filter_chats_and_messages(state, &state.search_query, 50);
+                    sidebar.cached_search_key = Some(search_key);
+                }
+                let results = &sidebar.cached_search_results;
                 ScrollArea::new()
                     .id("sidebar_search_scroll")
                     .height(body_height)

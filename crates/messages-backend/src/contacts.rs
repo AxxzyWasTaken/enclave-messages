@@ -12,6 +12,9 @@ use crate::desktop::{ensure_dir_0700, write_atomic_0600};
 /// Filename inside the state directory storing local contact mappings.
 pub const CONTACTS_FILENAME: &str = "contacts.json";
 
+/// Filename inside the state directory storing the incremental iCloud CardDAV sync token (`0600`).
+pub const CARDDAV_SYNC_TOKEN_FILENAME: &str = "carddav_sync_token";
+
 /// Compute a deterministic monogram gradient index (`0..7`) for any handle URI.
 pub fn color_seed_for_uri(uri: &str) -> u8 {
     let norm = normalize_handle(uri);
@@ -162,6 +165,35 @@ impl ContactsStore {
         self.state_dir.join(CONTACTS_FILENAME)
     }
 
+    /// State directory backing this contact store.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Load persisted optional iCloud CardDAV `sync-token` from `$state_dir/carddav_sync_token`.
+    pub fn load_carddav_sync_token(&self) -> Option<String> {
+        std::fs::read_to_string(self.state_dir.join(CARDDAV_SYNC_TOKEN_FILENAME))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Persist (or clear) the optional iCloud CardDAV `sync-token` at `$state_dir/carddav_sync_token` (`0600`).
+    pub fn save_carddav_sync_token(&self, token: Option<&str>) -> io::Result<()> {
+        let path = self.state_dir.join(CARDDAV_SYNC_TOKEN_FILENAME);
+        match token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => {
+                ensure_dir_0700(&self.state_dir)?;
+                write_atomic_0600(&path, tok.as_bytes())
+            }
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
     /// Persist `contacts.json` atomically with mode `0600` inside a `0700` state directory.
     pub fn save(&self) -> io::Result<()> {
         ensure_dir_0700(&self.state_dir)?;
@@ -175,11 +207,140 @@ impl ContactsStore {
         &self.entries
     }
 
-    /// Look up a contact by raw or normalized URI.
+    /// Look up a contact by exact URI, normalized URI, case-insensitive match,
+    /// or unambiguous last-10-digit phone suffix (bridging national vs E.164 CardDAV numbers).
+    pub fn find_contact(&self, uri: &str) -> Option<&ContactEntry> {
+        if let Some(entry) = self.entries.get(uri) {
+            return Some(entry);
+        }
+        let normalized = normalize_handle(uri);
+        if let Some(entry) = self.entries.get(&normalized) {
+            return Some(entry);
+        }
+        if let Some((_, entry)) = self
+            .entries
+            .iter()
+            .find(|(k, _)| normalize_handle(k).eq_ignore_ascii_case(&normalized))
+        {
+            return Some(entry);
+        }
+        let raw = normalized.strip_prefix("tel:").unwrap_or(&normalized);
+        if !raw.contains('@') {
+            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 9 {
+                let suffix = &digits[digits.len().saturating_sub(10)..];
+                let mut found: Option<&ContactEntry> = None;
+                for (k, entry) in &self.entries {
+                    let kr = k.strip_prefix("tel:").unwrap_or(k);
+                    if kr.contains('@') {
+                        continue;
+                    }
+                    let kd: String = kr.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if kd.len() >= 9 && &kd[kd.len().saturating_sub(10)..] == suffix {
+                        if found.is_some() {
+                            return None; // ambiguous suffix
+                        }
+                        found = Some(entry);
+                    }
+                }
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Look up a contact by raw or normalized URI (supports unambiguous phone suffix matching).
     pub fn get(&self, uri: &str) -> Option<&ContactEntry> {
-        self.entries
-            .get(uri)
-            .or_else(|| self.entries.get(&normalize_handle(uri)))
+        self.find_contact(uri)
+    }
+
+    /// Merge lower-priority shared iMessage nickname data (from `com.apple.messages.nicknames`)
+    /// into the contact directory without overwriting existing user or CardDAV display names or avatars.
+    ///
+    /// Returns `true` if any contact entry was created or updated.
+    pub fn merge_nickname_fallback(
+        &mut self,
+        uri: &str,
+        display_name: Option<&str>,
+        avatar_path: Option<PathBuf>,
+    ) -> bool {
+        let norm = normalize_handle(uri);
+        if norm.is_empty() {
+            return false;
+        }
+        let clean_name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let valid_avatar = avatar_path.filter(|p| p.exists());
+        if clean_name.is_none() && valid_avatar.is_none() {
+            return false;
+        }
+
+        if let Some(existing_key) = self.find_contact(&norm).map(|e| e.uri.clone()) {
+            if let Some(entry) = self.entries.get_mut(&existing_key) {
+                let mut changed = false;
+                let existing_is_placeholder = entry.display_name.trim().is_empty()
+                    || entry.display_name.eq_ignore_ascii_case(&entry.uri)
+                    || entry.display_name == format_handle_display(&entry.uri);
+                if existing_is_placeholder {
+                    if let Some(name) = clean_name {
+                        entry.display_name = name;
+                        changed = true;
+                    }
+                }
+                let has_live_avatar = entry.avatar_path.as_deref().is_some_and(Path::exists);
+                if !has_live_avatar {
+                    if let Some(path) = valid_avatar {
+                        entry.avatar_path = Some(path);
+                        changed = true;
+                    }
+                }
+                return changed;
+            }
+        }
+
+        let final_name = clean_name.unwrap_or_else(|| format_handle_display(&norm));
+        let entry = ContactEntry {
+            uri: norm.clone(),
+            display_name: final_name,
+            nickname: None,
+            avatar_path: valid_avatar,
+            color_seed: color_seed_for_uri(&norm),
+        };
+        self.upsert(entry).is_some()
+    }
+
+    /// Merge entries from another [`ContactsStore`] (e.g. background CardDAV sync) into `self`,
+    /// preserving any existing user-provided avatar or nickname if the incoming entry lacks one.
+    pub fn merge_synced_entries(&mut self, incoming: HashMap<String, ContactEntry>) -> usize {
+        let mut merged = 0usize;
+        for (k, mut entry) in incoming {
+            let norm = normalize_handle(if entry.uri.trim().is_empty() {
+                &k
+            } else {
+                &entry.uri
+            });
+            if norm.is_empty() {
+                continue;
+            }
+            entry.uri = norm.clone();
+            if let Some(existing) = self.entries.get(&norm) {
+                if entry.nickname.is_none() {
+                    entry.nickname = existing.nickname.clone();
+                }
+                if entry.avatar_path.is_none() {
+                    entry.avatar_path = existing.avatar_path.clone();
+                }
+                if entry.display_name.trim().is_empty() {
+                    entry.display_name = existing.display_name.clone();
+                }
+            }
+            if self.upsert(entry).is_some() {
+                merged += 1;
+            }
+        }
+        merged
     }
 
     /// Insert or update a contact entry, normalizing its URI and guaranteeing a valid `color_seed`.
@@ -211,7 +372,7 @@ impl ContactsStore {
 
     /// Resolve a user-friendly display name for `uri`, falling back to clean phone/email formatting.
     pub fn display_name_for(&self, uri: &str) -> String {
-        if let Some(entry) = self.get(uri) {
+        if let Some(entry) = self.find_contact(uri) {
             if let Some(nick) = entry.nickname.as_deref().filter(|s| !s.trim().is_empty()) {
                 return nick.to_owned();
             }
@@ -226,13 +387,33 @@ impl ContactsStore {
     ///
     /// Returns the number of normalized handle entries imported.
     pub fn import_vcard_str(&mut self, content: &str) -> usize {
-        let unfolded = unfold_vcard_lines(content);
+        self.import_vcard_with_photo_fetcher(content, |_| None)
+    }
+
+    /// Parse a vCard (`.vcf`) document and upsert all discovered phone & email handles,
+    /// supporting both inline base64 `PHOTO` values and remote `PHOTO;VALUE=uri:...` URLs
+    /// (such as Apple's `https://gateway.icloud.com/contacts/...` CardDAV photos).
+    ///
+    /// Remote photos are cached by `X-IMAGEHASH` (or URI hash) under
+    /// `$state_dir/avatars/avatar_<hash>.<ext>` (`0600`), converted from HEIC to PNG when
+    /// needed, and never re-downloaded if a cached file already exists on disk.
+    pub fn import_vcard_with_photo_fetcher<F>(
+        &mut self,
+        vcf_text: &str,
+        mut fetch_photo_uri: F,
+    ) -> usize
+    where
+        F: FnMut(&str) -> Option<Vec<u8>>,
+    {
+        let unfolded = unfold_vcard_lines(vcf_text);
         let mut imported = 0usize;
         let mut in_card = false;
         let mut fn_name: Option<String> = None;
         let mut n_name: Option<String> = None;
         let mut nickname: Option<String> = None;
         let mut photo_bytes: Option<(Vec<u8>, &'static str)> = None;
+        let mut photo_uri: Option<String> = None;
+        let mut image_hash: Option<String> = None;
         let mut handles: Vec<String> = Vec::new();
 
         let flush_card = |store: &mut ContactsStore,
@@ -240,23 +421,55 @@ impl ContactsStore {
                           n_name: &mut Option<String>,
                           nickname: &mut Option<String>,
                           photo_bytes: &mut Option<(Vec<u8>, &'static str)>,
-                          handles: &mut Vec<String>|
+                          photo_uri: &mut Option<String>,
+                          image_hash: &mut Option<String>,
+                          handles: &mut Vec<String>,
+                          fetch_photo_uri: &mut F|
          -> usize {
             let display = fn_name
                 .take()
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| n_name.take().filter(|s| !s.trim().is_empty()));
             let nick = nickname.take().filter(|s| !s.trim().is_empty());
-            let photo = photo_bytes.take();
-            let mut count = 0usize;
-            for raw_handle in handles.drain(..) {
-                let norm = normalize_handle(&raw_handle);
-                if norm.is_empty() {
-                    continue;
+            let inline_photo = photo_bytes.take();
+            let remote_uri = photo_uri.take();
+            let img_hash = image_hash.take();
+
+            let collected_handles: Vec<String> = handles
+                .drain(..)
+                .map(|h| normalize_handle(&h))
+                .filter(|h| !h.is_empty())
+                .collect();
+            if collected_handles.is_empty() {
+                return 0;
+            }
+
+            // Resolve a single shared avatar path for all handles on this card.
+            let card_avatar: Option<PathBuf> = if let Some((bytes, ext)) = inline_photo {
+                let cache_key = img_hash
+                    .as_deref()
+                    .unwrap_or_else(|| collected_handles[0].as_str());
+                store.save_avatar_for_key(cache_key, &bytes, ext).ok()
+            } else if let Some(uri) = remote_uri {
+                let cache_key = img_hash.as_deref().unwrap_or(uri.as_str());
+                if let Some(cached) = store.find_cached_avatar_for_key(cache_key) {
+                    Some(cached)
+                } else if let Some(bytes) = fetch_photo_uri(&uri) {
+                    if (16..=imsg::carddav::MAX_CONTACT_PHOTO_BYTES).contains(&bytes.len()) {
+                        let ext = detect_image_ext(&bytes, "jpg");
+                        store.save_avatar_for_key(cache_key, &bytes, ext).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
-                let saved_avatar = photo.as_ref().and_then(|(bytes, ext)| {
-                    store.save_avatar_bytes(&norm, bytes, ext).ok()
-                });
+            } else {
+                None
+            };
+
+            let mut count = 0usize;
+            for norm in collected_handles {
                 let existing = store.entries.get(&norm).cloned();
                 let final_name = display
                     .clone()
@@ -268,7 +481,8 @@ impl ContactsStore {
                     nickname: nick
                         .clone()
                         .or_else(|| existing.as_ref().and_then(|e| e.nickname.clone())),
-                    avatar_path: saved_avatar
+                    avatar_path: card_avatar
+                        .clone()
                         .or_else(|| existing.as_ref().and_then(|e| e.avatar_path.clone())),
                     color_seed: existing
                         .as_ref()
@@ -293,6 +507,8 @@ impl ContactsStore {
                 n_name = None;
                 nickname = None;
                 photo_bytes = None;
+                photo_uri = None;
+                image_hash = None;
                 handles.clear();
                 continue;
             }
@@ -304,7 +520,10 @@ impl ContactsStore {
                         &mut n_name,
                         &mut nickname,
                         &mut photo_bytes,
+                        &mut photo_uri,
+                        &mut image_hash,
                         &mut handles,
+                        &mut fetch_photo_uri,
                     );
                 }
                 in_card = false;
@@ -398,10 +617,20 @@ impl ContactsStore {
                         handles.push(cleaned.to_owned());
                     }
                 }
+                "X-IMAGEHASH" => {
+                    let v = raw_val.trim();
+                    if !v.is_empty() {
+                        image_hash = Some(v.to_owned());
+                    }
+                }
                 "PHOTO" => {
                     if photo_bytes.is_none() {
                         if let Some(parsed_photo) = decode_vcard_photo(&params, raw_val) {
                             photo_bytes = Some(parsed_photo);
+                        } else if photo_uri.is_none() {
+                            if let Some(uri) = parse_vcard_photo_uri(&params, raw_val) {
+                                photo_uri = Some(uri);
+                            }
                         }
                     }
                 }
@@ -420,18 +649,134 @@ impl ContactsStore {
         Ok(count)
     }
 
-    fn save_avatar_bytes(&self, uri: &str, bytes: &[u8], ext: &str) -> io::Result<PathBuf> {
+    fn find_cached_avatar_for_key(&self, cache_key: &str) -> Option<PathBuf> {
+        let avatars_dir = self.state_dir.join("avatars");
+        let h = fnv1a_64_lower(cache_key);
+        for ext in ["png", "jpg", "webp", "gif"] {
+            let p = avatars_dir.join(format!("avatar_{h:016x}.{ext}"));
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn save_avatar_for_key(&self, cache_key: &str, bytes: &[u8], ext: &str) -> io::Result<PathBuf> {
         let avatars_dir = self.state_dir.join("avatars");
         ensure_dir_0700(&avatars_dir)?;
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in uri.as_bytes() {
-            h ^= u64::from(b.to_ascii_lowercase());
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        let h = fnv1a_64_lower(cache_key);
         let path = avatars_dir.join(format!("avatar_{h:016x}.{ext}"));
         write_atomic_0600(&path, bytes)?;
-        Ok(path)
+        Ok(maybe_convert_heic_to_png(&path, None, bytes))
     }
+
+    /// Save a shared iMessage nickname avatar under `$state_dir/avatars/nick_<hash>.<ext>` (`0600`),
+    /// converting HEIC -> PNG when needed.
+    pub fn save_nickname_avatar_bytes(&self, key: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        let avatars_dir = self.state_dir.join("avatars");
+        ensure_dir_0700(&avatars_dir)?;
+        let h = fnv1a_64_lower(key);
+        let ext = detect_image_ext(bytes, "jpg");
+        let path = avatars_dir.join(format!("nick_{h:016x}.{ext}"));
+        write_atomic_0600(&path, bytes)?;
+        Ok(maybe_convert_heic_to_png(&path, None, bytes))
+    }
+}
+
+fn fnv1a_64_lower(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Detect image file extension from magic bytes, falling back to `hint_ext`.
+pub(crate) fn detect_image_ext(bytes: &[u8], hint_ext: &'static str) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "webp"
+    } else if bytes.starts_with(b"GIF8") {
+        "gif"
+    } else if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1")
+    {
+        "heic"
+    } else {
+        hint_ext
+    }
+}
+
+/// Convert Apple HEIC/HEIF photos into PNG (`0600`) using `heif-dec` or `ffmpeg` so inline
+/// image and avatar textures decode natively.
+pub(crate) fn maybe_convert_heic_to_png(
+    saved: &Path,
+    mime_opt: Option<&str>,
+    bytes: &[u8],
+) -> PathBuf {
+    let is_heic_ext = saved
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("heic") || e.eq_ignore_ascii_case("heif"));
+    let is_heic_mime = mime_opt.is_some_and(|m| {
+        let lower = m.to_ascii_lowercase();
+        lower.contains("heic") || lower.contains("heif")
+    });
+    let is_heic_magic = bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1");
+    if !(is_heic_ext || is_heic_mime || is_heic_magic) {
+        return saved.to_path_buf();
+    }
+    let png_path = saved.with_extension("png");
+    if png_path.exists() {
+        return png_path;
+    }
+    let converted = std::process::Command::new("heif-dec")
+        .arg(saved)
+        .arg(&png_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success() && png_path.exists())
+        || std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(saved)
+            .args(["-frames:v", "1"])
+            .arg(&png_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success() && png_path.exists());
+    if converted {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&png_path, std::fs::Permissions::from_mode(0o600));
+        }
+        return png_path;
+    }
+    saved.to_path_buf()
+}
+
+fn parse_vcard_photo_uri(params: &[&str], raw_val: &str) -> Option<String> {
+    let has_value_uri = params.iter().any(|p| {
+        let up = p.trim().to_ascii_uppercase();
+        up == "VALUE=URI" || up == "VALUE=URL"
+    });
+    let unescaped = imsg::carddav::xml_unescape(&unescape_vcard_value(raw_val))
+        .replace("\\:", ":")
+        .trim()
+        .to_owned();
+    if unescaped.starts_with("https://") || (has_value_uri && unescaped.starts_with("http://")) {
+        return Some(unescaped);
+    }
+    None
 }
 
 fn decode_vcard_photo(params: &[&str], raw_val: &str) -> Option<(Vec<u8>, &'static str)> {
@@ -483,17 +828,7 @@ fn decode_vcard_photo(params: &[&str], raw_val: &str) -> Option<(Vec<u8>, &'stat
     if bytes.len() < 16 || bytes.len() > 8 * 1024 * 1024 {
         return None;
     }
-    let ext = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "png"
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "jpg"
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        "webp"
-    } else if bytes.starts_with(b"GIF8") {
-        "gif"
-    } else {
-        hint_ext
-    };
+    let ext = detect_image_ext(&bytes, hint_ext);
     Some((bytes, ext))
 }
 
@@ -607,6 +942,8 @@ fn clean_vcard_tel(raw: &str) -> String {
     }
     if has_plus {
         format!("+{digits}")
+    } else if digits.starts_with("00") && digits.len() > 4 {
+        format!("+{}", &digits[2..])
     } else {
         digits
     }
@@ -731,5 +1068,126 @@ mod tests {
             format_handle_display("mailto:Alice@Example.COM"),
             "alice@example.com"
         );
+    }
+
+    #[test]
+    fn carddav_photo_uri_fetch_caching_00_tel_and_sync_token() {
+        let dir = temp_dir("carddav-photo");
+        let mut store = ContactsStore::empty(&dir);
+        // Minimal valid 20-byte PNG-prefixed bytes (>= 16 bytes)
+        let fake_png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 1,
+        ];
+        let vcf = concat!(
+            "BEGIN:VCARD\r\n",
+            "VERSION:3.0\r\n",
+            "FN:Lukas Weber\r\n",
+            "TEL;TYPE=CELL:0049 151 23456789\r\n",
+            "EMAIL:Lukas@Example.DE\r\n",
+            "X-IMAGEHASH:abc123hash==\r\n",
+            "PHOTO;TYPE=JPEG;VALUE=uri:https://gateway.icloud.com/contacts/123/ck/card/1?a=1&amp;b=2\r\n",
+            "END:VCARD\r\n"
+        );
+
+        let mut fetched_urls: Vec<String> = Vec::new();
+        let imported = store.import_vcard_with_photo_fetcher(vcf, |url| {
+            fetched_urls.push(url.to_owned());
+            Some(fake_png.clone())
+        });
+        assert_eq!(imported, 2);
+        assert_eq!(fetched_urls.len(), 1);
+        assert_eq!(
+            fetched_urls[0],
+            "https://gateway.icloud.com/contacts/123/ck/card/1?a=1&b=2"
+        );
+
+        let tel_entry = store.find_contact("tel:+4915123456789").expect("0049 normalized to +49");
+        assert_eq!(tel_entry.display_name, "Lukas Weber");
+        let avatar = tel_entry.avatar_path.as_ref().expect("avatar saved");
+        assert!(avatar.exists());
+        assert!(avatar.to_string_lossy().ends_with(".png"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(avatar).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Re-importing same card must skip re-downloading because cached avatar file exists!
+        let mut second_fetches = 0usize;
+        store.import_vcard_with_photo_fetcher(vcf, |_| {
+            second_fetches += 1;
+            Some(fake_png.clone())
+        });
+        assert_eq!(second_fetches, 0, "cached avatar must not be re-downloaded");
+
+        // Sync token round-trip with 0600 permissions
+        assert_eq!(store.load_carddav_sync_token(), None);
+        store
+            .save_carddav_sync_token(Some("FT=-@RU=test-token"))
+            .unwrap();
+        assert_eq!(
+            store.load_carddav_sync_token().as_deref(),
+            Some("FT=-@RU=test-token")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join(CARDDAV_SYNC_TOKEN_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phone_suffix_matching_and_nickname_fallback_priority() {
+        let dir = temp_dir("suffix-nick");
+        let mut store = ContactsStore::empty(&dir);
+        store.upsert(ContactEntry {
+            uri: "tel:+4915123456789".to_owned(),
+            display_name: "Hannah Klein".to_owned(),
+            nickname: None,
+            avatar_path: None,
+            color_seed: 2,
+        });
+
+        // National format matches unambiguous last-10-digit suffix
+        let found = store.find_contact("015123456789").expect("suffix match");
+        assert_eq!(found.display_name, "Hannah Klein");
+        assert_eq!(store.display_name_for("tel:15123456789"), "Hannah Klein");
+
+        // Nickname fallback must NOT overwrite CardDAV display_name, but CAN fill missing avatar
+        let nick_avatar = store
+            .save_nickname_avatar_bytes("nick-1", &[
+                0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            ])
+            .unwrap();
+        assert!(store.merge_nickname_fallback(
+            "tel:+4915123456789",
+            Some("Different Nick"),
+            Some(nick_avatar.clone()),
+        ));
+        let after = store.find_contact("tel:+4915123456789").unwrap();
+        assert_eq!(after.display_name, "Hannah Klein");
+        assert_eq!(after.avatar_path.as_ref(), Some(&nick_avatar));
+
+        // Ambiguous suffix (two different country codes sharing last 10 digits) returns None
+        store.upsert(ContactEntry {
+            uri: "tel:+4415123456789".to_owned(),
+            display_name: "Other Person".to_owned(),
+            nickname: None,
+            avatar_path: None,
+            color_seed: 3,
+        });
+        assert!(store.find_contact("tel:+115123456789").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

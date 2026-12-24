@@ -96,6 +96,7 @@ pub struct MessageItem {
     pub audio_peaks: Option<Vec<f32>>, // 36 normalized 0.0..=1.0 waveform bars
     pub attachments: Vec<StoredAttachment>,
     pub balloon: Option<ParsedBalloon>,
+    pub link_preview_image_path: Option<PathBuf>,
     pub active_reactions: Vec<ActiveReaction>,
     pub edits: Vec<StoredEdit>,
     pub unsent: bool,
@@ -237,6 +238,7 @@ pub struct UiState {
     pub pcs_recovery_result: Option<(bool, String)>,
     pub pcs_recovery_needs_apple_password: bool,
     pub pcs_recovery_needs_twofa: bool,
+    pub auto_download_requested: HashSet<String>,
     pub marks: Marks,
 }
 
@@ -286,6 +288,7 @@ impl Default for UiState {
             pcs_recovery_result: None,
             pcs_recovery_needs_apple_password: false,
             pcs_recovery_needs_twofa: false,
+            auto_download_requested: HashSet::new(),
             marks: Marks::default(),
         }
     }
@@ -297,25 +300,78 @@ impl UiState {
         Self::default()
     }
 
+    /// Look up a [`ContactEntry`] by exact URI, normalized URI, case-insensitive match,
+    /// or unambiguous last-10-digit phone suffix (bridging national vs E.164 CardDAV numbers).
+    pub fn find_contact(&self, uri: &str) -> Option<&ContactEntry> {
+        if let Some(entry) = self.contacts.get(uri) {
+            return Some(entry);
+        }
+        let normalized = normalize_handle(uri);
+        if let Some(entry) = self.contacts.get(&normalized) {
+            return Some(entry);
+        }
+        if let Some((_, entry)) = self
+            .contacts
+            .iter()
+            .find(|(k, _)| normalize_handle(k).eq_ignore_ascii_case(&normalized))
+        {
+            return Some(entry);
+        }
+        let raw = normalized.strip_prefix("tel:").unwrap_or(&normalized);
+        if !raw.contains('@') {
+            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 9 {
+                let suffix = &digits[digits.len().saturating_sub(10)..];
+                let mut found: Option<&ContactEntry> = None;
+                for (k, entry) in &self.contacts {
+                    let kr = k.strip_prefix("tel:").unwrap_or(k);
+                    if kr.contains('@') {
+                        continue;
+                    }
+                    let kd: String = kr.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if kd.len() >= 9 && &kd[kd.len().saturating_sub(10)..] == suffix {
+                        if found.is_some() {
+                            return None; // ambiguous suffix
+                        }
+                        found = Some(entry);
+                    }
+                }
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Prune expired typing indicators (`expires_at_unix_ms <= now_unix_ms`).
+    /// Returns `(changed, earliest_remaining_expiry_ms)`.
+    pub fn prune_expired_typers(&mut self, now_unix_ms: u64) -> (bool, Option<u64>) {
+        let mut changed = false;
+        let mut earliest: Option<u64> = None;
+        self.active_typers.retain(|_, list| {
+            let before = list.len();
+            list.retain(|(_, exp)| *exp > now_unix_ms);
+            if list.len() != before {
+                changed = true;
+            }
+            for (_, exp) in list.iter() {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(*exp),
+                    None => *exp,
+                });
+            }
+            !list.is_empty()
+        });
+        (changed, earliest)
+    }
+
     /// Resolve a user-friendly display name for an IDS URI (`mailto:...`, `tel:...`, or raw handle).
     pub fn display_name_for(&self, uri: &str) -> String {
-        if let Some(entry) = self.contacts.get(uri) {
+        if let Some(entry) = self.find_contact(uri) {
             if let Some(nick) = entry.nickname.as_deref().filter(|s| !s.trim().is_empty()) {
                 return nick.to_owned();
             }
             if !entry.display_name.trim().is_empty() {
                 return entry.display_name.clone();
-            }
-        }
-        let normalized = normalize_handle(uri);
-        if normalized != uri {
-            if let Some(entry) = self.contacts.get(&normalized) {
-                if let Some(nick) = entry.nickname.as_deref().filter(|s| !s.trim().is_empty()) {
-                    return nick.to_owned();
-                }
-                if !entry.display_name.trim().is_empty() {
-                    return entry.display_name.clone();
-                }
             }
         }
         pretty_handle(uri)
@@ -445,19 +501,38 @@ impl UiState {
                 {
                     *existing = message;
                 } else {
-                    list.push(message);
+                    let append_fast = match (ts, list.last().and_then(|m| m.timestamp_ns)) {
+                        (Some(new_t), Some(last_t)) => new_t >= last_t,
+                        _ => true,
+                    };
+                    if append_fast {
+                        list.push(message);
+                    } else {
+                        let new_t = ts.unwrap_or(0);
+                        let pos = list.partition_point(|m| m.timestamp_ns.unwrap_or(0) <= new_t);
+                        list.insert(pos, message);
+                    }
                 }
+                let mut resort_chats = false;
                 if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                     chat.last_preview = preview;
                     if let Some(t) = ts {
                         if chat.last_message_ns.is_none_or(|prev| t >= prev) {
                             chat.last_message_ns = Some(t);
+                            resort_chats = true;
                         }
                     }
                     if is_new_incoming && self.selected_chat_id.as_deref() != Some(chat_id.as_str())
                     {
                         chat.unread_count = chat.unread_count.saturating_add(1);
                     }
+                }
+                if resort_chats {
+                    self.chats.sort_by(|a, b| {
+                        b.last_message_ns
+                            .cmp(&a.last_message_ns)
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
                 }
             }
             BackendEvent::MessageSendConfirmed {
@@ -466,13 +541,17 @@ impl UiState {
                 wire_guid,
             } => {
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
-                    if let Some(msg) = list
-                        .iter_mut()
-                        .find(|m| m.guid == client_temp_guid || m.guid == wire_guid)
-                    {
+                    let wire_already_present = !client_temp_guid.eq_ignore_ascii_case(&wire_guid)
+                        && list.iter().any(|m| m.guid.eq_ignore_ascii_case(&wire_guid));
+                    if wire_already_present {
+                        list.retain(|m| !m.guid.eq_ignore_ascii_case(&client_temp_guid));
+                    } else if let Some(msg) = list.iter_mut().find(|m| {
+                        m.guid.eq_ignore_ascii_case(&client_temp_guid)
+                            || m.guid.eq_ignore_ascii_case(&wire_guid)
+                    }) {
                         msg.guid = wire_guid;
                         if msg.delivery == DeliveryStatus::Sending {
-                            msg.delivery = DeliveryStatus::Delivered;
+                            msg.delivery = DeliveryStatus::Sent;
                         }
                     }
                 }
@@ -553,6 +632,21 @@ impl UiState {
             }
             BackendEvent::ContactsUpdated(contacts) => {
                 self.contacts = contacts;
+                // Refresh 1:1 conversation titles immediately when CardDAV/Nickname contacts sync.
+                let updates: Vec<(usize, String)> = self
+                    .chats
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !c.is_group)
+                    .filter_map(|(idx, c)| {
+                        let uri = c.participants.first().map(String::as_str).unwrap_or(&c.id);
+                        let name = self.display_name_for(uri);
+                        (name != c.display_title).then_some((idx, name))
+                    })
+                    .collect();
+                for (idx, name) in updates {
+                    self.chats[idx].display_title = name;
+                }
             }
             BackendEvent::CloudKitSyncProgress {
                 synced_messages,
@@ -656,6 +750,18 @@ pub fn pretty_handle(uri: &str) -> String {
 pub fn preview_for_message(msg: &MessageItem) -> String {
     if msg.unsent {
         return "Message unsent".to_owned();
+    }
+    if let Some(ParsedBalloon::UrlPreview(u)) = &msg.balloon {
+        if let Some(title) = u.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let text_is_just_url = msg.text.as_deref().map(str::trim).is_none_or(|t| {
+                t.is_empty()
+                    || t == u.url.trim()
+                    || u.original_url.as_deref().is_some_and(|o| t == o.trim())
+            });
+            if text_is_just_url {
+                return title.to_owned();
+            }
+        }
     }
     if let Some(text) = msg.text.as_deref().filter(|s| !s.trim().is_empty()) {
         return text.trim().to_owned();

@@ -37,6 +37,9 @@ pub struct HeaderState {
     to_input_id: Option<Id>,
     /// Cached widget ID for the in-chat search text input.
     in_chat_search_id: Option<Id>,
+    /// Memoized in-chat search cache key `(chat_id, msg_count, query)` and matching GUIDs.
+    cached_in_chat_key: Option<(Option<String>, usize, String)>,
+    cached_in_chat_matches: Vec<String>,
 }
 
 impl HeaderState {
@@ -187,27 +190,36 @@ fn paint_conversation_header(
     let mut toggle_info = false;
     let mut jump_to_guid: Option<String> = None;
 
-    // Pre-compute in-chat matches when search bar is open
-    let in_chat_matches: Vec<String> = if let Some(q) = state.in_chat_search_query.as_deref() {
-        let needle = q.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            Vec::new()
-        } else {
-            state
-                .active_messages()
-                .iter()
-                .filter(|m| {
-                    !m.unsent
-                        && m.text
-                            .as_deref()
-                            .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
-                })
-                .map(|m| m.guid.clone())
-                .collect()
+    // Memoized in-chat search (avoids O(85k) scan every frame at 120 Hz while search bar is open)
+    if let Some(q) = state.in_chat_search_query.as_deref() {
+        let msgs = state.active_messages();
+        let cache_key = (
+            state.selected_chat_id.clone(),
+            msgs.len(),
+            q.to_owned(),
+        );
+        if header.cached_in_chat_key.as_ref() != Some(&cache_key) {
+            let needle = q.trim().to_ascii_lowercase();
+            header.cached_in_chat_matches = if needle.is_empty() {
+                Vec::new()
+            } else {
+                msgs.iter()
+                    .filter(|m| {
+                        !m.unsent
+                            && m.text
+                                .as_deref()
+                                .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                    })
+                    .map(|m| m.guid.clone())
+                    .collect()
+            };
+            header.cached_in_chat_key = Some(cache_key);
         }
-    } else {
-        Vec::new()
-    };
+    } else if header.cached_in_chat_key.is_some() {
+        header.cached_in_chat_key = None;
+        header.cached_in_chat_matches.clear();
+    }
+    let in_chat_matches: &[String] = &header.cached_in_chat_matches;
 
     Panel::new("messages_header_capsule", cap_rect)
         .order(Order::Bar)
@@ -288,10 +300,23 @@ fn paint_conversation_header(
                 // Subtitle + PQ3 Verified badge
                 let sub_y = top_row.min.y + 19.5;
                 let mut cur_x = text_x;
+                let group_people_count = {
+                    let self_in_list = state.self_handle.as_deref().is_some_and(|me| {
+                        let me_norm = normalize_handle(me);
+                        chat.participants
+                            .iter()
+                            .any(|p| normalize_handle(p).eq_ignore_ascii_case(&me_norm))
+                    });
+                    if self_in_list {
+                        chat.participants.len()
+                    } else {
+                        chat.participants.len() + 1
+                    }
+                };
                 match chat.encryption {
                     EncryptionTier::Pq3Tetra => {
                         let badge_label = if chat.is_group {
-                            format!("iMessage · PQ3 Verified · {} people", chat.participants.len() + 1)
+                            format!("iMessage · PQ3 Verified · {group_people_count} people")
                         } else {
                             "iMessage · PQ3 Verified".to_owned()
                         };
@@ -322,7 +347,7 @@ fn paint_conversation_header(
                     }
                     EncryptionTier::NgmEc => {
                         let sub = if chat.is_group {
-                            format!("iMessage · NGM-EC · {} people", chat.participants.len() + 1)
+                            format!("iMessage · NGM-EC · {group_people_count} people")
                         } else {
                             "iMessage · NGM-EC".to_owned()
                         };
@@ -339,7 +364,7 @@ fn paint_conversation_header(
                     }
                     EncryptionTier::Unknown => {
                         let sub = if chat.is_group {
-                            format!("{} people", chat.participants.len() + 1)
+                            format!("{group_people_count} people")
                         } else {
                             chat.participants
                                 .first()

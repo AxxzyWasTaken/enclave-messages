@@ -179,6 +179,7 @@ impl BackendHandle for MockBackend {
                         mmcs_owner: None,
                         size: Some(att.size_bytes),
                         local_path: Some(att.path.to_string_lossy().into_owned()),
+                        ..Default::default()
                     })
                     .collect();
 
@@ -193,6 +194,7 @@ impl BackendHandle for MockBackend {
                             .or_else(|| url.strip_prefix("http://"))
                             .and_then(|s| s.split('/').next())
                             .map(str::to_owned),
+                        image_data: None,
                         participants: req.recipients.clone(),
                         group_id: req.group_id.clone(),
                         group_name: req.group_name.clone(),
@@ -219,6 +221,7 @@ impl BackendHandle for MockBackend {
                     audio_peaks: None,
                     attachments,
                     balloon,
+                    link_preview_image_path: None,
                     active_reactions: Vec::new(),
                     edits: Vec::new(),
                     unsent: false,
@@ -262,15 +265,15 @@ impl BackendHandle for MockBackend {
                     self.emit(BackendEvent::GroupMetadataUpdated { chat });
                 }
 
-                self.emit(BackendEvent::MessageUpserted {
-                    chat_id: req.chat_id.clone(),
-                    message: msg,
-                    is_new_incoming: false,
-                });
                 self.emit(BackendEvent::MessageSendConfirmed {
-                    chat_id: req.chat_id,
+                    chat_id: req.chat_id.clone(),
                     client_temp_guid: req.client_temp_guid,
                     wire_guid,
+                });
+                self.emit(BackendEvent::MessageUpserted {
+                    chat_id: req.chat_id,
+                    message: msg,
+                    is_new_incoming: false,
                 });
             }
 
@@ -517,6 +520,21 @@ impl BackendHandle for MockBackend {
                 self.emit(BackendEvent::Toast {
                     is_warning: false,
                     message: format!("Imported contacts from {}", path.display()),
+                });
+            }
+
+            BackendCommand::SyncICloudContacts => {
+                self.emit(BackendEvent::ContactsUpdated(inner.contacts.clone()));
+                self.emit(BackendEvent::Toast {
+                    is_warning: false,
+                    message: format!("Synced {} iCloud contact(s)", inner.contacts.len()),
+                });
+            }
+
+            BackendCommand::RegisterAllHandles => {
+                self.emit(BackendEvent::Toast {
+                    is_warning: false,
+                    message: "Registered all confirmed iMessage handles (mock)".to_owned(),
                 });
             }
 
@@ -792,6 +810,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -814,6 +833,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: vec![
                 ActiveReaction {
                     sender: MOCK_SELF_HANDLE.to_owned(),
@@ -858,6 +878,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -880,6 +901,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -902,6 +924,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: vec![
                 ActiveReaction {
                     sender: MOCK_ALICE_CHAT.to_owned(),
@@ -945,8 +968,10 @@ fn build_mock_chats_and_messages(
                 mmcs_owner: None,
                 size: Some(alice_photo_size),
                 local_path: Some(alice_photo_path.to_string_lossy().into_owned()),
+                ..Default::default()
             }],
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: vec![ActiveReaction {
                 sender: MOCK_SELF_HANDLE.to_owned(),
                 is_from_me: true,
@@ -974,6 +999,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -997,6 +1023,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: vec![
                 StoredEdit {
@@ -1033,6 +1060,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: true,
@@ -1056,6 +1084,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -1081,6 +1110,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -1121,6 +1151,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: vec![ActiveReaction {
                 sender: MOCK_JORDAN_CHAT.to_owned(),
                 is_from_me: false,
@@ -1154,8 +1185,10 @@ fn build_mock_chats_and_messages(
                 mmcs_owner: None,
                 size: Some(group_photo_size),
                 local_path: Some(group_photo_path.to_string_lossy().into_owned()),
+                ..Default::default()
             }],
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -1185,8 +1218,10 @@ fn build_mock_chats_and_messages(
                 mmcs_owner: None,
                 size: Some(48_320),
                 local_path: None,
+                ..Default::default()
             }],
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -1216,8 +1251,10 @@ fn build_mock_chats_and_messages(
                 mmcs_owner: None,
                 size: Some(2_480_128),
                 local_path: None,
+                ..Default::default()
             }],
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -1248,10 +1285,12 @@ fn build_mock_chats_and_messages(
                         .to_owned(),
                 ),
                 site_name: Some("aurorasilicon.org".to_owned()),
+                image_data: None,
                 participants: group_participants.clone(),
                 group_id: Some(MOCK_GROUP_CHAT.to_owned()),
                 group_name: Some("Aurora Kernel Team".to_owned()),
             })),
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -1295,6 +1334,7 @@ fn build_mock_chats_and_messages(
                 ],
                 allow_multiple: false,
             })),
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -1338,6 +1378,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -1360,6 +1401,7 @@ fn build_mock_chats_and_messages(
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,
@@ -1387,6 +1429,7 @@ fn build_mock_chats_and_messages(
         audio_peaks: None,
         attachments: Vec::new(),
         balloon: None,
+        link_preview_image_path: None,
         active_reactions: Vec::new(),
         edits: Vec::new(),
         unsent: false,
@@ -1411,6 +1454,7 @@ fn build_mock_chats_and_messages(
         audio_peaks: None,
         attachments: Vec::new(),
         balloon: None,
+        link_preview_image_path: None,
         active_reactions: Vec::new(),
         edits: Vec::new(),
         unsent: false,
@@ -1435,6 +1479,7 @@ fn build_mock_chats_and_messages(
         audio_peaks: None,
         attachments: Vec::new(),
         balloon: None,
+        link_preview_image_path: None,
         active_reactions: Vec::new(),
         edits: Vec::new(),
         unsent: false,

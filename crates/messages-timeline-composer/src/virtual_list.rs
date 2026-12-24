@@ -43,29 +43,76 @@ pub const TIMELINE_SCROLL_ID: &str = "timeline";
 pub struct HeightIndex {
     heights: Vec<f32>,
     prefix_y: Vec<f32>,
+    edited_prefix: Vec<usize>,
+    photo_prefix: Vec<usize>,
     guid_to_index: HashMap<String, usize>,
 }
 
 impl HeightIndex {
     /// Rebuild the index with initial analytical height estimates for `rows`.
     pub fn reset(&mut self, rows: &[TimelineRow], column_width: f32) {
+        self.reset_with_preserved(rows, column_width, None);
+    }
+
+    /// Rebuild the index in a single `O(N)` pass while preserving previously measured
+    /// heights for matching message GUIDs (avoids `O(N^2)` prefix shifts on large chats).
+    pub fn reset_with_preserved(
+        &mut self,
+        rows: &[TimelineRow],
+        column_width: f32,
+        prev_heights: Option<&HashMap<String, f32>>,
+    ) {
         self.heights.clear();
         self.prefix_y.clear();
+        self.edited_prefix.clear();
+        self.photo_prefix.clear();
         self.guid_to_index.clear();
         self.heights.reserve(rows.len());
         self.prefix_y.reserve(rows.len() + 1);
+        self.edited_prefix.reserve(rows.len() + 1);
+        self.photo_prefix.reserve(rows.len() + 1);
 
         let mut acc = 0.0f32;
+        let mut edited_acc = 0usize;
+        let mut photo_acc = 0usize;
         self.prefix_y.push(0.0);
+        self.edited_prefix.push(0);
+        self.photo_prefix.push(0);
         for (idx, row) in rows.iter().enumerate() {
+            let mut preserved_h = None;
             if let TimelineRow::Message { item, .. } = row {
                 self.guid_to_index.insert(item.guid.to_ascii_lowercase(), idx);
+                if let Some(map) = prev_heights {
+                    preserved_h = map.get(&item.guid).copied();
+                }
+                if !item.edits.is_empty() && !item.unsent {
+                    edited_acc += 1;
+                }
+                photo_acc += item
+                    .attachments
+                    .iter()
+                    .filter(|a| crate::media_cards::is_image_attachment(a))
+                    .count();
             }
-            let h = estimate_row_height(row, column_width);
+            let h = preserved_h
+                .unwrap_or_else(|| estimate_row_height(row, column_width))
+                .max(1.0);
             self.heights.push(h);
             acc += h;
             self.prefix_y.push(acc);
+            self.edited_prefix.push(edited_acc);
+            self.photo_prefix.push(photo_acc);
         }
+    }
+
+    /// Number of edited messages strictly before row `idx` (`O(1)`).
+    pub fn edited_before(&self, idx: usize) -> usize {
+        self.edited_prefix.get(idx).copied().unwrap_or(0)
+    }
+
+    /// Number of image attachments strictly before row `idx` (`O(1)`).
+    pub fn photos_before(&self, idx: usize) -> usize {
+        self.photo_prefix.get(idx).copied().unwrap_or(0)
     }
 
     /// Number of indexed rows.
@@ -405,16 +452,9 @@ impl TimelineState {
                 }
             }
             self.rows = new_rows;
-            self.index.reset(&self.rows, column_width);
-            if !width_changed {
-                for (i, row) in self.rows.iter().enumerate() {
-                    if let TimelineRow::Message { item, .. } = row {
-                        if let Some(&h) = prev_heights.get(&item.guid) {
-                            self.index.update_height(i, h);
-                        }
-                    }
-                }
-            }
+            let preserved = (!width_changed).then_some(&prev_heights);
+            self.index
+                .reset_with_preserved(&self.rows, column_width, preserved);
             self.last_message_count = messages.len();
             self.last_typers_key = typers_key;
             self.last_column_w = column_width;
@@ -657,31 +697,10 @@ pub fn paint_timeline(
             .and_then(|d| d.editing_guid.clone());
         let is_group = state.active_chat().is_some_and(|c| c.is_group);
 
-        // Pre-count edited and photo message ordinal indices before `visible_rows.start`
-        // so deterministic QA marks (`edited_toggle_1`, `inline_photo_1`, `bubble_photo`) stay stable!
-        let mut edited_counter = 0usize;
-        let mut photo_counter = 0usize;
-        let mut marked_first_photo_bubble = false;
-        for row in &timeline.rows[..visible_rows.start] {
-            if let TimelineRow::Message { item, .. } = row {
-                if !item.edits.is_empty() && !item.unsent {
-                    edited_counter += 1;
-                }
-                let img_count = item
-                    .attachments
-                    .iter()
-                    .filter(|a| {
-                        a.mime_type
-                            .as_deref()
-                            .is_some_and(|m| m.starts_with("image/"))
-                    })
-                    .count();
-                if img_count > 0 {
-                    marked_first_photo_bubble = true;
-                    photo_counter += img_count;
-                }
-            }
-        }
+        // O(1) prefix lookup for deterministic QA marks (`edited_toggle_1`, `inline_photo_1`, `bubble_photo`).
+        let mut edited_counter = timeline.index.edited_before(visible_rows.start);
+        let mut photo_counter = timeline.index.photos_before(visible_rows.start);
+        let mut marked_first_photo_bubble = photo_counter > 0;
 
         // Snapshot rows slice length and clone only the visible slice (`~15..30` items)
         // so `timeline` can be mutably accessed for height/audio/replay updates.
@@ -996,6 +1015,7 @@ mod tests {
                 audio_peaks: None,
                 attachments: Vec::new(),
                 balloon: None,
+                link_preview_image_path: None,
                 active_reactions: Vec::new(),
                 edits: Vec::new(),
                 unsent: false,

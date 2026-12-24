@@ -1324,6 +1324,59 @@ fn dispatch_composer_submit(
     composer.next_temp_seq += 1;
     let client_temp_guid = format!("TEMP-LOCAL-{:06}", composer.next_temp_seq);
 
+    // Insert an immediate optimistic outgoing bubble (`Sending`) so the user sees zero latency on Enter.
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let optimistic_atts: Vec<messages_types::StoredAttachment> = attachments
+        .iter()
+        .enumerate()
+        .map(|(i, a)| messages_types::StoredAttachment {
+            guid: format!("{client_temp_guid}-att-{i}"),
+            filename: Some(a.filename.clone()),
+            mime_type: a.mime_type.clone(),
+            uti: None,
+            mmcs_url: None,
+            mmcs_owner: None,
+            size: Some(a.size_bytes),
+            local_path: Some(a.path.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .collect();
+    let optimistic_msg = messages_types::MessageItem {
+        guid: client_temp_guid.clone(),
+        chat_id: chat_id.clone(),
+        sender: state.self_handle.clone().unwrap_or_default(),
+        is_from_me: true,
+        timestamp_ns: Some(now_ns),
+        text: if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.clone())
+        },
+        subject: draft.subject.clone(),
+        rich_runs: rich_runs.clone(),
+        reply_to_guid: draft.reply_to_guid.clone(),
+        effect: effect.clone(),
+        balloon: None,
+        link_preview_image_path: None,
+        attachments: optimistic_atts,
+        is_audio_message: false,
+        audio_peaks: None,
+        active_reactions: Vec::new(),
+        edits: Vec::new(),
+        unsent: false,
+        delivery: messages_types::DeliveryStatus::Sending,
+        verified_pq3: true,
+        read_by: Vec::new(),
+    };
+    state
+        .messages_by_chat
+        .entry(chat_id.clone())
+        .or_default()
+        .push(optimistic_msg);
+
     // Trigger immediate local full-screen effect preview when sending with a Screen Effect.
     if let Some(fx) = &effect
         && is_screen_effect(fx)

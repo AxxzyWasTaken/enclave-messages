@@ -236,6 +236,7 @@ mod tests {
             audio_peaks: None,
             attachments: Vec::new(),
             balloon: None,
+            link_preview_image_path: None,
             active_reactions: Vec::new(),
             edits: Vec::new(),
             unsent: false,

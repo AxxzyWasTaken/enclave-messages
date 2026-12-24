@@ -401,10 +401,7 @@ pub fn paint_chat_avatar(
             .take(4)
             .map(|uri| {
                 let name = state.display_name_for(uri);
-                let avatar_path = state
-                    .contacts
-                    .get(uri)
-                    .and_then(|c| c.avatar_path.as_deref());
+                let avatar_path = find_contact(state, uri).and_then(|c| c.avatar_path.as_deref());
                 let img = try_texture(ui.ctx, textures, avatar_path, ImageRole::Avatar);
                 (name, uri.clone(), img)
             })
@@ -416,10 +413,7 @@ pub fn paint_chat_avatar(
             .first()
             .map(String::as_str)
             .unwrap_or(chat.id.as_str());
-        let avatar_path = state
-            .contacts
-            .get(uri)
-            .and_then(|c| c.avatar_path.as_deref());
+        let avatar_path = find_contact(state, uri).and_then(|c| c.avatar_path.as_deref());
         let img = try_texture(ui.ctx, textures, avatar_path, ImageRole::Avatar);
         let name = if !chat.display_title.trim().is_empty() {
             chat.display_title.as_str()
@@ -430,12 +424,51 @@ pub fn paint_chat_avatar(
     }
 }
 
-/// Look up an existing [`ContactEntry`] by raw or normalized URI.
+/// Extract the trailing digits of a phone-like handle for national/E.164 suffix matching.
+fn phone_digits_suffix(uri: &str) -> Option<String> {
+    let raw = uri.strip_prefix("tel:").unwrap_or(uri);
+    if raw.contains('@') {
+        return None;
+    }
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 9 {
+        let start = digits.len().saturating_sub(10);
+        Some(digits[start..].to_owned())
+    } else {
+        None
+    }
+}
+
+/// Look up an existing [`ContactEntry`] by raw URI, normalized URI, case-insensitive email,
+/// or unambiguous last-10-digit phone suffix.
 pub fn find_contact<'a>(state: &'a UiState, uri: &str) -> Option<&'a ContactEntry> {
-    state.contacts.get(uri).or_else(|| {
-        let norm = normalize_handle(uri);
-        state.contacts.get(&norm)
-    })
+    if let Some(c) = state.contacts.get(uri) {
+        return Some(c);
+    }
+    let norm = normalize_handle(uri);
+    if let Some(c) = state.contacts.get(&norm) {
+        return Some(c);
+    }
+    if let Some((_, c)) = state
+        .contacts
+        .iter()
+        .find(|(k, _)| normalize_handle(k).eq_ignore_ascii_case(&norm))
+    {
+        return Some(c);
+    }
+    if let Some(suffix) = phone_digits_suffix(&norm) {
+        let mut matched: Option<&ContactEntry> = None;
+        for (k, c) in &state.contacts {
+            if phone_digits_suffix(k).as_deref() == Some(suffix.as_str()) {
+                if matched.is_some() {
+                    return None; // ambiguous suffix
+                }
+                matched = Some(c);
+            }
+        }
+        return matched;
+    }
+    None
 }
 
 /// Deterministic color seed (`0..7`) from a handle string.

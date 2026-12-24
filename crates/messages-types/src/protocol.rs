@@ -128,6 +128,10 @@ pub enum BackendCommand {
     UpsertContact(ContactEntry),
     DeleteContact { uri: String },
     ImportVCard { path: PathBuf },
+    /// Trigger an immediate non-blocking iCloud Contacts (CardDAV) sync.
+    SyncICloudContacts,
+    /// Re-register ALL confirmed Apple ID handles (phone + email) via IDS `id-register`.
+    RegisterAllHandles,
     DeleteConversationLocal { chat_id: String },
     /// CloudKit Messages-in-iCloud sync, Escrow PCS recovery & Doctor / Guided Setup commands.
     TriggerCloudKitSync,

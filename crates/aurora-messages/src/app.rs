@@ -182,7 +182,7 @@ impl AuroraMessagesApp {
                 BackendEvent::MessageUpserted {
                     chat_id,
                     message,
-                    is_new_incoming: _,
+                    is_new_incoming,
                 } => {
                     if let Some(fx) = &message.effect {
                         let key = message.guid.to_ascii_lowercase();
@@ -196,6 +196,23 @@ impl AuroraMessagesApp {
                             } else {
                                 self.timeline
                                     .trigger_bubble_effect(message.guid.clone(), now_s);
+                            }
+                        }
+                    }
+                    // Send read receipt when a new incoming message arrives in the already-focused active chat.
+                    if *is_new_incoming
+                        && self.last_window_focused == Some(true)
+                        && self.state.selected_chat_id.as_deref() == Some(chat_id.as_str())
+                    {
+                        if let Some(chat) = self.state.chats.iter().find(|c| &c.id == chat_id) {
+                            if let Some(b) = self.backend() {
+                                b.send(BackendCommand::SendReceipt {
+                                    chat_id: chat_id.clone(),
+                                    recipients: chat.participants.clone(),
+                                    latest_guid: message.guid.clone(),
+                                    kind: messages_types::ReceiptKind::Read,
+                                    emit_wire_receipt: self.state.send_read_receipts,
+                                });
                             }
                         }
                     }
@@ -685,6 +702,21 @@ impl App for AuroraMessagesApp {
                     self.timeline.trigger_bubble_effect(guid, ctx.time);
                 }
                 ctx.request_repaint();
+            }
+        }
+
+        // Expire stale peer typing indicators (`> 60s`) with zero idle polling when empty.
+        if !self.is_headless && !self.state.active_typers.is_empty() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let (pruned, earliest) = self.state.prune_expired_typers(now_ms);
+            if pruned {
+                ctx.request_repaint();
+            } else if let Some(exp) = earliest {
+                let wait_ms = exp.saturating_sub(now_ms).clamp(250, 60_000);
+                ctx.request_repaint_after(Duration::from_millis(wait_ms));
             }
         }
 

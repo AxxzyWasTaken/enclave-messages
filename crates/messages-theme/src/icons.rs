@@ -426,6 +426,7 @@ impl FontBootstrap {
                 (PathBuf::from("/usr/share/fonts/truetype/inter/Inter-Regular.ttf"), "Inter"),
                 (PathBuf::from("/usr/share/fonts/opentype/inter/Inter-Regular.otf"), "Inter"),
                 (PathBuf::from("/usr/share/fonts/inter/Inter-Regular.ttf"), "Inter"),
+                (PathBuf::from("/usr/share/fonts/inter/InterVariable.ttf"), "Inter Variable"),
                 (PathBuf::from("/usr/share/fonts/truetype/inter/InterVariable.ttf"), "Inter"),
             ];
             if let Some(h) = &home {

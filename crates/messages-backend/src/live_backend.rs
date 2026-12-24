@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use imsg::adi_provision::{DeviceHeaders, provision_direct};
 use imsg::anisette::{AnisetteConfig, AnisetteProvider, DirectAnisette, MacAnisetteProvider};
 use imsg::apns::{
@@ -17,16 +17,18 @@ use imsg::apns::{
 };
 use imsg::aurora_baa::AuroraBaaClient;
 use imsg::balloons::{ParsedBalloon, classify_balloon};
+use imsg::carddav::CardDavClient;
 use imsg::client::{AuthOutcome, Client};
 use imsg::cloud_records::{
-    ATTACHMENT_MANATEE_ZONE, CLOUD_ENRICHMENT_VERSION, sync_messages_from_icloud,
-    sync_recent_messages_fast,
+    ATTACHMENT_MANATEE_ZONE, CLOUD_ENRICHMENT_VERSION, MessagesCloudSyncSummary,
+    normalize_cloud_handle, sync_messages_from_icloud, sync_recent_messages_fast,
 };
+use imsg::cloudkit::CloudKitClient;
 use imsg::csr::{IdsRegistrationRsaKeyPair, cert_validity_unix};
 use imsg::error::{IMessageError, Result as ImsgResult};
 use imsg::ids::{
-    AuthSignatureMaterial, BaaSigner, IdsAuthMaterial, IdsClient, RemoteBaaSigner,
-    build_register_request, device_ua, local_hardware_serial,
+    BaaSigner, IdsAuthMaterial, MultiHandleRegistration, RemoteBaaSigner, device_ua,
+    local_hardware_serial, register_all_handles,
 };
 use imsg::keychain_recovery::{
     is_pet_reauth_required, list_escrow_devices, recover_messages3_pcs_key_with_pet,
@@ -42,6 +44,7 @@ use imsg::messages::{
 use imsg::mmcs_upload::{MmcsConfig, parse_image_dimensions, prepare_attachment, upload_attachment};
 use imsg::nac::{NacProvider, PureRustNacProvider};
 use imsg::ngm::NgmIdentity;
+use imsg::nicknames::fetch_shared_nickname;
 use imsg::pcs_zone;
 use imsg::recover::RecoverySecret;
 use imsg::store::{
@@ -50,7 +53,7 @@ use imsg::store::{
 };
 use messages_types::{
     ActiveReaction, BackendCommand, BackendEvent, BackendHandle, ChatSummary, ConnectionState,
-    DeliveryStatus, DoctorReport, EncryptionTier, EscrowDeviceSummary, MessageItem,
+    ContactEntry, DeliveryStatus, DoctorReport, EncryptionTier, EscrowDeviceSummary, MessageItem,
     ReachabilityState, ReceiptKind, SendMessageReq, SetupStep, normalize_handle,
     preview_for_message,
 };
@@ -58,7 +61,7 @@ use rust_glass::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::contacts::ContactsStore;
+use crate::contacts::{ContactsStore, detect_image_ext, maybe_convert_heic_to_png};
 use crate::desktop::{DesktopNotifier, ensure_dir_0700, load_ui_prefs, write_atomic_0600};
 
 const MSG_ZONE: &str = "messageManateeZone";
@@ -66,11 +69,98 @@ const ATTACHMENTS_DIRNAME: &str = "attachments";
 const DELETED_CHATS_FILENAME: &str = "deleted_chats.json";
 const APPLE_EPOCH_OFFSET_SECS: u64 = 978_307_200;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(240);
+const STORE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+const FAST_SYNC_MSG_PAGES: usize = 8;
+const FAST_SYNC_ATT_PAGES: usize = 12;
 
 /// Internal command envelope sent from UI thread to the background worker thread.
 enum WorkerMsg {
     Command(BackendCommand),
     RequestChatHistory(String),
+}
+
+/// Jobs executed on the dedicated non-blocking CloudKit / Media background thread so
+/// CloudKit sync, attachment downloads, nickname lookups, and video thumbnailing never
+/// block APNs polling or message sending.
+enum MediaJob {
+    CloudKitSyncFast {
+        self_handle: Option<String>,
+    },
+    CloudKitSyncFull {
+        self_handle: Option<String>,
+    },
+    DownloadCloudKitAttachment {
+        chat_id: String,
+        msg_guid: String,
+        attachment_guid: String,
+        zone_name: String,
+        record_name: String,
+        filename: Option<String>,
+        mime_type: Option<String>,
+        is_prefetch: bool,
+    },
+    FetchNickname {
+        sender: String,
+        record_id: String,
+        record_key: Vec<u8>,
+    },
+    GenerateVideoThumb {
+        msg_guid: String,
+        attachment_guid: String,
+        video_path: PathBuf,
+        mime_type: Option<String>,
+    },
+    Shutdown,
+}
+
+/// Results posted back from background CardDAV / CloudKit / Media / alias workers to [`BackendWorker`].
+enum BgResult {
+    SelfAliasesRefreshed(Vec<String>),
+    CardDavSynced {
+        entries: HashMap<String, ContactEntry>,
+        vcard_count: usize,
+        manual: bool,
+    },
+    CardDavSyncFailed {
+        error: String,
+        manual: bool,
+    },
+    NicknameFetched {
+        sender: String,
+        display_name: Option<String>,
+        avatar_path: Option<PathBuf>,
+    },
+    CloudKitFastDone {
+        store: LocalStore,
+        touched_chat_ids: Vec<String>,
+    },
+    CloudKitFullDone {
+        store: LocalStore,
+        summary: MessagesCloudSyncSummary,
+    },
+    CloudKitSyncFailed {
+        store: Option<LocalStore>,
+        error: String,
+    },
+    AttachmentDownloaded {
+        dedup_key: String,
+        chat_id: String,
+        msg_guid: String,
+        attachment_guid: String,
+        local_path: PathBuf,
+    },
+    AttachmentDownloadFailed {
+        dedup_key: String,
+        msg_guid: String,
+        attachment_guid: String,
+        error: String,
+        is_prefetch: bool,
+    },
+    VideoThumbReady {
+        msg_guid: String,
+        attachment_guid: String,
+        video_path: PathBuf,
+    },
 }
 
 /// Persisted `imsg` CLI-compatible `config.json` layout.
@@ -80,6 +170,8 @@ struct ImsgConfig {
     apple_id_email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    confirmed_handles: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baa_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,18 +357,33 @@ struct BackendWorker {
     event_tx: Sender<BackendEvent>,
     waker: Option<Waker>,
 
+    bg_tx: Sender<BgResult>,
+    bg_rx: Receiver<BgResult>,
+    media_tx: Sender<MediaJob>,
+    media_worker: Option<JoinHandle<()>>,
+
     store: LocalStore,
+    store_dirty: bool,
+    last_store_save_at: Instant,
     contacts: ContactsStore,
     notifier: DesktopNotifier,
     muted_chat_ids: HashSet<String>,
     deleted_chat_ids: HashSet<String>,
     self_handle: Option<String>,
+    self_aliases: HashSet<String>,
 
     /// Runtime caches for fields not persisted directly in `LocalStore`.
     msg_balloons: HashMap<String, ParsedBalloon>,
     msg_rich_runs: HashMap<String, Vec<RichTextRun>>,
     attachment_xml_cache: HashMap<(String, String), AttachmentXml>,
     device_target_cache: HashMap<String, Vec<DeviceTarget>>,
+    in_flight_downloads: HashSet<String>,
+    missing_cloud_assets: HashSet<String>,
+    fetched_nicknames: HashSet<String>,
+    carddav_sync_running: bool,
+    cloudkit_sync_running: bool,
+    sync_live_touched_guids: Vec<String>,
+    sync_read_chats: Vec<String>,
 
     window_focused: bool,
     user_typing: bool,
@@ -316,22 +423,56 @@ impl BackendWorker {
         let notifier = DesktopNotifier::from_prefs(&ui_prefs);
         let deleted_chat_ids = load_deleted_chats(&state_dir);
         let self_handle = resolve_handle_opt(&state_dir);
+        let self_aliases = load_self_aliases(&state_dir, self_handle.as_deref());
+
+        let (bg_tx, bg_rx) = unbounded();
+        let (media_tx, media_rx) = unbounded();
+        let media_dir = state_dir.clone();
+        let media_bg_tx = bg_tx.clone();
+        let media_event_tx = event_tx.clone();
+        let media_waker = waker.clone();
+        let media_worker = thread::Builder::new()
+            .name("aurora-cloudkit-media".to_owned())
+            .spawn(move || {
+                run_cloudkit_media_worker(
+                    media_dir,
+                    media_rx,
+                    media_bg_tx,
+                    media_event_tx,
+                    media_waker,
+                );
+            })
+            .ok();
 
         Self {
             state_dir,
             cmd_rx,
             event_tx,
             waker,
+            bg_tx,
+            bg_rx,
+            media_tx,
+            media_worker,
             store,
+            store_dirty: false,
+            last_store_save_at: Instant::now(),
             contacts,
             notifier,
             muted_chat_ids: ui_prefs.muted_chat_ids,
             deleted_chat_ids,
             self_handle,
+            self_aliases,
             msg_balloons: HashMap::new(),
             msg_rich_runs: HashMap::new(),
             attachment_xml_cache: HashMap::new(),
             device_target_cache: HashMap::new(),
+            in_flight_downloads: HashSet::new(),
+            missing_cloud_assets: HashSet::new(),
+            fetched_nicknames: HashSet::new(),
+            carddav_sync_running: false,
+            cloudkit_sync_running: false,
+            sync_live_touched_guids: Vec::new(),
+            sync_read_chats: Vec::new(),
             window_focused: true,
             user_typing: false,
             auto_sync_icloud: ui_prefs.auto_sync_icloud,
@@ -350,6 +491,53 @@ impl BackendWorker {
         let _ = self.event_tx.send(event);
         if let Some(w) = &self.waker {
             w.wake();
+        }
+    }
+
+    fn is_self_handle(&self, uri: &str) -> bool {
+        is_handle_in_set(uri, &self.self_aliases)
+    }
+
+    fn mark_store_dirty(&mut self) {
+        self.store_dirty = true;
+    }
+
+    fn note_live_msg_touched(&mut self, guid: &str) {
+        if self.cloudkit_sync_running {
+            let up = guid.to_uppercase();
+            if !self.sync_live_touched_guids.contains(&up) {
+                self.sync_live_touched_guids.push(up);
+            }
+        }
+    }
+
+    fn note_live_chat_read(&mut self, chat_id: &str) {
+        if self.cloudkit_sync_running && !self.sync_read_chats.iter().any(|c| c == chat_id) {
+            self.sync_read_chats.push(chat_id.to_owned());
+        }
+    }
+
+    fn flush_store_if_due(&mut self) {
+        if self.store_dirty && self.last_store_save_at.elapsed() >= STORE_SAVE_DEBOUNCE {
+            self.flush_store_now();
+        }
+    }
+
+    fn flush_store_now(&mut self) {
+        if let Some(bundle) = self.bundle.as_ref() {
+            let _ = self.store.snapshot_messenger(&bundle.messenger);
+        }
+        let _ = self.store.save();
+        self.store_dirty = false;
+        self.last_store_save_at = Instant::now();
+    }
+
+    fn shutdown_media_worker(&mut self) {
+        let _ = self.media_tx.send(MediaJob::Shutdown);
+        if let Some(handle) = self.media_worker.take() {
+            if !self.cloudkit_sync_running && self.in_flight_downloads.is_empty() {
+                let _ = handle.join();
+            }
         }
     }
 
@@ -381,9 +569,12 @@ impl BackendWorker {
         });
 
         if !self.needs_setup {
+            // Non-blocking startup iCloud Contacts (CardDAV) sync + alias refresh.
+            self.dispatch_carddav_sync(false);
+            self.dispatch_alias_refresh();
             self.attempt_connect();
-            // Default automatic Messages-in-iCloud past chat sync on startup when enabled
-            // and pcs_messages3.bin is already unlocked.
+            // Default automatic Messages-in-iCloud past chat sync on startup (non-blocking)
+            // when enabled and pcs_messages3.bin is already unlocked.
             if self.auto_sync_icloud && pcs_present {
                 self.cmd_cloudkit_sync();
             }
@@ -391,37 +582,70 @@ impl BackendWorker {
 
         // 2. Main event/command loop (zero busy-spin).
         while !self.shutdown {
-            // Drain all pending UI commands first.
+            // Drain all pending background worker results first.
+            while let Ok(res) = self.bg_rx.try_recv() {
+                self.handle_bg_result(res);
+            }
+
+            // Drain all pending UI commands.
             while let Ok(msg) = self.cmd_rx.try_recv() {
                 self.handle_worker_msg(msg);
                 if self.shutdown {
+                    self.flush_store_now();
+                    self.shutdown_media_worker();
                     return;
                 }
             }
 
+            // Debounced store persistence flush (>= 2s).
+            self.flush_store_if_due();
+
             if self.needs_setup {
-                // Block indefinitely in the kernel waiting for Setup/Contact/Doctor/Shutdown commands.
-                match self.cmd_rx.recv() {
-                    Ok(msg) => self.handle_worker_msg(msg),
-                    Err(_) => return,
+                // Block in kernel waiting for Setup/Contact/Doctor/Shutdown commands or bg results.
+                select! {
+                    recv(self.cmd_rx) -> msg => match msg {
+                        Ok(m) => self.handle_worker_msg(m),
+                        Err(_) => {
+                            self.flush_store_now();
+                            self.shutdown_media_worker();
+                            return;
+                        }
+                    },
+                    recv(self.bg_rx) -> res => {
+                        if let Ok(r) = res {
+                            self.handle_bg_result(r);
+                        }
+                    }
                 }
                 continue;
             }
 
             if self.bundle.is_none() {
-                // Reconnecting with exponential backoff while staying instantly responsive to commands.
+                // Reconnecting with exponential backoff while staying instantly responsive to commands & bg results.
                 let wait = self
                     .next_reconnect_at
                     .map(|at| at.saturating_duration_since(Instant::now()))
                     .unwrap_or(Duration::ZERO);
                 if !wait.is_zero() {
-                    match self.cmd_rx.recv_timeout(wait) {
-                        Ok(msg) => {
-                            self.handle_worker_msg(msg);
+                    select! {
+                        recv(self.cmd_rx) -> msg => match msg {
+                            Ok(m) => {
+                                self.handle_worker_msg(m);
+                                continue;
+                            }
+                            Err(_) => {
+                                self.flush_store_now();
+                                self.shutdown_media_worker();
+                                return;
+                            }
+                        },
+                        recv(self.bg_rx) -> res => {
+                            if let Ok(r) = res {
+                                self.handle_bg_result(r);
+                            }
                             continue;
-                        }
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => return,
+                        },
+                        default(wait) => {}
                     }
                 }
                 if !self.shutdown && !self.needs_setup {
@@ -480,6 +704,8 @@ impl BackendWorker {
                 }
             }
         }
+        self.flush_store_now();
+        self.shutdown_media_worker();
     }
 
     fn attempt_connect(&mut self) {
@@ -493,6 +719,7 @@ impl BackendWorker {
             return;
         };
         self.self_handle = Some(handle.clone());
+        insert_alias(&mut self.self_aliases, &handle);
         self.emit(BackendEvent::ConnectionChanged(ConnectionState::Connecting));
 
         match open_courier_bundle(&self.state_dir, &handle) {
@@ -508,7 +735,7 @@ impl BackendWorker {
                     .query_devices(std::slice::from_ref(&handle), &signer)
                 {
                     self.store.cache_peer_targets(&targets, now_unix_secs());
-                    let _ = self.store.save();
+                    self.mark_store_dirty();
                 }
 
                 let pq3_active = NgmIdentity::load_json(&self.state_dir.join("ngm_identity.json"))
@@ -538,6 +765,8 @@ impl BackendWorker {
         if let Some(bundle) = self.bundle.as_mut() {
             let _ = self.store.snapshot_messenger(&bundle.messenger);
             let _ = self.store.save();
+            self.store_dirty = false;
+            self.last_store_save_at = Instant::now();
             match bundle.messenger.reconnect(&mut bundle.lifecycle) {
                 Ok(token_changed) => {
                     if let Some(tok) = bundle.lifecycle.token() {
@@ -579,6 +808,313 @@ impl BackendWorker {
         ));
     }
 
+    fn handle_bg_result(&mut self, res: BgResult) {
+        match res {
+            BgResult::SelfAliasesRefreshed(confirmed) => {
+                let mut changed = false;
+                for h in &confirmed {
+                    let norm = normalize_handle(h);
+                    if !norm.is_empty() && self.self_aliases.insert(norm) {
+                        changed = true;
+                    }
+                }
+                if !confirmed.is_empty() {
+                    let mut cfg = load_imsg_config(&self.state_dir);
+                    let mut merged = cfg.confirmed_handles.clone();
+                    for h in confirmed {
+                        let norm = normalize_handle(&h);
+                        if !norm.is_empty()
+                            && !merged.iter().any(|x| x.eq_ignore_ascii_case(&norm))
+                        {
+                            merged.push(norm);
+                        }
+                    }
+                    if merged != cfg.confirmed_handles {
+                        cfg.confirmed_handles = merged;
+                        let _ = save_imsg_config(&self.state_dir, &cfg);
+                    }
+                }
+                if changed {
+                    self.emit_all_chat_summaries();
+                }
+            }
+            BgResult::CardDavSynced {
+                entries,
+                vcard_count,
+                manual,
+            } => {
+                self.carddav_sync_running = false;
+                let merged = self.contacts.merge_synced_entries(entries);
+                let _ = self.contacts.save();
+                self.emit(BackendEvent::ContactsUpdated(self.contacts.entries().clone()));
+                self.emit_all_chat_summaries();
+                if manual {
+                    self.emit(BackendEvent::Toast {
+                        is_warning: false,
+                        message: format!(
+                            "Synced iCloud Contacts ({vcard_count} vCard(s), {merged} handle(s))"
+                        ),
+                    });
+                }
+            }
+            BgResult::CardDavSyncFailed { error, manual } => {
+                self.carddav_sync_running = false;
+                log::warn!("iCloud Contacts CardDAV sync failed: {error}");
+                if manual {
+                    self.emit(BackendEvent::Toast {
+                        is_warning: true,
+                        message: format!("iCloud Contacts sync failed: {error}"),
+                    });
+                }
+            }
+            BgResult::NicknameFetched {
+                sender,
+                display_name,
+                avatar_path,
+            } => {
+                if self.contacts.merge_nickname_fallback(
+                    &sender,
+                    display_name.as_deref(),
+                    avatar_path,
+                ) {
+                    let _ = self.contacts.save();
+                    self.emit(BackendEvent::ContactsUpdated(self.contacts.entries().clone()));
+                    self.emit_all_chat_summaries();
+                }
+            }
+            BgResult::CloudKitFastDone {
+                store: synced_store,
+                touched_chat_ids,
+            } => {
+                self.merge_synced_cloud_store(synced_store, &touched_chat_ids);
+                // Immediately continue with full incremental CloudKit sync on the media worker.
+                let _ = self.media_tx.send(MediaJob::CloudKitSyncFull {
+                    self_handle: self.self_handle.clone(),
+                });
+            }
+            BgResult::CloudKitFullDone {
+                store: synced_store,
+                summary,
+            } => {
+                self.cloudkit_sync_running = false;
+                let touched = summary.touched_chat_ids.clone();
+                self.merge_synced_cloud_store(synced_store, &touched);
+                if let Some(tok) = self.store.sync_token(MSG_ZONE) {
+                    let _ = write_atomic_0600(&self.state_dir.join("sync_token"), &tok);
+                }
+
+                let total_stored = self.store.message_count();
+                let status_text = if summary.synced_messages > 0 || summary.synced_chats > 0 {
+                    format!(
+                        "Up to date ({} chat(s), {} new message(s) synced)",
+                        summary.touched_chat_ids.len(),
+                        summary.new_messages
+                    )
+                } else {
+                    format!("Up to date ({total_stored} message(s) in local store)")
+                };
+                self.emit(BackendEvent::CloudKitSyncProgress {
+                    synced_messages: total_stored,
+                    running: false,
+                    status_text,
+                });
+            }
+            BgResult::CloudKitSyncFailed { store, error } => {
+                self.cloudkit_sync_running = false;
+                if let Some(partial) = store {
+                    self.merge_synced_cloud_store(partial, &[]);
+                }
+                let msg = format!("CloudKit sync error: {error}");
+                self.emit(BackendEvent::CloudKitSyncProgress {
+                    synced_messages: self.store.message_count(),
+                    running: false,
+                    status_text: msg.clone(),
+                });
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: msg,
+                });
+            }
+            BgResult::AttachmentDownloaded {
+                dedup_key,
+                chat_id,
+                msg_guid,
+                attachment_guid,
+                local_path,
+            } => {
+                self.in_flight_downloads.remove(&dedup_key);
+                self.update_attachment_local_path(
+                    &chat_id,
+                    &msg_guid,
+                    &attachment_guid,
+                    &local_path,
+                );
+                self.emit(BackendEvent::AttachmentProgress {
+                    msg_guid: msg_guid.clone(),
+                    attachment_guid: attachment_guid.clone(),
+                    fraction: 1.0,
+                });
+                self.emit(BackendEvent::AttachmentReady {
+                    msg_guid,
+                    attachment_guid,
+                    local_path,
+                });
+            }
+            BgResult::AttachmentDownloadFailed {
+                dedup_key,
+                msg_guid,
+                attachment_guid,
+                error,
+                is_prefetch,
+            } => {
+                self.in_flight_downloads.remove(&dedup_key);
+                if error.contains("has no matching asset field") {
+                    self.missing_cloud_assets.insert(attachment_guid.clone());
+                    if let Some(mut msg) = self.store.get_message(&msg_guid).cloned() {
+                        if let Some(att) = msg
+                            .attachments
+                            .iter_mut()
+                            .find(|a| a.guid == attachment_guid)
+                        {
+                            att.has_cloud_asset = Some(false);
+                        }
+                        self.store.upsert_message(msg);
+                        self.note_live_msg_touched(&msg_guid);
+                        self.mark_store_dirty();
+                    }
+                    log::debug!(
+                        "Skipping CloudKit attachment {attachment_guid} with no asset field"
+                    );
+                } else if !is_prefetch {
+                    self.emit(BackendEvent::Toast {
+                        is_warning: true,
+                        message: format!("iCloud attachment download failed: {error}"),
+                    });
+                }
+            }
+            BgResult::VideoThumbReady {
+                msg_guid,
+                attachment_guid,
+                video_path,
+            } => {
+                // Re-emit AttachmentReady so the UI repaints with the new `.thumb.png` poster!
+                self.emit(BackendEvent::AttachmentReady {
+                    msg_guid,
+                    attachment_guid,
+                    local_path: video_path,
+                });
+            }
+        }
+    }
+
+    fn merge_synced_cloud_store(&mut self, mut synced_store: LocalStore, touched_chat_ids: &[String]) {
+        // Re-apply any live APNs messages/mutations and read states recorded while sync ran.
+        let live_guids: Vec<String> = self.sync_live_touched_guids.drain(..).collect();
+        for guid in live_guids {
+            if let Some(live_msg) = self.store.get_message(&guid).cloned() {
+                synced_store.upsert_message(live_msg);
+            }
+        }
+        let live_reads: Vec<String> = self.sync_read_chats.drain(..).collect();
+        for cid in live_reads {
+            synced_store.mark_chat_read(&cid);
+        }
+        if let Some(bundle) = self.bundle.as_ref() {
+            let _ = synced_store.snapshot_messenger(&bundle.messenger);
+        }
+        self.store = synced_store;
+        self.flush_store_now();
+
+        for chat_id in touched_chat_ids {
+            self.deleted_chat_ids.remove(chat_id);
+        }
+        self.emit_all_chat_summaries();
+        let top_chats: Vec<String> = self
+            .project_all_chats()
+            .into_iter()
+            .take(8)
+            .map(|c| c.id)
+            .collect();
+        for chat_id in &top_chats {
+            let messages = self.project_chat_messages(chat_id);
+            self.emit(BackendEvent::ChatMessagesLoaded {
+                chat_id: chat_id.clone(),
+                messages,
+            });
+        }
+        if let Some(first_chat) = top_chats.first() {
+            self.prefetch_recent_cloud_images(first_chat, 4);
+        }
+    }
+
+    fn dispatch_carddav_sync(&mut self, manual: bool) {
+        if self.carddav_sync_running {
+            return;
+        }
+        if !client_state_path(&self.state_dir).exists() && !self.state_dir.join("gsa.json").exists() {
+            if manual {
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: "Sign in with your Apple ID first to sync iCloud Contacts".to_owned(),
+                });
+            }
+            return;
+        }
+        self.carddav_sync_running = true;
+        let state_dir = self.state_dir.clone();
+        let bg_tx = self.bg_tx.clone();
+        let email_opt = self.resolve_apple_id_email();
+        let _ = thread::Builder::new()
+            .name("aurora-carddav-sync".to_owned())
+            .spawn(move || {
+                match run_carddav_sync_task(&state_dir, email_opt.as_deref()) {
+                    Ok((entries, vcard_count)) => {
+                        let _ = bg_tx.send(BgResult::CardDavSynced {
+                            entries,
+                            vcard_count,
+                            manual,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = bg_tx.send(BgResult::CardDavSyncFailed {
+                            error: err.to_string(),
+                            manual,
+                        });
+                    }
+                }
+            });
+    }
+
+    fn dispatch_alias_refresh(&self) {
+        if !self.state_dir.join("ids_auth.json").exists()
+            || !self.state_dir.join("push_identity.json").exists()
+        {
+            return;
+        }
+        let state_dir = self.state_dir.clone();
+        let bg_tx = self.bg_tx.clone();
+        let _ = thread::Builder::new()
+            .name("aurora-alias-refresh".to_owned())
+            .spawn(move || {
+                if let Ok(client) = load_client(&state_dir) {
+                    if let (Ok(Some(auth)), Ok(Some(push))) = (
+                        IdsAuthMaterial::load_json(&state_dir.join("ids_auth.json")),
+                        PushIdentity::load_json(&state_dir.join("push_identity.json")),
+                    ) {
+                        if !push.token.is_empty() {
+                            if let Ok(handles) = client.get_handles_signed(&auth, &push) {
+                                if !handles.confirmed.is_empty() {
+                                    let _ = bg_tx.send(BgResult::SelfAliasesRefreshed(
+                                        handles.confirmed,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
     fn handle_worker_msg(&mut self, msg: WorkerMsg) {
         match msg {
             WorkerMsg::RequestChatHistory(chat_id) => {
@@ -598,10 +1134,7 @@ impl BackendWorker {
     fn handle_command(&mut self, cmd: BackendCommand) {
         match cmd {
             BackendCommand::Shutdown => {
-                if let Some(bundle) = self.bundle.as_ref() {
-                    let _ = self.store.snapshot_messenger(&bundle.messenger);
-                    let _ = self.store.save();
-                }
+                self.flush_store_now();
                 self.shutdown = true;
             }
             BackendCommand::SetActivityHint {
@@ -737,6 +1270,8 @@ impl BackendWorker {
                     });
                 }
             },
+            BackendCommand::SyncICloudContacts => self.dispatch_carddav_sync(true),
+            BackendCommand::RegisterAllHandles => self.cmd_register_all_handles(),
             BackendCommand::DeleteConversationLocal { chat_id } => {
                 self.deleted_chat_ids.insert(chat_id);
                 let _ = save_deleted_chats(&self.state_dir, &self.deleted_chat_ids);
@@ -776,6 +1311,61 @@ impl BackendWorker {
                 baa_url,
                 baa_cmd,
             } => self.cmd_setup_complete_registration(handle, baa_url, baa_cmd),
+        }
+    }
+
+    fn cmd_register_all_handles(&mut self) {
+        let cfg = load_imsg_config(&self.state_dir);
+        let fallback_handle = self.self_handle.clone().or(cfg.default_handle.clone());
+        let res = (|| -> ImsgResult<MultiHandleRegistration> {
+            ensure_ids_auth_cert(&self.state_dir, &mut self.store)?;
+            ensure_push_identity(&self.state_dir)?;
+            register_all_ids_handles(
+                &self.state_dir,
+                fallback_handle.as_deref(),
+                None,
+                cfg.baa_url.as_deref(),
+                cfg.baa_cmd.as_deref(),
+                true,
+                &mut self.store,
+            )
+        })();
+
+        match res {
+            Ok(reg) => {
+                let mut updated_cfg = load_imsg_config(&self.state_dir);
+                updated_cfg.default_handle = Some(reg.default_handle.clone());
+                updated_cfg.confirmed_handles = reg.registered_uris.clone();
+                let _ = save_imsg_config(&self.state_dir, &updated_cfg);
+
+                self.self_handle = Some(reg.default_handle.clone());
+                self.self_aliases =
+                    load_self_aliases(&self.state_dir, Some(&reg.default_handle));
+                for u in &reg.registered_uris {
+                    insert_alias(&mut self.self_aliases, u);
+                }
+
+                let doctor = compute_doctor_report(&self.state_dir, false);
+                self.emit(BackendEvent::DoctorUpdated(doctor));
+                self.emit(BackendEvent::Toast {
+                    is_warning: false,
+                    message: format!(
+                        "Registered {} handle(s) (primary: {})",
+                        reg.registered_uris.len(),
+                        reg.default_handle
+                    ),
+                });
+                self.emit_all_chat_summaries();
+                // Reconnect APNs courier with the refreshed IDS identity certificate.
+                self.bundle = None;
+                self.attempt_connect();
+            }
+            Err(err) => {
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: format!("Sync all handles failed: {err}"),
+                });
+            }
         }
     }
 
@@ -932,6 +1522,10 @@ impl BackendWorker {
                         mmcs_owner: Some(xml.mmcs_owner.clone()),
                         size: Some(xml.file_size),
                         local_path: Some(att.path.to_string_lossy().into_owned()),
+                        mmcs_signature_hex: (!xml.signature.is_empty())
+                            .then(|| hex_encode(&xml.signature)),
+                        decryption_key_hex: Some(hex_encode(&xml.decryption_key)),
+                        has_cloud_asset: None,
                     });
                     uploaded_xmls.push(xml);
                     self.emit(BackendEvent::AttachmentProgress {
@@ -982,6 +1576,7 @@ impl BackendWorker {
                         .or_else(|| url.strip_prefix("http://"))
                         .and_then(|s| s.split('/').next())
                         .map(str::to_owned),
+                    image_data: None,
                     participants: participants.clone(),
                     group_id: Some(group_id.clone()),
                     group_name: req.group_name.clone(),
@@ -1054,6 +1649,7 @@ impl BackendWorker {
                     ..Default::default()
                 };
                 self.store.upsert_message(stored.clone());
+                self.note_live_msg_touched(&stored.guid);
                 if let Some(b) = balloon.clone() {
                     self.msg_balloons.insert(stored.guid.clone(), b);
                 }
@@ -1061,29 +1657,23 @@ impl BackendWorker {
                     self.msg_rich_runs
                         .insert(stored.guid.clone(), req.rich_runs.clone());
                 }
-                if let Some(bundle) = self.bundle.as_ref() {
-                    let _ = self.store.snapshot_messenger(&bundle.messenger);
-                }
-                let _ = self.store.save();
+                self.flush_store_now();
 
-                let item = project_message_item(
-                    &stored,
-                    self.self_handle.as_deref(),
-                    balloon,
-                    req.rich_runs,
-                );
+                let item = self.project_stored_message(&stored);
                 if let Some(chat) = self.project_chat_by_id(&chat_id) {
                     self.emit(BackendEvent::GroupMetadataUpdated { chat });
                 }
-                self.emit(BackendEvent::MessageUpserted {
-                    chat_id: chat_id.clone(),
-                    message: item,
-                    is_new_incoming: false,
-                });
+                // Confirm BEFORE upserting so UiState renames the optimistic `client_temp_guid`
+                // bubble to `wire_guid` in-place (zero duplicate bubble!).
                 self.emit(BackendEvent::MessageSendConfirmed {
-                    chat_id,
+                    chat_id: chat_id.clone(),
                     client_temp_guid: req.client_temp_guid,
                     wire_guid: stored.guid,
+                });
+                self.emit(BackendEvent::MessageUpserted {
+                    chat_id,
+                    message: item,
+                    is_new_incoming: false,
                 });
             }
             Err(err) => {
@@ -1153,6 +1743,7 @@ impl BackendWorker {
                         timestamp_ns: Some(now_unix_ns()),
                     });
                     self.store.upsert_message(msg.clone());
+                    self.note_live_msg_touched(&target_guid);
                     let item = self.project_stored_message(&msg);
                     self.emit(BackendEvent::MessageUpserted {
                         chat_id,
@@ -1203,6 +1794,7 @@ impl BackendWorker {
                     }
                     msg.text = Some(new_text);
                     self.store.upsert_message(msg.clone());
+                    self.note_live_msg_touched(&target_guid);
                     let item = self.project_stored_message(&msg);
                     self.emit(BackendEvent::MessageUpserted {
                         chat_id,
@@ -1244,6 +1836,7 @@ impl BackendWorker {
                     msg.text = None;
                     msg.attachments.clear();
                     self.store.upsert_message(msg.clone());
+                    self.note_live_msg_touched(&target_guid);
                     let item = self.project_stored_message(&msg);
                     self.emit(BackendEvent::MessageUpserted {
                         chat_id,
@@ -1317,7 +1910,8 @@ impl BackendWorker {
         emit_wire_receipt: bool,
     ) {
         self.store.mark_chat_read(&chat_id);
-        let _ = self.store.save();
+        self.note_live_chat_read(&chat_id);
+        self.mark_store_dirty();
         if let Some(chat) = self.project_chat_by_id(&chat_id) {
             self.emit(BackendEvent::GroupMetadataUpdated { chat });
         }
@@ -1412,13 +2006,25 @@ impl BackendWorker {
         msg_guid: String,
         attachment_guid: String,
     ) {
-        // Return immediately if already cached on disk, and detect CloudKit-backed attachments.
+        // Return immediately if already cached on disk, skip missing CloudKit assets,
+        // and detect CloudKit vs persisted live-APNs attachments.
         let mut cloudkit_locator: Option<(String, String, Option<String>, Option<String>)> = None;
+        let mut stored_att_clone: Option<StoredAttachment> = None;
         if let Some(msg) = self.store.get_message(&msg_guid) {
             if let Some(att) = msg.attachments.iter().find(|a| a.guid == attachment_guid) {
                 if let Some(existing_path) = att.local_path.as_deref() {
                     let p = PathBuf::from(existing_path);
                     if p.exists() {
+                        if is_video_path_or_mime(&p, att.mime_type.as_deref())
+                            && !video_thumb_path(&p).exists()
+                        {
+                            let _ = self.media_tx.send(MediaJob::GenerateVideoThumb {
+                                msg_guid: msg_guid.clone(),
+                                attachment_guid: attachment_guid.clone(),
+                                video_path: p.clone(),
+                                mime_type: att.mime_type.clone(),
+                            });
+                        }
                         self.emit(BackendEvent::AttachmentReady {
                             msg_guid,
                             attachment_guid,
@@ -1426,6 +2032,11 @@ impl BackendWorker {
                         });
                         return;
                     }
+                }
+                if att.has_cloud_asset == Some(false)
+                    || self.missing_cloud_assets.contains(&attachment_guid)
+                {
+                    return;
                 }
                 if let Some(url) = att.mmcs_url.as_deref() {
                     if let Some(rest) = url.strip_prefix("cloudkit:") {
@@ -1439,52 +2050,40 @@ impl BackendWorker {
                         }
                     }
                 }
+                stored_att_clone = Some(att.clone());
             }
         }
 
+        let dedup_key = format!("{}:{}", msg_guid.to_uppercase(), attachment_guid);
         if let Some((zone_name, rec_name, filename_opt, mime_opt)) = cloudkit_locator {
+            if !self.in_flight_downloads.insert(dedup_key) {
+                return;
+            }
             self.emit(BackendEvent::AttachmentProgress {
                 msg_guid: msg_guid.clone(),
                 attachment_guid: attachment_guid.clone(),
                 fraction: 0.25,
             });
-            match self.download_cloudkit_attachment(
-                &zone_name,
-                &rec_name,
-                &msg_guid,
-                filename_opt.as_deref(),
-                mime_opt.as_deref(),
-            ) {
-                Ok(out_path) => {
-                    self.update_attachment_local_path(
-                        &chat_id,
-                        &msg_guid,
-                        &attachment_guid,
-                        &out_path,
-                    );
-                    self.emit(BackendEvent::AttachmentProgress {
-                        msg_guid: msg_guid.clone(),
-                        attachment_guid: attachment_guid.clone(),
-                        fraction: 1.0,
-                    });
-                    self.emit(BackendEvent::AttachmentReady {
-                        msg_guid,
-                        attachment_guid,
-                        local_path: out_path,
-                    });
-                }
-                Err(err) => {
-                    self.emit(BackendEvent::Toast {
-                        is_warning: true,
-                        message: format!("iCloud attachment download failed: {err}"),
-                    });
-                }
-            }
+            let _ = self.media_tx.send(MediaJob::DownloadCloudKitAttachment {
+                chat_id,
+                msg_guid,
+                attachment_guid,
+                zone_name,
+                record_name: rec_name,
+                filename: filename_opt,
+                mime_type: mime_opt,
+                is_prefetch: false,
+            });
             return;
         }
 
         let key = (msg_guid.to_uppercase(), attachment_guid.clone());
-        let Some(att_xml) = self.attachment_xml_cache.get(&key).cloned() else {
+        let att_xml = self
+            .attachment_xml_cache
+            .get(&key)
+            .cloned()
+            .or_else(|| stored_att_clone.as_ref().and_then(reconstruct_attachment_xml));
+        let Some(att_xml) = att_xml else {
             self.emit(BackendEvent::Toast {
                 is_warning: true,
                 message: "Attachment download metadata unavailable for this message".to_owned(),
@@ -1508,13 +2107,26 @@ impl BackendWorker {
             Ok(bytes) => {
                 let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
                 match save_downloaded_attachment(&att_dir, &msg_guid, 0, &att_xml.name, &bytes) {
-                    Ok(out_path) => {
+                    Ok(saved_path) => {
+                        let out_path = maybe_convert_heic_to_png(
+                            &saved_path,
+                            att_xml.mime_type.as_deref(),
+                            &bytes,
+                        );
                         self.update_attachment_local_path(
                             &chat_id,
                             &msg_guid,
                             &attachment_guid,
                             &out_path,
                         );
+                        if is_video_path_or_mime(&out_path, att_xml.mime_type.as_deref()) {
+                            let _ = self.media_tx.send(MediaJob::GenerateVideoThumb {
+                                msg_guid: msg_guid.clone(),
+                                attachment_guid: attachment_guid.clone(),
+                                video_path: out_path.clone(),
+                                mime_type: att_xml.mime_type.clone(),
+                            });
+                        }
                         self.emit(BackendEvent::AttachmentProgress {
                             msg_guid: msg_guid.clone(),
                             attachment_guid: attachment_guid.clone(),
@@ -1795,15 +2407,15 @@ impl BackendWorker {
                     sender,
                     verified,
                     wants_delivered,
+                    timestamp_ns,
+                    target_uri,
                 } => {
-                    let is_from_me = self.self_handle.as_deref().is_some_and(|me| {
-                        normalize_handle(&sender).eq_ignore_ascii_case(&normalize_handle(me))
-                    });
-                    let chat_id = resolve_incoming_chat_id(
+                    let is_from_me = self.is_self_handle(&sender);
+                    let chat_id = self.resolve_incoming_chat_id(
                         &msg.group_id,
                         &msg.participants,
                         &sender,
-                        self.self_handle.as_deref(),
+                        target_uri.as_deref(),
                     );
                     self.deleted_chat_ids.remove(&chat_id);
 
@@ -1811,6 +2423,22 @@ impl BackendWorker {
                     if !msg.rich_text.is_empty() {
                         self.msg_rich_runs
                             .insert(msg_guid.clone(), msg.rich_text.clone());
+                    }
+
+                    // Automatic iMessage Name & Photo Sharing (`com.apple.messages.nicknames`).
+                    if !is_from_me {
+                        if let (Some(nr), Some(nk)) = (
+                            msg.nickname_record_id.as_deref().filter(|s| !s.trim().is_empty()),
+                            msg.nickname_record_key.as_deref().filter(|k| !k.is_empty()),
+                        ) {
+                            if self.fetched_nicknames.insert(nr.to_owned()) {
+                                let _ = self.media_tx.send(MediaJob::FetchNickname {
+                                    sender: sender.clone(),
+                                    record_id: nr.to_owned(),
+                                    record_key: nk.to_vec(),
+                                });
+                            }
+                        }
                     }
 
                     let mut stored_attachments = Vec::with_capacity(msg.attachments.len());
@@ -1837,12 +2465,30 @@ impl BackendWorker {
                                     if let Ok(saved_path) = save_downloaded_attachment(
                                         &att_dir, &msg_guid, idx, &att.name, &bytes,
                                     ) {
+                                        let final_path = maybe_convert_heic_to_png(
+                                            &saved_path,
+                                            att.mime_type.as_deref(),
+                                            &bytes,
+                                        );
                                         local_path =
-                                            Some(saved_path.to_string_lossy().into_owned());
+                                            Some(final_path.to_string_lossy().into_owned());
+                                        if is_video_path_or_mime(
+                                            &final_path,
+                                            att.mime_type.as_deref(),
+                                        ) {
+                                            let _ = self.media_tx.send(
+                                                MediaJob::GenerateVideoThumb {
+                                                    msg_guid: msg_guid.clone(),
+                                                    attachment_guid: att_guid.clone(),
+                                                    video_path: final_path.clone(),
+                                                    mime_type: att.mime_type.clone(),
+                                                },
+                                            );
+                                        }
                                         self.emit(BackendEvent::AttachmentReady {
                                             msg_guid: msg_guid.clone(),
                                             attachment_guid: att_guid.clone(),
-                                            local_path: saved_path,
+                                            local_path: final_path,
                                         });
                                     }
                                 }
@@ -1858,8 +2504,17 @@ impl BackendWorker {
                             mmcs_owner: Some(att.mmcs_owner.clone()),
                             size: Some(att.file_size),
                             local_path,
+                            mmcs_signature_hex: (!att.signature.is_empty())
+                                .then(|| hex_encode(&att.signature)),
+                            decryption_key_hex: (att.decryption_key != [0u8; 32])
+                                .then(|| hex_encode(&att.decryption_key)),
+                            has_cloud_asset: None,
                         });
                     }
+
+                    let msg_ts_ns = timestamp_ns
+                        .map(normalize_timestamp_ns)
+                        .unwrap_or_else(now_unix_ns);
 
                     let stored = StoredMessage {
                         guid: msg_guid.clone(),
@@ -1871,7 +2526,7 @@ impl BackendWorker {
                             Some(msg.text.clone())
                         },
                         subject: msg.subject.clone(),
-                        timestamp_ns: Some(now_unix_ns()),
+                        timestamp_ns: Some(msg_ts_ns),
                         is_from_me,
                         verified,
                         reply_to_guid: msg.reply_to_guid.clone(),
@@ -1881,6 +2536,7 @@ impl BackendWorker {
                         ..Default::default()
                     };
                     let is_new = self.store.upsert_message(stored.clone());
+                    self.note_live_msg_touched(&msg_guid);
                     mutated = true;
 
                     // Apply group metadata if present.
@@ -1899,7 +2555,7 @@ impl BackendWorker {
                         }
                     }
 
-                    // Send automatic delivery receipt (`c = 101`) when requested by peer.
+                    // Send automatic delivery receipt (`c = 101`) when requested by peer (never for self carbon copies).
                     if wants_delivered && !is_from_me {
                         if let Ok(targets) =
                             self.resolve_targets(std::slice::from_ref(&sender))
@@ -1936,20 +2592,26 @@ impl BackendWorker {
                     let parsed = classify_balloon(&payload)
                         .unwrap_or_else(|_| ParsedBalloon::Unknown(payload.clone()));
                     let sender = meta.sender.clone().unwrap_or_default();
-                    let is_from_me = self.self_handle.as_deref().is_some_and(|me| {
-                        normalize_handle(&sender).eq_ignore_ascii_case(&normalize_handle(me))
-                    });
-                    let chat_id = resolve_incoming_chat_id(
+                    let is_from_me = self.is_self_handle(&sender);
+                    let chat_id = self.resolve_incoming_chat_id(
                         payload.sender_guid.as_deref().unwrap_or(""),
                         &payload.participants,
                         &sender,
-                        self.self_handle.as_deref(),
+                        None,
                     );
                     let guid = meta
                         .uuid
                         .clone()
                         .unwrap_or_else(|| random_uuid().1)
                         .to_uppercase();
+                    let _ = cache_link_preview_image(&att_dir, &guid, &parsed);
+                    let balloon_bundle_id = (!payload.app.bundle_id.trim().is_empty())
+                        .then(|| payload.app.bundle_id.clone());
+                    let balloon_payload_b64 = payload
+                        .balloon_part
+                        .as_deref()
+                        .filter(|b| !b.is_empty())
+                        .map(base64_encode_standard);
                     let stored = StoredMessage {
                         guid: guid.clone(),
                         chat_id: chat_id.clone(),
@@ -1966,9 +2628,12 @@ impl BackendWorker {
                         ),
                         is_from_me,
                         verified: meta.verified,
+                        balloon_bundle_id,
+                        balloon_payload_b64,
                         ..Default::default()
                     };
                     let is_new = self.store.upsert_message(stored.clone());
+                    self.note_live_msg_touched(&guid);
                     self.msg_balloons.insert(guid, parsed);
                     mutated = true;
 
@@ -1998,6 +2663,7 @@ impl BackendWorker {
                 } => {
                     if self.store.apply_event(&ev) {
                         mutated = true;
+                        self.note_live_msg_touched(&payload.target_guid);
                         if let Some(msg) = self.store.get_message(&payload.target_guid).cloned() {
                             let item = self.project_stored_message(&msg);
                             self.emit(BackendEvent::MessageUpserted {
@@ -2014,6 +2680,7 @@ impl BackendWorker {
                 } => {
                     if self.store.apply_event(&ev) {
                         mutated = true;
+                        self.note_live_msg_touched(&payload.target_guid);
                         if let Some(msg) = self.store.get_message(&payload.target_guid).cloned() {
                             let item = self.project_stored_message(&msg);
                             self.emit(BackendEvent::MessageUpserted {
@@ -2030,6 +2697,7 @@ impl BackendWorker {
                 } => {
                     if self.store.apply_event(&ev) {
                         mutated = true;
+                        self.note_live_msg_touched(&payload.target_guid);
                         if let Some(msg) = self.store.get_message(&payload.target_guid).cloned() {
                             let item = self.project_stored_message(&msg);
                             self.emit(BackendEvent::MessageUpserted {
@@ -2042,12 +2710,12 @@ impl BackendWorker {
                 }
                 ReceivedEvent::Typing { payload, meta } => {
                     let sender = meta.sender.unwrap_or_default();
-                    if !sender.is_empty() {
-                        let chat_id = resolve_incoming_chat_id(
+                    if !sender.is_empty() && !self.is_self_handle(&sender) {
+                        let chat_id = self.resolve_incoming_chat_id(
                             payload.group_id.as_deref().unwrap_or(""),
                             &payload.participants,
                             &sender,
-                            self.self_handle.as_deref(),
+                            None,
                         );
                         let expires_at_unix_ms = now_unix_ms().saturating_add(60_000);
                         self.emit(BackendEvent::PeerTyping {
@@ -2058,12 +2726,46 @@ impl BackendWorker {
                         });
                     }
                 }
+                ReceivedEvent::Read {
+                    ref uuid,
+                    ref sender,
+                    ..
+                } => {
+                    let from_self = sender.as_deref().is_some_and(|s| self.is_self_handle(s));
+                    if from_self {
+                        if let Some(chat_id) = uuid
+                            .as_deref()
+                            .and_then(|u| self.store.get_message(u))
+                            .map(|m| m.chat_id.clone())
+                        {
+                            self.store.mark_chat_read(&chat_id);
+                            self.note_live_chat_read(&chat_id);
+                            mutated = true;
+                            if let Some(chat) = self.project_chat_by_id(&chat_id) {
+                                self.emit(BackendEvent::GroupMetadataUpdated { chat });
+                            }
+                        }
+                    } else if self.store.apply_event(&ev) {
+                        mutated = true;
+                        if let Some(u) = uuid {
+                            self.note_live_msg_touched(u);
+                            if let Some(msg) = self.store.get_message(u).cloned() {
+                                let item = self.project_stored_message(&msg);
+                                self.emit(BackendEvent::MessageUpserted {
+                                    chat_id: msg.chat_id,
+                                    message: item,
+                                    is_new_incoming: false,
+                                });
+                            }
+                        }
+                    }
+                }
                 ReceivedEvent::Delivered { ref uuid, .. }
-                | ReceivedEvent::Read { ref uuid, .. }
                 | ReceivedEvent::Played { ref uuid, .. } => {
                     if self.store.apply_event(&ev) {
                         mutated = true;
                         if let Some(u) = uuid {
+                            self.note_live_msg_touched(u);
                             if let Some(msg) = self.store.get_message(u).cloned() {
                                 let item = self.project_stored_message(&msg);
                                 self.emit(BackendEvent::MessageUpserted {
@@ -2189,7 +2891,7 @@ impl BackendWorker {
         }
 
         if mutated {
-            self.persist_messenger_state();
+            self.mark_store_dirty();
         }
     }
 
@@ -2595,71 +3297,15 @@ impl BackendWorker {
     }
 
     fn cmd_cloudkit_sync(&mut self) {
-        self.emit(BackendEvent::CloudKitSyncProgress {
-            synced_messages: 0,
-            running: true,
-            status_text: "Connecting to iCloud Messages...".to_owned(),
-        });
-
+        if self.cloudkit_sync_running {
+            return;
+        }
         let key_path = pcs_messages3_path(&self.state_dir);
-        let mut raw_key = match std::fs::read(&key_path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let msg = format!(
-                    "PCS Messages3 key not found at {} ({err}) — unlock iCloud Keychain to sync history",
-                    key_path.display()
-                );
-                self.emit(BackendEvent::CloudKitSyncProgress {
-                    synced_messages: 0,
-                    running: false,
-                    status_text: msg.clone(),
-                });
-                self.emit(BackendEvent::Toast {
-                    is_warning: true,
-                    message: msg,
-                });
-                return;
-            }
-        };
-
-        let (client, mut ani, mme_token) = match ensure_mme_client(&self.state_dir) {
-            Ok(tuple) => tuple,
-            Err(err) => {
-                wipe_bytes(&mut raw_key);
-                let msg = format!("CloudKit sync unavailable: {err}");
-                self.emit(BackendEvent::CloudKitSyncProgress {
-                    synced_messages: 0,
-                    running: false,
-                    status_text: msg.clone(),
-                });
-                self.emit(BackendEvent::Toast {
-                    is_warning: true,
-                    message: msg,
-                });
-                return;
-            }
-        };
-
-        let mut ck = match client.cloudkit_messages_client() {
-            Ok(ck) => ck,
-            Err(err) => {
-                wipe_bytes(&mut raw_key);
-                let msg = format!("CloudKit client init failed: {err}");
-                self.emit(BackendEvent::CloudKitSyncProgress {
-                    synced_messages: 0,
-                    running: false,
-                    status_text: msg.clone(),
-                });
-                return;
-            }
-        };
-
-        let init_res = ani
-            .get_data()
-            .and_then(|ani_data| ck.ck_app_init(&mme_token, &ani_data));
-        if let Err(err) = init_res {
-            wipe_bytes(&mut raw_key);
-            let msg = format!("CloudKit auth failed: {err}");
+        if !key_path.exists() {
+            let msg = format!(
+                "PCS Messages3 key not found at {} — unlock iCloud Keychain to sync history",
+                key_path.display()
+            );
             self.emit(BackendEvent::CloudKitSyncProgress {
                 synced_messages: 0,
                 running: false,
@@ -2677,7 +3323,6 @@ impl BackendWorker {
         if self.store.has_corrupt_placeholder_senders() {
             self.store.reset_cloud_history_for_resync();
             let _ = std::fs::remove_file(self.state_dir.join("sync_token"));
-            let _ = self.store.save();
             self.emit(BackendEvent::CloudKitSyncProgress {
                 synced_messages: 0,
                 running: true,
@@ -2686,6 +3331,12 @@ impl BackendWorker {
             self.emit(BackendEvent::Toast {
                 is_warning: false,
                 message: "Repairing & re-syncing iCloud chat history cleanly...".into(),
+            });
+        } else {
+            self.emit(BackendEvent::CloudKitSyncProgress {
+                synced_messages: self.store.message_count(),
+                running: true,
+                status_text: "Connecting to iCloud Messages...".to_owned(),
             });
         }
 
@@ -2698,133 +3349,22 @@ impl BackendWorker {
             }
         }
 
-        // If history was synced before attachments/balloons/tapbacks were supported,
-        // run a fast ~5-second newest-first enrichment pass FIRST so recent photos,
-        // links, tapbacks, and replies appear live immediately without wiping history!
-        if self.store.cloud_enrichment_version() < CLOUD_ENRICHMENT_VERSION {
-            let event_tx = self.event_tx.clone();
-            let waker = self.waker.clone();
-            if let Ok(fast_summary) = sync_recent_messages_fast(
-                &ck,
-                &raw_key,
-                &mut self.store,
-                self.self_handle.as_deref(),
-                &mut *ani,
-                6,
-                4,
-                |count, running, status| {
-                    let _ = event_tx.send(BackendEvent::CloudKitSyncProgress {
-                        synced_messages: count,
-                        running,
-                        status_text: status.to_owned(),
-                    });
-                    if let Some(w) = &waker {
-                        w.wake();
-                    }
-                },
-            ) {
-                let _ = self.store.save();
-                self.emit_all_chat_summaries();
-                let top_chats: Vec<String> = self
-                    .project_all_chats()
-                    .into_iter()
-                    .take(8)
-                    .map(|c| c.id)
-                    .collect();
-                for chat_id in &top_chats {
-                    let messages = self.project_chat_messages(chat_id);
-                    self.emit(BackendEvent::ChatMessagesLoaded {
-                        chat_id: chat_id.clone(),
-                        messages,
-                    });
-                }
-                if let Some(first_chat) = top_chats.first() {
-                    self.prefetch_recent_cloud_images(first_chat, 4);
-                }
-                let _ = fast_summary;
+        // Flush store before the dedicated CloudKit worker opens it so both start from identical state.
+        self.flush_store_now();
+        self.sync_live_touched_guids.clear();
+        self.sync_read_chats.clear();
+        self.cloudkit_sync_running = true;
+
+        let job = if self.store.cloud_enrichment_version() < CLOUD_ENRICHMENT_VERSION {
+            MediaJob::CloudKitSyncFast {
+                self_handle: self.self_handle.clone(),
             }
-        }
-
-        let event_tx = self.event_tx.clone();
-        let waker = self.waker.clone();
-        let sync_res = sync_messages_from_icloud(
-            &ck,
-            &raw_key,
-            &mut self.store,
-            self.self_handle.as_deref(),
-            &mut *ani,
-            |count, running, status| {
-                let _ = event_tx.send(BackendEvent::CloudKitSyncProgress {
-                    synced_messages: count,
-                    running,
-                    status_text: status.to_owned(),
-                });
-                if let Some(w) = &waker {
-                    w.wake();
-                }
-            },
-        );
-        wipe_bytes(&mut raw_key);
-
-        match sync_res {
-            Ok(summary) => {
-                if let Some(tok) = self.store.sync_token(MSG_ZONE) {
-                    let _ = write_atomic_0600(&self.state_dir.join("sync_token"), &tok);
-                }
-                let _ = self.store.save();
-
-                for chat_id in &summary.touched_chat_ids {
-                    self.deleted_chat_ids.remove(chat_id);
-                }
-                self.emit_all_chat_summaries();
-                // Eagerly refresh message lists for the most recent chats (others load on demand).
-                let top_chats: Vec<String> = self
-                    .project_all_chats()
-                    .into_iter()
-                    .take(8)
-                    .map(|c| c.id)
-                    .collect();
-                for chat_id in &top_chats {
-                    let messages = self.project_chat_messages(chat_id);
-                    self.emit(BackendEvent::ChatMessagesLoaded {
-                        chat_id: chat_id.clone(),
-                        messages,
-                    });
-                }
-                if let Some(first_chat) = top_chats.first() {
-                    self.prefetch_recent_cloud_images(first_chat, 4);
-                }
-
-                let total_stored = self.store.message_count();
-                let status_text = if summary.synced_messages > 0 || summary.synced_chats > 0 {
-                    format!(
-                        "Up to date ({} chat(s), {} new message(s) synced)",
-                        summary.touched_chat_ids.len(),
-                        summary.new_messages
-                    )
-                } else {
-                    format!("Up to date ({total_stored} message(s) in local store)")
-                };
-                self.emit(BackendEvent::CloudKitSyncProgress {
-                    synced_messages: total_stored,
-                    running: false,
-                    status_text,
-                });
+        } else {
+            MediaJob::CloudKitSyncFull {
+                self_handle: self.self_handle.clone(),
             }
-            Err(err) => {
-                let _ = self.store.save();
-                let msg = format!("CloudKit sync error: {err}");
-                self.emit(BackendEvent::CloudKitSyncProgress {
-                    synced_messages: self.store.message_count(),
-                    running: false,
-                    status_text: msg.clone(),
-                });
-                self.emit(BackendEvent::Toast {
-                    is_warning: true,
-                    message: msg,
-                });
-            }
-        }
+        };
+        let _ = self.media_tx.send(job);
     }
 
     // -----------------------------------------------------------------------
@@ -3025,33 +3565,42 @@ impl BackendWorker {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        let res: ImsgResult<()> = (|| {
+        let res: ImsgResult<(String, Vec<String>)> = (|| {
             ensure_ids_auth_cert(&self.state_dir, &mut self.store)?;
             ensure_push_identity(&self.state_dir)?;
-            register_ids_device(
+            let preferred_tel = norm_handle.starts_with("tel:").then_some(norm_handle.as_str());
+            let reg = register_all_ids_handles(
                 &self.state_dir,
-                &norm_handle,
+                Some(&norm_handle),
+                preferred_tel,
                 clean_url.as_deref(),
                 clean_cmd.as_deref(),
+                false,
                 &mut self.store,
             )?;
 
             let mut cfg = load_imsg_config(&self.state_dir);
-            cfg.default_handle = Some(norm_handle.clone());
+            cfg.default_handle = Some(reg.default_handle.clone());
+            cfg.confirmed_handles = reg.registered_uris.clone();
             cfg.baa_url = clean_url.clone();
             cfg.baa_cmd = clean_cmd.clone();
             save_imsg_config(&self.state_dir, &cfg)?;
-            Ok(())
+            Ok((reg.default_handle, reg.registered_uris))
         })();
 
         match res {
-            Ok(()) => {
-                self.self_handle = Some(norm_handle);
+            Ok((active_handle, registered_uris)) => {
+                self.self_handle = Some(active_handle.clone());
+                self.self_aliases = load_self_aliases(&self.state_dir, Some(&active_handle));
+                for u in &registered_uris {
+                    insert_alias(&mut self.self_aliases, u);
+                }
                 self.needs_setup = false;
                 let doctor = compute_doctor_report(&self.state_dir, false);
                 let pcs_present = doctor.pcs_messages3_present;
                 self.emit(BackendEvent::DoctorUpdated(doctor));
                 self.emit(BackendEvent::SetupStepChanged(SetupStep::Complete));
+                self.dispatch_carddav_sync(false);
                 self.attempt_connect();
                 if self.auto_sync_icloud && pcs_present {
                     self.cmd_cloudkit_sync();
@@ -3112,7 +3661,8 @@ impl BackendWorker {
                 att.local_path = Some(path_str);
             }
             self.store.upsert_message(msg.clone());
-            let _ = self.store.save();
+            self.note_live_msg_touched(msg_guid);
+            self.mark_store_dirty();
             let item = self.project_stored_message(&msg);
             self.emit(BackendEvent::MessageUpserted {
                 chat_id: chat_id.to_owned(),
@@ -3123,70 +3673,24 @@ impl BackendWorker {
     }
 
     fn persist_messenger_state(&mut self) {
-        if let Some(bundle) = self.bundle.as_ref() {
-            let _ = self.store.snapshot_messenger(&bundle.messenger);
-        }
-        let _ = self.store.save();
+        self.mark_store_dirty();
     }
 
-    fn download_cloudkit_attachment(
+    fn resolve_incoming_chat_id(
         &self,
-        zone_name: &str,
-        record_name: &str,
-        msg_guid: &str,
-        filename_opt: Option<&str>,
-        mime_opt: Option<&str>,
-    ) -> ImsgResult<PathBuf> {
-        let key_path = pcs_messages3_path(&self.state_dir);
-        let mut raw_key = std::fs::read(&key_path).map_err(|e| {
-            IMessageError::CloudKit(format!("PCS key missing ({}): {e}", key_path.display()))
-        })?;
-        let (_pubx, svc_priv) = imsg::pcs_zone::parse_pcs_private_key(&raw_key)?;
-        wipe_bytes(&mut raw_key);
-
-        let (client, mut ani, mme_token) = ensure_mme_client(&self.state_dir)?;
-        let mut ck = client.cloudkit_messages_client()?;
-        let ani_data = ani.get_data()?;
-        ck.ck_app_init(&mme_token, &ani_data)?;
-        let owner = ck.owner_id();
-
-        let target_zone = if zone_name.is_empty() {
-            ATTACHMENT_MANATEE_ZONE
-        } else {
-            zone_name
-        };
-        let zone_obj = ck.fetch_zone(&mut *ani, target_zone, &owner)?;
-        let zone_pi = zone_obj
-            .protection_info
-            .as_ref()
-            .and_then(|p| p.protection_info.clone())
-            .ok_or_else(|| IMessageError::CloudKit("attachment zone has no protection info".into()))?;
-        let (zone_master, zone_priv) = imsg::pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
-        let record_key = zone_obj
-            .record_protection_info
-            .as_ref()
-            .and_then(|p| p.protection_info.clone())
-            .and_then(|der| imsg::pcs_zone::unwrap_record(&der, &zone_priv).ok())
-            .unwrap_or(zone_master);
-
-        let agent = imsg::mmcs::mmcs_agent();
-        let (field_name, plaintext) = imsg::mmcs::download_record_asset(
-            &agent,
-            &ck,
-            &mut *ani,
-            &record_key,
-            target_zone,
-            &owner,
-            record_name,
-            None,
-        )?;
-        let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
-        let fallback_name = format!("{record_name}_{field_name}.bin");
-        let name = filename_opt.unwrap_or(&fallback_name);
-        let saved = save_downloaded_attachment(&att_dir, msg_guid, 0, name, &plaintext)
-            .map_err(|e| IMessageError::Storage(format!("save attachment: {e}")))?;
-
-        Ok(maybe_convert_heic_to_png(&saved, mime_opt, &plaintext))
+        group_id: &str,
+        participants: &[String],
+        sender: &str,
+        target_uri: Option<&str>,
+    ) -> String {
+        resolve_incoming_chat_id_for_store(
+            &self.store,
+            group_id,
+            participants,
+            sender,
+            target_uri,
+            &self.self_aliases,
+        )
     }
 
     fn prefetch_recent_cloud_images(&mut self, chat_id: &str, max_count: usize) {
@@ -3200,6 +3704,9 @@ impl BackendWorker {
                 let mg = m.guid.clone();
                 m.attachments.iter().filter_map(move |a| {
                     if a.local_path.as_deref().is_some_and(|p| Path::new(p).exists()) {
+                        return None;
+                    }
+                    if a.has_cloud_asset == Some(false) {
                         return None;
                     }
                     let is_img = a
@@ -3235,20 +3742,23 @@ impl BackendWorker {
             .collect();
 
         for (msg_guid, att_guid, zone, rec, fname, mime) in candidates {
-            if let Ok(out_path) = self.download_cloudkit_attachment(
-                &zone,
-                &rec,
-                &msg_guid,
-                fname.as_deref(),
-                mime.as_deref(),
-            ) {
-                self.update_attachment_local_path(chat_id, &msg_guid, &att_guid, &out_path);
-                self.emit(BackendEvent::AttachmentReady {
-                    msg_guid,
-                    attachment_guid: att_guid,
-                    local_path: out_path,
-                });
+            if self.missing_cloud_assets.contains(&att_guid) {
+                continue;
             }
+            let dedup_key = format!("{}:{}", msg_guid.to_uppercase(), att_guid);
+            if !self.in_flight_downloads.insert(dedup_key) {
+                continue;
+            }
+            let _ = self.media_tx.send(MediaJob::DownloadCloudKitAttachment {
+                chat_id: chat_id.to_owned(),
+                msg_guid,
+                attachment_guid: att_guid,
+                zone_name: zone,
+                record_name: rec,
+                filename: fname,
+                mime_type: mime,
+                is_prefetch: true,
+            });
         }
     }
 
@@ -3259,12 +3769,18 @@ impl BackendWorker {
             .get(&key)
             .cloned()
             .or_else(|| decode_stored_balloon(stored));
-        project_message_item(
+        let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
+        let link_preview_image_path = balloon
+            .as_ref()
+            .and_then(|b| cache_link_preview_image(&att_dir, &stored.guid, b));
+        let mut item = project_message_item_with_aliases(
             stored,
-            self.self_handle.as_deref(),
+            &self.self_aliases,
             balloon,
             self.msg_rich_runs.get(&key).cloned().unwrap_or_default(),
-        )
+        );
+        item.link_preview_image_path = link_preview_image_path;
+        item
     }
 
     fn project_chat_messages(&self, chat_id: &str) -> Vec<MessageItem> {
@@ -3284,11 +3800,11 @@ impl BackendWorker {
             .into_iter()
             .find(|c| c.id == chat_id)
             .map(|conv| {
-                project_chat_summary(
+                project_chat_summary_with_aliases(
                     conv,
                     &self.store,
                     &self.contacts,
-                    self.self_handle.as_deref(),
+                    &self.self_aliases,
                     &self.msg_balloons,
                 )
             })
@@ -3301,11 +3817,11 @@ impl BackendWorker {
             .into_iter()
             .filter(|c| !self.deleted_chat_ids.contains(&c.id))
             .map(|conv| {
-                project_chat_summary(
+                project_chat_summary_with_aliases(
                     conv,
                     &self.store,
                     &self.contacts,
-                    self.self_handle.as_deref(),
+                    &self.self_aliases,
                     &self.msg_balloons,
                 )
             })
@@ -3406,7 +3922,20 @@ pub fn project_chat_summary(
     self_handle: Option<&str>,
     balloons: &HashMap<String, ParsedBalloon>,
 ) -> ChatSummary {
-    let self_norm = self_handle.map(normalize_handle);
+    let mut aliases = HashSet::new();
+    if let Some(h) = self_handle {
+        insert_alias(&mut aliases, h);
+    }
+    project_chat_summary_with_aliases(conv, store, contacts, &aliases, balloons)
+}
+
+fn project_chat_summary_with_aliases(
+    conv: &StoredConversation,
+    store: &LocalStore,
+    contacts: &ContactsStore,
+    self_aliases: &HashSet<String>,
+    balloons: &HashMap<String, ParsedBalloon>,
+) -> ChatSummary {
     let non_self: Vec<String> = conv
         .participants
         .iter()
@@ -3419,9 +3948,7 @@ pub fn project_chat_summary(
             {
                 return false;
             }
-            self_norm
-                .as_deref()
-                .is_none_or(|me| !normalize_handle(trimmed).eq_ignore_ascii_case(me))
+            !is_handle_in_set(trimmed, self_aliases)
         })
         .cloned()
         .collect();
@@ -3468,12 +3995,11 @@ pub fn project_chat_summary(
     let last_msg = msgs.last().copied();
     let last_preview = last_msg
         .map(|m| {
-            let item = project_message_item(
-                m,
-                self_handle,
-                balloons.get(&m.guid.to_uppercase()).cloned(),
-                Vec::new(),
-            );
+            let balloon = balloons
+                .get(&m.guid.to_uppercase())
+                .cloned()
+                .or_else(|| decode_stored_balloon(m));
+            let item = project_message_item_with_aliases(m, self_aliases, balloon, Vec::new());
             preview_for_message(&item)
         })
         .unwrap_or_default();
@@ -3526,11 +4052,20 @@ pub fn project_message_item(
     balloon: Option<ParsedBalloon>,
     rich_runs: Vec<RichTextRun>,
 ) -> MessageItem {
-    let self_norm = self_handle.map(normalize_handle);
-    let is_from_me = stored.is_from_me
-        || self_norm
-            .as_deref()
-            .is_some_and(|me| normalize_handle(&stored.sender).eq_ignore_ascii_case(me));
+    let mut aliases = HashSet::new();
+    if let Some(h) = self_handle {
+        insert_alias(&mut aliases, h);
+    }
+    project_message_item_with_aliases(stored, &aliases, balloon, rich_runs)
+}
+
+fn project_message_item_with_aliases(
+    stored: &StoredMessage,
+    self_aliases: &HashSet<String>,
+    balloon: Option<ParsedBalloon>,
+    rich_runs: Vec<RichTextRun>,
+) -> MessageItem {
+    let is_from_me = stored.is_from_me || is_handle_in_set(&stored.sender, self_aliases);
 
     let is_audio_message = stored.is_audio_message
         || stored
@@ -3549,7 +4084,7 @@ pub fn project_message_item(
         None
     };
 
-    let active_reactions = reduce_stored_reactions(&stored.reactions, self_norm.as_deref());
+    let active_reactions = reduce_stored_reactions_with_aliases(&stored.reactions, self_aliases);
 
     let delivery = if !stored.played_by.is_empty() {
         DeliveryStatus::Played { timestamp_ns: None }
@@ -3579,6 +4114,7 @@ pub fn project_message_item(
         audio_peaks,
         attachments: stored.attachments.clone(),
         balloon,
+        link_preview_image_path: None,
         active_reactions,
         edits: stored.edits.clone(),
         unsent: stored.unsent,
@@ -3592,6 +4128,17 @@ pub fn reduce_stored_reactions(
     reactions: &[StoredReaction],
     self_norm: Option<&str>,
 ) -> Vec<ActiveReaction> {
+    let mut aliases = HashSet::new();
+    if let Some(h) = self_norm {
+        insert_alias(&mut aliases, h);
+    }
+    reduce_stored_reactions_with_aliases(reactions, &aliases)
+}
+
+fn reduce_stored_reactions_with_aliases(
+    reactions: &[StoredReaction],
+    self_aliases: &HashSet<String>,
+) -> Vec<ActiveReaction> {
     let mut active: Vec<ActiveReaction> = Vec::new();
     for sr in reactions {
         let Some(reaction) = parse_reaction_label(&sr.reaction_label) else {
@@ -3599,7 +4146,7 @@ pub fn reduce_stored_reactions(
         };
         let sender = sr.sender.clone().unwrap_or_default();
         let sender_norm = normalize_handle(&sender);
-        let is_from_me = self_norm.is_some_and(|me| sender_norm.eq_ignore_ascii_case(me));
+        let is_from_me = is_handle_in_set(&sender, self_aliases);
 
         active.retain(|existing| {
             !(normalize_handle(&existing.sender).eq_ignore_ascii_case(&sender_norm)
@@ -3616,27 +4163,32 @@ pub fn reduce_stored_reactions(
     active
 }
 
-/// Parse `StoredReaction.reaction_label` (`format!("{:?}", Reaction)`) back into a [`Reaction`].
+/// Parse `StoredReaction.reaction_label` (both Rust Debug names like `"Heart"` / `Emoji("🔥")`
+/// and lowercase CloudKit labels like `"love"`, `"like"`, `"dislike"`, `"laugh"`, `"emphasis"`,
+/// `"question"`, `"emoji"`, `"heart"`) back into a [`Reaction`].
 pub fn parse_reaction_label(label: &str) -> Option<Reaction> {
     let trimmed = label.trim();
-    match trimmed {
-        "Heart" => Some(Reaction::Heart),
-        "Like" => Some(Reaction::Like),
-        "Dislike" => Some(Reaction::Dislike),
-        "Laugh" => Some(Reaction::Laugh),
-        "Emphasize" => Some(Reaction::Emphasize),
-        "Question" => Some(Reaction::Question),
-        "Sticker" => Some(Reaction::Sticker),
-        _ => {
-            let inner = trimmed.strip_prefix("Emoji(")?.strip_suffix(')')?;
-            let unquoted = inner
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(inner);
-            let decoded = unescape_rust_debug_str(unquoted);
-            (!decoded.is_empty()).then_some(Reaction::Emoji(decoded))
-        }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "heart" | "love" => return Some(Reaction::Heart),
+        "like" => return Some(Reaction::Like),
+        "dislike" => return Some(Reaction::Dislike),
+        "laugh" => return Some(Reaction::Laugh),
+        "emphasize" | "emphasis" => return Some(Reaction::Emphasize),
+        "question" => return Some(Reaction::Question),
+        "sticker" => return Some(Reaction::Sticker),
+        "emoji" => return Some(Reaction::Emoji("✨".to_owned())),
+        _ => {}
     }
+    let inner = trimmed
+        .strip_prefix("Emoji(")
+        .or_else(|| trimmed.strip_prefix("emoji("))?
+        .strip_suffix(')')?;
+    let unquoted = inner
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(inner);
+    let decoded = unescape_rust_debug_str(unquoted);
+    (!decoded.is_empty()).then_some(Reaction::Emoji(decoded))
 }
 
 fn unescape_rust_debug_str(s: &str) -> String {
@@ -3754,6 +4306,7 @@ pub fn save_downloaded_attachment(
 }
 
 /// Compute 36 normalized (`0.12..=0.98`) audio waveform bars silently without opening any audio sink.
+/// Supports in-process WAV PCM16 decoding plus an `ffmpeg` fallback for `.caf` / `.m4a` / `.amr` voice notes.
 pub fn compute_audio_peaks(guid: &str, local_path: Option<&Path>) -> Vec<f32> {
     const BARS: usize = 36;
     if let Some(path) = local_path {
@@ -3761,6 +4314,9 @@ pub fn compute_audio_peaks(guid: &str, local_path: Option<&Path>) -> Vec<f32> {
             if let Some(peaks) = decode_wav_pcm16_peaks(&bytes, BARS) {
                 return peaks;
             }
+        }
+        if let Some(peaks) = decode_ffmpeg_pcm16_rms_peaks(path, BARS) {
+            return peaks;
         }
     }
     let mut state: u64 = 0xcbf2_9ce4_8422_2325;
@@ -3779,6 +4335,61 @@ pub fn compute_audio_peaks(guid: &str, local_path: Option<&Path>) -> Vec<f32> {
         peaks.push(val);
     }
     peaks
+}
+
+fn decode_ffmpeg_pcm16_rms_peaks(path: &Path, bars: usize) -> Option<Vec<f32>> {
+    if !path.exists() || bars == 0 {
+        return None;
+    }
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    compute_rms_peaks_from_s16le(&output.stdout, bars)
+}
+
+fn compute_rms_peaks_from_s16le(data: &[u8], bars: usize) -> Option<Vec<f32>> {
+    let sample_count = data.len() / 2;
+    if sample_count < bars || bars == 0 {
+        return None;
+    }
+    let chunk = sample_count / bars;
+    let mut raw = Vec::with_capacity(bars);
+    let mut max_rms = 0.001f32;
+    for b in 0..bars {
+        let start = b * chunk * 2;
+        let end = if b + 1 == bars {
+            data.len() - (data.len() % 2)
+        } else {
+            ((b + 1) * chunk * 2).min(data.len() - (data.len() % 2))
+        };
+        let mut sum_sq = 0.0f64;
+        let mut n = 0usize;
+        for frame in data[start..end].chunks_exact(2) {
+            let s = i16::from_le_bytes([frame[0], frame[1]]) as f64 / 32768.0;
+            sum_sq += s * s;
+            n += 1;
+        }
+        let rms = if n > 0 {
+            (sum_sq / n as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        max_rms = max_rms.max(rms);
+        raw.push(rms);
+    }
+    Some(
+        raw.into_iter()
+            .map(|v| (0.12 + 0.84 * (v / max_rms)).clamp(0.12, 0.96))
+            .collect(),
+    )
 }
 
 fn decode_wav_pcm16_peaks(bytes: &[u8], bars: usize) -> Option<Vec<f32>> {
@@ -3877,6 +4488,7 @@ fn decode_stored_balloon(stored: &StoredMessage) -> Option<ParsedBalloon> {
                 title: Some(url),
                 summary: None,
                 site_name,
+                image_data: None,
                 participants: Vec::new(),
                 group_id: None,
                 group_name: None,
@@ -3927,50 +4539,114 @@ fn decode_b64_bytes(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Convert Apple HEIC/HEIF photos downloaded from `attachmentManateeZone` into
-/// PNG (`0600`) using `heif-dec` or `ffmpeg` so inline image textures decode natively.
-fn maybe_convert_heic_to_png(saved: &Path, mime_opt: Option<&str>, bytes: &[u8]) -> PathBuf {
-    let is_heic_ext = saved
-        .extension()
+/// Cache an embedded `LPLinkMetadata` hero thumbnail from `ParsedBalloon::UrlPreview`
+/// under `$state_dir/attachments/lp_<msg_guid>.<ext>` (`0600`), converting HEIC -> PNG if needed.
+pub fn cache_link_preview_image(
+    att_dir: &Path,
+    msg_guid: &str,
+    balloon: &ParsedBalloon,
+) -> Option<PathBuf> {
+    let ParsedBalloon::UrlPreview(u) = balloon else {
+        return None;
+    };
+    let safe_guid = sanitize_message_id(msg_guid);
+    for ext in ["png", "jpg", "webp", "gif"] {
+        let existing = att_dir.join(format!("lp_{safe_guid}.{ext}"));
+        if existing.exists() {
+            return Some(existing);
+        }
+    }
+    let bytes = u.image_data.as_deref()?;
+    if bytes.len() < 16 || bytes.len() > 10 * 1024 * 1024 {
+        return None;
+    }
+    ensure_dir_0700(att_dir).ok()?;
+    let ext = detect_image_ext(bytes, "jpg");
+    let out_path = att_dir.join(format!("lp_{safe_guid}.{ext}"));
+    write_atomic_0600(&out_path, bytes).ok()?;
+    Some(maybe_convert_heic_to_png(&out_path, None, bytes))
+}
+
+fn is_video_path_or_mime(path: &Path, mime_opt: Option<&str>) -> bool {
+    if mime_opt.is_some_and(|m| m.to_ascii_lowercase().starts_with("video/")) {
+        return true;
+    }
+    path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("heic") || e.eq_ignore_ascii_case("heif"));
-    let is_heic_mime = mime_opt
-        .is_some_and(|m| m.to_ascii_lowercase().contains("heic") || m.to_ascii_lowercase().contains("heif"));
-    let is_heic_magic = bytes.len() >= 12
-        && &bytes[4..8] == b"ftyp"
-        && matches!(&bytes[8..12], b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1");
-    if !(is_heic_ext || is_heic_mime || is_heic_magic) {
-        return saved.to_path_buf();
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mov" | "mp4" | "m4v" | "webm"
+            )
+        })
+}
+
+fn video_thumb_path(video_path: &Path) -> PathBuf {
+    let mut os = video_path.as_os_str().to_os_string();
+    os.push(".thumb.png");
+    PathBuf::from(os)
+}
+
+fn maybe_generate_video_thumbnail(video_path: &Path, mime_opt: Option<&str>) -> Option<PathBuf> {
+    if !is_video_path_or_mime(video_path, mime_opt) || !video_path.exists() {
+        return None;
     }
-    let png_path = saved.with_extension("png");
-    if png_path.exists() {
-        return png_path;
+    let thumb_path = video_thumb_path(video_path);
+    if thumb_path.exists() {
+        return Some(thumb_path);
     }
-    let converted = std::process::Command::new("heif-dec")
-        .arg(saved)
-        .arg(&png_path)
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(video_path)
+        .args(["-vframes", "1", "-vf", "scale='min(480,iw):-2'"])
+        .arg(&thumb_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .is_ok_and(|s| s.success() && png_path.exists())
-        || std::process::Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "error", "-i"])
-            .arg(saved)
-            .args(["-frames:v", "1"])
-            .arg(&png_path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success() && png_path.exists());
-    if converted {
+        .is_ok_and(|s| s.success() && thumb_path.exists());
+    if ok {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&png_path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&thumb_path, std::fs::Permissions::from_mode(0o600));
         }
-        return png_path;
+        Some(thumb_path)
+    } else {
+        None
     }
-    saved.to_path_buf()
+}
+
+fn reconstruct_attachment_xml(att: &StoredAttachment) -> Option<AttachmentXml> {
+    let mmcs_url = att.mmcs_url.as_deref()?.trim();
+    if mmcs_url.is_empty() || mmcs_url.starts_with("cloudkit:") {
+        return None;
+    }
+    let mmcs_owner = att.mmcs_owner.as_deref().unwrap_or("").to_owned();
+    let sig_hex = att.mmcs_signature_hex.as_deref()?;
+    let key_hex = att.decryption_key_hex.as_deref()?;
+    let signature = hex_decode(sig_hex)?;
+    let key_vec = hex_decode(key_hex)?;
+    let decryption_key: [u8; 32] = key_vec.try_into().ok()?;
+    Some(AttachmentXml {
+        name: att
+            .filename
+            .clone()
+            .unwrap_or_else(|| att.guid.clone()),
+        mmcs_url: mmcs_url.to_owned(),
+        mmcs_owner,
+        signature,
+        decryption_key,
+        file_size: att.size.unwrap_or(0),
+        uti_type: att.uti.clone(),
+        mime_type: att.mime_type.clone(),
+        width: None,
+        height: None,
+        is_inline: false,
+        audio_transcription: None,
+        iris: None,
+        genmoji: None,
+        sticker: None,
+    })
 }
 
 fn now_unix_secs() -> u64 {
@@ -4014,6 +4690,51 @@ fn hex_encode(bytes: &[u8]) -> String {
     for &b in bytes {
         out.push(LUT[(b >> 4) as usize] as char);
         out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim();
+    if trimmed.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    for pair in bytes.chunks_exact(2) {
+        let hi = nibble(pair[0])?;
+        let lo = nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn base64_encode_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
     }
     out
 }
@@ -4166,25 +4887,170 @@ fn canonical_participants(recipients: &[String], self_handle: &str) -> Vec<Strin
     parts
 }
 
-fn resolve_incoming_chat_id(
+fn insert_alias(set: &mut HashSet<String>, raw: &str) {
+    let norm = normalize_handle(raw);
+    if !norm.is_empty() {
+        set.insert(norm);
+    }
+}
+
+fn load_self_aliases(dir: &Path, self_handle: Option<&str>) -> HashSet<String> {
+    let mut aliases = HashSet::new();
+    let cfg = load_imsg_config(dir);
+    for h in &cfg.confirmed_handles {
+        insert_alias(&mut aliases, h);
+    }
+    if let Some(h) = cfg.default_handle.as_deref() {
+        insert_alias(&mut aliases, h);
+    }
+    if let Some(email) = cfg.apple_id_email.as_deref() {
+        insert_alias(&mut aliases, email);
+    }
+    if let Some(h) = self_handle {
+        insert_alias(&mut aliases, h);
+    }
+    aliases
+}
+
+/// Check if `uri` matches any handle in `aliases` (exact, normalized case-insensitive,
+/// or unambiguous last-10-digit phone suffix).
+pub fn is_handle_in_set(uri: &str, aliases: &HashSet<String>) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || aliases.is_empty() {
+        return false;
+    }
+    let norm = normalize_handle(trimmed);
+    if aliases
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(trimmed) || normalize_handle(a).eq_ignore_ascii_case(&norm))
+    {
+        return true;
+    }
+    let raw = norm.strip_prefix("tel:").unwrap_or(&norm);
+    if !raw.contains('@') {
+        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 9 {
+            let suffix = &digits[digits.len().saturating_sub(10)..];
+            for alias in aliases {
+                let ar = alias.strip_prefix("tel:").unwrap_or(alias);
+                if ar.contains('@') {
+                    continue;
+                }
+                let ad: String = ar.chars().filter(|c| c.is_ascii_digit()).collect();
+                if ad.len() >= 9 && &ad[ad.len().saturating_sub(10)..] == suffix {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn phones_match_suffix(a: &str, b: &str) -> bool {
+    let ar = a.strip_prefix("tel:").unwrap_or(a);
+    let br = b.strip_prefix("tel:").unwrap_or(b);
+    if ar.contains('@') || br.contains('@') {
+        return false;
+    }
+    let ad: String = ar.chars().filter(|c| c.is_ascii_digit()).collect();
+    let bd: String = br.chars().filter(|c| c.is_ascii_digit()).collect();
+    ad.len() >= 9
+        && bd.len() >= 9
+        && ad[ad.len().saturating_sub(10)..] == bd[bd.len().saturating_sub(10)..]
+}
+
+/// Resolve an incoming APNs message/balloon/typing event's `chat_id` while stripping ALL
+/// self aliases and unifying against existing CloudKit conversations in `store`.
+pub fn resolve_incoming_chat_id_for_store(
+    store: &LocalStore,
     group_id: &str,
     participants: &[String],
     sender: &str,
-    self_handle: Option<&str>,
+    target_uri: Option<&str>,
+    self_aliases: &HashSet<String>,
 ) -> String {
-    if !group_id.is_empty() && participants.len() > 2 {
-        return group_id.to_owned();
+    let mut non_self: Vec<String> = Vec::new();
+    for p in participants {
+        let t = p.trim();
+        if t.is_empty() || is_handle_in_set(t, self_aliases) {
+            continue;
+        }
+        let norm = normalize_cloud_handle(t);
+        if !norm.is_empty() && !non_self.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+            non_self.push(norm);
+        }
     }
-    if let Some(me) = self_handle {
-        let me_norm = normalize_handle(me);
-        if normalize_handle(sender).eq_ignore_ascii_case(&me_norm) {
-            if let Some(other) = participants
-                .iter()
-                .find(|p| !normalize_handle(p).eq_ignore_ascii_case(&me_norm))
-            {
-                return other.clone();
+    if non_self.is_empty() {
+        if !sender.trim().is_empty() && !is_handle_in_set(sender, self_aliases) {
+            let norm = normalize_cloud_handle(sender);
+            if !norm.is_empty() {
+                non_self.push(norm);
+            }
+        } else if let Some(target) = target_uri {
+            if !target.trim().is_empty() && !is_handle_in_set(target, self_aliases) {
+                let norm = normalize_cloud_handle(target);
+                if !norm.is_empty() {
+                    non_self.push(norm);
+                }
             }
         }
+    }
+
+    // Group chat (>1 non-self participant): unify against existing CloudKit / local group threads.
+    if non_self.len() > 1 {
+        if !group_id.trim().is_empty() {
+            if let Some(conv) = store
+                .conversations()
+                .into_iter()
+                .find(|c| c.id.eq_ignore_ascii_case(group_id.trim()))
+            {
+                return conv.id.clone();
+            }
+        }
+        let mut wanted_sorted: Vec<String> = non_self.iter().map(|s| s.to_ascii_lowercase()).collect();
+        wanted_sorted.sort();
+        wanted_sorted.dedup();
+        for conv in store.conversations() {
+            let mut conv_non_self: Vec<String> = conv
+                .participants
+                .iter()
+                .filter(|p| !p.trim().is_empty() && !is_handle_in_set(p, self_aliases))
+                .map(|p| normalize_cloud_handle(p).to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            conv_non_self.sort();
+            conv_non_self.dedup();
+            if conv_non_self.len() > 1 && conv_non_self == wanted_sorted {
+                return conv.id.clone();
+            }
+        }
+        if !group_id.trim().is_empty() {
+            return group_id.trim().to_owned();
+        }
+        return LocalStore::thread_key(&non_self);
+    }
+
+    // 1:1 chat: normalize peer handle to match CloudKit `normalize_cloud_handle` and existing convs.
+    let peer = non_self
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| normalize_cloud_handle(sender));
+    if !peer.is_empty() {
+        if let Some(conv) = store.conversations().into_iter().find(|c| {
+            let is_1to1 = c
+                .participants
+                .iter()
+                .filter(|p| !p.trim().is_empty() && !is_handle_in_set(p, self_aliases))
+                .count()
+                <= 1;
+            is_1to1
+                && (c.id.eq_ignore_ascii_case(&peer)
+                    || normalize_cloud_handle(&c.id).eq_ignore_ascii_case(&peer)
+                    || phones_match_suffix(&c.id, &peer))
+        }) {
+            return conv.id.clone();
+        }
+        return peer;
     }
     sender.to_owned()
 }
@@ -4504,22 +5370,41 @@ fn build_baa_signer(
     }
 }
 
-fn register_ids_device(
+#[allow(clippy::too_many_arguments)]
+fn register_all_ids_handles(
     dir: &Path,
-    handle: &str,
+    fallback_handle: Option<&str>,
+    preferred_default: Option<&str>,
     baa_url: Option<&str>,
     baa_cmd: Option<&str>,
+    force_reregister: bool,
     store: &mut LocalStore,
-) -> ImsgResult<()> {
+) -> ImsgResult<MultiHandleRegistration> {
     let ids_cert_path = dir.join("ids_cert.der");
     let ngm_path = dir.join("ngm_identity.json");
 
-    // Protect Apple's ~10/serial cap if a valid cert already exists.
-    if ids_cert_path.exists() && ngm_path.exists() {
+    // Protect Apple's ~10/serial cap during automatic setup if a valid cert already exists.
+    if !force_reregister && ids_cert_path.exists() && ngm_path.exists() {
         if let Ok(existing) = std::fs::read(&ids_cert_path) {
             if let Ok((_, na)) = cert_validity_unix(&existing) {
                 if na > now_unix_secs() + 3600 {
-                    return Ok(());
+                    let mut uris = load_imsg_config(dir).confirmed_handles;
+                    if let Some(fb) = fallback_handle.map(normalize_handle).filter(|s| !s.is_empty()) {
+                        if !uris.iter().any(|u| u.eq_ignore_ascii_case(&fb)) {
+                            uris.push(fb);
+                        }
+                    }
+                    let default_handle = preferred_default
+                        .map(normalize_handle)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| uris.iter().find(|u| u.starts_with("tel:")).cloned())
+                        .or_else(|| uris.first().cloned())
+                        .unwrap_or_default();
+                    return Ok(MultiHandleRegistration {
+                        registered_uris: uris,
+                        default_handle,
+                        cert_der: existing,
+                    });
                 }
             }
         }
@@ -4566,8 +5451,6 @@ fn register_ids_device(
             fresh
         }
     };
-    let prekey_data = ngm.build_prekey_data()?;
-    let kt_loggable = ngm.kt_loggable_data()?;
     ngm.save_json(&ngm_path)?;
 
     let baa_signer = build_baa_signer(baa_url, baa_cmd)?;
@@ -4580,92 +5463,501 @@ fn register_ids_device(
     let vd_b64 = nac.generate_validation_data()?;
     let vd = base64_decode_standard(vd_b64.trim())?;
 
-    let mut req = build_register_request(
+    let mut fallbacks = Vec::new();
+    if let Some(fb) = fallback_handle.map(normalize_handle).filter(|s| !s.is_empty()) {
+        fallbacks.push(fb);
+    }
+
+    let reg = register_all_handles(
+        &client,
         &user_id,
-        &[handle.to_owned()],
+        &auth,
+        &push,
+        &msg_id,
+        &ngm,
         &vd,
-        &msg_id.encode_public(),
-        &prekey_data,
-        &kt_loggable,
-        None,
-        None,
+        baa_signer.as_deref(),
+        &fallbacks,
+        preferred_default,
         None,
     )?;
-    let reg_rsa = RsaPrivateKey::from_pkcs1_der(auth.reg_key.pkcs1_der())?;
-    let push_sig = push.try_push_signature_material(&req.body_bytes)?;
-    let auth_sig = AuthSignatureMaterial::from_rsa_key(
-        &reg_rsa,
-        &auth.auth_cert_der,
-        &req.body_bytes,
-        &push.token,
-    );
-    req = req.with_signatures(Some(&push_sig), Some(&auth_sig));
-    if baa_signer.is_some() {
-        req.headers.push(("absinthe-baa".into(), "true".into()));
-    }
 
-    let ids_client = IdsClient::new();
-    let resp = ids_client.register_with_baa(&req, &push.token, baa_signer.as_deref(), true)?;
-    let dict = resp
-        .as_dictionary()
-        .ok_or_else(|| IMessageError::Ids("id-register response is not a dict".into()))?;
-    let top_status = dict
-        .get("status")
-        .and_then(|v| v.as_signed_integer())
-        .unwrap_or(-1);
-    if top_status != 0 {
-        return Err(IMessageError::Ids(format!(
-            "id-register top status {top_status}"
-        )));
-    }
-    let svc = dict
-        .get("services")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_dictionary())
-        .ok_or_else(|| IMessageError::Ids("id-register missing services[0]".into()))?;
-    let svc_status = svc
-        .get("status")
-        .and_then(|v| v.as_signed_integer())
-        .unwrap_or(-1);
-    if svc_status != 0 {
-        return Err(IMessageError::Ids(format!(
-            "id-register service status {svc_status}"
-        )));
-    }
-    let user = svc
-        .get("users")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_dictionary())
-        .ok_or_else(|| IMessageError::Ids("id-register missing users[0]".into()))?;
-    let user_status = user
-        .get("status")
-        .and_then(|v| v.as_signed_integer())
-        .unwrap_or(-1);
-    if user_status != 0 {
-        return Err(IMessageError::Ids(format!(
-            "id-register user status {user_status}"
-        )));
-    }
-    let cert_der = user
-        .get("cert")
-        .and_then(|v| v.as_data())
-        .ok_or_else(|| IMessageError::Ids("id-register missing issued cert".into()))?;
-
-    write_atomic_0600(&ids_cert_path, cert_der)
+    write_atomic_0600(&ids_cert_path, &reg.cert_der)
         .map_err(|e| IMessageError::Storage(format!("write ids_cert.der: {e}")))?;
     write_atomic_0600(&dir.join("ids_key.der"), auth.reg_key.pkcs1_der())
         .map_err(|e| IMessageError::Storage(format!("write ids_key.der: {e}")))?;
 
     let now_s = now_unix_secs();
-    let renew_at_s = cert_validity_unix(cert_der)
+    let renew_at_s = cert_validity_unix(&reg.cert_der)
         .ok()
         .map(|(_, na)| na.saturating_sub(7 * 86_400).max(now_s + 3600))
         .unwrap_or(now_s + 30 * 86_400);
     store.set_registration_schedule(now_s, renew_at_s);
     let _ = store.save();
-    Ok(())
+    Ok(reg)
+}
+
+// ---------------------------------------------------------------------------
+// Background iCloud Contacts (CardDAV) & CloudKit/Media/Nicknames workers
+// ---------------------------------------------------------------------------
+
+fn run_carddav_sync_task(
+    state_dir: &Path,
+    apple_id_email: Option<&str>,
+) -> ImsgResult<(HashMap<String, ContactEntry>, usize)> {
+    let (mut client, mut ani, mut mme_token) = ensure_mme_client(state_dir)?;
+    let (headers, _) = device_identity(state_dir)?;
+
+    let mut contacts_url = client
+        .cloudkit_session()
+        .and_then(|ck| ck.contacts_url.clone())
+        .filter(|u| !u.trim().is_empty());
+    if contacts_url.is_none() {
+        let bundle = client.fetch_and_cache_account_settings(&mut *ani)?;
+        contacts_url = bundle.contacts_url();
+        let _ = client.save_state(&client_state_path(state_dir));
+    }
+    let mut base_url = contacts_url.ok_or_else(|| {
+        IMessageError::Auth("iCloud account settings missing CardDAV contacts URL".into())
+    })?;
+    let mut dsid = client
+        .cloudkit_session()
+        .map(|ck| ck.dsid.clone())
+        .ok_or_else(|| IMessageError::Auth("missing iCloud DSID".into()))?;
+
+    let mut tmp_contacts = ContactsStore::empty(state_dir);
+    let prev_token = tmp_contacts.load_carddav_sync_token();
+    let carddav = CardDavClient::new();
+
+    let ani_data = ani.get_data()?;
+    let sync_res = match carddav.sync_vcards(
+        &base_url,
+        &dsid,
+        &mme_token,
+        &ani_data,
+        prev_token.as_deref(),
+    ) {
+        Ok(res) => res,
+        Err(IMessageError::Auth(ref msg)) if msg.contains("401") || msg.contains("403") => {
+            // Retry once after refreshing MME delegate token via `mme_login`.
+            let email = apple_id_email
+                .map(str::to_owned)
+                .or_else(|| load_imsg_config(state_dir).apple_id_email)
+                .ok_or_else(|| IMessageError::Auth("missing Apple ID email for CardDAV retry".into()))?;
+            let ck_sess = client.mme_login(&email, &headers.unique_device_id, &mut *ani)?;
+            mme_token = ck_sess.mme_auth_token.clone();
+            dsid = ck_sess.dsid.clone();
+            if let Ok(bundle) = client.fetch_and_cache_account_settings(&mut *ani) {
+                if let Some(u) = bundle.contacts_url() {
+                    base_url = u;
+                }
+            }
+            let _ = client.save_state(&client_state_path(state_dir));
+            let retry_ani = ani.get_data()?;
+            carddav.sync_vcards(&base_url, &dsid, &mme_token, &retry_ani, prev_token.as_deref())?
+        }
+        Err(err) => return Err(err),
+    };
+
+    let vcard_count = sync_res.entries.len();
+    for entry in &sync_res.entries {
+        tmp_contacts.import_vcard_with_photo_fetcher(&entry.vcard, |photo_url| {
+            let ani_photo = ani.get_data().ok()?;
+            carddav
+                .fetch_photo_url(photo_url, &dsid, &mme_token, &ani_photo)
+                .ok()
+        });
+    }
+    if let Some(tok) = sync_res.sync_token.as_deref() {
+        let _ = tmp_contacts.save_carddav_sync_token(Some(tok));
+    }
+
+    Ok((tmp_contacts.entries().clone(), vcard_count))
+}
+
+struct CachedCloudKitSession {
+    ck: CloudKitClient,
+    ani: Box<dyn AnisetteProvider>,
+    owner: String,
+    svc_priv: Vec<u8>,
+    raw_pcs_key: Vec<u8>,
+    zone_keys: HashMap<String, (Vec<u8>, Vec<u8>, Vec<u8>)>,
+    ck_nicknames: Option<CloudKitClient>,
+}
+
+impl Drop for CachedCloudKitSession {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.svc_priv);
+        wipe_bytes(&mut self.raw_pcs_key);
+        for (_, (mut zm, mut zp, mut rk)) in self.zone_keys.drain() {
+            wipe_bytes(&mut zm);
+            wipe_bytes(&mut zp);
+            wipe_bytes(&mut rk);
+        }
+    }
+}
+
+impl CachedCloudKitSession {
+    fn connect(state_dir: &Path) -> ImsgResult<Self> {
+        let key_path = pcs_messages3_path(state_dir);
+        let raw_pcs_key = std::fs::read(&key_path).map_err(|e| {
+            IMessageError::CloudKit(format!("PCS key missing ({}): {e}", key_path.display()))
+        })?;
+        let (_pubx, svc_priv) = imsg::pcs_zone::parse_pcs_private_key(&raw_pcs_key)?;
+        let (client, mut ani, mme_token) = ensure_mme_client(state_dir)?;
+        let mut ck = client.cloudkit_messages_client()?;
+        let ani_data = ani.get_data()?;
+        ck.ck_app_init(&mme_token, &ani_data)?;
+        let owner = ck.owner_id();
+        Ok(Self {
+            ck,
+            ani,
+            owner,
+            svc_priv,
+            raw_pcs_key,
+            zone_keys: HashMap::new(),
+            ck_nicknames: None,
+        })
+    }
+
+    fn ensure_zone_record_key(&mut self, zone_name: &str) -> ImsgResult<Vec<u8>> {
+        let target_zone = if zone_name.is_empty() {
+            ATTACHMENT_MANATEE_ZONE
+        } else {
+            zone_name
+        };
+        if let Some((_, _, rk)) = self.zone_keys.get(target_zone) {
+            return Ok(rk.clone());
+        }
+        let zone_obj = self.ck.fetch_zone(&mut *self.ani, target_zone, &self.owner)?;
+        let zone_pi = zone_obj
+            .protection_info
+            .as_ref()
+            .and_then(|p| p.protection_info.clone())
+            .ok_or_else(|| {
+                IMessageError::CloudKit("attachment zone has no protection info".into())
+            })?;
+        let (zone_master, zone_priv) = imsg::pcs_zone::unwrap_zone(&zone_pi, &self.svc_priv)?;
+        let record_key = zone_obj
+            .record_protection_info
+            .as_ref()
+            .and_then(|p| p.protection_info.clone())
+            .and_then(|der| imsg::pcs_zone::unwrap_record(&der, &zone_priv).ok())
+            .unwrap_or_else(|| zone_master.clone());
+        self.zone_keys.insert(
+            target_zone.to_owned(),
+            (zone_master, zone_priv, record_key.clone()),
+        );
+        Ok(record_key)
+    }
+
+    fn download_attachment(
+        &mut self,
+        state_dir: &Path,
+        zone_name: &str,
+        record_name: &str,
+        msg_guid: &str,
+        filename_opt: Option<&str>,
+        mime_opt: Option<&str>,
+    ) -> ImsgResult<PathBuf> {
+        let target_zone = if zone_name.is_empty() {
+            ATTACHMENT_MANATEE_ZONE
+        } else {
+            zone_name
+        };
+        let record_key = self.ensure_zone_record_key(target_zone)?;
+        let agent = imsg::mmcs::mmcs_agent();
+        let (field_name, plaintext) = imsg::mmcs::download_record_asset(
+            &agent,
+            &self.ck,
+            &mut *self.ani,
+            &record_key,
+            target_zone,
+            &self.owner,
+            record_name,
+            None,
+        )?;
+        let att_dir = state_dir.join(ATTACHMENTS_DIRNAME);
+        let fallback_name = format!("{record_name}_{field_name}.bin");
+        let name = filename_opt.unwrap_or(&fallback_name);
+        let saved = save_downloaded_attachment(&att_dir, msg_guid, 0, name, &plaintext)
+            .map_err(|e| IMessageError::Storage(format!("save attachment: {e}")))?;
+        let final_path = maybe_convert_heic_to_png(&saved, mime_opt, &plaintext);
+        // Best-effort poster thumbnail for downloaded videos so `paint_video_card` renders immediately.
+        let _ = maybe_generate_video_thumbnail(&final_path, mime_opt);
+        Ok(final_path)
+    }
+}
+
+fn run_cloudkit_media_worker(
+    state_dir: PathBuf,
+    rx: Receiver<MediaJob>,
+    bg_tx: Sender<BgResult>,
+    event_tx: Sender<BackendEvent>,
+    waker: Option<Waker>,
+) {
+    let mut cached: Option<CachedCloudKitSession> = None;
+
+    let emit_progress = |count: usize, running: bool, status: &str| {
+        let _ = event_tx.send(BackendEvent::CloudKitSyncProgress {
+            synced_messages: count,
+            running,
+            status_text: status.to_owned(),
+        });
+        if let Some(w) = &waker {
+            w.wake();
+        }
+    };
+
+    while let Ok(job) = rx.recv() {
+        match job {
+            MediaJob::Shutdown => break,
+
+            MediaJob::CloudKitSyncFast { self_handle } => {
+                if cached.is_none() {
+                    match CachedCloudKitSession::connect(&state_dir) {
+                        Ok(s) => cached = Some(s),
+                        Err(err) => {
+                            let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
+                                store: None,
+                                error: err.to_string(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+                let mut bg_store = match LocalStore::open(&state_dir) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
+                            store: None,
+                            error: err.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                let sess = cached.as_mut().expect("checked cached.is_some()");
+                match sync_recent_messages_fast(
+                    &sess.ck,
+                    &sess.raw_pcs_key,
+                    &mut bg_store,
+                    self_handle.as_deref(),
+                    &mut *sess.ani,
+                    FAST_SYNC_MSG_PAGES,
+                    FAST_SYNC_ATT_PAGES,
+                    |count, running, status| emit_progress(count, running, status),
+                ) {
+                    Ok(fast_summary) => {
+                        let _ = bg_tx.send(BgResult::CloudKitFastDone {
+                            store: bg_store,
+                            touched_chat_ids: fast_summary.touched_chat_ids,
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!("Fast CloudKit sync pass failed ({err}); continuing to full sync");
+                        let _ = bg_tx.send(BgResult::CloudKitFastDone {
+                            store: bg_store,
+                            touched_chat_ids: Vec::new(),
+                        });
+                    }
+                }
+            }
+
+            MediaJob::CloudKitSyncFull { self_handle } => {
+                if cached.is_none() {
+                    match CachedCloudKitSession::connect(&state_dir) {
+                        Ok(s) => cached = Some(s),
+                        Err(err) => {
+                            let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
+                                store: None,
+                                error: err.to_string(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+                let mut bg_store = match LocalStore::open(&state_dir) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
+                            store: None,
+                            error: err.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                let sess = cached.as_mut().expect("checked cached.is_some()");
+                match sync_messages_from_icloud(
+                    &sess.ck,
+                    &sess.raw_pcs_key,
+                    &mut bg_store,
+                    self_handle.as_deref(),
+                    &mut *sess.ani,
+                    |count, running, status| emit_progress(count, running, status),
+                ) {
+                    Ok(summary) => {
+                        let _ = bg_tx.send(BgResult::CloudKitFullDone {
+                            store: bg_store,
+                            summary,
+                        });
+                    }
+                    Err(err) => {
+                        // Drop cached session on error so next attempt re-authenticates cleanly.
+                        cached = None;
+                        let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
+                            store: Some(bg_store),
+                            error: err.to_string(),
+                        });
+                    }
+                }
+            }
+
+            MediaJob::DownloadCloudKitAttachment {
+                chat_id,
+                msg_guid,
+                attachment_guid,
+                zone_name,
+                record_name,
+                filename,
+                mime_type,
+                is_prefetch,
+            } => {
+                let dedup_key = format!("{}:{}", msg_guid.to_uppercase(), attachment_guid);
+                if cached.is_none() {
+                    match CachedCloudKitSession::connect(&state_dir) {
+                        Ok(s) => cached = Some(s),
+                        Err(err) => {
+                            let _ = bg_tx.send(BgResult::AttachmentDownloadFailed {
+                                dedup_key,
+                                msg_guid,
+                                attachment_guid,
+                                error: err.to_string(),
+                                is_prefetch,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                let sess = cached.as_mut().expect("checked cached.is_some()");
+                match sess.download_attachment(
+                    &state_dir,
+                    &zone_name,
+                    &record_name,
+                    &msg_guid,
+                    filename.as_deref(),
+                    mime_type.as_deref(),
+                ) {
+                    Ok(local_path) => {
+                        let _ = bg_tx.send(BgResult::AttachmentDownloaded {
+                            dedup_key,
+                            chat_id,
+                            msg_guid,
+                            attachment_guid,
+                            local_path,
+                        });
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        if err_str.contains("401") || err_str.contains("403") {
+                            cached = None;
+                        }
+                        let _ = bg_tx.send(BgResult::AttachmentDownloadFailed {
+                            dedup_key,
+                            msg_guid,
+                            attachment_guid,
+                            error: err_str,
+                            is_prefetch,
+                        });
+                    }
+                }
+            }
+
+            MediaJob::FetchNickname {
+                sender,
+                record_id,
+                record_key,
+            } => {
+                let res: ImsgResult<(Option<String>, Option<PathBuf>)> = (|| {
+                    let (ck_nick_owned, mut ani_owned);
+                    let (ck_nick, ani): (&CloudKitClient, &mut dyn AnisetteProvider) =
+                        if let Some(sess) = cached.as_mut() {
+                            if sess.ck_nicknames.is_none() {
+                                if let Ok((client, _, mme_token)) = ensure_mme_client(&state_dir) {
+                                    if let Ok(mut ck_n) = client.cloudkit_nicknames_client() {
+                                        if let Ok(ani_data) = sess.ani.get_data() {
+                                            if ck_n.ck_app_init(&mme_token, &ani_data).is_ok() {
+                                                sess.ck_nicknames = Some(ck_n);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref ck_n) = sess.ck_nicknames {
+                                (ck_n, &mut *sess.ani)
+                            } else {
+                                let (client, mut a, mme_token) = ensure_mme_client(&state_dir)?;
+                                let mut ck_n = client.cloudkit_nicknames_client()?;
+                                let ani_data = a.get_data()?;
+                                ck_n.ck_app_init(&mme_token, &ani_data)?;
+                                ck_nick_owned = ck_n;
+                                ani_owned = a;
+                                (&ck_nick_owned, &mut *ani_owned)
+                            }
+                        } else {
+                            let (client, mut a, mme_token) = ensure_mme_client(&state_dir)?;
+                            let mut ck_n = client.cloudkit_nicknames_client()?;
+                            let ani_data = a.get_data()?;
+                            ck_n.ck_app_init(&mme_token, &ani_data)?;
+                            ck_nick_owned = ck_n;
+                            ani_owned = a;
+                            (&ck_nick_owned, &mut *ani_owned)
+                        };
+
+                    let shared = fetch_shared_nickname(ck_nick, ani, &record_id, &record_key)?;
+                    let display_name = match (
+                        shared.first_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        shared.last_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(f), Some(l)) => Some(format!("{f} {l}")),
+                        (Some(f), None) => Some(f.to_owned()),
+                        (None, Some(l)) => Some(l.to_owned()),
+                        (None, None) => None,
+                    };
+                    let avatar_path = shared.avatar_bytes.as_deref().and_then(|bytes| {
+                        ContactsStore::empty(&state_dir)
+                            .save_nickname_avatar_bytes(&record_id, bytes)
+                            .ok()
+                    });
+                    Ok((display_name, avatar_path))
+                })();
+
+                if let Ok((display_name, avatar_path)) = res {
+                    if display_name.is_some() || avatar_path.is_some() {
+                        let _ = bg_tx.send(BgResult::NicknameFetched {
+                            sender,
+                            display_name,
+                            avatar_path,
+                        });
+                    }
+                }
+            }
+
+            MediaJob::GenerateVideoThumb {
+                msg_guid,
+                attachment_guid,
+                video_path,
+                mime_type,
+            } => {
+                if maybe_generate_video_thumbnail(&video_path, mime_type.as_deref()).is_some() {
+                    let _ = bg_tx.send(BgResult::VideoThumbReady {
+                        msg_guid,
+                        attachment_guid,
+                        video_path,
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<CourierBundle> {
@@ -5133,5 +6425,302 @@ mod tests {
 
         drop(backend2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lowercase_cloudkit_tapback_labels_parse_cleanly() {
+        assert_eq!(parse_reaction_label("love"), Some(Reaction::Heart));
+        assert_eq!(parse_reaction_label("heart"), Some(Reaction::Heart));
+        assert_eq!(parse_reaction_label("like"), Some(Reaction::Like));
+        assert_eq!(parse_reaction_label("dislike"), Some(Reaction::Dislike));
+        assert_eq!(parse_reaction_label("laugh"), Some(Reaction::Laugh));
+        assert_eq!(parse_reaction_label("emphasis"), Some(Reaction::Emphasize));
+        assert_eq!(parse_reaction_label("emphasize"), Some(Reaction::Emphasize));
+        assert_eq!(parse_reaction_label("question"), Some(Reaction::Question));
+        assert_eq!(
+            parse_reaction_label("emoji"),
+            Some(Reaction::Emoji("✨".to_owned()))
+        );
+        assert_eq!(
+            parse_reaction_label("Emoji(\"🎉\")"),
+            Some(Reaction::Emoji("🎉".to_owned()))
+        );
+    }
+
+    #[test]
+    fn multi_alias_self_detection_chat_unification_and_c102_self_read() {
+        let dir = temp_dir("multi-alias");
+        let mut store = LocalStore::open(&dir).unwrap();
+
+        // Seed existing CloudKit 1:1 and group conversations
+        store.upsert_conversation_metadata(
+            "tel:+14155550101",
+            None,
+            &["tel:+14155550101".to_owned(), "tel:+4915123456789".to_owned()],
+            None,
+        );
+        store.upsert_conversation_metadata(
+            "chat-cloudkit-group-42",
+            Some("Kernel Squad".to_owned()),
+            &[
+                "mailto:alice@example.com".to_owned(),
+                "mailto:bob@example.com".to_owned(),
+                "mailto:me@icloud.com".to_owned(),
+            ],
+            Some("chat-cloudkit-group-42"),
+        );
+        store.upsert_message(StoredMessage {
+            guid: "INCOMING-1".to_owned(),
+            chat_id: "tel:+14155550101".to_owned(),
+            sender: "tel:+14155550101".to_owned(),
+            text: Some("Unread ping".to_owned()),
+            timestamp_ns: Some(1_798_062_200_000_000_000),
+            is_from_me: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            store.get_conversation("tel:+14155550101").unwrap().unread_count,
+            1
+        );
+
+        let mut aliases = HashSet::new();
+        insert_alias(&mut aliases, "mailto:me@icloud.com");
+        insert_alias(&mut aliases, "tel:+4915123456789");
+
+        // Multi-alias matching (email, E.164 phone, national suffix)
+        assert!(is_handle_in_set("MAILTO:ME@ICLOUD.COM", &aliases));
+        assert!(is_handle_in_set("tel:+4915123456789", &aliases));
+        assert!(is_handle_in_set("015123456789", &aliases));
+        assert!(!is_handle_in_set("tel:+14155550101", &aliases));
+
+        // 1:1 carbon copy sent from secondary alias joins existing CloudKit 1:1 thread
+        let cc_chat = resolve_incoming_chat_id_for_store(
+            &store,
+            "RANDOM-LIVE-GID",
+            &["tel:+4915123456789".to_owned(), "tel:+14155550101".to_owned()],
+            "mailto:me@icloud.com",
+            Some("tel:+14155550101"),
+            &aliases,
+        );
+        assert_eq!(cc_chat, "tel:+14155550101");
+
+        // Live group message with different wire group_id unifies with existing CloudKit group thread
+        let grp_chat = resolve_incoming_chat_id_for_store(
+            &store,
+            "LIVE-GROUP-UUID-99",
+            &[
+                "mailto:alice@example.com".to_owned(),
+                "mailto:bob@example.com".to_owned(),
+                "tel:+4915123456789".to_owned(),
+            ],
+            "mailto:alice@example.com",
+            None,
+            &aliases,
+        );
+        assert_eq!(grp_chat, "chat-cloudkit-group-42");
+
+        // Process c=102 Read receipt from one of our own aliases -> marks chat read, does NOT add self to read_by
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+        worker.store = store;
+        worker.self_aliases = aliases;
+
+        let read_ev = ReceivedEvent::Read {
+            uuid: Some("INCOMING-1".to_owned()),
+            sender: Some("mailto:me@icloud.com".to_owned()),
+            timestamp_ns: Some(1_798_062_300_000_000_000),
+        };
+        worker.process_received_events(vec![read_ev]);
+
+        assert_eq!(
+            worker
+                .store
+                .get_conversation("tel:+14155550101")
+                .unwrap()
+                .unread_count,
+            0
+        );
+        assert!(
+            worker
+                .store
+                .get_message("INCOMING-1")
+                .unwrap()
+                .read_by
+                .is_empty(),
+            "self-read c=102 must not add self to msg.read_by"
+        );
+        let mut saw_summary = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let BackendEvent::GroupMetadataUpdated { chat } = ev {
+                if chat.id == "tel:+14155550101" && chat.unread_count == 0 {
+                    saw_summary = true;
+                }
+            }
+        }
+        assert!(saw_summary);
+        worker.shutdown_media_worker();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_preview_hero_thumbnail_caching_and_sidebar_title_preview() {
+        let dir = temp_dir("link-preview");
+        let att_dir = dir.join(ATTACHMENTS_DIRNAME);
+
+        let fake_png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 1,
+        ];
+        let balloon = ParsedBalloon::UrlPreview(UrlPreviewPayload {
+            url: "https://aurorasilicon.org/post".to_owned(),
+            original_url: Some("https://aurorasilicon.org/post".to_owned()),
+            title: Some("Aurora M4 Max Bringup Report".to_owned()),
+            summary: Some("Deep dive into native Linux support".to_owned()),
+            site_name: Some("aurorasilicon.org".to_owned()),
+            image_data: Some(fake_png.clone()),
+            participants: Vec::new(),
+            group_id: None,
+            group_name: None,
+        });
+
+        let cached = cache_link_preview_image(&att_dir, "MSG-LP-42", &balloon)
+            .expect("hero thumbnail written");
+        assert!(cached.exists());
+        assert_eq!(
+            cached.file_name().and_then(|s| s.to_str()),
+            Some("lp_MSG-LP-42.png")
+        );
+        assert_eq!(std::fs::read(&cached).unwrap(), fake_png);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&cached).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Subsequent call with `image_data: None` still hits on-disk cache
+        let balloon_no_bytes = ParsedBalloon::UrlPreview(UrlPreviewPayload {
+            url: "https://aurorasilicon.org/post".to_owned(),
+            original_url: None,
+            title: Some("Aurora M4 Max Bringup Report".to_owned()),
+            summary: None,
+            site_name: Some("aurorasilicon.org".to_owned()),
+            image_data: None,
+            participants: Vec::new(),
+            group_id: None,
+            group_name: None,
+        });
+        let cached2 = cache_link_preview_image(&att_dir, "MSG-LP-42", &balloon_no_bytes)
+            .expect("reuses cached hero thumbnail");
+        assert_eq!(cached2, cached);
+
+        // Sidebar preview uses link title instead of raw URL when text equals URL
+        let mut store = LocalStore::open(&dir).unwrap();
+        let contacts = ContactsStore::empty(&dir);
+        store.upsert_message(StoredMessage {
+            guid: "MSG-LP-42".to_owned(),
+            chat_id: "mailto:alice@example.com".to_owned(),
+            sender: "mailto:alice@example.com".to_owned(),
+            text: Some("https://aurorasilicon.org/post".to_owned()),
+            timestamp_ns: Some(1_798_062_500_000_000_000),
+            ..Default::default()
+        });
+        let mut balloons = HashMap::new();
+        balloons.insert("MSG-LP-42".to_owned(), balloon_no_bytes);
+        let conv = store.get_conversation("mailto:alice@example.com").unwrap();
+        let summary = project_chat_summary(conv, &store, &contacts, None, &balloons);
+        assert_eq!(summary.last_preview, "Aurora M4 Max Bringup Report");
+
+        // Reconstructing AttachmentXml from persisted hex metadata works across restarts
+        let persisted_att = StoredAttachment {
+            guid: "photo.heic".to_owned(),
+            filename: Some("photo.heic".to_owned()),
+            mime_type: Some("image/heic".to_owned()),
+            uti: Some("public.heic".to_owned()),
+            mmcs_url: Some("https://p01-content.icloud.com/test".to_owned()),
+            mmcs_owner: Some("owner-1".to_owned()),
+            size: Some(1234),
+            local_path: None,
+            mmcs_signature_hex: Some(hex_encode(&[0xab, 0xcd, 0xef])),
+            decryption_key_hex: Some(hex_encode(&[0x42u8; 32])),
+            has_cloud_asset: None,
+        };
+        let xml = reconstruct_attachment_xml(&persisted_att).expect("reconstructs AttachmentXml");
+        assert_eq!(xml.signature, vec![0xab, 0xcd, 0xef]);
+        assert_eq!(xml.decryption_key, [0x42u8; 32]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn optimistic_send_confirmation_transitions_in_place_without_duplication() {
+        let mut ui = messages_types::UiState::new();
+        ui.messages_by_chat.insert(
+            "mailto:alice@example.com".to_owned(),
+            vec![MessageItem {
+                guid: "TEMP-LOCAL-000001".to_owned(),
+                chat_id: "mailto:alice@example.com".to_owned(),
+                sender: "mailto:me@example.com".to_owned(),
+                is_from_me: true,
+                text: Some("Hello!".to_owned()),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(1_798_062_000_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Sending,
+                read_by: Vec::new(),
+            }],
+        );
+
+        ui.apply_backend_event(BackendEvent::MessageSendConfirmed {
+            chat_id: "mailto:alice@example.com".to_owned(),
+            client_temp_guid: "TEMP-LOCAL-000001".to_owned(),
+            wire_guid: "WIRE-UUID-9999".to_owned(),
+        });
+        ui.apply_backend_event(BackendEvent::MessageUpserted {
+            chat_id: "mailto:alice@example.com".to_owned(),
+            message: MessageItem {
+                guid: "WIRE-UUID-9999".to_owned(),
+                chat_id: "mailto:alice@example.com".to_owned(),
+                sender: "mailto:me@example.com".to_owned(),
+                is_from_me: true,
+                text: Some("Hello!".to_owned()),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(1_798_062_000_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Sent,
+                read_by: Vec::new(),
+            },
+            is_new_incoming: false,
+        });
+
+        let msgs = ui.messages_by_chat.get("mailto:alice@example.com").unwrap();
+        assert_eq!(msgs.len(), 1, "optimistic bubble must never duplicate");
+        assert_eq!(msgs[0].guid, "WIRE-UUID-9999");
+        assert_eq!(msgs[0].delivery, DeliveryStatus::Sent);
     }
 }

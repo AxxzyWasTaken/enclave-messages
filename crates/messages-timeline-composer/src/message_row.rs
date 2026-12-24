@@ -22,8 +22,9 @@ use rust_glass::prelude::{Color, Corner, Rect, Sense, TextStyle, Ui, Vec2, Weigh
 
 use crate::clustering::{format_clock_time, vertical_gap_after_cluster};
 use crate::media_cards::{
-    AudioPlaybackState, is_image_attachment, measure_file_card_width, paint_audio_waveform_pill,
-    paint_balloon_card, paint_file_card, paint_inline_photo, truncate_ellipsis,
+    AudioPlaybackState, is_image_attachment, is_video_attachment, measure_file_card_width,
+    paint_audio_waveform_pill, paint_balloon_card, paint_file_card, paint_inline_photo,
+    paint_video_card, truncate_ellipsis,
 };
 use crate::tapback_ui::paint_bubble_tapback_badges;
 use crate::virtual_list::HIGHLIGHT_PULSE_DURATION_S;
@@ -298,10 +299,15 @@ fn paint_message_item(
         .iter()
         .filter(|a| is_image_attachment(a))
         .collect();
+    let video_atts: Vec<_> = item
+        .attachments
+        .iter()
+        .filter(|a| !is_image_attachment(a) && is_video_attachment(a))
+        .collect();
     let file_atts: Vec<_> = item
         .attachments
         .iter()
-        .filter(|a| !is_image_attachment(a))
+        .filter(|a| !is_image_attachment(a) && !is_video_attachment(a))
         .collect();
 
     // Check active bubble effect animation timing (`Slam`, `Loud`, `Gentle`, `InvisibleInk`).
@@ -369,6 +375,37 @@ fn paint_message_item(
             secondary_clicked |= sec;
         }
 
+        // 6a-2. Inline Video poster cards.
+        for att in &video_atts {
+            let vid_w_cap = bubble_max_w.min(280.0);
+            let est_w = vid_w_cap.min(248.0);
+            let est_h = 164.0f32;
+            let row_rect = ui.allocate(vec2(avail_w, est_h + 3.0));
+            let vx = if item.is_from_me {
+                row_rect.min.x + content_right - est_w
+            } else {
+                row_rect.min.x + content_left + group_indent
+            };
+            let (vrect, sec) = paint_video_card(
+                ui,
+                item,
+                att,
+                vec2(vx, row_rect.min.y),
+                vid_w_cap,
+                ctx.backend,
+                ctx.textures,
+                ctx.tokens,
+            );
+            if tapback_anchor_rect.is_none() {
+                tapback_anchor_rect = Some(vrect);
+            }
+            main_bubble_rect = Some(match main_bubble_rect {
+                Some(prev) => prev.union(vrect),
+                None => vrect,
+            });
+            secondary_clicked |= sec;
+        }
+
         // 6b. Rich URL / Ecosystem Balloon card.
         if let Some(balloon) = &item.balloon {
             let card_w = bubble_max_w.clamp(240.0, 296.0);
@@ -385,6 +422,7 @@ fn paint_message_item(
                 vec2(bx_preview, y0),
                 card_w,
                 ctx.local_poll_votes,
+                ctx.textures,
                 ctx.tokens,
             );
             ui.allocate(vec2(avail_w, crect.height() + 3.0));
@@ -1136,9 +1174,46 @@ fn lookup_contact_avatar(
     textures: &mut TextureCache,
     handle: &str,
 ) -> Option<rust_glass::ImageId> {
+    let norm = messages_types::normalize_handle(handle);
     let path = state
         .contacts
         .get(handle)
+        .or_else(|| state.contacts.get(&norm))
+        .or_else(|| {
+            state
+                .contacts
+                .iter()
+                .find(|(k, _)| messages_types::normalize_handle(k).eq_ignore_ascii_case(&norm))
+                .map(|(_, c)| c)
+        })
+        .or_else(|| {
+            let digits: String = norm
+                .strip_prefix("tel:")
+                .unwrap_or(&norm)
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if digits.len() < 9 || norm.contains('@') {
+                return None;
+            }
+            let suffix = &digits[digits.len().saturating_sub(10)..];
+            let mut found = None;
+            for (k, c) in &state.contacts {
+                let kd: String = k
+                    .strip_prefix("tel:")
+                    .unwrap_or(k)
+                    .chars()
+                    .filter(|ch| ch.is_ascii_digit())
+                    .collect();
+                if kd.len() >= 9 && &kd[kd.len().saturating_sub(10)..] == suffix {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(c);
+                }
+            }
+            found
+        })
         .and_then(|c| c.avatar_path.as_deref())?;
     match textures.get_or_request(ui.ctx, path, ImageRole::Avatar) {
         TextureState::Ready(entry) => Some(entry.image_id),

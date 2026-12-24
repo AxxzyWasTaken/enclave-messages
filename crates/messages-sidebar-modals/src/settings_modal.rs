@@ -96,6 +96,8 @@ pub fn paint_settings_modal(
     let mut open_icloud_unlock = false;
     let mut trigger_cloudkit = false;
     let mut trigger_doctor = false;
+    let mut trigger_register_all = false;
+    let mut sync_icloud_contacts = false;
     let mut import_vcard = false;
     let mut pick_contact_avatar = false;
     let mut save_contact_entry: Option<ContactEntry> = None;
@@ -190,6 +192,7 @@ pub fn paint_settings_modal(
                     state,
                     textures,
                     tokens,
+                    &mut sync_icloud_contacts,
                     &mut import_vcard,
                     &mut pick_contact_avatar,
                     &mut save_contact_entry,
@@ -202,7 +205,14 @@ pub fn paint_settings_modal(
                     &mut trigger_cloudkit,
                     &mut open_icloud_unlock,
                 ),
-                _ => paint_doctor_tab(ui, state, tokens, &mut trigger_doctor, &mut open_wizard),
+                _ => paint_doctor_tab(
+                    ui,
+                    state,
+                    tokens,
+                    &mut trigger_doctor,
+                    &mut trigger_register_all,
+                    &mut open_wizard,
+                ),
             }
         });
 
@@ -214,6 +224,14 @@ pub fn paint_settings_modal(
         backend.send(BackendCommand::RunDoctorCheck {
             verify_live_ids: true,
         });
+    }
+    if trigger_register_all {
+        backend.send(BackendCommand::RegisterAllHandles);
+        ctx.toast(Some(Icon::Info), "Syncing all confirmed iMessage handles…");
+    }
+    if sync_icloud_contacts {
+        backend.send(BackendCommand::SyncICloudContacts);
+        ctx.toast(Some(Icon::Info), "Syncing iCloud Contacts…");
     }
     if open_wizard {
         state.settings_open = false;
@@ -362,6 +380,7 @@ fn paint_contacts_tab(
     state: &UiState,
     textures: &mut TextureCache,
     tokens: &ThemeTokens,
+    sync_icloud_contacts: &mut bool,
     import_vcard: &mut bool,
     pick_avatar: &mut bool,
     save_contact: &mut Option<ContactEntry>,
@@ -369,7 +388,7 @@ fn paint_contacts_tab(
 ) {
     ui.horizontal(|ui| {
         ui.spacing = 8.0;
-        let search_w = (ui.available_width() - 224.0).max(120.0);
+        let search_w = (ui.available_width() - 84.0).max(140.0);
         ui.add(
             TextEdit::new(&mut modal_state.contact_search)
                 .hint("Search contacts…")
@@ -383,8 +402,17 @@ fn paint_contacts_tab(
             modal_state.reset_contact_form();
             modal_state.show_contact_form = !modal_state.show_contact_form;
         }
+    });
+    ui.horizontal(|ui| {
+        ui.spacing = 8.0;
         if ui
-            .add(Button::new("Import .vcf").icon(Icon::Download).small().width(132.0))
+            .add(Button::new("Sync iCloud Contacts").icon(Icon::Download).small().prominent())
+            .clicked
+        {
+            *sync_icloud_contacts = true;
+        }
+        if ui
+            .add(Button::new("Import .vcf").icon(Icon::Download).small())
             .clicked
         {
             *import_vcard = true;
@@ -650,6 +678,7 @@ fn paint_doctor_tab(
     state: &mut UiState,
     tokens: &ThemeTokens,
     trigger_doctor: &mut bool,
+    trigger_register_all: &mut bool,
     open_wizard: &mut bool,
 ) {
     let doc = &state.doctor;
@@ -780,6 +809,17 @@ fn paint_doctor_tab(
         state.marks.set("doctor_open_wizard_btn", wiz_resp.rect);
         if wiz_resp.clicked {
             *open_wizard = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.spacing = 10.0;
+        let sync_handles_resp =
+            ui.add(Button::new("Sync All Handles (Phone + Email)").icon(Icon::Link));
+        state
+            .marks
+            .set("doctor_sync_all_handles_btn", sync_handles_resp.rect);
+        if sync_handles_resp.clicked {
+            *trigger_register_all = true;
         }
     });
 }
