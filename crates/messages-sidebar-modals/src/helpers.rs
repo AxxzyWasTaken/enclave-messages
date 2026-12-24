@@ -145,7 +145,12 @@ pub fn filter_chats_and_messages(
             if msg.unsent {
                 continue;
             }
-            let Some(body) = msg.text.as_deref().filter(|s| !s.trim().is_empty()) else {
+            let cleaned_body = msg.text.as_deref().map(|s| s.replace('\u{FFFC}', ""));
+            let Some(body) = cleaned_body
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 continue;
             };
             let lower = body.to_ascii_lowercase();

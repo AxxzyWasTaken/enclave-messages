@@ -15,6 +15,7 @@ use imsg::apns::{
     CourierLifecycle, PushIdentity, PushKey, RsaPrivateKey, obtain_push_identity,
     obtain_push_identity_aurora_sep,
 };
+use imsg::apple_import::{AppleImportOptions, AppleImportSummary, import_apple_messages};
 use imsg::aurora_baa::AuroraBaaClient;
 use imsg::balloons::{ParsedBalloon, classify_balloon};
 use imsg::carddav::CardDavClient;
@@ -39,7 +40,7 @@ use imsg::message_ops::{
 };
 use imsg::messages::{
     DeviceTarget, IMMessage, IdSigningKey, IdsMessageIdentity, Messenger, ReceivedEvent,
-    TOPIC_MADRID, TOPIC_PRIVATE_IDS, random_uuid,
+    TOPIC_MADRID, TOPIC_PRIVATE_IDS, finish_attachment_download, random_uuid,
 };
 use imsg::mmcs_upload::{MmcsConfig, parse_image_dimensions, prepare_attachment, upload_attachment};
 use imsg::nac::{NacProvider, PureRustNacProvider};
@@ -54,14 +55,17 @@ use imsg::store::{
 use messages_types::{
     ActiveReaction, BackendCommand, BackendEvent, BackendHandle, ChatSummary, ConnectionState,
     ContactEntry, DeliveryStatus, DoctorReport, EncryptionTier, EscrowDeviceSummary, MessageItem,
-    ReachabilityState, ReceiptKind, SendMessageReq, SetupStep, normalize_handle,
-    preview_for_message,
+    ReachabilityState, ReceiptKind, SendMessageReq, SetupStep, extract_core_guid,
+    normalize_handle, preview_for_message,
 };
 use rust_glass::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::contacts::{ContactsStore, detect_image_ext, maybe_convert_heic_to_png};
+use crate::contacts::{
+    ContactsStore, color_seed_for_uri, detect_image_ext, format_handle_display,
+    maybe_convert_heic_to_png,
+};
 use crate::desktop::{DesktopNotifier, ensure_dir_0700, load_ui_prefs, write_atomic_0600};
 
 const MSG_ZONE: &str = "messageManateeZone";
@@ -148,6 +152,7 @@ enum BgResult {
         msg_guid: String,
         attachment_guid: String,
         local_path: PathBuf,
+        mime_type: Option<String>,
     },
     AttachmentDownloadFailed {
         dedup_key: String,
@@ -160,6 +165,14 @@ enum BgResult {
         msg_guid: String,
         attachment_guid: String,
         video_path: PathBuf,
+    },
+    AppleImportDone {
+        store: LocalStore,
+        summary: AppleImportSummary,
+    },
+    AppleImportFailed {
+        error: String,
+        needs_backup_password: bool,
     },
 }
 
@@ -382,6 +395,7 @@ struct BackendWorker {
     fetched_nicknames: HashSet<String>,
     carddav_sync_running: bool,
     cloudkit_sync_running: bool,
+    apple_import_running: bool,
     sync_live_touched_guids: Vec<String>,
     sync_read_chats: Vec<String>,
 
@@ -476,6 +490,7 @@ impl BackendWorker {
             fetched_nicknames: HashSet::new(),
             carddav_sync_running: false,
             cloudkit_sync_running: false,
+            apple_import_running: false,
             sync_live_touched_guids: Vec::new(),
             sync_read_chats: Vec::new(),
             window_focused: true,
@@ -508,7 +523,7 @@ impl BackendWorker {
     }
 
     fn note_live_msg_touched(&mut self, guid: &str) {
-        if self.cloudkit_sync_running {
+        if self.cloudkit_sync_running || self.apple_import_running {
             let up = guid.to_uppercase();
             if !self.sync_live_touched_guids.contains(&up) {
                 self.sync_live_touched_guids.push(up);
@@ -517,7 +532,9 @@ impl BackendWorker {
     }
 
     fn note_live_chat_read(&mut self, chat_id: &str) {
-        if self.cloudkit_sync_running && !self.sync_read_chats.iter().any(|c| c == chat_id) {
+        if (self.cloudkit_sync_running || self.apple_import_running)
+            && !self.sync_read_chats.iter().any(|c| c == chat_id)
+        {
             self.sync_read_chats.push(chat_id.to_owned());
         }
     }
@@ -946,6 +963,7 @@ impl BackendWorker {
                 msg_guid,
                 attachment_guid,
                 local_path,
+                mime_type,
             } => {
                 self.in_flight_downloads.remove(&dedup_key);
                 self.update_attachment_local_path(
@@ -954,6 +972,16 @@ impl BackendWorker {
                     &attachment_guid,
                     &local_path,
                 );
+                if is_video_path_or_mime(&local_path, mime_type.as_deref())
+                    && !video_thumb_path(&local_path).exists()
+                {
+                    let _ = self.media_tx.send(MediaJob::GenerateVideoThumb {
+                        msg_guid: msg_guid.clone(),
+                        attachment_guid: attachment_guid.clone(),
+                        video_path: local_path.clone(),
+                        mime_type,
+                    });
+                }
                 self.emit(BackendEvent::AttachmentProgress {
                     msg_guid: msg_guid.clone(),
                     attachment_guid: attachment_guid.clone(),
@@ -973,6 +1001,11 @@ impl BackendWorker {
                 is_prefetch,
             } => {
                 self.in_flight_downloads.remove(&dedup_key);
+                self.emit(BackendEvent::AttachmentProgress {
+                    msg_guid: msg_guid.clone(),
+                    attachment_guid: attachment_guid.clone(),
+                    fraction: -1.0,
+                });
                 if error.contains("has no matching asset field") {
                     self.missing_cloud_assets.insert(attachment_guid.clone());
                     if let Some(mut msg) = self.store.get_message(&msg_guid).cloned() {
@@ -983,9 +1016,22 @@ impl BackendWorker {
                         {
                             att.has_cloud_asset = Some(false);
                         }
-                        self.store.upsert_message(msg);
+                        let cid = msg.chat_id.clone();
+                        self.store.upsert_message(msg.clone());
                         self.note_live_msg_touched(&msg_guid);
                         self.mark_store_dirty();
+                        let item = self.project_stored_message(&msg);
+                        self.emit(BackendEvent::MessageUpserted {
+                            chat_id: cid,
+                            message: item,
+                            is_new_incoming: false,
+                        });
+                    }
+                    if !is_prefetch {
+                        self.emit(BackendEvent::Toast {
+                            is_warning: false,
+                            message: "This attachment was not uploaded to iCloud".to_owned(),
+                        });
                     }
                     log::debug!(
                         "Skipping CloudKit attachment {attachment_guid} with no asset field"
@@ -993,7 +1039,7 @@ impl BackendWorker {
                 } else if !is_prefetch {
                     self.emit(BackendEvent::Toast {
                         is_warning: true,
-                        message: format!("iCloud attachment download failed: {error}"),
+                        message: format!("Attachment download failed: {error}"),
                     });
                 }
             }
@@ -1007,6 +1053,91 @@ impl BackendWorker {
                     msg_guid,
                     attachment_guid,
                     local_path: video_path,
+                });
+            }
+            BgResult::AppleImportDone {
+                store: imported_store,
+                summary,
+            } => {
+                self.apple_import_running = false;
+                if !summary.contacts_imported.is_empty() {
+                    let mut incoming: HashMap<String, ContactEntry> = HashMap::new();
+                    for c in &summary.contacts_imported {
+                        let name = c.display_name.trim();
+                        for handle in &c.handles {
+                            let norm = normalize_handle(handle);
+                            if norm.is_empty() {
+                                continue;
+                            }
+                            incoming.insert(
+                                norm.clone(),
+                                ContactEntry {
+                                    uri: norm.clone(),
+                                    display_name: if name.is_empty() {
+                                        format_handle_display(&norm)
+                                    } else {
+                                        name.to_owned()
+                                    },
+                                    nickname: None,
+                                    avatar_path: c.avatar_path.clone().filter(|p| p.exists()),
+                                    color_seed: color_seed_for_uri(&norm),
+                                },
+                            );
+                        }
+                    }
+                    if !incoming.is_empty() {
+                        self.contacts.merge_synced_entries(incoming);
+                        let _ = self.contacts.save();
+                        self.emit(BackendEvent::ContactsUpdated(
+                            self.contacts.entries().clone(),
+                        ));
+                    }
+                }
+                let touched: Vec<String> = imported_store
+                    .conversations()
+                    .iter()
+                    .map(|c| c.id.clone())
+                    .collect();
+                self.merge_synced_cloud_store(imported_store, &touched);
+
+                let mut parts = vec![
+                    format!("{} chat(s)", summary.chats_imported),
+                    format!("{} new message(s)", summary.messages_imported),
+                ];
+                if summary.messages_updated > 0 {
+                    parts.push(format!("{} updated", summary.messages_updated));
+                }
+                if summary.attachments_copied > 0 {
+                    parts.push(format!("{} attachment(s)", summary.attachments_copied));
+                }
+                if !summary.contacts_imported.is_empty() {
+                    parts.push(format!("{} contact(s)", summary.contacts_imported.len()));
+                }
+                let summary_text =
+                    format!("Imported from {}: {}", summary.source_kind, parts.join(", "));
+                self.emit(BackendEvent::AppleImportFinished {
+                    ok: true,
+                    summary: summary_text.clone(),
+                    needs_backup_password: false,
+                });
+                self.emit(BackendEvent::Toast {
+                    is_warning: false,
+                    message: summary_text,
+                });
+            }
+            BgResult::AppleImportFailed {
+                error,
+                needs_backup_password,
+            } => {
+                self.apple_import_running = false;
+                self.emit(BackendEvent::AppleImportFinished {
+                    ok: false,
+                    summary: error.clone(),
+                    needs_backup_password,
+                });
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: error,
                 });
             }
         }
@@ -1314,6 +1445,11 @@ impl BackendWorker {
                 apple_id_password,
                 twofa_code,
             ),
+            BackendCommand::ImportAppleMessages {
+                path,
+                backup_password,
+                copy_attachments,
+            } => self.cmd_import_apple_messages(path, backup_password, copy_attachments),
             BackendCommand::CancelPcsRecoveryAuth => {
                 self.pending_pcs_auth.clear();
             }
@@ -2059,6 +2195,10 @@ impl BackendWorker {
                 if att.has_cloud_asset == Some(false)
                     || self.missing_cloud_assets.contains(&attachment_guid)
                 {
+                    self.emit(BackendEvent::Toast {
+                        is_warning: false,
+                        message: "This attachment was not uploaded to iCloud".to_owned(),
+                    });
                     return;
                 }
                 if let Some(url) = att.mmcs_url.as_deref() {
@@ -2119,67 +2259,174 @@ impl BackendWorker {
             return;
         };
 
+        if !self.in_flight_downloads.insert(dedup_key.clone()) {
+            return;
+        }
         self.emit(BackendEvent::AttachmentProgress {
             msg_guid: msg_guid.clone(),
             attachment_guid: attachment_guid.clone(),
-            fraction: 0.25,
+            fraction: 0.1,
         });
 
         let mmcs_cfg = build_mmcs_config(&self.state_dir);
-        let download_res = match self.bundle.as_mut() {
-            Some(bundle) => bundle.messenger.download_attachment(&att_xml, &mmcs_cfg),
+        let auth_res = match self.bundle.as_mut() {
+            Some(bundle) => bundle
+                .messenger
+                .request_attachment_download_auth(&att_xml, &mmcs_cfg),
             None => Err(IMessageError::Network("not connected to APNs".into())),
         };
 
-        match download_res {
-            Ok(bytes) => {
-                let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
-                match save_downloaded_attachment(&att_dir, &msg_guid, 0, &att_xml.name, &bytes) {
-                    Ok(saved_path) => {
-                        let out_path = maybe_convert_heic_to_png(
-                            &saved_path,
-                            att_xml.mime_type.as_deref(),
-                            &bytes,
-                        );
-                        self.update_attachment_local_path(
-                            &chat_id,
-                            &msg_guid,
-                            &attachment_guid,
-                            &out_path,
-                        );
-                        if is_video_path_or_mime(&out_path, att_xml.mime_type.as_deref()) {
-                            let _ = self.media_tx.send(MediaJob::GenerateVideoThumb {
-                                msg_guid: msg_guid.clone(),
-                                attachment_guid: attachment_guid.clone(),
-                                video_path: out_path.clone(),
-                                mime_type: att_xml.mime_type.clone(),
-                            });
-                        }
-                        self.emit(BackendEvent::AttachmentProgress {
-                            msg_guid: msg_guid.clone(),
-                            attachment_guid: attachment_guid.clone(),
-                            fraction: 1.0,
-                        });
-                        self.emit(BackendEvent::AttachmentReady {
-                            msg_guid,
-                            attachment_guid,
-                            local_path: out_path,
-                        });
-                    }
-                    Err(err) => {
-                        self.emit(BackendEvent::Toast {
-                            is_warning: true,
-                            message: format!("Failed to save attachment: {err}"),
-                        });
-                    }
-                }
-            }
+        let auth = match auth_res {
+            Ok(auth) => auth,
             Err(err) => {
+                self.in_flight_downloads.remove(&dedup_key);
+                self.emit(BackendEvent::AttachmentProgress {
+                    msg_guid,
+                    attachment_guid,
+                    fraction: -1.0,
+                });
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
                     message: format!("Attachment download failed: {err}"),
                 });
+                return;
             }
+        };
+
+        self.emit(BackendEvent::AttachmentProgress {
+            msg_guid: msg_guid.clone(),
+            attachment_guid: attachment_guid.clone(),
+            fraction: 0.35,
+        });
+
+        let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
+        let bg_tx = self.bg_tx.clone();
+        let waker = self.waker.clone();
+        let dedup_for_bg = dedup_key.clone();
+        let msg_for_bg = msg_guid.clone();
+        let att_for_bg = attachment_guid.clone();
+        let spawn_res = thread::Builder::new()
+            .name("aurora-mmcs-download".to_owned())
+            .spawn(move || {
+                let res = finish_attachment_download(&att_xml, &mmcs_cfg, &auth).and_then(|bytes| {
+                    let saved_path =
+                        save_downloaded_attachment(&att_dir, &msg_for_bg, 0, &att_xml.name, &bytes)
+                            .map_err(|e| {
+                                IMessageError::Storage(format!("Failed to save attachment: {e}"))
+                            })?;
+                    let out_path = maybe_convert_heic_to_png(
+                        &saved_path,
+                        att_xml.mime_type.as_deref(),
+                        &bytes,
+                    );
+                    Ok(out_path)
+                });
+                match res {
+                    Ok(out_path) => {
+                        let _ = bg_tx.send(BgResult::AttachmentDownloaded {
+                            dedup_key: dedup_for_bg,
+                            chat_id,
+                            msg_guid: msg_for_bg,
+                            attachment_guid: att_for_bg,
+                            local_path: out_path,
+                            mime_type: att_xml.mime_type.clone(),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = bg_tx.send(BgResult::AttachmentDownloadFailed {
+                            dedup_key: dedup_for_bg,
+                            msg_guid: msg_for_bg,
+                            attachment_guid: att_for_bg,
+                            error: err.to_string(),
+                            is_prefetch: false,
+                        });
+                    }
+                }
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.in_flight_downloads.remove(&dedup_key);
+            self.emit(BackendEvent::AttachmentProgress {
+                msg_guid,
+                attachment_guid,
+                fraction: -1.0,
+            });
+            self.emit(BackendEvent::Toast {
+                is_warning: true,
+                message: format!("Failed to start attachment download thread: {err}"),
+            });
+        }
+    }
+
+    fn cmd_import_apple_messages(
+        &mut self,
+        path: PathBuf,
+        backup_password: Option<String>,
+        copy_attachments: bool,
+    ) {
+        if self.apple_import_running {
+            self.emit(BackendEvent::Toast {
+                is_warning: false,
+                message: "An Apple Messages import is already in progress".to_owned(),
+            });
+            return;
+        }
+        self.flush_store_now();
+        self.apple_import_running = true;
+
+        let state_dir = self.state_dir.clone();
+        let self_handle = self.self_handle.clone();
+        let bg_tx = self.bg_tx.clone();
+        let waker = self.waker.clone();
+
+        let spawn_res = thread::Builder::new()
+            .name("aurora-apple-import".to_owned())
+            .spawn(move || {
+                let mut opts = AppleImportOptions {
+                    attachments_dir: None,
+                    backup_password,
+                    copy_attachments,
+                    self_handle,
+                };
+                let res = LocalStore::open(&state_dir).and_then(|mut import_store| {
+                    let summary =
+                        import_apple_messages(&path, &state_dir, &mut import_store, &opts)?;
+                    Ok((import_store, summary))
+                });
+                if let Some(mut pw) = opts.backup_password.take() {
+                    wipe_string(&mut pw);
+                }
+                match res {
+                    Ok((store, summary)) => {
+                        let _ = bg_tx.send(BgResult::AppleImportDone { store, summary });
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        let needs_backup_password = err_str.to_lowercase().contains("password");
+                        let _ = bg_tx.send(BgResult::AppleImportFailed {
+                            error: err_str,
+                            needs_backup_password,
+                        });
+                    }
+                }
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            });
+        if let Err(err) = spawn_res {
+            self.apple_import_running = false;
+            let msg = format!("Failed to start Apple Messages import thread: {err}");
+            self.emit(BackendEvent::AppleImportFinished {
+                ok: false,
+                summary: msg.clone(),
+                needs_backup_password: false,
+            });
+            self.emit(BackendEvent::Toast {
+                is_warning: true,
+                message: msg,
+            });
         }
     }
 
@@ -4135,17 +4382,50 @@ fn project_message_item_with_aliases(
         DeliveryStatus::Delivered
     };
 
+    let has_subject = stored
+        .subject
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_other_content = !stored.attachments.is_empty()
+        || balloon.is_some()
+        || is_audio_message
+        || has_subject
+        || stored.unsent;
+    let text = stored.text.as_deref().and_then(|raw| {
+        if raw.contains('\u{FFFC}') {
+            let cleaned = raw.replace('\u{FFFC}', "");
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                if has_other_content {
+                    None
+                } else {
+                    Some("Attachment unavailable".to_owned())
+                }
+            } else {
+                Some(trimmed.to_owned())
+            }
+        } else {
+            Some(raw.to_owned())
+        }
+    });
+    let reply_to_guid = stored
+        .reply_to_guid
+        .as_deref()
+        .map(extract_core_guid)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     MessageItem {
         guid: stored.guid.clone(),
         chat_id: stored.chat_id.clone(),
         sender: stored.sender.clone(),
         is_from_me,
-        text: stored.text.clone(),
+        text,
         subject: stored.subject.clone(),
         rich_runs,
         timestamp_ns: stored.timestamp_ns.map(normalize_timestamp_ns),
         verified_pq3: stored.verified.unwrap_or(false),
-        reply_to_guid: stored.reply_to_guid.clone(),
+        reply_to_guid,
         effect: stored.effect_id.as_deref().map(MessageEffect::from_id),
         is_audio_message,
         audio_peaks,
@@ -5891,6 +6171,7 @@ fn run_cloudkit_media_worker(
                             msg_guid,
                             attachment_guid,
                             local_path,
+                            mime_type,
                         });
                     }
                     Err(err) => {
@@ -6759,5 +7040,65 @@ mod tests {
         assert_eq!(msgs.len(), 1, "optimistic bubble must never duplicate");
         assert_eq!(msgs[0].guid, "WIRE-UUID-9999");
         assert_eq!(msgs[0].delivery, DeliveryStatus::Sent);
+    }
+
+    #[test]
+    fn project_message_item_normalizes_reply_guid_and_strips_obj_char() {
+        let parent_uuid = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890";
+
+        // 1. Photo attachment with pure U+FFFC text -> text becomes None + normalized reply_to_guid.
+        let photo_msg = StoredMessage {
+            guid: "MSG-PHOTO-OBJ".to_owned(),
+            chat_id: "mailto:alice@example.com".to_owned(),
+            sender: "mailto:alice@example.com".to_owned(),
+            is_from_me: false,
+            text: Some("\u{FFFC}".to_owned()),
+            reply_to_guid: Some(format!("r:0:0:39:{parent_uuid}")),
+            attachments: vec![StoredAttachment {
+                guid: "ATT-1".to_owned(),
+                filename: Some("img.jpg".to_owned()),
+                mime_type: Some("image/jpeg".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let proj = project_message_item(&photo_msg, None, None, Vec::new());
+        assert_eq!(proj.reply_to_guid.as_deref(), Some(parent_uuid));
+        assert_eq!(proj.text, None);
+        assert_eq!(preview_for_message(&proj), "Photo");
+
+        // 2. Caption + U+FFFC strips only U+FFFC and keeps caption.
+        let caption_msg = StoredMessage {
+            guid: "MSG-CAP-OBJ".to_owned(),
+            chat_id: "mailto:alice@example.com".to_owned(),
+            sender: "mailto:alice@example.com".to_owned(),
+            is_from_me: false,
+            text: Some("\u{FFFC} Sunset on M4 Max".to_owned()),
+            reply_to_guid: Some(format!("p:0/{parent_uuid}")),
+            attachments: vec![StoredAttachment {
+                guid: "ATT-2".to_owned(),
+                filename: Some("sunset.jpg".to_owned()),
+                mime_type: Some("image/jpeg".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let proj_cap = project_message_item(&caption_msg, None, None, Vec::new());
+        assert_eq!(proj_cap.reply_to_guid.as_deref(), Some(parent_uuid));
+        assert_eq!(proj_cap.text.as_deref(), Some("Sunset on M4 Max"));
+
+        // 3. Orphan U+FFFC with no attachments/balloon/audio/subject -> clean muted placeholder.
+        let orphan_msg = StoredMessage {
+            guid: "MSG-ORPHAN-OBJ".to_owned(),
+            chat_id: "mailto:alice@example.com".to_owned(),
+            sender: "mailto:alice@example.com".to_owned(),
+            is_from_me: false,
+            text: Some("\u{FFFC}\u{FFFC}".to_owned()),
+            reply_to_guid: Some(format!("bp:{parent_uuid}")),
+            ..Default::default()
+        };
+        let proj_orphan = project_message_item(&orphan_msg, None, None, Vec::new());
+        assert_eq!(proj_orphan.reply_to_guid.as_deref(), Some(parent_uuid));
+        assert_eq!(proj_orphan.text.as_deref(), Some("Attachment unavailable"));
     }
 }

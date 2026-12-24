@@ -239,6 +239,12 @@ pub struct UiState {
     pub pcs_recovery_needs_apple_password: bool,
     pub pcs_recovery_needs_twofa: bool,
     pub auto_download_requested: HashSet<String>,
+    pub downloading_attachments: HashMap<String, f32>,
+    pub apple_import_running: bool,
+    pub apple_import_status: Option<String>,
+    pub apple_import_needs_password: bool,
+    pub apple_import_copy_attachments: bool,
+    pub apple_import_pending_path: Option<PathBuf>,
     pub marks: Marks,
 }
 
@@ -289,6 +295,12 @@ impl Default for UiState {
             pcs_recovery_needs_apple_password: false,
             pcs_recovery_needs_twofa: false,
             auto_download_requested: HashSet::new(),
+            downloading_attachments: HashMap::new(),
+            apple_import_running: false,
+            apple_import_status: None,
+            apple_import_needs_password: false,
+            apple_import_copy_attachments: false,
+            apple_import_pending_path: None,
             marks: Marks::default(),
         }
     }
@@ -421,12 +433,13 @@ impl UiState {
         self.drafts.get(&key)
     }
 
-    /// Look up a message by GUID within a chat.
+    /// Look up a message by GUID within a chat (normalizing Apple reply prefixes like `r:0:0:39:<UUID>`).
     pub fn message_by_guid(&self, chat_id: &str, guid: &str) -> Option<&MessageItem> {
+        let target = extract_core_guid(guid);
         self.messages_by_chat
             .get(chat_id)?
             .iter()
-            .find(|m| m.guid.eq_ignore_ascii_case(guid))
+            .find(|m| extract_core_guid(&m.guid).eq_ignore_ascii_case(target))
     }
 
     /// Returns `true` if `chat_id` is pinned in the sidebar grid.
@@ -579,17 +592,31 @@ impl UiState {
                     entry.push((sender, expires_at_unix_ms));
                 }
             }
-            BackendEvent::AttachmentProgress { .. } => {}
+            BackendEvent::AttachmentProgress {
+                attachment_guid,
+                fraction,
+                ..
+            } => {
+                if fraction < 0.0 || fraction >= 1.0 {
+                    self.downloading_attachments.remove(&attachment_guid);
+                } else {
+                    self.downloading_attachments
+                        .insert(attachment_guid, fraction);
+                }
+            }
             BackendEvent::AttachmentReady {
                 msg_guid,
                 attachment_guid,
                 local_path,
             } => {
+                self.downloading_attachments.remove(&attachment_guid);
+                self.auto_download_requested.remove(&attachment_guid);
                 let path_str = local_path.to_string_lossy().into_owned();
+                let target_msg = extract_core_guid(&msg_guid);
                 for list in self.messages_by_chat.values_mut() {
                     if let Some(msg) = list
                         .iter_mut()
-                        .find(|m| m.guid.eq_ignore_ascii_case(&msg_guid))
+                        .find(|m| extract_core_guid(&m.guid).eq_ignore_ascii_case(target_msg))
                     {
                         if let Some(att) = msg
                             .attachments
@@ -674,6 +701,18 @@ impl UiState {
                 }
                 self.pcs_recovery_result = Some((ok, message));
             }
+            BackendEvent::AppleImportFinished {
+                ok,
+                summary,
+                needs_backup_password,
+            } => {
+                self.apple_import_running = false;
+                self.apple_import_status = Some(summary);
+                self.apple_import_needs_password = needs_backup_password;
+                if ok || !needs_backup_password {
+                    self.apple_import_pending_path = None;
+                }
+            }
             BackendEvent::DoctorUpdated(report) => {
                 self.doctor = report;
             }
@@ -691,6 +730,24 @@ impl UiState {
             }
         }
     }
+}
+
+/// Strip Apple CloudKit/APNs reply/part prefixes (`r:<part>:<start>:<len>:<UUID>`,
+/// `p:<part>/<UUID>`, `bp:<UUID>`) and return the core message GUID token.
+pub fn extract_core_guid(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((_, tail)) = trimmed.rsplit_once([':', '/']) {
+        if !tail.is_empty()
+            && !tail.chars().any(char::is_whitespace)
+            && (tail.len() >= 16
+                || trimmed.starts_with("p:")
+                || trimmed.starts_with("bp:")
+                || trimmed.starts_with("r:"))
+        {
+            return tail;
+        }
+    }
+    trimmed
 }
 
 /// Normalize a raw user-typed email or phone number into an Apple IDS URI (`mailto:` or `tel:`).
@@ -763,8 +820,12 @@ pub fn preview_for_message(msg: &MessageItem) -> String {
             }
         }
     }
-    if let Some(text) = msg.text.as_deref().filter(|s| !s.trim().is_empty()) {
-        return text.trim().to_owned();
+    if let Some(text) = msg.text.as_deref() {
+        let cleaned = text.replace('\u{FFFC}', "");
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
     }
     if msg.is_audio_message {
         return "Audio Message".to_owned();

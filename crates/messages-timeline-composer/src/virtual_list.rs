@@ -13,7 +13,7 @@ use std::ops::Range;
 use messages_theme::{BubblePainter, ScreenEffectsEngine, TextureCache};
 use messages_types::{
     BackendCommand, BackendHandle, ConnectionState, GlassPresets, ParsedBalloon, ReceiptKind,
-    ThemeTokens, TimelineRow, UiState,
+    ThemeTokens, TimelineRow, UiState, extract_core_guid,
 };
 use rust_glass::animation::{Spring, Tuning};
 use rust_glass::context::Cursor;
@@ -81,7 +81,8 @@ impl HeightIndex {
         for (idx, row) in rows.iter().enumerate() {
             let mut preserved_h = None;
             if let TimelineRow::Message { item, .. } = row {
-                self.guid_to_index.insert(item.guid.to_ascii_lowercase(), idx);
+                self.guid_to_index
+                    .insert(extract_core_guid(&item.guid).to_ascii_lowercase(), idx);
                 if let Some(map) = prev_heights {
                     preserved_h = map.get(&item.guid).copied();
                 }
@@ -140,9 +141,11 @@ impl HeightIndex {
         self.heights.get(idx).copied().unwrap_or(0.0)
     }
 
-    /// Look up the row index for a message GUID (case-insensitive).
+    /// Look up the row index for a message GUID (case-insensitive, stripping Apple reply prefixes).
     pub fn index_of_guid(&self, guid: &str) -> Option<usize> {
-        self.guid_to_index.get(&guid.to_ascii_lowercase()).copied()
+        self.guid_to_index
+            .get(&extract_core_guid(guid).to_ascii_lowercase())
+            .copied()
     }
 
     /// Return the visible `[first..last)` row range intersecting `[vis_top, vis_bottom]`.
@@ -395,6 +398,7 @@ impl TimelineState {
             mix(&mut fp, m.attachments.len() as u64);
             for a in &m.attachments {
                 mix(&mut fp, u64::from(a.local_path.is_some()));
+                mix(&mut fp, u64::from(a.has_cloud_asset == Some(false)));
             }
             let deliv_tag = match m.delivery {
                 messages_types::DeliveryStatus::Sending => 1,
@@ -1054,5 +1058,20 @@ mod tests {
         assert!((delta - 42.0).abs() < 0.01);
         assert!((idx.row_top(2501) - (before_next + 42.0)).abs() < 0.01);
         assert!((idx.total_height() - (before_total + 42.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn height_index_matches_prefixed_apple_reply_guids() {
+        let uuid = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890";
+        let mut row = make_row(0);
+        if let TimelineRow::Message { ref mut item, .. } = row {
+            item.guid = uuid.to_owned();
+        }
+        let mut idx = HeightIndex::default();
+        idx.reset(&[row], 760.0);
+        assert_eq!(idx.index_of_guid(uuid), Some(0));
+        assert_eq!(idx.index_of_guid(&format!("r:0:0:39:{uuid}")), Some(0));
+        assert_eq!(idx.index_of_guid(&format!("p:0/{}", uuid.to_ascii_lowercase())), Some(0));
+        assert_eq!(idx.index_of_guid(&format!("bp:{uuid}")), Some(0));
     }
 }

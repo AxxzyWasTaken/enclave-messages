@@ -15,7 +15,7 @@ use messages_theme::{
 };
 use messages_types::{
     BackendCommand, BackendHandle, ClusterPos, DeliveryStatus, MessageEffect, MessageItem,
-    ParsedBalloon, SendMessageReq, ThemeTokens, TimelineRow, UiState,
+    ParsedBalloon, SendMessageReq, ThemeTokens, TimelineRow, UiState, extract_core_guid,
 };
 use rust_glass::context::Cursor;
 use rust_glass::prelude::{Color, Corner, Rect, Sense, TextStyle, Ui, Vec2, Weight, vec2};
@@ -385,12 +385,14 @@ fn paint_message_item(
             } else {
                 row_rect.min.x + content_left + group_indent
             };
+            let dl_progress = ctx.state.downloading_attachments.get(&att.guid).copied();
             let (vrect, sec) = paint_video_card(
                 ui,
                 item,
                 att,
                 vec2(vx, row_rect.min.y),
                 vid_w_cap,
+                dl_progress,
                 ctx.backend,
                 ctx.textures,
                 ctx.tokens,
@@ -441,19 +443,35 @@ fn paint_message_item(
             (Some(ParsedBalloon::Poll(p)), Some(t)) => t.trim() == p.question.trim(),
             _ => false,
         };
-        let display_text = if suppress_redundant_balloon_text {
-            None
-        } else {
-            item.text.as_deref().filter(|s| !s.is_empty())
-        };
         let has_subject = item
             .subject
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
         let has_rich = !item.rich_runs.is_empty();
         let has_files = !file_atts.is_empty();
+        let has_other_content = !item.attachments.is_empty()
+            || item.balloon.is_some()
+            || item.is_audio_message
+            || has_subject
+            || item.unsent;
+        let (cleaned_text, is_unavailable_placeholder) = sanitize_display_text(
+            if suppress_redundant_balloon_text {
+                None
+            } else {
+                item.text.as_deref()
+            },
+            has_other_content,
+        );
+        let display_text = cleaned_text.as_deref().filter(|s| !s.is_empty());
 
-        let jumbo = if !has_subject && !has_files && !has_rich && image_atts.is_empty() && item.balloon.is_none() {
+        let jumbo = if !has_subject
+            && !has_files
+            && !has_rich
+            && !is_unavailable_placeholder
+            && image_atts.is_empty()
+            && video_atts.is_empty()
+            && item.balloon.is_none()
+        {
             display_text.and_then(is_jumbo_emoji)
         } else {
             None
@@ -506,7 +524,10 @@ fn paint_message_item(
             let files_w = if has_files {
                 file_atts
                     .iter()
-                    .map(|att| measure_file_card_width(ui, att, text_w_cap))
+                    .map(|att| {
+                        let dl_progress = ctx.state.downloading_attachments.get(&att.guid).copied();
+                        measure_file_card_width(ui, att, dl_progress, text_w_cap)
+                    })
                     .fold(220.0_f32, f32::max)
                     .min(text_w_cap)
             } else {
@@ -561,7 +582,13 @@ fn paint_message_item(
                 &ctx.viewport_grad,
             );
 
-            let fg = if item.is_from_me {
+            let fg = if is_unavailable_placeholder {
+                if item.is_from_me {
+                    ctx.tokens.outgoing_text_secondary
+                } else {
+                    ctx.tokens.incoming_text_secondary
+                }
+            } else if item.is_from_me {
                 ctx.tokens.outgoing_text_primary
             } else {
                 ctx.tokens.incoming_text_primary
@@ -595,12 +622,14 @@ fn paint_message_item(
             }
             let file_card_w = inner_w.min(text_w_cap).max(files_w);
             for att in &file_atts {
+                let dl_progress = ctx.state.downloading_attachments.get(&att.guid).copied();
                 let (_, sec) = paint_file_card(
                     ui,
                     item,
                     att,
                     vec2(text_x, cur_y),
                     file_card_w,
+                    dl_progress,
                     ctx.backend,
                     ctx.tokens,
                 );
@@ -673,7 +702,7 @@ fn paint_message_item(
 
         // Highlight pulse halo after `scroll_to_guid` jump.
         if let Some((hguid, started)) = &ctx.state.highlighted_guid
-            && hguid.eq_ignore_ascii_case(&item.guid)
+            && extract_core_guid(hguid).eq_ignore_ascii_case(extract_core_guid(&item.guid))
         {
             let elapsed = (ui.ctx.time - *started).clamp(0.0, HIGHLIGHT_PULSE_DURATION_S) as f32;
             let fade = 1.0 - (elapsed / HIGHLIGHT_PULSE_DURATION_S as f32);
@@ -823,10 +852,11 @@ fn paint_reply_quote_card(
     let snippet = match parent {
         Some(p) if p.unsent => "Message unsent".to_owned(),
         Some(p) => {
-            let raw = p
-                .text
+            let cleaned = p.text.as_deref().map(|s| s.replace('\u{FFFC}', ""));
+            let raw = cleaned
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(if p.is_audio_message {
                     "Audio Message"
                 } else if !p.attachments.is_empty() {
@@ -1342,5 +1372,64 @@ pub fn effect_display_name(fx: &MessageEffect) -> &'static str {
         MessageEffect::ShootingStar => "Shooting Star",
         MessageEffect::Celebration => "Celebration",
         MessageEffect::Custom(_) => "Effect",
+    }
+}
+
+/// Strip Apple `U+FFFC` (`[OBJ]`) attachment placeholder codepoints before painting a message bubble.
+///
+/// Returns `(cleaned_text, is_unavailable_placeholder)`:
+/// - When the raw text contained `U+FFFC` and becomes empty after stripping + trimming:
+///   - returns `(None, false)` if the message already has attachments, a balloon, audio, subject, or is unsent
+///   - returns `(Some("Attachment unavailable"), true)` otherwise so raw `[OBJ]` never renders.
+pub(crate) fn sanitize_display_text(
+    raw_text: Option<&str>,
+    has_other_content: bool,
+) -> (Option<String>, bool) {
+    let Some(raw) = raw_text else {
+        return (None, false);
+    };
+    if raw.contains('\u{FFFC}') {
+        let stripped = raw.replace('\u{FFFC}', "");
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            if has_other_content {
+                (None, false)
+            } else {
+                (Some("Attachment unavailable".to_owned()), true)
+            }
+        } else {
+            (Some(trimmed.to_owned()), false)
+        }
+    } else if raw.is_empty() {
+        (None, false)
+    } else {
+        let is_placeholder = raw == "Attachment unavailable" && !has_other_content;
+        (Some(raw.to_owned()), is_placeholder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_display_text;
+
+    #[test]
+    fn sanitize_display_text_eliminates_obj_placeholders() {
+        assert_eq!(sanitize_display_text(Some("\u{FFFC}"), true), (None, false));
+        assert_eq!(
+            sanitize_display_text(Some("\u{FFFC}  "), false),
+            (Some("Attachment unavailable".to_owned()), true)
+        );
+        assert_eq!(
+            sanitize_display_text(Some("\u{FFFC} Caption text"), true),
+            (Some("Caption text".to_owned()), false)
+        );
+        assert_eq!(
+            sanitize_display_text(Some("Normal message"), false),
+            (Some("Normal message".to_owned()), false)
+        );
+        assert_eq!(
+            sanitize_display_text(Some("Attachment unavailable"), false),
+            (Some("Attachment unavailable".to_owned()), true)
+        );
     }
 }

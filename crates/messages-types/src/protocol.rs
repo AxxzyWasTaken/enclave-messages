@@ -147,6 +147,13 @@ pub enum BackendCommand {
         /// Optional 6-digit Apple 2FA verification code to finish an in-progress PET refresh.
         twofa_code: Option<String>,
     },
+    /// Import message history (and optional attachments/contacts) from a macOS `chat.db`
+    /// or an iPhone backup directory (unencrypted or encrypted).
+    ImportAppleMessages {
+        path: PathBuf,
+        backup_password: Option<String>,
+        copy_attachments: bool,
+    },
     /// Clear any pending in-RAM PCS recovery re-auth / 2FA state immediately when the modal closes.
     CancelPcsRecoveryAuth,
     RunDoctorCheck { verify_live_ids: bool },
@@ -298,6 +305,11 @@ pub enum BackendEvent {
         /// True when refreshing the GSA PET triggered Apple trusted-device 2FA (0 attempts used);
         /// the modal should collect the 6-digit code and resubmit with `twofa_code`.
         needs_twofa: bool,
+    },
+    AppleImportFinished {
+        ok: bool,
+        summary: String,
+        needs_backup_password: bool,
     },
     DoctorUpdated(DoctorReport),
     SetupStepChanged(SetupStep),

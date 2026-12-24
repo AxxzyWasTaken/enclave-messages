@@ -609,6 +609,37 @@ impl BackendHandle for MockBackend {
                 }
             }
 
+            BackendCommand::ImportAppleMessages {
+                path,
+                backup_password,
+                copy_attachments,
+            } => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("archive");
+                let att_note = if copy_attachments {
+                    "with attachments"
+                } else {
+                    "text-only"
+                };
+                let pw_note = if backup_password.is_some() {
+                    " (unlocked)"
+                } else {
+                    ""
+                };
+                let summary = format!("Imported mock archive {name}{pw_note} ({att_note})");
+                self.emit(BackendEvent::AppleImportFinished {
+                    ok: true,
+                    summary: summary.clone(),
+                    needs_backup_password: false,
+                });
+                self.emit(BackendEvent::Toast {
+                    is_warning: false,
+                    message: summary,
+                });
+            }
+
             BackendCommand::CancelPcsRecoveryAuth => {}
 
             BackendCommand::RunDoctorCheck { verify_live_ids } => {

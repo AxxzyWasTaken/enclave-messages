@@ -324,7 +324,8 @@ pub fn paint_sidebar(
                                         &tl,
                                         tc,
                                     );
-                                    let sub = truncate_chars(&chat.last_preview, 32);
+                                    let clean_prev = chat.last_preview.replace('\u{FFFC}', "");
+                                    let sub = truncate_chars(clean_prev.trim(), 32);
                                     let sl = ui.layout_text(&sub, &TextStyle::new(12.0));
                                     ui.painter().text(
                                         vec2(av.max.x + 10.0, row_rect.min.y + 27.0),
@@ -495,7 +496,8 @@ pub fn paint_sidebar(
                             let snippet_text = if is_typing {
                                 "•••".to_owned()
                             } else {
-                                truncate_chars(&chat.last_preview, 10)
+                                let clean_prev = chat.last_preview.replace('\u{FFFC}', "");
+                                truncate_chars(clean_prev.trim(), 10)
                             };
                             if !snippet_text.is_empty() {
                                 let bubble_style = TextStyle::new(10.0).weight(Weight::Semibold);
@@ -814,8 +816,9 @@ pub fn paint_sidebar(
                                 } else {
                                     Weight::Regular
                                 };
+                                let clean_prev = chat.last_preview.replace('\u{FFFC}', "");
                                 let prev_l = ui.layout_text(
-                                    &truncate_chars(&chat.last_preview, 84),
+                                    &truncate_chars(clean_prev.trim(), 84),
                                     &TextStyle::new(13.0).weight(weight).wrap(text_w),
                                 );
                                 let prev_c = if chat.unread_count > 0 && !is_selected {

@@ -34,6 +34,24 @@ pub struct SettingsModalState {
     pub form_display_name: String,
     pub form_nickname: String,
     pub form_avatar_path: Option<PathBuf>,
+    /// Masked encrypted iPhone backup password (zeroized immediately on submit or close).
+    pub apple_backup_password: String,
+}
+
+impl Drop for SettingsModalState {
+    fn drop(&mut self) {
+        self.clear_apple_backup_password();
+    }
+}
+
+fn wipe_secret_buffer(buf: &mut String) {
+    // SAFETY: overwriting UTF-8 bytes with 0x00 before immediate `.clear()` preserves validity.
+    unsafe {
+        for b in buf.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    buf.clear();
 }
 
 impl SettingsModalState {
@@ -45,6 +63,11 @@ impl SettingsModalState {
     /// Open directly on the Account & Doctor diagnostics tab.
     pub fn select_doctor_tab(&mut self) {
         self.active_tab = 3;
+    }
+
+    /// Overwrite and clear the in-memory encrypted backup password buffer immediately.
+    pub fn clear_apple_backup_password(&mut self) {
+        wipe_secret_buffer(&mut self.apple_backup_password);
     }
 
     fn reset_contact_form(&mut self) {
@@ -68,6 +91,9 @@ pub fn paint_settings_modal(
     viewport: Rect,
 ) {
     if !state.settings_open {
+        if !modal_state.apple_backup_password.is_empty() {
+            modal_state.clear_apple_backup_password();
+        }
         return;
     }
 
@@ -95,6 +121,9 @@ pub fn paint_settings_modal(
     let mut open_wizard = false;
     let mut open_icloud_unlock = false;
     let mut trigger_cloudkit = false;
+    let mut pick_apple_chat_db = false;
+    let mut pick_apple_backup_folder = false;
+    let mut submit_apple_backup_password = false;
     let mut trigger_doctor = false;
     let mut trigger_register_all = false;
     let mut sync_icloud_contacts = false;
@@ -200,10 +229,14 @@ pub fn paint_settings_modal(
                 ),
                 2 => paint_icloud_tab(
                     ui,
+                    modal_state,
                     state,
                     tokens,
                     &mut trigger_cloudkit,
                     &mut open_icloud_unlock,
+                    &mut pick_apple_chat_db,
+                    &mut pick_apple_backup_folder,
+                    &mut submit_apple_backup_password,
                 ),
                 _ => paint_doctor_tab(
                     ui,
@@ -219,6 +252,62 @@ pub fn paint_settings_modal(
     // Apply side effects cleanly
     if trigger_cloudkit {
         backend.send(BackendCommand::TriggerCloudKitSync);
+    }
+    if pick_apple_chat_db {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Select Apple chat.db or sms.db")
+            .add_filter("SQLite DB", &["db", "sqlite", "sqlitedb"])
+            .pick_file()
+        {
+            modal_state.clear_apple_backup_password();
+            state.apple_import_running = true;
+            state.apple_import_needs_password = false;
+            state.apple_import_pending_path = Some(path.clone());
+            state.apple_import_status = Some("Importing Apple Messages history…".to_owned());
+            backend.send(BackendCommand::ImportAppleMessages {
+                path,
+                backup_password: None,
+                copy_attachments: state.apple_import_copy_attachments,
+            });
+            ctx.toast(Some(Icon::Info), "Importing Apple Messages history…");
+        }
+    }
+    if pick_apple_backup_folder {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Select Messages Folder or iPhone Backup")
+            .pick_folder()
+        {
+            modal_state.clear_apple_backup_password();
+            state.apple_import_running = true;
+            state.apple_import_needs_password = false;
+            state.apple_import_pending_path = Some(path.clone());
+            state.apple_import_status = Some("Importing Apple Messages archive…".to_owned());
+            backend.send(BackendCommand::ImportAppleMessages {
+                path,
+                backup_password: None,
+                copy_attachments: state.apple_import_copy_attachments,
+            });
+            ctx.toast(Some(Icon::Info), "Importing Apple Messages archive…");
+        }
+    }
+    if submit_apple_backup_password {
+        if let Some(path) = state.apple_import_pending_path.clone() {
+            let password = modal_state.apple_backup_password.clone();
+            modal_state.clear_apple_backup_password();
+            if !password.is_empty() {
+                state.apple_import_running = true;
+                state.apple_import_status =
+                    Some("Unlocking encrypted backup & importing…".to_owned());
+                backend.send(BackendCommand::ImportAppleMessages {
+                    path,
+                    backup_password: Some(password),
+                    copy_attachments: state.apple_import_copy_attachments,
+                });
+                ctx.toast(Some(Icon::Info), "Unlocking encrypted iPhone backup…");
+            }
+        } else {
+            modal_state.clear_apple_backup_password();
+        }
     }
     if trigger_doctor {
         backend.send(BackendCommand::RunDoctorCheck {
@@ -287,6 +376,7 @@ pub fn paint_settings_modal(
         backend.send(BackendCommand::DeleteContact { uri });
     }
     if close_now {
+        modal_state.clear_apple_backup_password();
         state.settings_open = false;
     }
 }
@@ -566,12 +656,17 @@ fn paint_contacts_tab(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_icloud_tab(
     ui: &mut Ui,
+    modal_state: &mut SettingsModalState,
     state: &mut UiState,
     tokens: &ThemeTokens,
     trigger_cloudkit: &mut bool,
     open_icloud_unlock: &mut bool,
+    pick_apple_chat_db: &mut bool,
+    pick_apple_backup_folder: &mut bool,
+    submit_apple_backup_password: &mut bool,
 ) {
     let (synced_count, running, status_text) = state.cloudkit_sync_status.clone();
     let pcs_ready = state.doctor.pcs_messages3_present;
@@ -669,6 +764,96 @@ fn paint_icloud_tab(
             if unlock_resp.clicked {
                 *open_icloud_unlock = true;
             }
+        }
+    });
+
+    // Local macOS chat.db / iPhone Backup Importer (shape-filled card, 0 extra GPU passes).
+    settings_card(ui, tokens, "Import from Mac / iPhone", |ui| {
+        ui.secondary("Merge history from macOS chat.db or an iPhone backup (deduplicated).");
+
+        SettingsRow::new("Copy media attachments (skip for fast text-only import)")
+            .icon(Icon::Photo, Color::TEAL)
+            .show(ui, |ui| {
+                ui.add_enabled(!state.apple_import_running, |ui| {
+                    ui.add(Toggle::new(&mut state.apple_import_copy_attachments));
+                });
+            });
+
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            let btn_w = ((ui.available_width() - 8.0) * 0.5).max(120.0);
+            ui.add_enabled(!state.apple_import_running, |ui| {
+                let db_btn = ui.add(
+                    Button::new("Import chat.db…")
+                        .icon(Icon::Download)
+                        .small()
+                        .width(btn_w),
+                );
+                state.marks.set("settings_import_chat_db_btn", db_btn.rect);
+                if db_btn.clicked {
+                    *pick_apple_chat_db = true;
+                }
+                let dir_btn = ui.add(
+                    Button::new("Import Folder / Backup…")
+                        .icon(Icon::Folder)
+                        .small()
+                        .width(btn_w),
+                );
+                state
+                    .marks
+                    .set("settings_import_backup_folder_btn", dir_btn.rect);
+                if dir_btn.clicked {
+                    *pick_apple_backup_folder = true;
+                }
+            });
+        });
+
+        if state.apple_import_running {
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                ui.add(Spinner::new().size(15.0));
+                ui.strong("Importing Apple Messages history…");
+            });
+        }
+
+        if state.apple_import_needs_password {
+            ui.caption("This iPhone backup is encrypted. Enter the backup password to unlock:");
+            let mut pw_focused = false;
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                let pw_w = (ui.available_width() - 138.0).max(140.0);
+                ui.add_enabled(!state.apple_import_running, |ui| {
+                    let pw_resp = ui.add(
+                        TextEdit::new(&mut modal_state.apple_backup_password)
+                            .hint("Backup password")
+                            .password()
+                            .width(pw_w),
+                    );
+                    state.marks.set("settings_import_backup_pw", pw_resp.rect);
+                    pw_focused = pw_resp.focused;
+                });
+                let can_unlock = !state.apple_import_running
+                    && !modal_state.apple_backup_password.is_empty()
+                    && state.apple_import_pending_path.is_some();
+                let enter_unlock =
+                    can_unlock && pw_focused && ui.ctx.input.take_key(Key::Enter);
+                ui.add_enabled(can_unlock, |ui| {
+                    let unlock_btn = ui.add(
+                        Button::new("Unlock & Import")
+                            .icon(Icon::Check)
+                            .small()
+                            .prominent()
+                            .width(130.0),
+                    );
+                    if unlock_btn.clicked || enter_unlock {
+                        *submit_apple_backup_password = true;
+                    }
+                });
+            });
+        }
+
+        if let Some(status) = state.apple_import_status.as_deref() {
+            ui.secondary(status);
         }
     });
 }

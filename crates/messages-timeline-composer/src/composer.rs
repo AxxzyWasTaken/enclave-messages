@@ -331,9 +331,10 @@ pub fn paint_composer_capsule(
                 } else {
                     state.display_name_for(&m.sender)
                 };
-                let body = m
-                    .text
+                let cleaned = m.text.as_deref().map(|s| s.replace('\u{FFFC}', ""));
+                let body = cleaned
                     .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Attachment");
                 (author, truncate_ellipsis(body, 54))

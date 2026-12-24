@@ -20,7 +20,7 @@ pub use protocol::{
 pub use state::{
     ActiveReaction, ChatSummary, ClusterPos, ContactEntry, DeliveryStatus, DoctorReport,
     DraftState, EncryptionTier, Marks, MessageItem, NEW_CHAT_DRAFT_KEY, TimelineRow, UiState,
-    normalize_handle, pretty_handle, preview_for_message,
+    extract_core_guid, normalize_handle, pretty_handle, preview_for_message,
 };
 pub use theme::{AppearanceMode, GlassPresets, QualityPreset, ThemeTokens};
 
@@ -245,5 +245,165 @@ mod tests {
         assert!(state.is_pinned(MOCK_ALICE_CHAT));
         state.toggle_pin(MOCK_ALICE_CHAT);
         assert!(!state.is_pinned(MOCK_ALICE_CHAT));
+    }
+
+    #[test]
+    fn extract_core_guid_and_message_lookup_handle_apple_prefixes() {
+        let uuid = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890";
+        assert_eq!(extract_core_guid(&format!("r:0:0:39:{uuid}")), uuid);
+        assert_eq!(extract_core_guid(&format!("p:0/{uuid}")), uuid);
+        assert_eq!(extract_core_guid(&format!("bp:{uuid}")), uuid);
+        assert_eq!(extract_core_guid(uuid), uuid);
+        assert_eq!(extract_core_guid("  MSG-ALICE-02  "), "MSG-ALICE-02");
+
+        let mut state = UiState::new();
+        state.messages_by_chat.insert(
+            MOCK_ALICE_CHAT.to_owned(),
+            vec![MessageItem {
+                guid: uuid.to_owned(),
+                chat_id: MOCK_ALICE_CHAT.to_owned(),
+                sender: MOCK_ALICE_CHAT.to_owned(),
+                is_from_me: false,
+                text: Some("Parent message".to_owned()),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(1_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            }],
+        );
+        assert!(
+            state
+                .message_by_guid(MOCK_ALICE_CHAT, &format!("r:0:0:39:{}", uuid.to_ascii_lowercase()))
+                .is_some()
+        );
+        assert!(
+            state
+                .message_by_guid(MOCK_ALICE_CHAT, &format!("p:0/{uuid}"))
+                .is_some()
+        );
+        assert!(
+            state
+                .message_by_guid(MOCK_ALICE_CHAT, &format!("bp:{uuid}"))
+                .is_some()
+        );
+        assert!(state.message_by_guid(MOCK_ALICE_CHAT, uuid).is_some());
+    }
+
+    #[test]
+    fn attachment_progress_and_ready_update_downloading_state() {
+        let mut state = UiState::new();
+        state.auto_download_requested.insert("ATT-VID-1".to_owned());
+        state.messages_by_chat.insert(
+            MOCK_ALICE_CHAT.to_owned(),
+            vec![MessageItem {
+                guid: "MSG-VID-1".to_owned(),
+                chat_id: MOCK_ALICE_CHAT.to_owned(),
+                sender: MOCK_ALICE_CHAT.to_owned(),
+                is_from_me: false,
+                text: None,
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(2_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: vec![StoredAttachment {
+                    guid: "ATT-VID-1".to_owned(),
+                    filename: Some("clip.mov".to_owned()),
+                    mime_type: Some("video/quicktime".to_owned()),
+                    size: Some(134_000_000),
+                    ..Default::default()
+                }],
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            }],
+        );
+
+        state.apply_backend_event(BackendEvent::AttachmentProgress {
+            msg_guid: "MSG-VID-1".to_owned(),
+            attachment_guid: "ATT-VID-1".to_owned(),
+            fraction: 0.35,
+        });
+        assert_eq!(state.downloading_attachments.get("ATT-VID-1"), Some(&0.35));
+
+        // Failure sentinel clears progress cleanly.
+        state.apply_backend_event(BackendEvent::AttachmentProgress {
+            msg_guid: "MSG-VID-1".to_owned(),
+            attachment_guid: "ATT-VID-1".to_owned(),
+            fraction: -1.0,
+        });
+        assert!(!state.downloading_attachments.contains_key("ATT-VID-1"));
+
+        // Re-start and finish via AttachmentReady.
+        state.apply_backend_event(BackendEvent::AttachmentProgress {
+            msg_guid: "MSG-VID-1".to_owned(),
+            attachment_guid: "ATT-VID-1".to_owned(),
+            fraction: 0.5,
+        });
+        state.apply_backend_event(BackendEvent::AttachmentReady {
+            msg_guid: "MSG-VID-1".to_owned(),
+            attachment_guid: "ATT-VID-1".to_owned(),
+            local_path: std::path::PathBuf::from("/tmp/clip.mov"),
+        });
+        assert!(!state.downloading_attachments.contains_key("ATT-VID-1"));
+        assert!(!state.auto_download_requested.contains("ATT-VID-1"));
+        assert_eq!(
+            state.messages_by_chat[MOCK_ALICE_CHAT][0].attachments[0]
+                .local_path
+                .as_deref(),
+            Some("/tmp/clip.mov")
+        );
+    }
+
+    #[test]
+    fn preview_for_message_strips_object_replacement_char() {
+        let msg = MessageItem {
+            guid: "MSG-OBJ-1".to_owned(),
+            chat_id: MOCK_ALICE_CHAT.to_owned(),
+            sender: MOCK_ALICE_CHAT.to_owned(),
+            is_from_me: false,
+            text: Some("\u{FFFC}".to_owned()),
+            subject: None,
+            rich_runs: Vec::new(),
+            timestamp_ns: Some(3_000),
+            verified_pq3: true,
+            reply_to_guid: None,
+            effect: None,
+            is_audio_message: false,
+            audio_peaks: None,
+            attachments: vec![StoredAttachment {
+                guid: "ATT-IMG-1".to_owned(),
+                filename: Some("photo.jpg".to_owned()),
+                mime_type: Some("image/jpeg".to_owned()),
+                ..Default::default()
+            }],
+            balloon: None,
+            link_preview_image_path: None,
+            active_reactions: Vec::new(),
+            edits: Vec::new(),
+            unsent: false,
+            delivery: DeliveryStatus::Delivered,
+            read_by: Vec::new(),
+        };
+        assert_eq!(preview_for_message(&msg), "Photo");
     }
 }
