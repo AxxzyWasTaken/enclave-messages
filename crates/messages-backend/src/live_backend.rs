@@ -1861,6 +1861,12 @@ impl BackendWorker {
             Err(err) => {
                 let err_str = err.to_string();
                 log::warn!("SendMessage failed: {err_str}");
+                if matches!(
+                    err,
+                    IMessageError::Apns(_) | IMessageError::Network(_) | IMessageError::Io(_)
+                ) {
+                    self.handle_transport_drop(&err_str);
+                }
                 self.emit(BackendEvent::MessageSendFailed {
                     chat_id,
                     guid: req.client_temp_guid,
