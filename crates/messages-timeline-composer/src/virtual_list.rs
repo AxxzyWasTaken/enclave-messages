@@ -225,11 +225,13 @@ pub fn estimate_row_height(row: &TimelineRow, column_width: f32) -> f32 {
                     }
                 }
                 for att in &item.attachments {
-                    let is_img = att
-                        .mime_type
-                        .as_deref()
-                        .is_some_and(|m| m.starts_with("image/"));
-                    body_h += if is_img { 206.0 } else { 66.0 };
+                    if crate::media_cards::is_image_attachment(att) {
+                        body_h += 206.0;
+                    } else if crate::media_cards::is_video_attachment(att) {
+                        body_h += 168.0;
+                    } else {
+                        body_h += 66.0;
+                    }
                 }
                 if let Some(balloon) = &item.balloon {
                     body_h += match balloon {

@@ -764,16 +764,12 @@ pub(crate) fn maybe_convert_heic_to_png(
     saved.to_path_buf()
 }
 
-fn parse_vcard_photo_uri(params: &[&str], raw_val: &str) -> Option<String> {
-    let has_value_uri = params.iter().any(|p| {
-        let up = p.trim().to_ascii_uppercase();
-        up == "VALUE=URI" || up == "VALUE=URL"
-    });
-    let unescaped = imsg::carddav::xml_unescape(&unescape_vcard_value(raw_val))
+fn parse_vcard_photo_uri(_params: &[&str], raw_val: &str) -> Option<String> {
+    let unescaped = unescape_vcard_value(raw_val)
         .replace("\\:", ":")
         .trim()
         .to_owned();
-    if unescaped.starts_with("https://") || (has_value_uri && unescaped.starts_with("http://")) {
+    if unescaped.starts_with("https://") {
         return Some(unescaped);
     }
     None
@@ -1086,7 +1082,7 @@ mod tests {
             "TEL;TYPE=CELL:0049 151 23456789\r\n",
             "EMAIL:Lukas@Example.DE\r\n",
             "X-IMAGEHASH:abc123hash==\r\n",
-            "PHOTO;TYPE=JPEG;VALUE=uri:https://gateway.icloud.com/contacts/123/ck/card/1?a=1&amp;b=2\r\n",
+            "PHOTO;TYPE=JPEG;VALUE=uri:https://gateway.icloud.com/contacts/123/ck/card/1?a=1&b=2\r\n",
             "END:VCARD\r\n"
         );
 

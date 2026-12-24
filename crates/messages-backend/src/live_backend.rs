@@ -407,7 +407,7 @@ impl BackendWorker {
         waker: Option<Waker>,
     ) -> Self {
         let _ = ensure_dir_0700(&state_dir);
-        let store = LocalStore::open(&state_dir).unwrap_or_else(|err| {
+        let mut store = LocalStore::open(&state_dir).unwrap_or_else(|err| {
             log::warn!(
                 "Failed to open LocalStore at {}: {err}; starting with fresh store",
                 state_dir.display()
@@ -415,6 +415,11 @@ impl BackendWorker {
             let fallback = state_dir.join("recovery-store");
             LocalStore::open(&fallback).expect("fallback LocalStore open")
         });
+        let linked_on_open = store.link_all_cloud_attachments();
+        if linked_on_open > 0 {
+            log::info!("Linked {linked_on_open} cached iCloud attachment(s) on startup");
+            let _ = store.save();
+        }
         let contacts = ContactsStore::load(&state_dir).unwrap_or_else(|err| {
             log::warn!("Failed to load contacts.json: {err}; starting empty");
             ContactsStore::empty(&state_dir)
@@ -1008,11 +1013,28 @@ impl BackendWorker {
     }
 
     fn merge_synced_cloud_store(&mut self, mut synced_store: LocalStore, touched_chat_ids: &[String]) {
-        // Re-apply any live APNs messages/mutations and read states recorded while sync ran.
+        // Re-apply any live APNs messages/mutations, peer caches, group metadata, and read states
+        // recorded in `self.store` while the background CloudKit sync ran.
         let live_guids: Vec<String> = self.sync_live_touched_guids.drain(..).collect();
         for guid in live_guids {
             if let Some(live_msg) = self.store.get_message(&guid).cloned() {
                 synced_store.upsert_message(live_msg);
+            }
+        }
+        for conv in self.store.conversations() {
+            if synced_store.get_conversation(&conv.id).is_none() || conv.display_name.is_some() {
+                synced_store.upsert_conversation_metadata(
+                    &conv.id,
+                    conv.display_name.clone(),
+                    &conv.participants,
+                    None,
+                );
+            }
+        }
+        let now_s = now_unix_ms() / 1000;
+        for targets in self.device_target_cache.values() {
+            if !targets.is_empty() {
+                synced_store.cache_peer_targets(targets, now_s);
             }
         }
         let live_reads: Vec<String> = self.sync_read_chats.drain(..).collect();
@@ -1022,6 +1044,7 @@ impl BackendWorker {
         if let Some(bundle) = self.bundle.as_ref() {
             let _ = synced_store.snapshot_messenger(&bundle.messenger);
         }
+        synced_store.link_all_cloud_attachments();
         self.store = synced_store;
         self.flush_store_now();
 
@@ -2056,6 +2079,11 @@ impl BackendWorker {
 
         let dedup_key = format!("{}:{}", msg_guid.to_uppercase(), attachment_guid);
         if let Some((zone_name, rec_name, filename_opt, mime_opt)) = cloudkit_locator {
+            // Bound concurrent/queued downloads so rapid scrolling never head-of-line blocks the worker.
+            const MAX_IN_FLIGHT_DOWNLOADS: usize = 12;
+            if self.in_flight_downloads.len() >= MAX_IN_FLIGHT_DOWNLOADS {
+                return;
+            }
             if !self.in_flight_downloads.insert(dedup_key) {
                 return;
             }
@@ -3699,7 +3727,7 @@ impl BackendWorker {
             .messages_for_chat(chat_id)
             .into_iter()
             .rev()
-            .take(60)
+            .take(4000)
             .flat_map(|m| {
                 let mg = m.guid.clone();
                 m.attachments.iter().filter_map(move |a| {
@@ -3713,6 +3741,16 @@ impl BackendWorker {
                         .mime_type
                         .as_deref()
                         .is_some_and(|mt| mt.starts_with("image/"))
+                        || a.uti.as_deref().is_some_and(|u| {
+                            let l = u.to_ascii_lowercase();
+                            l.contains("heic")
+                                || l.contains("heif")
+                                || l.contains("jpeg")
+                                || l.contains("png")
+                                || l.contains("gif")
+                                || l.contains("webp")
+                                || l == "public.image"
+                        })
                         || a.filename.as_deref().is_some_and(|f| {
                             let l = f.to_ascii_lowercase();
                             l.ends_with(".jpg")

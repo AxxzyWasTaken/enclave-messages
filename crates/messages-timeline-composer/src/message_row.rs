@@ -378,11 +378,10 @@ fn paint_message_item(
         // 6a-2. Inline Video poster cards.
         for att in &video_atts {
             let vid_w_cap = bubble_max_w.min(280.0);
-            let est_w = vid_w_cap.min(248.0);
-            let est_h = 164.0f32;
-            let row_rect = ui.allocate(vec2(avail_w, est_h + 3.0));
+            let est_size = estimate_video_size(ui, ctx.textures, att, vid_w_cap);
+            let row_rect = ui.allocate(vec2(avail_w, est_size.y + 3.0));
             let vx = if item.is_from_me {
-                row_rect.min.x + content_right - est_w
+                row_rect.min.x + content_right - est_size.x
             } else {
                 row_rect.min.x + content_left + group_indent
             };
@@ -1219,6 +1218,36 @@ fn lookup_contact_avatar(
         TextureState::Ready(entry) => Some(entry.image_id),
         _ => None,
     }
+}
+
+fn estimate_video_size(
+    ui: &mut Ui,
+    textures: &mut TextureCache,
+    att: &messages_types::StoredAttachment,
+    max_w: f32,
+) -> Vec2 {
+    let max_w = max_w.clamp(160.0, 280.0);
+    let max_h = 240.0f32;
+    if let Some(p) = att.local_path.as_deref() {
+        let thumb = crate::media_cards::video_thumbnail_path(std::path::Path::new(p));
+        if thumb.exists() {
+            if let TextureState::Ready(entry) =
+                textures.get_or_request(ui.ctx, &thumb, ImageRole::TimelineThumb)
+            {
+                if entry.width > 0 && entry.height > 0 {
+                    let aspect = entry.width as f32 / entry.height as f32;
+                    let mut w = max_w;
+                    let mut h = w / aspect;
+                    if h > max_h {
+                        h = max_h;
+                        w = h * aspect;
+                    }
+                    return vec2(w.clamp(140.0, max_w), h.clamp(100.0, max_h));
+                }
+            }
+        }
+    }
+    vec2(max_w.min(248.0), 164.0)
 }
 
 fn estimate_photo_size(
