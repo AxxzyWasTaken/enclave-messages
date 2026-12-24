@@ -232,7 +232,7 @@ pub fn estimate_row_height(row: &TimelineRow, column_width: f32) -> f32 {
                     if crate::media_cards::is_image_attachment(att) {
                         body_h += 206.0;
                     } else if crate::media_cards::is_video_attachment(att) {
-                        body_h += 168.0;
+                        body_h += 280.0;
                     } else {
                         body_h += 66.0;
                     }

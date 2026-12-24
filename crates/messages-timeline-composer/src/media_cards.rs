@@ -529,8 +529,8 @@ pub fn video_thumbnail_path(video_path: &Path) -> PathBuf {
 
 /// Aspect-fit an inline video card within `max_w.clamp(160.0, 280.0) × 240 pt`.
 pub(crate) fn fit_video_card_size(dims: Option<(u32, u32)>, max_width: f32) -> Vec2 {
-    let max_w = max_width.clamp(160.0, 280.0);
-    let max_h = 240.0f32;
+    let max_w = max_width.clamp(180.0, 340.0);
+    let max_h = 380.0f32;
     if let Some((dw, dh)) = dims
         && dw > 0
         && dh > 0
@@ -542,9 +542,9 @@ pub(crate) fn fit_video_card_size(dims: Option<(u32, u32)>, max_width: f32) -> V
             h = max_h;
             w = h * aspect;
         }
-        return vec2(w.clamp(140.0, max_w), h.clamp(100.0, max_h));
+        return vec2(w.clamp(170.0, max_w), h.clamp(130.0, max_h));
     }
-    vec2(max_w.min(248.0), 164.0)
+    vec2(max_w.min(300.0), 200.0)
 }
 
 /// Paint an inline Video card (`248 × 164 pt`, or aspect-fitted from poster thumbnail / active

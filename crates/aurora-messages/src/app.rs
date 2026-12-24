@@ -505,6 +505,7 @@ impl App for AuroraMessagesApp {
         FontBootstrap::install_fonts(ctx);
         let waker = ctx.waker();
         self.textures.set_waker(waker.clone());
+        self.timeline.video.set_waker(waker.clone());
 
         if matches!(self.backend, BackendSlot::PendingLive(_)) {
             if let BackendSlot::PendingLive(dir_override) =

@@ -14,7 +14,7 @@
 //!   processes cleanly and join the decoder thread so zero orphan processes remain.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,10 +22,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rust_glass::Waker;
 use rust_glass::prelude::{Context, ImageId};
 
-/// Maximum decoded long-edge pixel dimension for inline Retina playback (`<= 280 pt` card @ 2×).
-pub const MAX_VIDEO_DECODE_EDGE: u32 = 640;
+/// Maximum decoded long-edge pixel dimension for inline Retina playback (`<= 380 pt` card @ 2×).
+pub const MAX_VIDEO_DECODE_EDGE: u32 = 760;
 /// Fallback frame rate when `ffprobe` metadata is missing or invalid.
 pub const DEFAULT_VIDEO_FPS: f64 = 30.0;
 /// Minimum clamped inline playback frame rate.
@@ -183,8 +184,10 @@ pub fn parse_ffprobe_video_meta(json_str: &str) -> Option<VideoMeta> {
     }
     let rotation_deg = extract_rotation_deg(stream);
     let fps = stream
-        .get("r_frame_rate")
+        .get("avg_frame_rate")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty() && s.trim() != "0/0" && s.trim() != "0")
+        .or_else(|| stream.get("r_frame_rate").and_then(|v| v.as_str()))
         .map(parse_fps)
         .unwrap_or(DEFAULT_VIDEO_FPS);
 
@@ -223,7 +226,7 @@ pub fn probe_video_meta(path: &Path) -> VideoMeta {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,r_frame_rate,nb_frames:stream_tags=rotate:stream_side_data=rotation:format=duration",
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames:stream_tags=rotate:stream_side_data=rotation:format=duration",
             "-of",
             "json",
         ])
@@ -276,6 +279,7 @@ pub struct InlineVideoState {
     paused_positions: HashMap<String, f64>,
     meta_cache: HashMap<PathBuf, VideoMeta>,
     suppress_next_click: Option<(String, f64)>,
+    waker: Option<Waker>,
 }
 
 impl Drop for InlineVideoState {
@@ -288,6 +292,12 @@ impl InlineVideoState {
     /// Create an idle [`InlineVideoState`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach the host window [`Waker`] so the background decoder wakes the UI strictly on
+    /// new video frames (exact video FPS) instead of burning 120 Hz duplicate Liquid Glass repaints.
+    pub fn set_waker(&mut self, waker: Option<Waker>) {
+        self.waker = waker;
     }
 
     /// Returns `true` if `guid` is currently playing inline.
@@ -446,10 +456,11 @@ impl InlineVideoState {
         let seek_clamped = seek_s.max(0.0);
 
         let vf = format!(
-            "fps={fps:.4},scale={target_w}:{target_h}:flags=lanczos,format=rgba"
+            "scale={target_w}:{target_h}:flags=fast_bilinear,format=rgba"
         );
+        let fps_arg = format!("{fps:.4}");
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-loglevel", "error"]);
+        cmd.args(["-loglevel", "error", "-hwaccel", "auto", "-threads", "0"]);
         if seek_clamped > 0.05 {
             cmd.args(["-ss", &format!("{seek_clamped:.3}")]);
         }
@@ -461,6 +472,8 @@ impl InlineVideoState {
                 "-dn",
                 "-vf",
                 &vf,
+                "-r",
+                &fps_arg,
                 "-pix_fmt",
                 "rgba",
                 "-f",
@@ -508,7 +521,7 @@ impl InlineVideoState {
         let slot_bg = Arc::clone(&slot);
         let stop_bg = Arc::clone(&stop_flag);
         let child_bg = Arc::clone(&ffmpeg_child);
-        let start_instant = Instant::now();
+        let waker_bg = self.waker.clone();
 
         let decoder_thread = match thread::Builder::new()
             .name("aurora-video-decode".to_owned())
@@ -519,10 +532,10 @@ impl InlineVideoState {
                     target_h,
                     fps,
                     seek_clamped,
-                    start_instant,
                     slot_bg,
                     stop_bg,
                     child_bg,
+                    waker_bg,
                 );
             }) {
             Ok(handle) => handle,
@@ -641,53 +654,61 @@ impl InlineVideoState {
             }
             self.current_image = Some(ctx.add_image(w, h, rgba));
             self.uploaded_seq = seq;
+            ctx.request_repaint();
+        } else if self.waker.is_none() {
+            // Headless / waker-less fallback: keep polling while active.
+            ctx.request_repaint();
         }
-
-        // Request next frame only while inline video is actively playing.
-        ctx.request_repaint();
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn decode_loop<R: Read>(
-    mut stdout: R,
+    stdout: R,
     width: u32,
     height: u32,
     fps: f64,
     seek_s: f64,
-    start_instant: Instant,
     slot: Arc<Mutex<FrameSlot>>,
     stop_flag: Arc<AtomicBool>,
     ffmpeg_child: Arc<Mutex<Option<Child>>>,
+    waker: Option<Waker>,
 ) {
     let frame_bytes = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     if frame_bytes == 0 {
         if let Ok(mut s) = slot.lock() {
             s.finished = true;
         }
+        if let Some(w) = &waker {
+            w.wake();
+        }
         return;
     }
 
+    let mut reader = BufReader::with_capacity(frame_bytes.saturating_mul(2), stdout);
     let mut frame_buf = vec![0u8; frame_bytes];
     let mut frame_idx: u64 = 0;
+    let mut start_instant: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::Acquire) {
-        if stdout.read_exact(&mut frame_buf).is_err() {
+        if reader.read_exact(&mut frame_buf).is_err() {
             break;
         }
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
 
+        // Anchor playback clock on Frame 0 so ffmpeg startup latency never causes an initial stutter burst.
+        let origin = *start_instant.get_or_insert_with(Instant::now);
         let target_offset = Duration::from_secs_f64(frame_idx as f64 / fps);
-        let target_time = start_instant + target_offset;
+        let target_time = origin + target_offset;
         while !stop_flag.load(Ordering::Acquire) {
             let now = Instant::now();
             if now >= target_time {
                 break;
             }
             let remaining = target_time.saturating_duration_since(now);
-            thread::sleep(remaining.min(Duration::from_millis(8)));
+            thread::sleep(remaining.min(Duration::from_millis(4)));
         }
         if stop_flag.load(Ordering::Acquire) {
             break;
@@ -708,6 +729,9 @@ fn decode_loop<R: Read>(
             s.frame_seq = frame_idx;
             s.elapsed_s = elapsed_s;
         }
+        if let Some(w) = &waker {
+            w.wake();
+        }
     }
 
     // Reap `ffmpeg` cleanly on natural EOF if the UI thread hasn't already stopped it.
@@ -722,6 +746,9 @@ fn decode_loop<R: Read>(
 
     if let Ok(mut s) = slot.lock() {
         s.finished = true;
+    }
+    if let Some(w) = &waker {
+        w.wake();
     }
 }
 
@@ -773,23 +800,23 @@ mod tests {
 
     #[test]
     fn compute_target_dims_preserves_aspect_even_retina_and_rotation() {
-        // 4K landscape (3840x2160) -> 640x360
-        assert_eq!(compute_target_dims(3840, 2160, 0), (640, 360));
-        // 4K portrait (2160x3840) -> 360x640
-        assert_eq!(compute_target_dims(2160, 3840, 0), (360, 640));
-        // Vertical iPhone 9:16 (1080x1920) -> 360x640
-        assert_eq!(compute_target_dims(1080, 1920, 0), (360, 640));
+        // 4K landscape (3840x2160) -> 760x428
+        assert_eq!(compute_target_dims(3840, 2160, 0), (760, 428));
+        // 4K portrait (2160x3840) -> 428x760
+        assert_eq!(compute_target_dims(2160, 3840, 0), (428, 760));
+        // Vertical iPhone 9:16 (1080x1920) -> 428x760
+        assert_eq!(compute_target_dims(1080, 1920, 0), (428, 760));
         // Small 320x240 stays 320x240 (never upscaled)
         assert_eq!(compute_target_dims(320, 240, 0), (320, 240));
         // Odd small dims snap to even
         assert_eq!(compute_target_dims(321, 241, 0), (320, 240));
-        // 90° / -90° / 270° rotated 1920x1080 iPhone clips swap to portrait 360x640
-        assert_eq!(compute_target_dims(1920, 1080, 90), (360, 640));
-        assert_eq!(compute_target_dims(1920, 1080, -90), (360, 640));
-        assert_eq!(compute_target_dims(1920, 1080, 270), (360, 640));
-        assert_eq!(compute_target_dims(1920, 1080, -270), (360, 640));
+        // 90° / -90° / 270° rotated 1920x1080 iPhone clips swap to portrait 428x760
+        assert_eq!(compute_target_dims(1920, 1080, 90), (428, 760));
+        assert_eq!(compute_target_dims(1920, 1080, -90), (428, 760));
+        assert_eq!(compute_target_dims(1920, 1080, 270), (428, 760));
+        assert_eq!(compute_target_dims(1920, 1080, -270), (428, 760));
         // 180° rotation keeps landscape
-        assert_eq!(compute_target_dims(1920, 1080, 180), (640, 360));
+        assert_eq!(compute_target_dims(1920, 1080, 180), (760, 428));
         // Zero / invalid dims fall back cleanly
         let (fw, fh) = compute_target_dims(0, 1080, 0);
         assert_eq!(fw % 2, 0);
@@ -839,7 +866,7 @@ mod tests {
         assert_eq!(meta.width, 1920);
         assert_eq!(meta.height, 1080);
         assert_eq!(meta.rotation_deg, -90);
-        assert_eq!(meta.target_dims(), (360, 640));
+        assert_eq!(meta.target_dims(), (428, 760));
         assert!((meta.fps - 29.97003).abs() < 1e-4);
         assert!((meta.duration_secs.unwrap() - 10.01).abs() < 1e-4);
 
@@ -854,7 +881,7 @@ mod tests {
         }"#;
         let meta2 = parse_ffprobe_video_meta(json_tag_fallback).expect("tag fallback json");
         assert_eq!(meta2.rotation_deg, 270);
-        assert_eq!(meta2.target_dims(), (360, 640));
+        assert_eq!(meta2.target_dims(), (428, 760));
         assert!((meta2.duration_secs.unwrap() - 5.0).abs() < 1e-4);
     }
 

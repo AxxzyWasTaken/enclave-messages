@@ -306,10 +306,24 @@ fn paint_message_item(
         .iter()
         .filter(|a| !is_image_attachment(a) && is_video_attachment(a))
         .collect();
+    let has_real_media = !image_atts.is_empty() || !video_atts.is_empty();
     let file_atts: Vec<_> = item
         .attachments
         .iter()
-        .filter(|a| !is_image_attachment(a) && !is_video_attachment(a))
+        .filter(|a| {
+            if is_image_attachment(a) || is_video_attachment(a) {
+                return false;
+            }
+            // Suppress unpopulated CloudKit `at_0_<guid>` placeholder ghosts when the message
+            // already carries a real live APNs photo or video attachment.
+            let is_empty_ghost = a.local_path.is_none()
+                && a.mmcs_url.is_none()
+                && a.filename.is_none()
+                && a.mime_type.is_none()
+                && a.uti.is_none()
+                && a.size.is_none();
+            !(has_real_media && is_empty_ghost)
+        })
         .collect();
 
     // Check active bubble effect animation timing (`Slam`, `Loud`, `Gentle`, `InvisibleInk`).
@@ -386,7 +400,7 @@ fn paint_message_item(
 
         // 6a-2. Inline Video cards (single-click inline playback, double-click external open).
         for att in &video_atts {
-            let vid_w_cap = bubble_max_w.min(280.0);
+            let vid_w_cap = bubble_max_w.min(340.0);
             let est_size = estimate_video_size(ui, ctx.textures, ctx.video, att, vid_w_cap);
             let row_rect = ui.allocate(vec2(avail_w, est_size.y + 3.0));
             let vx = if item.is_from_me {
