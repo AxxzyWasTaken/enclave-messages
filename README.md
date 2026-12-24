@@ -56,6 +56,22 @@ Works natively on Apple Silicon Linux (**M1–M6**) with hardware **Secure Encla
 
 ---
 
+## Security & Privacy
+
+- **Direct to Apple — Zero Relay Servers & Zero Telemetry:** Enclave connects directly from your machine to Apple's APNs, IDS, CloudKit, and FaceTime QuickRelay endpoints. There is no third-party relay server, no cloud proxy, no BlueBubbles bridge, no crash reporting, and no analytics.
+- **End-to-End Encryption & Hardware Attestation:**
+  - Messages use Apple's **NGM / PQ3** post-quantum end-to-end encryption protocol (`enclave-imsg`).
+  - Device identity uses real **Secure Enclave (SEP) BAA** hardware attestation on Apple Silicon Linux — private hardware attestation keys never leave the Secure Enclave.
+  - FaceTime Audio/Video streams use **SRTP** with per-session peer key wrapping (`enclave-facetime`) verified against each peer's P-256 NGM identity key, and camera/microphone devices are opened strictly on demand during active calls/recording (never at startup or idle).
+- **Local-Only State Storage:**
+  - Identity keys, IDS certificates, contacts, and message history stay strictly on your machine under `~/.local/share/imsg` (or your `--state-dir`), created with owner-only permissions (`0700` directories, `0600` files).
+  - Enclave does not currently add a second application-level database encryption layer on top of Linux filesystem permissions; standard Linux full-disk encryption (LUKS / FileVault-equivalent) is recommended for at-rest protection, just like on desktop Linux messaging clients.
+- **Open Source & Independent Status:**
+  - Dual-licensed **MIT / Apache-2.0** in pure Rust so anyone can audit the code and build from source.
+  - Enclave is an **independent, community-built project** that has not undergone a formal third-party cryptographic audit. Do not rely on it for high-stakes threat models without reviewing the source yourself.
+
+---
+
 ## Performance
 
 Measured on **Apple M4 Max** running Linux with Mesa Borealis/Honeykrisp Vulkan at **2× Retina (`2360×1560`)**:
