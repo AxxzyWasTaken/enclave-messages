@@ -3325,23 +3325,32 @@ impl BackendWorker {
                     error,
                 } => {
                     let detail = error.unwrap_or_else(|| format!("status={status:?}"));
-                    log::error!(
-                        "Received wire Error (guid={}, status={status:?}): {detail}",
-                        for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
-                    );
-                    if let Some(u) = for_uuid {
-                        if let Some(msg) = self.store.get_message(&u) {
-                            self.emit(BackendEvent::MessageSendFailed {
-                                chat_id: msg.chat_id.clone(),
-                                guid: msg.guid.clone(),
-                                error: detail.clone(),
-                            });
+                    let is_secondary_ratchet = detail.starts_with("secondary-")
+                        || detail.contains("TetraRatchetingErrors");
+                    if is_secondary_ratchet {
+                        log::warn!(
+                            "Secondary-device PQ3 ratchet reset notice (guid={}, status={status:?}): {detail}",
+                            for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
+                        );
+                    } else {
+                        log::error!(
+                            "Received wire Error (guid={}, status={status:?}): {detail}",
+                            for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
+                        );
+                        if let Some(u) = for_uuid {
+                            if let Some(msg) = self.store.get_message(&u) {
+                                self.emit(BackendEvent::MessageSendFailed {
+                                    chat_id: msg.chat_id.clone(),
+                                    guid: msg.guid.clone(),
+                                    error: detail.clone(),
+                                });
+                            }
                         }
+                        self.emit(BackendEvent::Toast {
+                            is_warning: true,
+                            message: format!("iMessage error: {detail}"),
+                        });
                     }
-                    self.emit(BackendEvent::Toast {
-                        is_warning: true,
-                        message: format!("iMessage error: {detail}"),
-                    });
                 }
                 ReceivedEvent::RegistrationRefreshRequired { command } => {
                     log::warn!("IDS server requested registration refresh (command={command})");
