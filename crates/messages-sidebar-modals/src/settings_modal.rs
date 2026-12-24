@@ -12,7 +12,7 @@ use rust_glass::context::Cursor;
 use rust_glass::input::Key;
 use rust_glass::prelude::{
     Button, Color, Context, Corner, Glass, Icon, Id, Order, ProgressBar, Rect, ScrollArea,
-    Segmented, Sense, SettingsRow, Slider, Spinner, TextEdit, TextStyle, Toggle, Ui, Vec2, Weight,
+    Sense, SettingsRow, Slider, Spinner, TextEdit, TextStyle, Toggle, Ui, Vec2, Weight,
     vec2,
 };
 
@@ -381,6 +381,99 @@ pub fn paint_settings_modal(
     }
 }
 
+fn paint_inline_pill_segmented(
+    ui: &mut Ui,
+    id_salt: &str,
+    selected: &mut usize,
+    labels: &[&str],
+    width: f32,
+    tokens: &ThemeTokens,
+) -> bool {
+    let height = 28.0;
+    let bar_rect = ui.allocate(vec2(width, height));
+    let track_fill = if tokens.dark {
+        Color::white(0.08)
+    } else {
+        Color::black(0.06)
+    };
+    ui.painter().fill(bar_rect, Corner::Capsule, track_fill);
+    ui.painter().stroke(
+        bar_rect,
+        Corner::Capsule,
+        0.5,
+        if tokens.dark {
+            Color::white(0.10)
+        } else {
+            Color::black(0.08)
+        },
+    );
+
+    let pad = 2.0;
+    let count = labels.len().max(1);
+    let inner_w = (bar_rect.width() - pad * 2.0).max(1.0);
+    let seg_w = inner_w / count as f32;
+    let seg_h = (height - pad * 2.0).max(1.0);
+    let mut changed = false;
+
+    for (idx, label) in labels.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            vec2(bar_rect.min.x + pad + idx as f32 * seg_w, bar_rect.min.y + pad),
+            vec2(seg_w, seg_h),
+        );
+        let id = ui.make_id((id_salt, idx));
+        let resp = ui.interact(id, seg_rect, Sense::Click);
+        if resp.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        let active = *selected == idx;
+        if active {
+            let thumb_fill = if tokens.dark {
+                Color::white(0.22)
+            } else {
+                Color::WHITE.fade(0.92)
+            };
+            ui.painter().fill(seg_rect, Corner::Capsule, thumb_fill);
+            ui.painter().stroke(
+                seg_rect,
+                Corner::Capsule,
+                0.5,
+                if tokens.dark {
+                    Color::white(0.18)
+                } else {
+                    Color::black(0.08)
+                },
+            );
+        } else if resp.hovered {
+            ui.painter().fill(
+                seg_rect,
+                Corner::Capsule,
+                if tokens.dark {
+                    Color::white(0.06)
+                } else {
+                    Color::black(0.04)
+                },
+            );
+        }
+        let text_col = if active {
+            tokens.incoming_text_primary
+        } else {
+            tokens.incoming_text_secondary
+        };
+        let style = TextStyle::new(12.5).weight(if active {
+            Weight::Semibold
+        } else {
+            Weight::Medium
+        });
+        let tl = ui.layout_text(label, &style);
+        ui.painter().text_centered(seg_rect, &tl, text_col, 1.0);
+        if resp.clicked && !active {
+            *selected = idx;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn paint_general_tab(ui: &mut Ui, state: &mut UiState, tokens: &ThemeTokens) {
     // Appearance & Liquid Glass Card
     settings_card(ui, tokens, "Appearance & Liquid Glass", |ui| {
@@ -392,10 +485,14 @@ fn paint_general_tab(ui: &mut Ui, state: &mut UiState, tokens: &ThemeTokens) {
         SettingsRow::new("Appearance")
             .icon(Icon::Palette, tokens.imessage_blue_solid)
             .show(ui, |ui| {
-                if ui
-                    .add(Segmented::new(&mut app_idx, &["Auto", "Light", "Dark"]).width(210.0))
-                    .changed
-                {
+                if paint_inline_pill_segmented(
+                    ui,
+                    "settings_appearance_seg",
+                    &mut app_idx,
+                    &["Auto", "Light", "Dark"],
+                    216.0,
+                    tokens,
+                ) {
                     state.appearance = match app_idx {
                         1 => AppearanceMode::Light,
                         2 => AppearanceMode::Dark,
@@ -412,13 +509,14 @@ fn paint_general_tab(ui: &mut Ui, state: &mut UiState, tokens: &ThemeTokens) {
         SettingsRow::new("Glass Quality")
             .icon(Icon::Layers, Color::PURPLE)
             .show(ui, |ui| {
-                if ui
-                    .add(
-                        Segmented::new(&mut qual_idx, &["Ultra", "Balanced", "Reduced"])
-                            .width(236.0),
-                    )
-                    .changed
-                {
+                if paint_inline_pill_segmented(
+                    ui,
+                    "settings_quality_seg",
+                    &mut qual_idx,
+                    &["Ultra", "Balanced", "Reduced"],
+                    246.0,
+                    tokens,
+                ) {
                     state.quality_preset = match qual_idx {
                         0 => QualityPreset::Ultra,
                         2 => QualityPreset::ReducedTransparency,
