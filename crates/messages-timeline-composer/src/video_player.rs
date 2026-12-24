@@ -7,8 +7,9 @@
 //!
 //! Strict lifecycle hygiene:
 //! - Playback is strictly user-initiated on click (never on idle or during unit tests).
-//! - [`InlineVideoState::poll_texture`] replaces and frees the previous GPU [`ImageId`]
-//!   on every new frame (`ctx.remove_image`) for zero VRAM leaks.
+//! - [`InlineVideoState::poll_texture`] allocates one streaming GPU [`ImageId`] via
+//!   `ctx.add_streaming_image` and updates it in-place with `ctx.update_image` (zero
+//!   VRAM/mipmap churn), then frees it cleanly on stop/EOF (`ctx.remove_image`).
 //! - Emits zero `request_repaint()` calls when paused, stopped, or finished (`0%` idle CPU/GPU).
 //! - [`InlineVideoState::stop`] and [`Drop`] kill and reap both `ffmpeg` and audio child
 //!   processes cleanly and join the decoder thread so zero orphan processes remain.
@@ -596,8 +597,9 @@ impl InlineVideoState {
         }
     }
 
-    /// Poll the background frame slot, upload any newly decoded frame to `ctx` while freeing
-    /// the previous GPU texture, reap finished children, and request repaints strictly while active.
+    /// Poll the background frame slot, upload any newly decoded frame in-place via
+    /// `add_streaming_image` / `update_image` (zero VRAM/mipmap churn), reap finished children,
+    /// and request repaints strictly while active.
     pub fn poll_texture(&mut self, ctx: &mut Context) {
         if !self.pending_removals.is_empty() {
             for id in self.pending_removals.drain(..) {
@@ -649,10 +651,15 @@ impl InlineVideoState {
             && h > 0
             && rgba.len() == (w as usize) * (h as usize) * 4
         {
-            if let Some(old) = self.current_image.take() {
-                ctx.remove_image(old);
+            let updated_in_place = self
+                .current_image
+                .is_some_and(|id| ctx.update_image(id, w, h, &rgba));
+            if !updated_in_place {
+                if let Some(old) = self.current_image.take() {
+                    ctx.remove_image(old);
+                }
+                self.current_image = Some(ctx.add_streaming_image(w, h, &rgba));
             }
-            self.current_image = Some(ctx.add_image(w, h, rgba));
             self.uploaded_seq = seq;
             ctx.request_repaint();
         } else if self.waker.is_none() {
@@ -967,7 +974,7 @@ mod tests {
         assert_eq!(video.dimensions_for("ATT-VID-MOCK"), Some((640, 360)));
         assert!(ctx.wants_repaint());
 
-        // Frame 2 replaces frame 1 with a fresh ImageId (previous freed via ctx.remove_image).
+        // Frame 2 updates the existing streaming texture in-place (same ImageId, zero VRAM churn).
         {
             let mut s = slot.lock().unwrap();
             s.rgba = Some(vec![128u8; 4 * 2 * 4]);
@@ -980,7 +987,7 @@ mod tests {
         let img2 = video
             .current_image_for("ATT-VID-MOCK")
             .expect("frame 2 uploaded");
-        assert_ne!(img1, img2);
+        assert_eq!(img1, img2, "streaming video texture must update in-place with same ImageId");
         assert!(ctx.wants_repaint());
 
         // EOF clears active playback and emits ZERO repaints.

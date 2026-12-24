@@ -6,11 +6,13 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use messages_backend::{LiveImsgBackend, PersistedUiPrefs, load_ui_prefs, save_ui_prefs};
+use messages_backend::{
+    DesktopNotifier, LiveImsgBackend, PersistedUiPrefs, load_ui_prefs, save_ui_prefs,
+};
 use messages_sidebar_modals::{
-    SidebarModalsState, commit_recipient_tokens, paint_group_info_sheet, paint_header_capsule,
-    paint_icloud_unlock_modal, paint_lightbox, paint_settings_modal, paint_setup_wizard,
-    paint_sidebar,
+    FaceTimeUiState, SidebarModalsState, commit_recipient_tokens, paint_facetime_ui,
+    paint_group_info_sheet, paint_header_capsule, paint_icloud_unlock_modal, paint_lightbox,
+    paint_settings_modal, paint_setup_wizard, paint_sidebar,
 };
 use messages_theme::{BubblePainter, FontBootstrap, ScreenEffectsEngine, TextureCache};
 use messages_timeline_composer::{
@@ -41,6 +43,7 @@ pub struct EnclaveApp {
     backend: BackendSlot,
     pub state: UiState,
     pub sidebar_modals: SidebarModalsState,
+    pub facetime: FaceTimeUiState,
     pub timeline: TimelineState,
     pub composer: ComposerState,
     pub tapback_overlay: TapbackOverlayState,
@@ -100,6 +103,7 @@ impl EnclaveApp {
             backend,
             state,
             sidebar_modals: SidebarModalsState::new(),
+            facetime: FaceTimeUiState::new(),
             timeline: TimelineState::new(),
             composer: ComposerState::new(),
             tapback_overlay: TapbackOverlayState::new(),
@@ -242,8 +246,37 @@ impl EnclaveApp {
                         history_requests.push(chat_id.clone());
                     }
                 }
+                BackendEvent::IncomingFaceTimeCall(info) => {
+                    if !self.is_headless
+                        && self.last_window_focused == Some(false)
+                        && self.facetime.notified_incoming_uuid.as_deref()
+                            != Some(info.call_uuid.as_str())
+                    {
+                        self.facetime.notified_incoming_uuid = Some(info.call_uuid.clone());
+                        let notifier = DesktopNotifier::new(
+                            self.state.notifications_enabled,
+                            self.state.show_notification_previews,
+                        );
+                        let _ = notifier
+                            .notify_incoming_facetime(&info.display_name, info.is_video());
+                    }
+                }
+                BackendEvent::FaceTimeLinkCreated { url, .. } => {
+                    ctx.copy_text(url.clone());
+                    ctx.toast(Some(Icon::Check), "FaceTime Link copied to clipboard");
+                }
+                BackendEvent::FaceTimeCallEnded { reason, .. } => {
+                    if !reason.is_empty()
+                        && reason != "Call Ended"
+                        && reason != "Declined"
+                    {
+                        ctx.toast(Some(Icon::Info), format!("FaceTime: {reason}"));
+                    }
+                }
                 _ => {}
             }
+
+            self.facetime.apply_event(&ev, ctx);
 
             let was_wizard_open = self.state.setup_wizard_open;
             let suppress_auto_wizard = self.is_mock || self.setup_wizard_dismissed;
@@ -302,7 +335,12 @@ impl EnclaveApp {
         // 1. Escape priority stack (handled before widgets so only the topmost layer closes).
         if ctx.input.key(Key::Escape) {
             let mut handled = false;
-            if self.state.lightbox_target.take().is_some() {
+            if self.facetime.is_full_video_stage() {
+                self.facetime.minimized = true;
+                handled = true;
+            } else if self.facetime.created_link_banner.take().is_some() {
+                handled = true;
+            } else if self.state.lightbox_target.take().is_some() {
                 handled = true;
             } else if self.state.active_tapback_target.take().is_some()
                 || self.tapback_overlay.details_target.is_some()
@@ -829,6 +867,16 @@ impl App for EnclaveApp {
             &glass,
             viewport,
         );
+        paint_facetime_ui(
+            ctx,
+            &mut self.facetime,
+            &mut self.state,
+            backend,
+            &mut self.textures,
+            &tokens,
+            &glass,
+            viewport,
+        );
 
         if wizard_was_open
             && !self.state.setup_wizard_open
@@ -873,8 +921,17 @@ impl App for EnclaveApp {
         ctx.request_repaint();
     }
 
-    fn close_requested(&mut self, _ctx: &mut Context) -> bool {
+    fn close_requested(&mut self, ctx: &mut Context) -> bool {
         self.composer.cancel_voice_recording();
+        if let Some(call) = self.facetime.active_call.take() {
+            if let Some(backend) = self.backend() {
+                backend.send(BackendCommand::EndFaceTimeCall {
+                    call_uuid: call.call_uuid,
+                });
+            }
+        }
+        self.facetime.incoming_call = None;
+        self.facetime.free_textures(ctx);
         self.flush_prefs_now();
         if let Some(backend) = self.backend() {
             backend.send(BackendCommand::Shutdown);
@@ -1075,6 +1132,110 @@ mod tests {
             matches!(msg.delivery, messages_types::DeliveryStatus::Played { .. }),
             "EnclaveApp must dispatch SendPlayedReceipt and mark incoming audio Played"
         );
+    }
+
+    #[test]
+    fn app_facetime_full_lifecycle_streaming_textures_zero_idle_and_close_cleanup() {
+        let mock = MockBackend::with_base_unix_s(1_798_062_120);
+        let inc_uuid = mock.simulate_incoming_facetime_call(
+            Some(MOCK_ALICE_CHAT),
+            MOCK_ALICE_CHAT,
+            messages_types::FaceTimeCallKind::Video,
+        );
+        let mut app = EnclaveApp::with_backend(Box::new(mock), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        let mut t = 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert!(app.facetime.incoming_call.is_some());
+        assert!(app.state.marks.get("facetime_incoming_banner").is_some());
+        assert!(app.state.marks.get("header_facetime_video_btn").is_some());
+        assert!(app.state.marks.get("header_facetime_audio_btn").is_some());
+        assert!(app.state.marks.get("header_facetime_link_btn").is_some());
+
+        // Accept as Audio -> Mute -> Upgrade to Video
+        app.backend()
+            .unwrap()
+            .send(BackendCommand::AcceptFaceTimeCall {
+                call_uuid: inc_uuid.clone(),
+                with_video: false,
+            });
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert!(app.facetime.incoming_call.is_none());
+        assert!(app.facetime.active_call.is_some());
+        assert!(app.state.marks.get("facetime_audio_card").is_some());
+
+        app.backend()
+            .unwrap()
+            .send(BackendCommand::ToggleFaceTimeMute {
+                call_uuid: inc_uuid.clone(),
+            });
+        app.backend()
+            .unwrap()
+            .send(BackendCommand::UpgradeFaceTimeToVideo {
+                call_uuid: inc_uuid.clone(),
+            });
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert!(app.facetime.active_call.as_ref().unwrap().is_muted);
+        assert!(app.facetime.active_call.as_ref().unwrap().is_video());
+        assert!(app.facetime.remote_video_tex.is_some());
+        assert!(app.facetime.local_video_tex.is_some());
+        assert!(app.state.marks.get("facetime_video_overlay").is_some());
+        assert!(app.state.marks.get("facetime_local_pip").is_some());
+        assert!(app.state.marks.get("facetime_video_dock").is_some());
+
+        // Escape minimizes full-stage Video to corner PiP card
+        t += 0.016;
+        run_frame(
+            &mut app,
+            &mut ctx,
+            (1180.0, 780.0),
+            t,
+            &[Event::Modifiers(Modifiers::default()), Event::Key(Key::Escape)],
+        );
+        assert!(app.facetime.minimized);
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert!(app.state.marks.get("facetime_minimized_video_card").is_some());
+
+        // End call frees streaming textures and returns to 0 idle repaints
+        app.backend()
+            .unwrap()
+            .send(BackendCommand::EndFaceTimeCall {
+                call_uuid: inc_uuid,
+            });
+        for _ in 0..90 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        assert!(app.facetime.active_call.is_none());
+        assert!(app.facetime.remote_video_tex.is_none());
+        assert!(app.facetime.local_video_tex.is_none());
+        assert!(
+            !ctx.wants_repaint(),
+            "settled app after FaceTime call ends must emit zero idle repaints"
+        );
+
+        // Start another Video call and verify close_requested frees both streaming textures
+        app.backend()
+            .unwrap()
+            .send(BackendCommand::StartFaceTimeCall {
+                chat_id: Some(MOCK_ALICE_CHAT.to_owned()),
+                recipients: vec![MOCK_ALICE_CHAT.to_owned()],
+                kind: messages_types::FaceTimeCallKind::Video,
+            });
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert!(app.facetime.remote_video_tex.is_some());
+        assert!(app.facetime.local_video_tex.is_some());
+
+        assert!(app.close_requested(&mut ctx));
+        assert!(app.facetime.active_call.is_none());
+        assert!(app.facetime.remote_video_tex.is_none());
+        assert!(app.facetime.local_video_tex.is_none());
     }
 }
 

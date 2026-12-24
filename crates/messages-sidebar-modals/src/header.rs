@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use messages_theme::{MsgIcon, TextureCache, paint_icon};
 use messages_types::{
-    BackendHandle, EncryptionTier, GlassPresets, ReachabilityState, ThemeTokens, UiState,
-    normalize_handle, pretty_handle,
+    BackendCommand, BackendHandle, EncryptionTier, FaceTimeCallKind, GlassPresets,
+    ReachabilityState, ThemeTokens, UiState, normalize_handle, pretty_handle,
 };
 use rust_glass::context::Cursor;
 use rust_glass::input::Key;
@@ -156,7 +156,7 @@ pub fn paint_header_capsule(
         paint_new_chat_to_bar(ctx, header, state, backend, tokens, glass, cap_x, cap_y, cap_w)
     } else {
         paint_conversation_header(
-            ctx, header, state, textures, tokens, glass, cap_x, cap_y, cap_w,
+            ctx, header, state, backend, textures, tokens, glass, cap_x, cap_y, cap_w,
         )
     }
 }
@@ -166,6 +166,7 @@ fn paint_conversation_header(
     ctx: &mut Context,
     header: &mut HeaderState,
     state: &mut UiState,
+    backend: &dyn BackendHandle,
     textures: &mut TextureCache,
     tokens: &ThemeTokens,
     glass: &GlassPresets,
@@ -188,6 +189,8 @@ fn paint_conversation_header(
     let active_chat = state.active_chat().cloned();
     let mut toggle_search = false;
     let mut toggle_info = false;
+    let mut start_ft_call: Option<FaceTimeCallKind> = None;
+    let mut create_ft_link = false;
     let mut jump_to_guid: Option<String> = None;
 
     // Memoized in-chat search (avoids O(85k) scan every frame at 120 Hz while search bar is open)
@@ -252,7 +255,7 @@ fn paint_conversation_header(
                 left_x = back_r.max.x + 6.0;
             }
 
-            // Right-aligned action buttons: [Search] [Info (i)]
+            // Right-aligned action buttons: [Video] [Audio] [Link] | [Search] [Info (i)]
             let btn_d = 34.0_f32;
             let info_rect = Rect::from_min_size(
                 vec2(top_row.max.x - btn_d, top_row.center().y - btn_d * 0.5),
@@ -265,8 +268,46 @@ fn paint_conversation_header(
             state.marks.set("header_info_btn", info_rect);
             state.marks.set("header_search_btn", search_rect);
 
+            let ft_btn_d = 32.0_f32;
+            let ft_gap = 4.0_f32;
+            let ft_pill_pad = 3.0_f32;
+            let ft_link_rect = Rect::from_min_size(
+                vec2(
+                    search_rect.min.x - 14.0 - ft_pill_pad - ft_btn_d,
+                    top_row.center().y - ft_btn_d * 0.5,
+                ),
+                Vec2::splat(ft_btn_d),
+            );
+            let ft_audio_rect = Rect::from_min_size(
+                vec2(
+                    ft_link_rect.min.x - ft_gap - ft_btn_d,
+                    top_row.center().y - ft_btn_d * 0.5,
+                ),
+                Vec2::splat(ft_btn_d),
+            );
+            let ft_video_rect = Rect::from_min_size(
+                vec2(
+                    ft_audio_rect.min.x - ft_gap - ft_btn_d,
+                    top_row.center().y - ft_btn_d * 0.5,
+                ),
+                Vec2::splat(ft_btn_d),
+            );
+            let ft_group_rect = Rect {
+                min: vec2(ft_video_rect.min.x - ft_pill_pad, top_row.center().y - 18.0),
+                max: vec2(ft_link_rect.max.x + ft_pill_pad, top_row.center().y + 18.0),
+            };
+            if active_chat.is_some() {
+                state.marks.set("header_facetime_video_btn", ft_video_rect);
+                state.marks.set("header_facetime_audio_btn", ft_audio_rect);
+                state.marks.set("header_facetime_link_btn", ft_link_rect);
+            }
+
             // Avatar + Title + PQ3 Status stack (clickable to toggle Group/Contact Info)
-            let identity_max_x = search_rect.min.x - 10.0;
+            let identity_max_x = if active_chat.is_some() {
+                ft_group_rect.min.x - 10.0
+            } else {
+                search_rect.min.x - 10.0
+            };
             let identity_rect = Rect {
                 min: vec2(left_x, top_row.min.y),
                 max: vec2(identity_max_x.max(left_x + 40.0), top_row.max.y),
@@ -387,6 +428,135 @@ fn paint_conversation_header(
                     .text(vec2(left_x + 4.0, top_row.center().y - l.size.y * 0.5), &l, sc);
             }
 
+            // FaceTime Video / Audio / Link grouped Liquid Glass pill
+            if let Some(chat) = &active_chat {
+                let ft_green = if tokens.dark {
+                    Color::hex(0x30D158)
+                } else {
+                    Color::hex(0x28CD41)
+                };
+                let active_call_matches = state.active_facetime_call.as_ref().is_some_and(|c| {
+                    c.is_live() && c.chat_id.as_deref() == Some(chat.id.as_str())
+                });
+                let active_is_video = state.active_facetime_call.as_ref().is_some_and(|c| {
+                    c.is_live()
+                        && c.chat_id.as_deref() == Some(chat.id.as_str())
+                        && c.kind == FaceTimeCallKind::Video
+                });
+                let active_is_audio = active_call_matches && !active_is_video;
+
+                let group_fill = ui.surface.fill_color().fade(0.45);
+                ui.painter().fill(
+                    ft_group_rect,
+                    Corner::Capsule,
+                    group_fill,
+                );
+                ui.painter().stroke(
+                    ft_group_rect,
+                    Corner::Capsule,
+                    0.75,
+                    if tokens.dark {
+                        Color::white(0.10)
+                    } else {
+                        Color::black(0.07)
+                    },
+                );
+
+                // 1. FaceTime Video
+                let v_resp = ui.interact(
+                    Id::new("header_facetime_video_btn"),
+                    ft_video_rect,
+                    Sense::Click,
+                );
+                if v_resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                let v_hov = ui.ctx.animate_bool(v_resp.id.with("h"), v_resp.hovered, Tuning::SNAP);
+                let v_bg = if active_is_video {
+                    ft_green
+                } else {
+                    ui.surface.fill_color().fade(0.15 + 0.90 * v_hov)
+                };
+                let v_fg = if active_is_video {
+                    Color::WHITE
+                } else if v_resp.hovered {
+                    ft_green
+                } else {
+                    ui.surface.text_color()
+                };
+                ui.painter().fill(ft_video_rect, Corner::Capsule, v_bg);
+                paint_icon(ui, ft_video_rect.center(), 16.5, MsgIcon::Video, v_fg);
+                if v_resp.clicked {
+                    start_ft_call = Some(FaceTimeCallKind::Video);
+                }
+                v_resp.on_hover_text(ui, "FaceTime Video");
+
+                // 2. FaceTime Audio
+                let a_resp = ui.interact(
+                    Id::new("header_facetime_audio_btn"),
+                    ft_audio_rect,
+                    Sense::Click,
+                );
+                if a_resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                let a_hov = ui.ctx.animate_bool(a_resp.id.with("h"), a_resp.hovered, Tuning::SNAP);
+                let a_bg = if active_is_audio {
+                    ft_green
+                } else {
+                    ui.surface.fill_color().fade(0.15 + 0.90 * a_hov)
+                };
+                let a_fg = if active_is_audio {
+                    Color::WHITE
+                } else if a_resp.hovered {
+                    ft_green
+                } else {
+                    ui.surface.text_color()
+                };
+                ui.painter().fill(ft_audio_rect, Corner::Capsule, a_bg);
+                paint_icon(ui, ft_audio_rect.center(), 15.5, MsgIcon::Phone, a_fg);
+                if a_resp.clicked {
+                    start_ft_call = Some(FaceTimeCallKind::Audio);
+                }
+                a_resp.on_hover_text(ui, "FaceTime Audio");
+
+                // 3. Create FaceTime Link
+                let l_resp = ui.interact(
+                    Id::new("header_facetime_link_btn"),
+                    ft_link_rect,
+                    Sense::Click,
+                );
+                if l_resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                let l_hov = ui.ctx.animate_bool(l_resp.id.with("h"), l_resp.hovered, Tuning::SNAP);
+                let l_bg = ui.surface.fill_color().fade(0.15 + 0.90 * l_hov);
+                let l_fg = if l_resp.hovered {
+                    tokens.imessage_blue_solid
+                } else {
+                    ui.surface.text_color()
+                };
+                ui.painter().fill(ft_link_rect, Corner::Capsule, l_bg);
+                paint_icon(ui, ft_link_rect.center(), 15.0, MsgIcon::Link, l_fg);
+                if l_resp.clicked {
+                    create_ft_link = true;
+                }
+                l_resp.on_hover_text(ui, "Create FaceTime Link");
+
+                // Hairline separator between FaceTime pill and Search/Info
+                let sep_x = search_rect.min.x - 7.0;
+                ui.painter().line(
+                    vec2(sep_x, top_row.center().y - 10.0),
+                    vec2(sep_x, top_row.center().y + 10.0),
+                    1.0,
+                    if tokens.dark {
+                        Color::white(0.12)
+                    } else {
+                        Color::black(0.10)
+                    },
+                );
+            }
+
             // In-chat Search button
             let s_resp = ui.interact(Id::new("header_search_btn"), search_rect, Sense::Click);
             if s_resp.hovered {
@@ -500,6 +670,28 @@ fn paint_conversation_header(
             }
         });
 
+    if let Some(kind) = start_ft_call
+        && let Some(chat) = &active_chat
+    {
+        let recipients = if chat.participants.is_empty() {
+            vec![chat.id.clone()]
+        } else {
+            chat.participants.clone()
+        };
+        backend.send(BackendCommand::StartFaceTimeCall {
+            chat_id: Some(chat.id.clone()),
+            recipients,
+            kind,
+        });
+    }
+    if create_ft_link
+        && let Some(chat) = &active_chat
+    {
+        backend.send(BackendCommand::CreateFaceTimeLink {
+            chat_id: Some(chat.id.clone()),
+            title: Some(chat.display_title.clone()),
+        });
+    }
     if toggle_search {
         if state.in_chat_search_query.is_some() {
             state.in_chat_search_query = None;

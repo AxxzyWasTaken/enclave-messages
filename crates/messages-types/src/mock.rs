@@ -10,13 +10,17 @@ use imsg::balloons::{ParsedBalloon, PollOption, PollPayload};
 use imsg::message_ops::{MessageEffect, Reaction, RichTextRun, TextEffect, UrlPreviewPayload};
 use imsg::store::{StoredAttachment, StoredCapabilities, StoredEdit, StoredPeerDevice};
 
+use crate::facetime::{
+    FaceTimeCallDirection, FaceTimeCallInfo, FaceTimeCallKind, FaceTimeCallPhase,
+    FaceTimeVideoFrame,
+};
 use crate::protocol::{
     BackendCommand, BackendEvent, BackendHandle, ConnectionState, EscrowDeviceSummary,
     ReachabilityState, SetupStep,
 };
 use crate::state::{
     ActiveReaction, ChatSummary, ContactEntry, DeliveryStatus, DoctorReport, EncryptionTier,
-    MessageItem, extract_core_guid, normalize_handle, preview_for_message,
+    MessageItem, extract_core_guid, normalize_handle, pretty_handle, preview_for_message,
 };
 
 pub const MOCK_SELF_HANDLE: &str = "mailto:me@example.com";
@@ -38,6 +42,9 @@ struct MockInner {
     group_photo_path: PathBuf,
     asset_dir: PathBuf,
     played_receipts_sent: Vec<(String, String)>,
+    active_facetime_call: Option<FaceTimeCallInfo>,
+    incoming_facetime_call: Option<FaceTimeCallInfo>,
+    facetime_frame_seq: u32,
 }
 
 /// Offline in-memory [`BackendHandle`] for `--mock`, `--qa-capture`, and unit tests.
@@ -113,6 +120,9 @@ impl MockBackend {
                 group_photo_path,
                 asset_dir,
                 played_receipts_sent: Vec::new(),
+                active_facetime_call: None,
+                incoming_facetime_call: None,
+                facetime_frame_seq: 0,
             }),
             tx,
             rx,
@@ -154,6 +164,72 @@ impl MockBackend {
             .expect("mock lock poisoned")
             .played_receipts_sent
             .clone()
+    }
+
+    /// Inject a simulated incoming FaceTime Audio or Video call event (useful for tests & QA).
+    pub fn simulate_incoming_facetime_call(
+        &self,
+        chat_id: Option<&str>,
+        peer_handle: &str,
+        kind: FaceTimeCallKind,
+    ) -> String {
+        let mut inner = self.inner.lock().expect("mock lock poisoned");
+        inner.next_seq += 1;
+        let call_uuid = format!("MOCK-FT-IN-{:06}", inner.next_seq);
+        let norm_peer = normalize_handle(peer_handle);
+        let display_name = resolve_mock_display_name(&inner, chat_id, &[norm_peer.clone()]);
+        let info = FaceTimeCallInfo {
+            call_uuid: call_uuid.clone(),
+            peer_handles: vec![norm_peer],
+            display_name,
+            chat_id: chat_id.map(str::to_owned),
+            kind,
+            direction: FaceTimeCallDirection::Incoming,
+            phase: FaceTimeCallPhase::Ringing,
+            started_at_unix: None,
+            is_muted: false,
+            is_camera_on: kind == FaceTimeCallKind::Video,
+            is_remote_video_active: kind == FaceTimeCallKind::Video,
+            status_detail: Some(match kind {
+                FaceTimeCallKind::Audio => "FaceTime Audio".to_owned(),
+                FaceTimeCallKind::Video => "FaceTime Video".to_owned(),
+            }),
+            link_url: None,
+        };
+        inner.incoming_facetime_call = Some(info.clone());
+        drop(inner);
+        self.emit(BackendEvent::IncomingFaceTimeCall(info));
+        call_uuid
+    }
+
+    /// Push a fresh pair of synthetic RGBA8 video frames if a mock FaceTime video call is active.
+    pub fn emit_mock_video_frames(&self) -> bool {
+        let mut inner = self.inner.lock().expect("mock lock poisoned");
+        let Some(call) = inner.active_facetime_call.clone() else {
+            return false;
+        };
+        if call.kind != FaceTimeCallKind::Video || call.phase != FaceTimeCallPhase::Active {
+            return false;
+        }
+        inner.facetime_frame_seq = inner.facetime_frame_seq.wrapping_add(1);
+        let seq = inner.facetime_frame_seq;
+        let send_local = call.is_camera_on;
+        let send_remote = call.is_remote_video_active;
+        drop(inner);
+
+        if send_remote {
+            self.emit(BackendEvent::FaceTimeRemoteVideoFrame {
+                call_uuid: call.call_uuid.clone(),
+                frame: synthesize_mock_video_frame(320, 180, seq, false),
+            });
+        }
+        if send_local {
+            self.emit(BackendEvent::FaceTimeLocalVideoFrame {
+                call_uuid: call.call_uuid,
+                frame: synthesize_mock_video_frame(160, 90, seq, true),
+            });
+        }
+        true
     }
 
     fn emit(&self, event: BackendEvent) {
@@ -866,6 +942,255 @@ impl BackendHandle for MockBackend {
                     },
                 ));
             }
+
+            BackendCommand::StartFaceTimeCall {
+                chat_id,
+                recipients,
+                kind,
+            } => {
+                if let Some(prev) = inner.active_facetime_call.take() {
+                    self.emit(BackendEvent::FaceTimeCallEnded {
+                        call_uuid: prev.call_uuid,
+                        reason: "Replaced by new call".to_owned(),
+                    });
+                }
+                inner.next_seq += 1;
+                let seq = inner.next_seq;
+                let call_uuid = format!("MOCK-FT-{seq:06}");
+                let peer_handles: Vec<String> = recipients
+                    .into_iter()
+                    .map(|r| normalize_handle(&r))
+                    .filter(|r| !r.is_empty())
+                    .collect();
+                let display_name =
+                    resolve_mock_display_name(&inner, chat_id.as_deref(), &peer_handles);
+                let is_video = kind == FaceTimeCallKind::Video;
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(inner.base_unix_s as i64);
+
+                let mut info = FaceTimeCallInfo {
+                    call_uuid: call_uuid.clone(),
+                    peer_handles,
+                    display_name,
+                    chat_id,
+                    kind,
+                    direction: FaceTimeCallDirection::Outgoing,
+                    phase: FaceTimeCallPhase::Ringing,
+                    started_at_unix: None,
+                    is_muted: false,
+                    is_camera_on: is_video,
+                    is_remote_video_active: false,
+                    status_detail: Some("Ringing…".to_owned()),
+                    link_url: None,
+                };
+                self.emit(BackendEvent::FaceTimeCallUpdated(info.clone()));
+
+                info.phase = FaceTimeCallPhase::Connecting;
+                info.status_detail = Some("Connecting…".to_owned());
+                self.emit(BackendEvent::FaceTimeCallUpdated(info.clone()));
+
+                info.phase = FaceTimeCallPhase::Active;
+                info.started_at_unix = Some(now_unix);
+                info.is_remote_video_active = is_video;
+                info.status_detail = Some("Connected (Mock)".to_owned());
+                inner.active_facetime_call = Some(info.clone());
+                self.emit(BackendEvent::FaceTimeCallUpdated(info));
+
+                if is_video {
+                    inner.facetime_frame_seq = inner.facetime_frame_seq.wrapping_add(1);
+                    let fseq = inner.facetime_frame_seq;
+                    self.emit(BackendEvent::FaceTimeRemoteVideoFrame {
+                        call_uuid: call_uuid.clone(),
+                        frame: synthesize_mock_video_frame(320, 180, fseq, false),
+                    });
+                    self.emit(BackendEvent::FaceTimeLocalVideoFrame {
+                        call_uuid,
+                        frame: synthesize_mock_video_frame(160, 90, fseq, true),
+                    });
+                }
+            }
+
+            BackendCommand::AcceptFaceTimeCall {
+                call_uuid,
+                with_video,
+            } => {
+                let pending = inner
+                    .incoming_facetime_call
+                    .take_if(|c| c.call_uuid == call_uuid)
+                    .or_else(|| {
+                        inner
+                            .active_facetime_call
+                            .take_if(|c| c.call_uuid == call_uuid)
+                    });
+                if let Some(mut info) = pending {
+                    if let Some(prev) = inner.active_facetime_call.take() {
+                        self.emit(BackendEvent::FaceTimeCallEnded {
+                            call_uuid: prev.call_uuid,
+                            reason: "Replaced by accepted call".to_owned(),
+                        });
+                    }
+                    let now_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(inner.base_unix_s as i64);
+                    info.kind = if with_video {
+                        FaceTimeCallKind::Video
+                    } else {
+                        FaceTimeCallKind::Audio
+                    };
+                    info.is_camera_on = with_video;
+                    info.phase = FaceTimeCallPhase::Connecting;
+                    info.status_detail = Some("Connecting…".to_owned());
+                    self.emit(BackendEvent::FaceTimeCallUpdated(info.clone()));
+
+                    info.phase = FaceTimeCallPhase::Active;
+                    info.started_at_unix = Some(now_unix);
+                    info.is_remote_video_active = with_video;
+                    info.status_detail = Some("Connected (Mock)".to_owned());
+                    inner.active_facetime_call = Some(info.clone());
+                    self.emit(BackendEvent::FaceTimeCallUpdated(info));
+
+                    if with_video {
+                        inner.facetime_frame_seq = inner.facetime_frame_seq.wrapping_add(1);
+                        let fseq = inner.facetime_frame_seq;
+                        self.emit(BackendEvent::FaceTimeRemoteVideoFrame {
+                            call_uuid: call_uuid.clone(),
+                            frame: synthesize_mock_video_frame(320, 180, fseq, false),
+                        });
+                        self.emit(BackendEvent::FaceTimeLocalVideoFrame {
+                            call_uuid,
+                            frame: synthesize_mock_video_frame(160, 90, fseq, true),
+                        });
+                    }
+                }
+            }
+
+            BackendCommand::DeclineFaceTimeCall { call_uuid } => {
+                if inner
+                    .incoming_facetime_call
+                    .as_ref()
+                    .is_some_and(|c| c.call_uuid == call_uuid)
+                {
+                    inner.incoming_facetime_call = None;
+                }
+                if inner
+                    .active_facetime_call
+                    .as_ref()
+                    .is_some_and(|c| c.call_uuid == call_uuid)
+                {
+                    inner.active_facetime_call = None;
+                }
+                self.emit(BackendEvent::FaceTimeCallEnded {
+                    call_uuid,
+                    reason: "Declined".to_owned(),
+                });
+            }
+
+            BackendCommand::EndFaceTimeCall { call_uuid } => {
+                if inner
+                    .active_facetime_call
+                    .as_ref()
+                    .is_some_and(|c| c.call_uuid == call_uuid)
+                {
+                    inner.active_facetime_call = None;
+                }
+                if inner
+                    .incoming_facetime_call
+                    .as_ref()
+                    .is_some_and(|c| c.call_uuid == call_uuid)
+                {
+                    inner.incoming_facetime_call = None;
+                }
+                self.emit(BackendEvent::FaceTimeCallEnded {
+                    call_uuid,
+                    reason: "Call Ended".to_owned(),
+                });
+            }
+
+            BackendCommand::ToggleFaceTimeMute { call_uuid } => {
+                if let Some(call) = inner.active_facetime_call.as_mut()
+                    && call.call_uuid == call_uuid
+                {
+                    call.is_muted = !call.is_muted;
+                    let updated = call.clone();
+                    self.emit(BackendEvent::FaceTimeCallUpdated(updated));
+                }
+            }
+
+            BackendCommand::ToggleFaceTimeCamera { call_uuid } => {
+                let mut emit_local_frame = None;
+                if let Some(call) = inner.active_facetime_call.as_mut()
+                    && call.call_uuid == call_uuid
+                {
+                    call.is_camera_on = !call.is_camera_on;
+                    let updated = call.clone();
+                    if updated.is_camera_on && updated.kind == FaceTimeCallKind::Video {
+                        emit_local_frame = Some(updated.call_uuid.clone());
+                    }
+                    self.emit(BackendEvent::FaceTimeCallUpdated(updated));
+                }
+                if let Some(uuid) = emit_local_frame {
+                    inner.facetime_frame_seq = inner.facetime_frame_seq.wrapping_add(1);
+                    let fseq = inner.facetime_frame_seq;
+                    self.emit(BackendEvent::FaceTimeLocalVideoFrame {
+                        call_uuid: uuid,
+                        frame: synthesize_mock_video_frame(160, 90, fseq, true),
+                    });
+                }
+            }
+
+            BackendCommand::UpgradeFaceTimeToVideo { call_uuid } => {
+                let mut upgraded_uuid = None;
+                if let Some(call) = inner.active_facetime_call.as_mut()
+                    && call.call_uuid == call_uuid
+                {
+                    call.kind = FaceTimeCallKind::Video;
+                    call.is_camera_on = true;
+                    call.is_remote_video_active = true;
+                    call.status_detail = Some("FaceTime Video".to_owned());
+                    let updated = call.clone();
+                    upgraded_uuid = Some(updated.call_uuid.clone());
+                    self.emit(BackendEvent::FaceTimeCallUpdated(updated));
+                }
+                if let Some(uuid) = upgraded_uuid {
+                    inner.facetime_frame_seq = inner.facetime_frame_seq.wrapping_add(1);
+                    let fseq = inner.facetime_frame_seq;
+                    self.emit(BackendEvent::FaceTimeRemoteVideoFrame {
+                        call_uuid: uuid.clone(),
+                        frame: synthesize_mock_video_frame(320, 180, fseq, false),
+                    });
+                    self.emit(BackendEvent::FaceTimeLocalVideoFrame {
+                        call_uuid: uuid,
+                        frame: synthesize_mock_video_frame(160, 90, fseq, true),
+                    });
+                }
+            }
+
+            BackendCommand::CreateFaceTimeLink { chat_id, title } => {
+                inner.next_seq += 1;
+                let seq = inner.next_seq;
+                let slug = title
+                    .as_deref()
+                    .map(|t| {
+                        t.chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .take(12)
+                            .collect::<String>()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Enclave".to_owned());
+                let url = format!("https://facetime.apple.com/join#v=1&p=MOCK{seq:06X}&k={slug}");
+                if let Some(call) = inner.active_facetime_call.as_mut()
+                    && (chat_id.is_none() || call.chat_id == chat_id)
+                {
+                    call.link_url = Some(url.clone());
+                    let updated = call.clone();
+                    self.emit(BackendEvent::FaceTimeCallUpdated(updated));
+                }
+                self.emit(BackendEvent::FaceTimeLinkCreated { url, chat_id });
+            }
         }
     }
 
@@ -881,6 +1206,79 @@ impl BackendHandle for MockBackend {
             messages,
         });
     }
+}
+
+fn resolve_mock_display_name(
+    inner: &MockInner,
+    chat_id: Option<&str>,
+    recipients: &[String],
+) -> String {
+    if let Some(cid) = chat_id
+        && let Some(chat) = inner.chats.iter().find(|c| c.id == cid)
+        && !chat.display_title.trim().is_empty()
+    {
+        return chat.display_title.clone();
+    }
+    if let Some(first) = recipients.first() {
+        if let Some(contact) = inner.contacts.get(first)
+            && !contact.display_name.trim().is_empty()
+        {
+            return contact.display_name.clone();
+        }
+        return pretty_handle(first);
+    }
+    chat_id
+        .map(pretty_handle)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "FaceTime".to_owned())
+}
+
+/// Generate a crisp procedural RGBA8 test video frame for mock FaceTime video preview.
+pub fn synthesize_mock_video_frame(
+    width: u32,
+    height: u32,
+    frame_seq: u32,
+    is_local: bool,
+) -> FaceTimeVideoFrame {
+    let w = width.max(2);
+    let h = height.max(2);
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let phase = (frame_seq as f32) * 0.35;
+    let cx = w as f32 * (0.5 + 0.14 * phase.sin());
+    let cy = h as f32 * (0.46 + 0.10 * (phase * 0.7).cos());
+    let inv_w = 1.0 / (w as f32);
+    let inv_h = 1.0 / (h as f32);
+
+    for y in 0..h {
+        let fy = y as f32 * inv_h;
+        for x in 0..w {
+            let fx = x as f32 * inv_w;
+            let dx = (x as f32 - cx) * inv_w;
+            let dy = (y as f32 - cy) * inv_h;
+            let glow = (1.0 - (dx * dx + dy * dy).sqrt() * 2.1).clamp(0.0, 1.0);
+            let (r, g, b) = if is_local {
+                // Warm studio slate + soft asymmetric highlight on the left so mirroring is obvious.
+                let left_accent = ((1.0 - fx) * 0.35).clamp(0.0, 0.35);
+                let r = (36.0 + 70.0 * fx + 95.0 * glow + 75.0 * left_accent).clamp(0.0, 255.0);
+                let g = (42.0 + 52.0 * (1.0 - fy) + 80.0 * glow).clamp(0.0, 255.0);
+                let b = (58.0 + 68.0 * fy + 60.0 * glow).clamp(0.0, 255.0);
+                (r as u8, g as u8, b as u8)
+            } else {
+                // Cool Tahoe aurora studio backdrop for remote participant preview.
+                let wave = 0.5 + 0.5 * ((fx * 4.5 + phase).sin() * (fy * 3.0).cos());
+                let r = (18.0 + 36.0 * fy + 64.0 * glow + 26.0 * wave).clamp(0.0, 255.0);
+                let g = (34.0 + 78.0 * (1.0 - fy) + 92.0 * glow + 34.0 * wave).clamp(0.0, 255.0);
+                let b = (68.0 + 110.0 * fx + 78.0 * glow + 28.0 * wave).clamp(0.0, 255.0);
+                (r as u8, g as u8, b as u8)
+            };
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    FaceTimeVideoFrame::new(w, h, rgba)
 }
 
 fn mock_capabilities(pq3: bool) -> StoredCapabilities {

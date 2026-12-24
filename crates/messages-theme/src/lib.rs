@@ -264,6 +264,39 @@ mod tests {
     }
 
     #[test]
+    fn facetime_icons_rasterize_distinct_and_non_empty() {
+        let ft_icons = [
+            MsgIcon::Phone,
+            MsgIcon::PhoneDown,
+            MsgIcon::Video,
+            MsgIcon::VideoOff,
+            MsgIcon::MicOff,
+            MsgIcon::Link,
+        ];
+        let mut masks = Vec::with_capacity(ft_icons.len());
+        for icon in ft_icons {
+            let mask = icons::rasterize_icon_mask(icon, 48);
+            assert_eq!(mask.len(), 48 * 48);
+            let covered = mask.iter().filter(|&&a| a > 64).count();
+            assert!(
+                covered > 60,
+                "FaceTime MsgIcon::{icon:?} rendered too sparse ({covered} px)"
+            );
+            masks.push((icon, mask));
+        }
+        // Every FaceTime icon must be visually distinct from every other.
+        for i in 0..masks.len() {
+            for j in (i + 1)..masks.len() {
+                assert_ne!(
+                    masks[i].1, masks[j].1,
+                    "FaceTime icons {:?} and {:?} produced identical masks",
+                    masks[i].0, masks[j].0
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bubble_avatar_and_tapback_painting_smoke() {
         use messages_types::{ClusterPos, Reaction};
         use rust_glass::prelude::{Context, Id, Order, Ui, vec2};

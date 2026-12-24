@@ -8,6 +8,7 @@ use imsg::message_ops::{MessageEffect, Reaction, RichTextRun};
 use imsg::store::{StoredAttachment, StoredEdit, StoredPeerDevice};
 use rust_glass::prelude::Rect;
 
+use crate::facetime::{FaceTimeCallInfo, FaceTimeCallPhase};
 use crate::protocol::{BackendEvent, ConnectionState, EscrowDeviceSummary, ReachabilityState};
 use crate::theme::{AppearanceMode, QualityPreset};
 
@@ -248,6 +249,9 @@ pub struct UiState {
     pub diagnostic_log_path: Option<PathBuf>,
     pub diagnostic_recent_errors: Vec<String>,
     pub diagnostic_error_count: usize,
+    pub active_facetime_call: Option<FaceTimeCallInfo>,
+    pub incoming_facetime_call: Option<FaceTimeCallInfo>,
+    pub last_facetime_link: Option<(String, Option<String>)>,
     pub marks: Marks,
 }
 
@@ -307,6 +311,9 @@ impl Default for UiState {
             diagnostic_log_path: None,
             diagnostic_recent_errors: Vec::new(),
             diagnostic_error_count: 0,
+            active_facetime_call: None,
+            incoming_facetime_call: None,
+            last_facetime_link: None,
             marks: Marks::default(),
         }
     }
@@ -737,6 +744,58 @@ impl UiState {
                 self.composing_new_chat = false;
                 self.selected_chat_id = Some(chat_id);
             }
+            BackendEvent::IncomingFaceTimeCall(info) => {
+                if info.phase != FaceTimeCallPhase::Ended {
+                    self.incoming_facetime_call = Some(info);
+                }
+            }
+            BackendEvent::FaceTimeCallUpdated(info) => {
+                if self
+                    .incoming_facetime_call
+                    .as_ref()
+                    .is_some_and(|inc| inc.call_uuid == info.call_uuid)
+                    && info.phase != FaceTimeCallPhase::Ringing
+                {
+                    self.incoming_facetime_call = None;
+                }
+                if info.phase == FaceTimeCallPhase::Ended {
+                    if self
+                        .active_facetime_call
+                        .as_ref()
+                        .is_some_and(|c| c.call_uuid == info.call_uuid)
+                    {
+                        self.active_facetime_call = None;
+                    }
+                } else {
+                    self.active_facetime_call = Some(info);
+                }
+            }
+            BackendEvent::FaceTimeCallEnded { call_uuid, .. } => {
+                if self
+                    .active_facetime_call
+                    .as_ref()
+                    .is_some_and(|c| c.call_uuid == call_uuid)
+                {
+                    self.active_facetime_call = None;
+                }
+                if self
+                    .incoming_facetime_call
+                    .as_ref()
+                    .is_some_and(|c| c.call_uuid == call_uuid)
+                {
+                    self.incoming_facetime_call = None;
+                }
+            }
+            BackendEvent::FaceTimeLinkCreated { url, chat_id } => {
+                self.last_facetime_link = Some((url.clone(), chat_id.clone()));
+                if let Some(call) = self.active_facetime_call.as_mut()
+                    && (chat_id.is_none() || call.chat_id == chat_id)
+                {
+                    call.link_url = Some(url);
+                }
+            }
+            BackendEvent::FaceTimeRemoteVideoFrame { .. }
+            | BackendEvent::FaceTimeLocalVideoFrame { .. } => {}
         }
     }
 }

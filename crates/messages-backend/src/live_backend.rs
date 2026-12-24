@@ -1553,6 +1553,74 @@ impl BackendWorker {
                 baa_url,
                 baa_cmd,
             } => self.cmd_setup_complete_registration(handle, baa_url, baa_cmd),
+            BackendCommand::StartFaceTimeCall {
+                chat_id,
+                recipients,
+                kind,
+            } => {
+                log::info!(
+                    "FaceTime live backend stub: StartFaceTimeCall kind={kind:?} chat_id={chat_id:?} recipients={}",
+                    recipients.len()
+                );
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: "FaceTime live signaling is not wired yet (coming in Wave 3C)"
+                        .to_owned(),
+                });
+            }
+            BackendCommand::AcceptFaceTimeCall {
+                call_uuid,
+                with_video,
+            } => {
+                log::info!(
+                    "FaceTime live backend stub: AcceptFaceTimeCall call_uuid={call_uuid} with_video={with_video}"
+                );
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: "FaceTime live call accept is not wired yet".to_owned(),
+                });
+            }
+            BackendCommand::DeclineFaceTimeCall { call_uuid } => {
+                log::info!("FaceTime live backend stub: DeclineFaceTimeCall call_uuid={call_uuid}");
+                self.emit(BackendEvent::FaceTimeCallEnded {
+                    call_uuid,
+                    reason: "Declined".to_owned(),
+                });
+            }
+            BackendCommand::EndFaceTimeCall { call_uuid } => {
+                log::info!("FaceTime live backend stub: EndFaceTimeCall call_uuid={call_uuid}");
+                self.emit(BackendEvent::FaceTimeCallEnded {
+                    call_uuid,
+                    reason: "Call Ended".to_owned(),
+                });
+            }
+            BackendCommand::ToggleFaceTimeMute { call_uuid } => {
+                log::info!("FaceTime live backend stub: ToggleFaceTimeMute call_uuid={call_uuid}");
+            }
+            BackendCommand::ToggleFaceTimeCamera { call_uuid } => {
+                log::info!(
+                    "FaceTime live backend stub: ToggleFaceTimeCamera call_uuid={call_uuid}"
+                );
+            }
+            BackendCommand::UpgradeFaceTimeToVideo { call_uuid } => {
+                log::info!(
+                    "FaceTime live backend stub: UpgradeFaceTimeToVideo call_uuid={call_uuid}"
+                );
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: "FaceTime video upgrade is not wired yet".to_owned(),
+                });
+            }
+            BackendCommand::CreateFaceTimeLink { chat_id, title } => {
+                log::info!(
+                    "FaceTime live backend stub: CreateFaceTimeLink chat_id={chat_id:?} title={title:?}"
+                );
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: "FaceTime Link creation is not wired yet (coming in Wave 3C)"
+                        .to_owned(),
+                });
+            }
         }
     }
 

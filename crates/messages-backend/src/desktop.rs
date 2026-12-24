@@ -330,6 +330,46 @@ impl DesktopNotifier {
         }
     }
 
+    /// Dispatch a silent (no-audio) desktop notification for an incoming FaceTime Audio/Video call.
+    ///
+    /// Returns `true` if a notification backend accepted it, or `false` if suppressed
+    /// by preferences or running in a headless/non-DBus environment.
+    pub fn notify_incoming_facetime(&self, caller: &str, is_video: bool) -> bool {
+        if !self.notifications_enabled {
+            return false;
+        }
+        if !Self::has_dbus_session() {
+            log::debug!("DesktopNotifier: no DBus session detected; skipping FaceTime notification");
+            return false;
+        }
+
+        let summary = if caller.trim().is_empty() {
+            "FaceTime"
+        } else {
+            caller.trim()
+        };
+        let body = if is_video {
+            "Incoming FaceTime Video Call"
+        } else {
+            "Incoming FaceTime Audio Call"
+        };
+
+        let zbus_res = notify_rust::Notification::new()
+            .appname("Enclave")
+            .summary(summary)
+            .body(body)
+            .timeout(notify_rust::Timeout::Milliseconds(10_000))
+            .show();
+
+        match zbus_res {
+            Ok(_) => true,
+            Err(err) => {
+                log::debug!("notify-rust (zbus) failed ({err}); falling back to notify-send");
+                Self::fallback_notify_send(summary, body)
+            }
+        }
+    }
+
     fn fallback_notify_send(summary: &str, body: &str) -> bool {
         match Command::new("notify-send")
             .arg("--app-name=Enclave")

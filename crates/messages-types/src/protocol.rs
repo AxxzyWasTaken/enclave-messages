@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use imsg::message_ops::{MessageEffect, Reaction, RichTextRun};
 use imsg::store::{StoredCapabilities, StoredPeerDevice};
 
+use crate::facetime::{FaceTimeCallInfo, FaceTimeCallKind, FaceTimeVideoFrame};
 use crate::state::{ChatSummary, ContactEntry, DoctorReport, MessageItem};
 
 /// Safe, secret-free summary of an iCloud Keychain Escrow device record.
@@ -183,6 +184,32 @@ pub enum BackendCommand {
         baa_url: Option<String>,
         baa_cmd: Option<String>,
     },
+    /// Start an outgoing FaceTime Audio or Video call.
+    StartFaceTimeCall {
+        chat_id: Option<String>,
+        recipients: Vec<String>,
+        kind: FaceTimeCallKind,
+    },
+    /// Accept an incoming FaceTime call (audio-only or with video).
+    AcceptFaceTimeCall {
+        call_uuid: String,
+        with_video: bool,
+    },
+    /// Decline an incoming FaceTime call.
+    DeclineFaceTimeCall { call_uuid: String },
+    /// Hang up an active or ringing FaceTime call.
+    EndFaceTimeCall { call_uuid: String },
+    /// Toggle local microphone mute for an active FaceTime call.
+    ToggleFaceTimeMute { call_uuid: String },
+    /// Toggle local camera capture for an active FaceTime call.
+    ToggleFaceTimeCamera { call_uuid: String },
+    /// Upgrade an active FaceTime Audio call to FaceTime Video.
+    UpgradeFaceTimeToVideo { call_uuid: String },
+    /// Generate a shareable `https://facetime.apple.com/join#...` FaceTime Link.
+    CreateFaceTimeLink {
+        chat_id: Option<String>,
+        title: Option<String>,
+    },
     Shutdown,
 }
 
@@ -337,6 +364,30 @@ pub enum BackendEvent {
     },
     FocusChatFromNotification {
         chat_id: String,
+    },
+    /// Incoming FaceTime Audio or Video call invitation arrived.
+    IncomingFaceTimeCall(FaceTimeCallInfo),
+    /// State update for an active or outgoing FaceTime call.
+    FaceTimeCallUpdated(FaceTimeCallInfo),
+    /// FaceTime call terminated (local hangup, decline, remote hangup, or failure).
+    FaceTimeCallEnded {
+        call_uuid: String,
+        reason: String,
+    },
+    /// Shareable FaceTime Link created by the backend.
+    FaceTimeLinkCreated {
+        url: String,
+        chat_id: Option<String>,
+    },
+    /// Decoded remote participant RGBA8 video frame for an active FaceTime call.
+    FaceTimeRemoteVideoFrame {
+        call_uuid: String,
+        frame: FaceTimeVideoFrame,
+    },
+    /// Captured local camera preview RGBA8 video frame for an active FaceTime call.
+    FaceTimeLocalVideoFrame {
+        call_uuid: String,
+        frame: FaceTimeVideoFrame,
     },
 }
 

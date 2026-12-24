@@ -1,6 +1,7 @@
 //! Floating Liquid Glass sidebar, header & `"To:"` bar, Group Info inspector, Lightbox,
 //! Settings modal, and 4-step Setup Wizard for Enclave.
 
+pub mod facetime_ui;
 pub mod group_info;
 pub mod header;
 pub mod helpers;
@@ -10,6 +11,10 @@ pub mod settings_modal;
 pub mod setup_wizard;
 pub mod sidebar;
 
+pub use facetime_ui::{
+    FaceTimeUiState, PipCorner, aspect_fit_rect, mirrored_uv, paint_facetime_ui,
+    pip_corner_origin, snap_pip_corner,
+};
 pub use group_info::{
     GroupInfoState, GroupInfoTab, SharedDocumentItem, SharedGallery, SharedLinkItem,
     SharedMediaItem, SharedMediaKind, collect_shared_gallery, paint_group_info_sheet,
@@ -855,5 +860,264 @@ mod tests {
             !ctx.wants_repaint(),
             "empty Unread filter state must settle to zero idle repaints"
         );
+    }
+
+    #[test]
+    fn facetime_ui_streaming_textures_in_place_update_mirror_uv_and_zero_idle_repaints() {
+        use messages_types::{BackendCommand, FaceTimeCallKind};
+
+        let (backend, mut state) = seeded_mock();
+        let mut ft = FaceTimeUiState::new();
+        ft.now_unix_override = Some(1_798_062_200);
+        let mut textures = TextureCache::new(None);
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let viewport = rect(0.0, 0.0, 1180.0, 780.0);
+        let mut ctx = Context::new();
+        ctx.theme.dark = true;
+
+        // 1. Idle FaceTimeUiState emits strictly ZERO repaints.
+        for frame in 0..10 {
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, frame as f64 / 60.0, &[]);
+            paint_facetime_ui(
+                &mut ctx,
+                &mut ft,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok,
+                &gl,
+                viewport,
+            );
+            ctx.end_frame();
+        }
+        assert!(
+            !ctx.wants_repaint(),
+            "idle FaceTimeUiState must emit zero repaints"
+        );
+
+        // 2. Start a FaceTime Video call and verify initial streaming texture allocation.
+        backend.send(BackendCommand::StartFaceTimeCall {
+            chat_id: Some(MOCK_ALICE_CHAT.to_owned()),
+            recipients: vec![MOCK_ALICE_CHAT.to_owned()],
+            kind: FaceTimeCallKind::Video,
+        });
+        while let Some(ev) = backend.try_recv() {
+            ft.apply_event(&ev, &mut ctx);
+            state.apply_backend_event(ev);
+        }
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 1.0, &[]);
+        paint_facetime_ui(
+            &mut ctx,
+            &mut ft,
+            &mut state,
+            &backend,
+            &mut textures,
+            &tok,
+            &gl,
+            viewport,
+        );
+        ctx.end_frame();
+
+        let remote_id_1 = ft.remote_video_tex.expect("remote streaming texture allocated");
+        let local_id_1 = ft.local_video_tex.expect("local streaming texture allocated");
+        assert!(state.marks.get("facetime_video_overlay").is_some());
+        assert!(state.marks.get("facetime_local_pip").is_some());
+        assert!(state.marks.get("facetime_video_dock").is_some());
+
+        // 3. Push multiple frames before next paint (latest-frame coalescing + in-place update_image).
+        assert!(backend.emit_mock_video_frames());
+        assert!(backend.emit_mock_video_frames());
+        assert!(backend.emit_mock_video_frames());
+        while let Some(ev) = backend.try_recv() {
+            ft.apply_event(&ev, &mut ctx);
+            state.apply_backend_event(ev);
+        }
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 1.033, &[]);
+        paint_facetime_ui(
+            &mut ctx,
+            &mut ft,
+            &mut state,
+            &backend,
+            &mut textures,
+            &tok,
+            &gl,
+            viewport,
+        );
+        ctx.end_frame();
+        assert_eq!(
+            ft.remote_video_tex,
+            Some(remote_id_1),
+            "remote streaming texture must update in-place via update_image (same ImageId)"
+        );
+        assert_eq!(
+            ft.local_video_tex,
+            Some(local_id_1),
+            "local streaming texture must update in-place via update_image (same ImageId)"
+        );
+
+        // 4. Camera off immediately frees local_video_tex while keeping remote_video_tex.
+        let call_uuid = ft.active_call.as_ref().unwrap().call_uuid.clone();
+        backend.send(BackendCommand::ToggleFaceTimeCamera {
+            call_uuid: call_uuid.clone(),
+        });
+        while let Some(ev) = backend.try_recv() {
+            ft.apply_event(&ev, &mut ctx);
+            state.apply_backend_event(ev);
+        }
+        assert!(ft.local_video_tex.is_none());
+        assert_eq!(ft.remote_video_tex, Some(remote_id_1));
+
+        // 5. End call frees remote_video_tex and returns to ZERO idle repaints.
+        backend.send(BackendCommand::EndFaceTimeCall { call_uuid });
+        while let Some(ev) = backend.try_recv() {
+            ft.apply_event(&ev, &mut ctx);
+            state.apply_backend_event(ev);
+        }
+        assert!(ft.active_call.is_none());
+        assert!(ft.remote_video_tex.is_none());
+        assert!(ft.local_video_tex.is_none());
+
+        for frame in 0..10 {
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 2.0 + frame as f64 / 60.0, &[]);
+            paint_facetime_ui(
+                &mut ctx,
+                &mut ft,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok,
+                &gl,
+                viewport,
+            );
+            ctx.end_frame();
+        }
+        assert!(
+            !ctx.wants_repaint(),
+            "ended FaceTime call must return immediately to zero idle repaints"
+        );
+
+        // 6. Verify mirrored UV inversion and 4-corner PiP snapping math.
+        let m_uv = mirrored_uv(Some((160, 90)), vec2(160.0, 90.0));
+        assert!((m_uv.min.x - 1.0).abs() < 1e-4);
+        assert!((m_uv.max.x - 0.0).abs() < 1e-4);
+        assert!((m_uv.min.y - 0.0).abs() < 1e-4);
+        assert!((m_uv.max.y - 1.0).abs() < 1e-4);
+
+        let safe = rect(20.0, 60.0, 1000.0, 600.0);
+        assert_eq!(snap_pip_corner(vec2(100.0, 100.0), safe), PipCorner::TopLeft);
+        assert_eq!(snap_pip_corner(vec2(900.0, 100.0), safe), PipCorner::TopRight);
+        assert_eq!(snap_pip_corner(vec2(100.0, 600.0), safe), PipCorner::BottomLeft);
+        assert_eq!(snap_pip_corner(vec2(900.0, 600.0), safe), PipCorner::BottomRight);
+
+        // 7. Verify FaceTime Link banner settles to zero idle repaints.
+        backend.send(BackendCommand::CreateFaceTimeLink {
+            chat_id: Some(MOCK_ALICE_CHAT.to_owned()),
+            title: Some("Alice Chen".to_owned()),
+        });
+        while let Some(ev) = backend.try_recv() {
+            ft.apply_event(&ev, &mut ctx);
+            state.apply_backend_event(ev);
+        }
+        assert!(ft.created_link_banner.is_some());
+        for frame in 0..30 {
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 4.0 + frame as f64 / 60.0, &[]);
+            paint_facetime_ui(
+                &mut ctx,
+                &mut ft,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok,
+                &gl,
+                viewport,
+            );
+            ctx.end_frame();
+        }
+        assert!(state.marks.get("facetime_link_banner").is_some());
+        assert!(state.marks.get("facetime_link_insert_btn").is_some());
+        assert!(state.marks.get("facetime_link_copy_btn").is_some());
+        assert!(
+            !ctx.wants_repaint(),
+            "settled FaceTime Link banner must emit zero idle repaints"
+        );
+    }
+
+    #[test]
+    fn facetime_header_marks_and_audio_pill_modes_paint_cleanly() {
+        use messages_types::{BackendCommand, FaceTimeCallKind};
+
+        let (backend, mut state) = seeded_mock();
+        let mut header = HeaderState::new();
+        let mut ft = FaceTimeUiState::new();
+        ft.now_unix_override = Some(1_798_062_200);
+        let mut textures = TextureCache::new(None);
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let viewport = rect(0.0, 0.0, 1180.0, 780.0);
+        let stage_rect = rect(324.0, 0.0, 856.0, 780.0);
+        let mut ctx = Context::new();
+        ctx.theme.dark = true;
+
+        // Header marks present and non-overlapping
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.1, &[]);
+        paint_header_capsule(
+            &mut ctx,
+            &mut header,
+            &mut state,
+            &backend,
+            &mut textures,
+            &tok,
+            &gl,
+            stage_rect,
+        );
+        ctx.end_frame();
+        let v_btn = state.marks.get("header_facetime_video_btn").expect("video btn mark");
+        let a_btn = state.marks.get("header_facetime_audio_btn").expect("audio btn mark");
+        let l_btn = state.marks.get("header_facetime_link_btn").expect("link btn mark");
+        let s_btn = state.marks.get("header_search_btn").expect("search btn mark");
+        assert!(v_btn.max.x < a_btn.min.x);
+        assert!(a_btn.max.x < l_btn.min.x);
+        assert!(l_btn.max.x < s_btn.min.x);
+
+        // Active Audio call renders expanded card, then minimized top status pill
+        backend.send(BackendCommand::StartFaceTimeCall {
+            chat_id: Some(MOCK_ALICE_CHAT.to_owned()),
+            recipients: vec![MOCK_ALICE_CHAT.to_owned()],
+            kind: FaceTimeCallKind::Audio,
+        });
+        while let Some(ev) = backend.try_recv() {
+            ft.apply_event(&ev, &mut ctx);
+            state.apply_backend_event(ev);
+        }
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.2, &[]);
+        paint_facetime_ui(
+            &mut ctx,
+            &mut ft,
+            &mut state,
+            &backend,
+            &mut textures,
+            &tok,
+            &gl,
+            viewport,
+        );
+        ctx.end_frame();
+        assert!(state.marks.get("facetime_audio_card").is_some());
+        assert!(state.marks.get("facetime_upgrade_video_btn").is_some());
+
+        ft.minimized = true;
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.3, &[]);
+        paint_facetime_ui(
+            &mut ctx,
+            &mut ft,
+            &mut state,
+            &backend,
+            &mut textures,
+            &tok,
+            &gl,
+            viewport,
+        );
+        ctx.end_frame();
+        assert!(state.marks.get("facetime_minimized_pill").is_some());
     }
 }

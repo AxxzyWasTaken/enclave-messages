@@ -1,5 +1,6 @@
 //! Frozen shared type contracts and deterministic [`MockBackend`] for Enclave.
 
+pub mod facetime;
 pub mod mock;
 pub mod protocol;
 pub mod state;
@@ -9,6 +10,10 @@ pub use imsg::balloons::ParsedBalloon;
 pub use imsg::message_ops::{MessageEffect, Reaction, RichTextRun, TextEffect};
 pub use imsg::store::{StoredAttachment, StoredCapabilities, StoredEdit, StoredPeerDevice};
 
+pub use facetime::{
+    FaceTimeCallDirection, FaceTimeCallInfo, FaceTimeCallKind, FaceTimeCallPhase,
+    FaceTimeVideoFrame,
+};
 pub use mock::{
     MOCK_ALICE_CHAT, MOCK_ELENA_CHAT, MOCK_GROUP_CHAT, MOCK_JORDAN_CHAT, MOCK_MAYA_CHAT,
     MOCK_SAM_CHAT, MOCK_SELF_HANDLE, MockBackend,
@@ -480,5 +485,155 @@ mod tests {
         });
         drain_events(&backend, &mut state);
         assert_eq!(backend.played_receipts_sent().len(), 1);
+    }
+
+    #[test]
+    fn mock_backend_facetime_audio_video_and_incoming_lifecycle() {
+        let backend = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut state = UiState::new();
+        drain_events(&backend, &mut state);
+
+        // 1. Outgoing FaceTime Audio call: Ringing -> Connecting -> Active
+        backend.send(BackendCommand::StartFaceTimeCall {
+            chat_id: Some(MOCK_ALICE_CHAT.to_owned()),
+            recipients: vec![MOCK_ALICE_CHAT.to_owned()],
+            kind: FaceTimeCallKind::Audio,
+        });
+        let events = drain_events(&backend, &mut state);
+        let phases: Vec<FaceTimeCallPhase> = events
+            .iter()
+            .filter_map(|e| match e {
+                BackendEvent::FaceTimeCallUpdated(info) => Some(info.phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                FaceTimeCallPhase::Ringing,
+                FaceTimeCallPhase::Connecting,
+                FaceTimeCallPhase::Active,
+            ]
+        );
+        let call = state
+            .active_facetime_call
+            .clone()
+            .expect("active audio call set");
+        assert_eq!(call.kind, FaceTimeCallKind::Audio);
+        assert_eq!(call.direction, FaceTimeCallDirection::Outgoing);
+        assert!(!call.is_muted);
+        assert!(!call.is_camera_on);
+        assert!(call.started_at_unix.is_some());
+
+        // 2. Toggle Mute on & off
+        backend.send(BackendCommand::ToggleFaceTimeMute {
+            call_uuid: call.call_uuid.clone(),
+        });
+        drain_events(&backend, &mut state);
+        assert!(state.active_facetime_call.as_ref().unwrap().is_muted);
+
+        // 3. Upgrade Audio -> Video produces synthetic remote & local RGBA frames
+        backend.send(BackendCommand::UpgradeFaceTimeToVideo {
+            call_uuid: call.call_uuid.clone(),
+        });
+        let upgrade_events = drain_events(&backend, &mut state);
+        assert!(upgrade_events.iter().any(|e| matches!(
+            e,
+            BackendEvent::FaceTimeRemoteVideoFrame { frame, .. } if frame.is_valid()
+        )));
+        assert!(upgrade_events.iter().any(|e| matches!(
+            e,
+            BackendEvent::FaceTimeLocalVideoFrame { frame, .. } if frame.is_valid()
+        )));
+        let upgraded = state.active_facetime_call.as_ref().unwrap();
+        assert_eq!(upgraded.kind, FaceTimeCallKind::Video);
+        assert!(upgraded.is_camera_on);
+        assert!(upgraded.is_remote_video_active);
+
+        // 4. Toggle Camera off then back on
+        backend.send(BackendCommand::ToggleFaceTimeCamera {
+            call_uuid: call.call_uuid.clone(),
+        });
+        drain_events(&backend, &mut state);
+        assert!(!state.active_facetime_call.as_ref().unwrap().is_camera_on);
+
+        backend.send(BackendCommand::ToggleFaceTimeCamera {
+            call_uuid: call.call_uuid.clone(),
+        });
+        let cam_on_events = drain_events(&backend, &mut state);
+        assert!(state.active_facetime_call.as_ref().unwrap().is_camera_on);
+        assert!(cam_on_events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::FaceTimeLocalVideoFrame { .. })));
+
+        // 5. Create FaceTime Link
+        backend.send(BackendCommand::CreateFaceTimeLink {
+            chat_id: Some(MOCK_ALICE_CHAT.to_owned()),
+            title: Some("Alice Chen".to_owned()),
+        });
+        drain_events(&backend, &mut state);
+        let (link_url, _) = state
+            .last_facetime_link
+            .as_ref()
+            .expect("FaceTime link created");
+        assert!(link_url.starts_with("https://facetime.apple.com/join#"));
+        assert_eq!(
+            state.active_facetime_call.as_ref().unwrap().link_url.as_deref(),
+            Some(link_url.as_str())
+        );
+
+        // 6. Clean hangup
+        backend.send(BackendCommand::EndFaceTimeCall {
+            call_uuid: call.call_uuid.clone(),
+        });
+        drain_events(&backend, &mut state);
+        assert!(state.active_facetime_call.is_none());
+
+        // 7. Incoming Video call -> Decline
+        let inc1 = backend.simulate_incoming_facetime_call(
+            Some(MOCK_MAYA_CHAT),
+            MOCK_MAYA_CHAT,
+            FaceTimeCallKind::Video,
+        );
+        drain_events(&backend, &mut state);
+        assert_eq!(
+            state.incoming_facetime_call.as_ref().map(|c| c.call_uuid.as_str()),
+            Some(inc1.as_str())
+        );
+        backend.send(BackendCommand::DeclineFaceTimeCall { call_uuid: inc1 });
+        drain_events(&backend, &mut state);
+        assert!(state.incoming_facetime_call.is_none());
+        assert!(state.active_facetime_call.is_none());
+
+        // 8. Incoming Video call -> Accept with Audio only -> End
+        let inc2 = backend.simulate_incoming_facetime_call(
+            Some(MOCK_ALICE_CHAT),
+            MOCK_ALICE_CHAT,
+            FaceTimeCallKind::Video,
+        );
+        drain_events(&backend, &mut state);
+        backend.send(BackendCommand::AcceptFaceTimeCall {
+            call_uuid: inc2.clone(),
+            with_video: false,
+        });
+        drain_events(&backend, &mut state);
+        assert!(state.incoming_facetime_call.is_none());
+        let accepted = state
+            .active_facetime_call
+            .as_ref()
+            .expect("accepted call active");
+        assert_eq!(accepted.call_uuid, inc2);
+        assert_eq!(accepted.kind, FaceTimeCallKind::Audio);
+        assert_eq!(accepted.phase, FaceTimeCallPhase::Active);
+        assert!(!accepted.is_camera_on);
+
+        backend.send(BackendCommand::EndFaceTimeCall { call_uuid: inc2 });
+        drain_events(&backend, &mut state);
+        assert!(state.active_facetime_call.is_none());
+
+        // Format duration helper checks
+        assert_eq!(FaceTimeCallInfo::format_duration(0), "00:00");
+        assert_eq!(FaceTimeCallInfo::format_duration(65), "01:05");
+        assert_eq!(FaceTimeCallInfo::format_duration(3661), "1:01:01");
     }
 }
