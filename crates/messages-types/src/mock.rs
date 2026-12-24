@@ -16,7 +16,7 @@ use crate::protocol::{
 };
 use crate::state::{
     ActiveReaction, ChatSummary, ContactEntry, DeliveryStatus, DoctorReport, EncryptionTier,
-    MessageItem, normalize_handle, preview_for_message,
+    MessageItem, extract_core_guid, normalize_handle, preview_for_message,
 };
 
 pub const MOCK_SELF_HANDLE: &str = "mailto:me@example.com";
@@ -36,6 +36,8 @@ struct MockInner {
     doctor: DoctorReport,
     alice_photo_path: PathBuf,
     group_photo_path: PathBuf,
+    asset_dir: PathBuf,
+    played_receipts_sent: Vec<(String, String)>,
 }
 
 /// Offline in-memory [`BackendHandle`] for `--mock`, `--qa-capture`, and unit tests.
@@ -109,6 +111,8 @@ impl MockBackend {
                 doctor,
                 alice_photo_path,
                 group_photo_path,
+                asset_dir,
+                played_receipts_sent: Vec::new(),
             }),
             tx,
             rx,
@@ -140,6 +144,15 @@ impl MockBackend {
             .lock()
             .expect("mock lock poisoned")
             .group_photo_path
+            .clone()
+    }
+
+    /// Snapshot of `(chat_id, guid)` pairs for which `SendPlayedReceipt` was accepted.
+    pub fn played_receipts_sent(&self) -> Vec<(String, String)> {
+        self.inner
+            .lock()
+            .expect("mock lock poisoned")
+            .played_receipts_sent
             .clone()
     }
 
@@ -275,6 +288,171 @@ impl BackendHandle for MockBackend {
                     message: msg,
                     is_new_incoming: false,
                 });
+            }
+
+            BackendCommand::SendVoiceMessage {
+                client_temp_guid,
+                chat_id,
+                recipients,
+                group_id,
+                group_name,
+                caf_bytes,
+                duration_secs,
+                waveform_peaks,
+                reply_to_guid,
+            } => {
+                inner.next_seq += 1;
+                let seq = inner.next_seq;
+                let wire_guid = format!("MOCK-WIRE-{seq:06}");
+                let ts_ns = inner
+                    .base_unix_s
+                    .saturating_add(seq)
+                    .saturating_mul(1_000_000_000);
+
+                let local_path = if !caf_bytes.is_empty() {
+                    let p = inner.asset_dir.join(format!("voice_{seq:06}.caf"));
+                    std::fs::write(&p, &caf_bytes)
+                        .ok()
+                        .map(|()| p.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+
+                let peaks = if waveform_peaks.is_empty() {
+                    (0..36)
+                        .map(|i| {
+                            let phase = (i as f32 + seq as f32) * 0.42;
+                            (0.24 + 0.56 * phase.sin().abs()).clamp(0.15, 0.96)
+                        })
+                        .collect()
+                } else {
+                    waveform_peaks
+                };
+
+                let dur_total = duration_secs.max(0.0).round() as u64;
+                let dur_label = format!("{}:{:02}", dur_total / 60, dur_total % 60);
+
+                let msg = MessageItem {
+                    guid: wire_guid.clone(),
+                    chat_id: chat_id.clone(),
+                    sender: MOCK_SELF_HANDLE.to_owned(),
+                    is_from_me: true,
+                    text: Some(dur_label),
+                    subject: None,
+                    rich_runs: Vec::new(),
+                    timestamp_ns: Some(ts_ns),
+                    verified_pq3: true,
+                    reply_to_guid,
+                    effect: None,
+                    is_audio_message: true,
+                    audio_peaks: Some(peaks),
+                    attachments: vec![StoredAttachment {
+                        guid: format!("ATT-{seq}-0"),
+                        filename: Some(imsg::messages::AUDIO_MESSAGE_FILENAME.to_owned()),
+                        mime_type: Some(imsg::messages::AUDIO_MESSAGE_MIME.to_owned()),
+                        uti: Some(imsg::messages::AUDIO_MESSAGE_UTI.to_owned()),
+                        mmcs_url: None,
+                        mmcs_owner: None,
+                        size: Some(caf_bytes.len() as u64),
+                        local_path,
+                        ..Default::default()
+                    }],
+                    balloon: None,
+                    link_preview_image_path: None,
+                    active_reactions: Vec::new(),
+                    edits: Vec::new(),
+                    unsent: false,
+                    delivery: DeliveryStatus::Delivered,
+                    read_by: Vec::new(),
+                };
+
+                let preview = preview_for_message(&msg);
+                inner
+                    .messages
+                    .entry(chat_id.clone())
+                    .or_default()
+                    .push(msg.clone());
+
+                if let Some(chat) = inner.chats.iter_mut().find(|c| c.id == chat_id) {
+                    chat.last_message_ns = Some(ts_ns);
+                    chat.last_preview = preview;
+                } else {
+                    let display_title = group_name.unwrap_or_else(|| {
+                        recipients
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| chat_id.clone())
+                    });
+                    let is_group = recipients.len() > 1 || group_id.is_some();
+                    let chat = ChatSummary {
+                        id: chat_id.clone(),
+                        display_title,
+                        participants: recipients,
+                        is_group,
+                        group_id,
+                        group_version: 1,
+                        group_photo_path: None,
+                        last_message_ns: Some(ts_ns),
+                        last_preview: preview,
+                        unread_count: 0,
+                        encryption: EncryptionTier::Pq3Tetra,
+                        peer_devices: Vec::new(),
+                    };
+                    inner.chats.insert(0, chat.clone());
+                    self.emit(BackendEvent::GroupMetadataUpdated { chat });
+                }
+
+                self.emit(BackendEvent::MessageSendConfirmed {
+                    chat_id: chat_id.clone(),
+                    client_temp_guid,
+                    wire_guid,
+                });
+                self.emit(BackendEvent::MessageUpserted {
+                    chat_id,
+                    message: msg,
+                    is_new_incoming: false,
+                });
+            }
+
+            BackendCommand::SendPlayedReceipt { chat_id, guid, .. } => {
+                let norm_guid = extract_core_guid(&guid).to_ascii_uppercase();
+                if norm_guid.is_empty() {
+                    return;
+                }
+                if inner
+                    .played_receipts_sent
+                    .iter()
+                    .any(|(_, g)| extract_core_guid(g).eq_ignore_ascii_case(&norm_guid))
+                {
+                    return;
+                }
+                inner.next_seq += 1;
+                let ts_ns = inner
+                    .base_unix_s
+                    .saturating_add(inner.next_seq)
+                    .saturating_mul(1_000_000_000);
+                let updated = inner.messages.get_mut(&chat_id).and_then(|list| {
+                    let msg = list
+                        .iter_mut()
+                        .find(|m| extract_core_guid(&m.guid).eq_ignore_ascii_case(&norm_guid))?;
+                    if msg.is_from_me {
+                        return None;
+                    }
+                    msg.delivery = DeliveryStatus::Played {
+                        timestamp_ns: Some(ts_ns),
+                    };
+                    Some(msg.clone())
+                });
+                if let Some(msg) = updated {
+                    inner
+                        .played_receipts_sent
+                        .push((chat_id.clone(), norm_guid));
+                    self.emit(BackendEvent::MessageUpserted {
+                        chat_id,
+                        message: msg,
+                        is_new_incoming: false,
+                    });
+                }
             }
 
             BackendCommand::SendReaction {

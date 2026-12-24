@@ -28,6 +28,8 @@ pub enum MsgIcon {
     EmojiFace,
     UnsendRotate,
     PollBars,
+    Microphone,
+    TrashCan,
 }
 
 impl MsgIcon {
@@ -51,6 +53,8 @@ impl MsgIcon {
         MsgIcon::EmojiFace,
         MsgIcon::UnsendRotate,
         MsgIcon::PollBars,
+        MsgIcon::Microphone,
+        MsgIcon::TrashCan,
     ];
 }
 
@@ -279,6 +283,38 @@ fn icon_spec(icon: MsgIcon) -> VectorSpec {
                 Line("M 7.8 7.5 L 19.2 7.5", 2.8),
                 Line("M 7.8 12.0 L 14.6 12.0", 2.8),
                 Line("M 7.8 16.5 L 17.0 16.5", 2.8),
+            ],
+            flip_y: false,
+        },
+        MsgIcon::Microphone => VectorSpec {
+            parts: &[
+                // Rounded mic capsule
+                Fill(
+                    "M 12.0 3.2 C 13.9 3.2, 15.2 4.5, 15.2 6.4 L 15.2 11.4 \
+                     C 15.2 13.3, 13.9 14.6, 12.0 14.6 C 10.1 14.6, 8.8 13.3, 8.8 11.4 \
+                     L 8.8 6.4 C 8.8 4.5, 10.1 3.2, 12.0 3.2 Z",
+                ),
+                // Cradle U-arc + stem + base
+                Line(
+                    "M 6.0 10.8 C 6.0 14.3, 8.5 17.0, 12.0 17.0 \
+                     C 15.5 17.0, 18.0 14.3, 18.0 10.8 \
+                     M 12.0 17.0 L 12.0 20.6 M 8.6 20.6 L 15.4 20.6",
+                    2.0,
+                ),
+            ],
+            flip_y: false,
+        },
+        MsgIcon::TrashCan => VectorSpec {
+            parts: &[
+                // Top lid & handle
+                Line("M 4.4 6.6 L 19.6 6.6 M 9.4 6.6 L 10.0 4.0 L 14.0 4.0 L 14.6 6.6", 1.9),
+                // Tapered bin body + inner slats
+                Line(
+                    "M 6.6 6.6 L 7.6 19.2 C 7.7 20.1, 8.4 20.6, 9.3 20.6 L 14.7 20.6 \
+                     C 15.6 20.6, 16.3 20.1, 16.4 19.2 L 17.4 6.6 \
+                     M 10.2 10.4 L 10.5 17.2 M 13.8 10.4 L 13.5 17.2",
+                    1.85,
+                ),
             ],
             flip_y: false,
         },

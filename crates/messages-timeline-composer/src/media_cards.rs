@@ -1,14 +1,14 @@
 //! Inline media, file attachment cards, scrubbable 36-bar audio waveform pill,
 //! Rich URL previews, and iOS 26 Ecosystem Balloon cards (`ParsedBalloon`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use messages_theme::{ImageRole, MsgIcon, TextureCache, TextureState, paint_icon};
 use messages_types::{
     BackendCommand, BackendHandle, MessageItem, ParsedBalloon, StoredAttachment, ThemeTokens,
-    UiState,
+    UiState, extract_core_guid,
 };
 use rust_glass::context::{Cursor, HostCommand};
 use rust_glass::prelude::{
@@ -25,6 +25,8 @@ pub struct AudioPlaybackState {
     pub playing_guid: Option<String>,
     pub progress_by_guid: HashMap<String, f32>,
     pub duration_by_guid: HashMap<String, f32>,
+    played_receipt_sent_guids: HashSet<String>,
+    pending_played_receipts: Vec<(String, String)>,
     child: Option<Child>,
     last_tick_s: f64,
 }
@@ -54,6 +56,29 @@ impl AudioPlaybackState {
     /// Returns `true` when an external playback subprocess is currently active.
     pub fn has_active_process(&self) -> bool {
         self.child.is_some()
+    }
+
+    /// Queue a one-shot `c = 103` Played receipt for an incoming audio message.
+    /// Returns `true` the first time this GUID is queued; subsequent calls are no-ops.
+    pub fn queue_played_receipt(&mut self, chat_id: &str, guid: &str) -> bool {
+        let key = extract_core_guid(guid).to_ascii_uppercase();
+        if key.is_empty() || !self.played_receipt_sent_guids.insert(key) {
+            return false;
+        }
+        self.pending_played_receipts
+            .push((chat_id.to_owned(), guid.to_owned()));
+        true
+    }
+
+    /// Drain pending `(chat_id, guid)` Played receipts to dispatch via `BackendCommand::SendPlayedReceipt`.
+    pub fn take_pending_played_receipts(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_played_receipts)
+    }
+
+    /// Returns `true` if a Played receipt has already been queued for `guid`.
+    pub fn has_queued_played_receipt(&self, guid: &str) -> bool {
+        let key = extract_core_guid(guid).to_ascii_uppercase();
+        self.played_receipt_sent_guids.contains(&key)
     }
 
     /// Stop active audio playback immediately, killing and reaping any child process.
@@ -1292,8 +1317,12 @@ pub fn paint_audio_waveform_pill(
         },
     );
     if play_resp.clicked && play_interactive {
+        let was_playing = audio.is_playing(&msg.guid);
         if let Some(path) = ready_path.as_deref() {
             audio.toggle_with_path(&msg.guid, Some(path), ui.ctx.time);
+            if !was_playing && audio.is_playing(&msg.guid) && !msg.is_from_me {
+                audio.queue_played_receipt(&msg.chat_id, &msg.guid);
+            }
             ui.ctx.request_repaint();
         } else if let Some(att) = audio_att {
             backend.send(BackendCommand::DownloadAttachment {
@@ -1304,6 +1333,9 @@ pub fn paint_audio_waveform_pill(
             ui.ctx.request_repaint();
         } else {
             audio.toggle(&msg.guid, ui.ctx.time);
+            if !was_playing && audio.is_playing(&msg.guid) && !msg.is_from_me {
+                audio.queue_played_receipt(&msg.chat_id, &msg.guid);
+            }
             ui.ctx.request_repaint();
         }
     }

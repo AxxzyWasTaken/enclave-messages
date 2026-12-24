@@ -817,6 +817,9 @@ pub fn preview_for_message(msg: &MessageItem) -> String {
     if msg.unsent {
         return "Message unsent".to_owned();
     }
+    if msg.is_audio_message {
+        return "Audio Message".to_owned();
+    }
     if let Some(ParsedBalloon::UrlPreview(u)) = &msg.balloon {
         if let Some(title) = u.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let text_is_just_url = msg.text.as_deref().map(str::trim).is_none_or(|t| {

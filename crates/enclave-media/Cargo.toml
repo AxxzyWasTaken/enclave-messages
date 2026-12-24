@@ -1,0 +1,13 @@
+[package]
+name = "enclave-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Linux PipeWire audio, WebRTC AEC3, AAC-ELD, PipeWire camera, Apple AVE/AVD video, and voice-message pipeline for Enclave"
+
+[dependencies]
+crossbeam-channel.workspace = true
+libc = "0.2"
+libloading = "0.8"
+log.workspace = true

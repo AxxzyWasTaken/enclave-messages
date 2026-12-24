@@ -16,9 +16,9 @@ pub use clustering::{
     needs_date_divider, same_cluster, vertical_gap_after_cluster,
 };
 pub use composer::{
-    COMPOSER_INPUT_ID, ComposerState, MAX_CLIPBOARD_IMAGE_BYTES, clipboard_staging_dir,
-    paint_composer_capsule, select_clipboard_image_mime, stage_clipboard_image_bytes,
-    try_paste_clipboard_image,
+    COMPOSER_INPUT_ID, ComposerState, MAX_CLIPBOARD_IMAGE_BYTES, VoiceRecorderPhase,
+    clipboard_staging_dir, paint_composer_capsule, select_clipboard_image_mime,
+    stage_clipboard_image_bytes, try_paste_clipboard_image,
 };
 pub use composer_edit::{ComposerEditOutput, ComposerEditState, selection_rects};
 pub use media_cards::{
@@ -1215,5 +1215,268 @@ mod integration_tests {
         h.step(&[]);
         assert!(!h.timeline.is_drag_reply_engaged());
         assert_eq!(h.timeline.drag_reply_offset(&guid), 0.0);
+    }
+
+    #[test]
+    fn voice_recorder_ui_transitions_cancel_and_send_with_reply_and_zero_idle_repaints() {
+        use enclave_media::{VOICE_SAMPLE_RATE, VoiceMeterUpdate, WAVEFORM_BARS};
+        use rust_glass::input::{Event, Key, Modifiers};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let mut h = DragReplyHarness::new();
+        assert_eq!(h.composer.voice_phase(), VoiceRecorderPhase::Idle);
+
+        // 1. Mic button appears when draft is empty, hides when typing, reappears when cleared.
+        assert!(
+            h.state.marks.get("composer_mic_btn").is_some(),
+            "empty composer must render Mic button"
+        );
+        h.state.active_draft_mut().text = "typing text".to_owned();
+        h.step(&[]);
+        h.state.marks.0.remove("composer_mic_btn");
+        h.step(&[]);
+        assert!(
+            h.state.marks.get("composer_mic_btn").is_none(),
+            "non-empty composer must hide Mic button"
+        );
+        h.state.active_draft_mut().text.clear();
+        h.step(&[]);
+        assert!(h.state.marks.get("composer_mic_btn").is_some());
+
+        // 2. Idle -> Recording -> meter updates -> Cancel button -> Idle (0 idle repaints).
+        let (meter_tx, meter_rx) = crossbeam_channel::bounded::<VoiceMeterUpdate>(8);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        h.composer.start_mock_voice_recording(
+            meter_rx,
+            None,
+            h.time,
+            b"caff\x00\x01".to_vec(),
+            2.4,
+            vec![0.5; WAVEFORM_BARS],
+            Arc::clone(&cancelled),
+            None,
+        );
+        let mut live_wave = [0.1f32; WAVEFORM_BARS];
+        live_wave[WAVEFORM_BARS - 1] = 0.88;
+        meter_tx
+            .send(VoiceMeterUpdate {
+                rms: 0.42,
+                level: 0.88,
+                waveform: live_wave,
+                elapsed: Duration::from_millis(2400),
+                sample_count: u64::from(VOICE_SAMPLE_RATE) * 2,
+            })
+            .unwrap();
+        h.step(&[]);
+        assert_eq!(h.composer.voice_phase(), VoiceRecorderPhase::Recording);
+        assert!((h.composer.voice_waveform()[WAVEFORM_BARS - 1] - 0.88).abs() < 0.01);
+        assert!(h.composer.voice_elapsed_secs() >= 2.3);
+        let cancel_pt = h
+            .state
+            .marks
+            .get("voice_cancel_btn")
+            .expect("voice_cancel_btn mark must exist while recording")
+            .center();
+        assert!(h.state.marks.get("voice_send_btn").is_some());
+        assert!(h.state.marks.get("voice_waveform").is_some());
+
+        // Click Trash / Cancel button.
+        h.step(&[Event::PointerMoved(cancel_pt)]);
+        h.step(&[Event::PointerDown]);
+        h.step(&[Event::PointerUp]);
+        assert_eq!(h.composer.voice_phase(), VoiceRecorderPhase::Idle);
+        assert!(
+            cancelled.load(Ordering::Acquire),
+            "Cancel button must immediately cancel and reap recorder"
+        );
+        for _ in 0..80 {
+            h.step(&[]);
+        }
+        assert!(
+            !h.ctx.wants_repaint(),
+            "settled idle composer after voice cancel must produce 0 idle repaints"
+        );
+
+        // 3. Recording -> Escape cancels cleanly too.
+        let (_m_tx2, m_rx2) = crossbeam_channel::bounded::<VoiceMeterUpdate>(4);
+        let cancelled2 = Arc::new(AtomicBool::new(false));
+        h.composer.start_mock_voice_recording(
+            m_rx2,
+            None,
+            h.time,
+            b"caff".to_vec(),
+            1.0,
+            vec![0.4; WAVEFORM_BARS],
+            Arc::clone(&cancelled2),
+            None,
+        );
+        h.step(&[]);
+        assert_eq!(h.composer.voice_phase(), VoiceRecorderPhase::Recording);
+        h.step(&[Event::Modifiers(Modifiers::default()), Event::Key(Key::Escape)]);
+        assert_eq!(h.composer.voice_phase(), VoiceRecorderPhase::Idle);
+        assert!(cancelled2.load(Ordering::Acquire));
+
+        // 4. Drag-to-Reply target + Recording -> Stop/Send -> Encoding -> SendVoiceMessage -> Idle!
+        let before_count = h.state.active_messages().len();
+        h.state.active_draft_mut().reply_to_guid = Some("MSG-ALICE-02".to_owned());
+        let (_m_tx3, m_rx3) = crossbeam_channel::bounded::<VoiceMeterUpdate>(4);
+        let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(1);
+        let cancelled3 = Arc::new(AtomicBool::new(false));
+        let peaks: Vec<f32> = (0..WAVEFORM_BARS).map(|i| 0.25 + (i as f32 * 0.015)).collect();
+        h.composer.start_mock_voice_recording(
+            m_rx3,
+            Some("MSG-ALICE-02".to_owned()),
+            h.time,
+            b"caff\x00\x01\x00\x00payload".to_vec(),
+            3.6,
+            peaks,
+            cancelled3,
+            Some(gate_rx),
+        );
+        h.step(&[]);
+        let send_pt = h
+            .state
+            .marks
+            .get("voice_send_btn")
+            .expect("voice_send_btn mark must exist")
+            .center();
+        h.step(&[Event::PointerMoved(send_pt)]);
+        h.step(&[Event::PointerDown]);
+        h.step(&[Event::PointerUp]);
+        assert_eq!(
+            h.composer.voice_phase(),
+            VoiceRecorderPhase::Encoding,
+            "Stop/Send must enter non-blocking Encoding phase while worker runs"
+        );
+        h.step(&[]);
+        assert!(h.state.marks.get("voice_encoding_bar").is_some());
+
+        // Release background encode gate and pump until result arrives.
+        gate_tx.send(()).unwrap();
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(5));
+            h.step(&[]);
+            drain(&h.backend, &mut h.state);
+            if h.composer.voice_phase() == VoiceRecorderPhase::Idle {
+                break;
+            }
+        }
+        assert_eq!(h.composer.voice_phase(), VoiceRecorderPhase::Idle);
+        assert!(
+            h.state
+                .active_draft()
+                .and_then(|d| d.reply_to_guid.as_deref())
+                .is_none(),
+            "reply_to_guid must clear after sending voice reply"
+        );
+        assert_eq!(h.state.active_messages().len(), before_count + 1);
+        let sent = h.state.active_messages().last().unwrap();
+        assert!(sent.is_audio_message);
+        assert!(sent.guid.starts_with("MOCK-WIRE-"));
+        assert_eq!(sent.reply_to_guid.as_deref(), Some("MSG-ALICE-02"));
+        assert_eq!(sent.audio_peaks.as_ref().map(Vec::len), Some(WAVEFORM_BARS));
+
+        for _ in 0..90 {
+            h.step(&[]);
+        }
+        assert!(
+            !h.ctx.wants_repaint(),
+            "settled composer after voice send must return to 0 idle repaints"
+        );
+    }
+
+    #[test]
+    fn audio_pill_play_queues_one_shot_played_receipt_only_for_incoming() {
+        use rust_glass::input::Event;
+
+        let backend = MockBackend::with_base_unix_s(1_798_062_120);
+        let state = UiState::new();
+        let tok = tokens(true);
+        let mut ctx = Context::new();
+        let mut audio = AudioPlaybackState::default();
+
+        let incoming_audio = messages_types::MessageItem {
+            guid: "VOICE-IN-01".to_owned(),
+            chat_id: MOCK_ALICE_CHAT.to_owned(),
+            sender: MOCK_ALICE_CHAT.to_owned(),
+            is_from_me: false,
+            text: Some("0:09".to_owned()),
+            subject: None,
+            rich_runs: Vec::new(),
+            timestamp_ns: Some(1_000),
+            verified_pq3: true,
+            reply_to_guid: None,
+            effect: None,
+            is_audio_message: true,
+            audio_peaks: Some(vec![0.4; 36]),
+            attachments: Vec::new(),
+            balloon: None,
+            link_preview_image_path: None,
+            active_reactions: Vec::new(),
+            edits: Vec::new(),
+            unsent: false,
+            delivery: messages_types::DeliveryStatus::Delivered,
+            read_by: Vec::new(),
+        };
+        let outgoing_audio = messages_types::MessageItem {
+            guid: "VOICE-OUT-01".to_owned(),
+            is_from_me: true,
+            ..incoming_audio.clone()
+        };
+
+        let origin = vec2(24.0, 24.0);
+        let play_pt = vec2(origin.x + 24.0, origin.y + 24.0);
+
+        let mut step_pill = |audio: &mut AudioPlaybackState,
+                             t: f64,
+                             msg: &messages_types::MessageItem,
+                             evs: &[Event]| {
+            ctx.begin_frame(vec2(400.0, 200.0), 2.0, t, evs);
+            let layer = ctx.layer(rust_glass::Id::new("audio_played_test"), Order::Content);
+            let mut ui = Ui::new(
+                &mut ctx,
+                layer,
+                rust_glass::Id::new("audio_played_ui"),
+                rect(0.0, 0.0, 400.0, 200.0),
+            );
+            media_cards::paint_audio_waveform_pill(
+                &mut ui,
+                msg,
+                origin,
+                audio,
+                &state,
+                &backend,
+                &tok,
+            );
+            ctx.end_frame();
+        };
+
+        // Click Play on incoming audio message -> queues one-shot Played receipt.
+        step_pill(&mut audio, 0.0, &incoming_audio, &[Event::PointerMoved(play_pt)]);
+        step_pill(&mut audio, 0.016, &incoming_audio, &[Event::PointerDown]);
+        step_pill(&mut audio, 0.032, &incoming_audio, &[Event::PointerUp]);
+        assert!(audio.is_playing("VOICE-IN-01"));
+        assert_eq!(
+            audio.take_pending_played_receipts(),
+            vec![(MOCK_ALICE_CHAT.to_owned(), "VOICE-IN-01".to_owned())]
+        );
+
+        // Pause and play again -> no duplicate Played receipt queued.
+        step_pill(&mut audio, 0.048, &incoming_audio, &[Event::PointerDown]);
+        step_pill(&mut audio, 0.064, &incoming_audio, &[Event::PointerUp]);
+        assert!(!audio.is_playing("VOICE-IN-01"));
+        step_pill(&mut audio, 0.080, &incoming_audio, &[Event::PointerDown]);
+        step_pill(&mut audio, 0.096, &incoming_audio, &[Event::PointerUp]);
+        assert!(audio.is_playing("VOICE-IN-01"));
+        assert!(audio.take_pending_played_receipts().is_empty());
+
+        // Click Play on outgoing audio message -> never queues Played receipt.
+        step_pill(&mut audio, 0.104, &outgoing_audio, &[Event::PointerMoved(play_pt)]);
+        step_pill(&mut audio, 0.112, &outgoing_audio, &[Event::PointerDown]);
+        step_pill(&mut audio, 0.128, &outgoing_audio, &[Event::PointerUp]);
+        assert!(audio.is_playing("VOICE-OUT-01"));
+        assert!(audio.take_pending_played_receipts().is_empty());
     }
 }

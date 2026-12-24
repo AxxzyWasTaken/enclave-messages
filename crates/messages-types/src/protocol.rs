@@ -54,6 +54,24 @@ pub enum BackendCommand {
     SetActivityHint { window_focused: bool, user_typing: bool },
     /// Send text, rich text, reply, effect, URL preview, or attachments (with auto 5032 retry).
     SendMessage(SendMessageReq),
+    /// Upload and send a recorded Voice Message (`.caf` Opus, `c = 100, am = true`).
+    SendVoiceMessage {
+        client_temp_guid: String,
+        chat_id: String,
+        recipients: Vec<String>,
+        group_id: Option<String>,
+        group_name: Option<String>,
+        caf_bytes: Vec<u8>,
+        duration_secs: f32,
+        waveform_peaks: Vec<f32>,
+        reply_to_guid: Option<String>,
+    },
+    /// Send an unencrypted `c = 103` Played receipt for an incoming Audio Message (idempotent).
+    SendPlayedReceipt {
+        chat_id: String,
+        recipients: Vec<String>,
+        guid: String,
+    },
     /// Toggle or set a Tapback reaction (`enable = true` -> 2000..2006, `false` -> 3000..3006).
     SendReaction {
         chat_id: String,

@@ -397,6 +397,9 @@ struct BackendWorker {
     /// Runtime caches for fields not persisted directly in `LocalStore`.
     msg_balloons: HashMap<String, ParsedBalloon>,
     msg_rich_runs: HashMap<String, Vec<RichTextRun>>,
+    msg_audio_peaks: HashMap<String, Vec<f32>>,
+    msg_audio_durations: HashMap<String, f32>,
+    sent_played_receipts: HashSet<String>,
     attachment_xml_cache: HashMap<(String, String), AttachmentXml>,
     device_target_cache: HashMap<String, Vec<DeviceTarget>>,
     in_flight_downloads: HashSet<String>,
@@ -497,6 +500,9 @@ impl BackendWorker {
             self_aliases,
             msg_balloons: HashMap::new(),
             msg_rich_runs: HashMap::new(),
+            msg_audio_peaks: HashMap::new(),
+            msg_audio_durations: HashMap::new(),
+            sent_played_receipts: HashSet::new(),
             attachment_xml_cache: HashMap::new(),
             device_target_cache: HashMap::new(),
             in_flight_downloads: HashSet::new(),
@@ -1357,6 +1363,32 @@ impl BackendWorker {
                 self.auto_sync_icloud = prefs.auto_sync_icloud;
             }
             BackendCommand::SendMessage(req) => self.cmd_send_message(req),
+            BackendCommand::SendVoiceMessage {
+                client_temp_guid,
+                chat_id,
+                recipients,
+                group_id,
+                group_name,
+                caf_bytes,
+                duration_secs,
+                waveform_peaks,
+                reply_to_guid,
+            } => self.cmd_send_voice_message(
+                client_temp_guid,
+                chat_id,
+                recipients,
+                group_id,
+                group_name,
+                caf_bytes,
+                duration_secs,
+                waveform_peaks,
+                reply_to_guid,
+            ),
+            BackendCommand::SendPlayedReceipt {
+                chat_id,
+                recipients,
+                guid,
+            } => self.cmd_send_played_receipt(chat_id, recipients, guid),
             BackendCommand::SendReaction {
                 chat_id,
                 recipients,
@@ -2013,6 +2045,411 @@ impl BackendWorker {
                     is_warning: true,
                     message: format!("Send failed: {err_str}"),
                 });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cmd_send_voice_message(
+        &mut self,
+        client_temp_guid: String,
+        req_chat_id: String,
+        recipients: Vec<String>,
+        req_group_id: Option<String>,
+        group_name: Option<String>,
+        caf_bytes: Vec<u8>,
+        duration_secs: f32,
+        waveform_peaks: Vec<f32>,
+        reply_to_guid: Option<String>,
+    ) {
+        let Some(handle) = self.self_handle.clone() else {
+            log::warn!(
+                "SendVoiceMessage rejected (guid={}): account not configured",
+                guid_prefix(&client_temp_guid)
+            );
+            self.emit(BackendEvent::MessageSendFailed {
+                chat_id: req_chat_id,
+                guid: client_temp_guid,
+                error: "Account not configured".to_owned(),
+            });
+            return;
+        };
+        if self.bundle.is_none() {
+            log::warn!(
+                "SendVoiceMessage rejected (guid={}): not connected to iMessage",
+                guid_prefix(&client_temp_guid)
+            );
+            self.emit(BackendEvent::MessageSendFailed {
+                chat_id: req_chat_id,
+                guid: client_temp_guid,
+                error: "Not connected to iMessage".to_owned(),
+            });
+            return;
+        }
+        if caf_bytes.is_empty() {
+            log::warn!(
+                "SendVoiceMessage rejected (guid={}): empty audio payload",
+                guid_prefix(&client_temp_guid)
+            );
+            self.emit(BackendEvent::MessageSendFailed {
+                chat_id: req_chat_id,
+                guid: client_temp_guid,
+                error: "Voice message payload is empty".to_owned(),
+            });
+            return;
+        }
+
+        let norm_recipients: Vec<String> = recipients
+            .iter()
+            .map(|r| normalize_handle(r))
+            .filter(|r| !r.is_empty())
+            .collect();
+        let participants = canonical_participants(&norm_recipients, &handle);
+        let group_id = match &req_group_id {
+            Some(explicit) if !explicit.is_empty() => {
+                self.store.set_group_id(&participants, explicit);
+                explicit.clone()
+            }
+            _ => self.store.get_or_create_group_id(&participants),
+        };
+        let chat_id = if req_chat_id.is_empty() {
+            if norm_recipients.len() > 1 {
+                group_id.clone()
+            } else {
+                norm_recipients
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| group_id.clone())
+            }
+        } else {
+            req_chat_id
+        };
+        self.deleted_chat_ids.remove(&chat_id);
+
+        let mmcs_cfg = build_mmcs_config(&self.state_dir);
+
+        let send_result: ImsgResult<(String, AttachmentXml)> = if let Some(ref reply_guid) =
+            reply_to_guid
+        {
+            (|| {
+                let key = random_32_bytes();
+                let prepared = prepare_attachment(&caf_bytes, key);
+                let agent = imsg::mmcs::mmcs_agent();
+                let uploaded = {
+                    let mut attempt = 0u8;
+                    loop {
+                        let msg_id = random_positive_i32();
+                        let upload_res = match self.bundle.as_mut() {
+                            Some(bundle) => upload_attachment(
+                                &mut bundle.messenger.courier,
+                                &agent,
+                                &mmcs_cfg,
+                                &prepared,
+                                msg_id,
+                            ),
+                            None => Err(IMessageError::Network(
+                                "APNs courier disconnected".into(),
+                            )),
+                        };
+                        match upload_res {
+                            Ok(up) => break up,
+                            Err(err)
+                                if attempt == 0
+                                    && self.reconnect_for_send_retry(
+                                        "voice attachment upload",
+                                        &err,
+                                    ) =>
+                            {
+                                attempt = 1;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                };
+                let att = AttachmentXml::audio_message(
+                    uploaded.url,
+                    uploaded.object,
+                    uploaded.signature,
+                    key,
+                    uploaded.size as u64,
+                );
+                let mut msg =
+                    IMMessage::new_audio_message(att.clone(), participants.clone(), handle.clone());
+                msg.group_id = group_id.clone();
+                msg.group_name = group_name.clone();
+                msg.reply_to_guid = Some(reply_guid.clone());
+                msg.reply_to_part = Some(0);
+
+                let wire_guid = {
+                    let mut attempt = 0u8;
+                    loop {
+                        let res = match self.bundle.as_mut() {
+                            Some(bundle) => {
+                                let signer = IdSigningKey::Rsa {
+                                    key: &bundle.ids_key,
+                                    cert_der: &bundle.ids_cert,
+                                };
+                                bundle.messenger.send_with_5032_retry(
+                                    &msg,
+                                    &norm_recipients,
+                                    &signer,
+                                    Duration::from_secs(4),
+                                )
+                            }
+                            None => Err(IMessageError::Network(
+                                "APNs courier disconnected".into(),
+                            )),
+                        };
+                        match res {
+                            Ok(guid) => break guid,
+                            Err(err)
+                                if attempt == 0
+                                    && self
+                                        .reconnect_for_send_retry("voice reply send", &err) =>
+                            {
+                                attempt = 1;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                };
+                Ok((wire_guid, att))
+            })()
+        } else {
+            let mut attempt = 0u8;
+            loop {
+                let res = (|| -> ImsgResult<(String, AttachmentXml)> {
+                    let targets = self.resolve_targets(&norm_recipients)?;
+                    let bundle = self.bundle.as_mut().ok_or_else(|| {
+                        IMessageError::Network("APNs courier disconnected".into())
+                    })?;
+                    bundle
+                        .messenger
+                        .send_audio_message(&group_id, &caf_bytes, &targets, &mmcs_cfg)
+                })();
+                match res {
+                    Ok(ok) => break Ok(ok),
+                    Err(err)
+                        if attempt == 0
+                            && self.reconnect_for_send_retry("voice message send", &err) =>
+                    {
+                        attempt = 1;
+                    }
+                    Err(err) => break Err(err),
+                }
+            }
+        };
+
+        match send_result {
+            Ok((wire_guid, att)) => {
+                let ts_ns = now_unix_ns();
+                let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
+                let local_path_str = save_downloaded_attachment(
+                    &att_dir,
+                    &wire_guid,
+                    0,
+                    &att.name,
+                    &caf_bytes,
+                )
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+
+                self.store.record_outgoing_audio_message(
+                    &wire_guid,
+                    &chat_id,
+                    &handle,
+                    &att,
+                    local_path_str.as_deref(),
+                    Some(ts_ns),
+                );
+                let upper_guid = wire_guid.to_uppercase();
+                let stored = if let Some(mut existing) = self.store.get_message(&upper_guid).cloned()
+                {
+                    existing.verified = Some(true);
+                    if reply_to_guid.is_some() {
+                        existing.reply_to_guid = reply_to_guid.clone();
+                    }
+                    self.store.upsert_message(existing.clone());
+                    existing
+                } else {
+                    let fallback_att = StoredAttachment::from_attachment_xml(&att, local_path_str);
+                    let s = StoredMessage {
+                        guid: upper_guid.clone(),
+                        chat_id: chat_id.clone(),
+                        sender: handle.clone(),
+                        text: None,
+                        timestamp_ns: Some(ts_ns),
+                        is_from_me: true,
+                        verified: Some(true),
+                        reply_to_guid: reply_to_guid.clone(),
+                        is_audio_message: true,
+                        attachments: vec![fallback_att],
+                        ..Default::default()
+                    };
+                    self.store.upsert_message(s.clone());
+                    s
+                };
+
+                if !waveform_peaks.is_empty() {
+                    let clamped: Vec<f32> = waveform_peaks
+                        .into_iter()
+                        .map(|p| p.clamp(0.12, 0.98))
+                        .collect();
+                    self.msg_audio_peaks.insert(upper_guid.clone(), clamped);
+                }
+                if duration_secs.is_finite() && duration_secs > 0.0 {
+                    self.msg_audio_durations
+                        .insert(upper_guid.clone(), duration_secs);
+                }
+
+                self.note_live_msg_touched(&stored.guid);
+                self.persist_messenger_state();
+                self.flush_store_now();
+
+                log::info!(
+                    "SendVoiceMessage succeeded (guid={}, bytes={}, duration={:.1}s)",
+                    guid_prefix(&stored.guid),
+                    caf_bytes.len(),
+                    duration_secs.max(0.0)
+                );
+
+                let item = self.project_stored_message(&stored);
+                if let Some(chat) = self.project_chat_by_id(&chat_id) {
+                    self.emit(BackendEvent::GroupMetadataUpdated { chat });
+                }
+                let confirmed_guid = stored.guid.clone();
+                self.emit(BackendEvent::MessageSendConfirmed {
+                    chat_id: chat_id.clone(),
+                    client_temp_guid,
+                    wire_guid: stored.guid,
+                });
+                self.emit(BackendEvent::MessageUpserted {
+                    chat_id,
+                    message: item,
+                    is_new_incoming: false,
+                });
+
+                if self
+                    .bundle
+                    .as_ref()
+                    .is_some_and(|b| b.messenger.courier.is_poisoned())
+                {
+                    log::warn!(
+                        "APNs courier poisoned after voice send (guid={}); reconnecting",
+                        guid_prefix(&confirmed_guid)
+                    );
+                    self.handle_transport_drop("APNs courier stream desynced after voice send");
+                }
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                log::error!(
+                    "SendVoiceMessage failed (guid={}): {err_str}",
+                    guid_prefix(&client_temp_guid)
+                );
+                if is_recoverable_send_transport_error(&err) && self.bundle.is_some() {
+                    self.handle_transport_drop(&err_str);
+                }
+                self.emit(BackendEvent::MessageSendFailed {
+                    chat_id,
+                    guid: client_temp_guid,
+                    error: err_str.clone(),
+                });
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: format!("Voice message send failed: {err_str}"),
+                });
+            }
+        }
+    }
+
+    fn cmd_send_played_receipt(
+        &mut self,
+        chat_id: String,
+        recipients: Vec<String>,
+        guid: String,
+    ) {
+        let norm_guid = extract_core_guid(&guid).to_ascii_uppercase();
+        if norm_guid.is_empty() || self.sent_played_receipts.contains(&norm_guid) {
+            return;
+        }
+
+        let mut fallback_recipients: Vec<String> = Vec::new();
+        if let Some(stored) = self.store.get_message(&norm_guid) {
+            // Never emit Played receipts for our own outgoing voice messages.
+            if stored.is_from_me || self.is_self_handle(&stored.sender) {
+                return;
+            }
+            // Idempotent across restarts: skip if already marked played by us in LocalStore.
+            if stored.played_by.iter().any(|who| self.is_self_handle(who)) {
+                self.sent_played_receipts.insert(norm_guid);
+                return;
+            }
+            if !stored.sender.trim().is_empty() {
+                fallback_recipients.push(stored.sender.clone());
+            }
+        }
+
+        let effective_recipients: Vec<String> = if !recipients.is_empty() {
+            recipients
+        } else if let Some(conv) = self.store.get_conversation(&chat_id) {
+            conv.participants.clone()
+        } else if !fallback_recipients.is_empty() {
+            fallback_recipients
+        } else {
+            vec![chat_id]
+        };
+
+        if self.bundle.is_none() {
+            log::warn!(
+                "SendPlayedReceipt skipped (guid={}): not connected",
+                guid_prefix(&norm_guid)
+            );
+            return;
+        }
+
+        let targets = match self.resolve_targets(&effective_recipients) {
+            Ok(t) if !t.is_empty() => t,
+            Ok(_) => {
+                log::warn!(
+                    "SendPlayedReceipt skipped (guid={}): no resolved device targets",
+                    guid_prefix(&norm_guid)
+                );
+                return;
+            }
+            Err(err) => {
+                log::warn!(
+                    "SendPlayedReceipt target lookup failed (guid={}): {err}",
+                    guid_prefix(&norm_guid)
+                );
+                return;
+            }
+        };
+
+        let res = match self.bundle.as_mut() {
+            Some(bundle) => bundle.messenger.send_played_receipt(&norm_guid, &targets),
+            None => return,
+        };
+        match res {
+            Ok(()) => {
+                self.sent_played_receipts.insert(norm_guid.clone());
+                if let Some(handle) = self.self_handle.clone() {
+                    if self.store.mark_played(&norm_guid, &handle) {
+                        self.note_live_msg_touched(&norm_guid);
+                        self.mark_store_dirty();
+                    }
+                }
+                self.persist_messenger_state();
+                log::debug!(
+                    "SendPlayedReceipt(c=103) sent (guid={})",
+                    guid_prefix(&norm_guid)
+                );
+            }
+            Err(err) => {
+                log::warn!(
+                    "SendPlayedReceipt(c=103) failed (guid={}): {err}",
+                    guid_prefix(&norm_guid)
+                );
             }
         }
     }
@@ -4384,6 +4821,16 @@ impl BackendWorker {
             self.msg_rich_runs.get(&key).cloned().unwrap_or_default(),
         );
         item.link_preview_image_path = link_preview_image_path;
+        if let Some(peaks) = self.msg_audio_peaks.get(&key) {
+            item.audio_peaks = Some(peaks.clone());
+        }
+        if item.is_audio_message
+            && item.text.is_none()
+            && let Some(&secs) = self.msg_audio_durations.get(&key)
+        {
+            let total = secs.max(0.0).round() as u64;
+            item.text = Some(format!("{}:{:02}", total / 60, total % 60));
+        }
         item
     }
 
@@ -6085,6 +6532,7 @@ fn register_all_ids_handles(
                         registered_uris: uris,
                         default_handle,
                         cert_der: existing,
+                        service_certs: HashMap::new(),
                     });
                 }
             }

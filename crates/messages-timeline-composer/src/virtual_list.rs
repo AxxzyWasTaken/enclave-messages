@@ -540,6 +540,11 @@ impl TimelineState {
         self.jump_spring = None;
     }
 
+    /// Drain newly triggered incoming voice-message `(chat_id, guid)` Played receipts.
+    pub fn take_pending_played_receipts(&mut self) -> Vec<(String, String)> {
+        self.audio.take_pending_played_receipts()
+    }
+
     /// Most recently computed maximum vertical scroll offset in points.
     pub fn max_scroll(&self) -> f32 {
         self.last_max_scroll

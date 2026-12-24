@@ -406,4 +406,79 @@ mod tests {
         };
         assert_eq!(preview_for_message(&msg), "Photo");
     }
+
+    #[test]
+    fn mock_backend_voice_message_and_played_receipt_idempotency() {
+        let backend = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut state = UiState::new();
+        drain_events(&backend, &mut state);
+
+        let peaks: Vec<f32> = (0..36).map(|i| 0.2 + (i as f32 / 36.0) * 0.7).collect();
+        backend.send(BackendCommand::SendVoiceMessage {
+            client_temp_guid: "TEMP-VOICE-1".to_owned(),
+            chat_id: MOCK_ALICE_CHAT.to_owned(),
+            recipients: vec![MOCK_ALICE_CHAT.to_owned()],
+            group_id: None,
+            group_name: None,
+            caf_bytes: b"caff\x00\x01\x00\x00mock-opus-caf".to_vec(),
+            duration_secs: 4.2,
+            waveform_peaks: peaks.clone(),
+            reply_to_guid: Some("MSG-ALICE-02".to_owned()),
+        });
+        drain_events(&backend, &mut state);
+
+        let sent = state
+            .active_messages()
+            .last()
+            .expect("outgoing voice message present");
+        assert!(sent.guid.starts_with("MOCK-WIRE-"));
+        assert!(sent.is_audio_message);
+        assert_eq!(sent.reply_to_guid.as_deref(), Some("MSG-ALICE-02"));
+        assert_eq!(sent.audio_peaks.as_ref().map(Vec::len), Some(36));
+        assert_eq!(sent.text.as_deref(), Some("0:04"));
+        assert_eq!(preview_for_message(sent), "Audio Message");
+        assert_eq!(sent.attachments.len(), 1);
+        assert_eq!(sent.attachments[0].mime_type.as_deref(), Some("audio/x-caf"));
+        let local_path = sent.attachments[0]
+            .local_path
+            .as_deref()
+            .expect("mock voice message should cache local .caf");
+        assert!(std::path::Path::new(local_path).exists());
+        let outgoing_voice_guid = sent.guid.clone();
+
+        // Load group chat containing incoming audio message MSG-GRP-AUDIO.
+        backend.request_chat_history(MOCK_GROUP_CHAT);
+        drain_events(&backend, &mut state);
+
+        // Sending Played receipt for incoming audio message succeeds once and marks Played.
+        backend.send(BackendCommand::SendPlayedReceipt {
+            chat_id: MOCK_GROUP_CHAT.to_owned(),
+            recipients: vec![MOCK_JORDAN_CHAT.to_owned()],
+            guid: "MSG-GRP-AUDIO".to_owned(),
+        });
+        drain_events(&backend, &mut state);
+        assert_eq!(backend.played_receipts_sent().len(), 1);
+        let audio_msg = state
+            .message_by_guid(MOCK_GROUP_CHAT, "MSG-GRP-AUDIO")
+            .expect("incoming audio message present");
+        assert!(matches!(audio_msg.delivery, DeliveryStatus::Played { .. }));
+
+        // Second Played receipt for same GUID is idempotent (ignored).
+        backend.send(BackendCommand::SendPlayedReceipt {
+            chat_id: MOCK_GROUP_CHAT.to_owned(),
+            recipients: vec![MOCK_JORDAN_CHAT.to_owned()],
+            guid: "MSG-GRP-AUDIO".to_owned(),
+        });
+        drain_events(&backend, &mut state);
+        assert_eq!(backend.played_receipts_sent().len(), 1);
+
+        // Played receipt for our own outgoing voice message is ignored.
+        backend.send(BackendCommand::SendPlayedReceipt {
+            chat_id: MOCK_ALICE_CHAT.to_owned(),
+            recipients: vec![MOCK_ALICE_CHAT.to_owned()],
+            guid: outgoing_voice_guid,
+        });
+        drain_events(&backend, &mut state);
+        assert_eq!(backend.played_receipts_sent().len(), 1);
+    }
 }

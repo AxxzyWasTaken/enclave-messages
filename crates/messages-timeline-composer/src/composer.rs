@@ -19,6 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use enclave_media::{
+    VOICE_CAF_MIME, VOICE_CAF_UTI, VoiceMeterUpdate, VoiceRecorder, VoiceRecorderConfig,
+    WAVEFORM_BARS,
+};
 use messages_theme::{ImageRole, MsgIcon, TextureCache, TextureState, paint_icon};
 use messages_types::{
     BackendCommand, BackendHandle, DraftState, GlassPresets, MessageEffect, OutgoingAttachment,
@@ -29,12 +33,12 @@ use rust_glass::animation::{Spring, Tuning};
 use rust_glass::context::Cursor;
 use rust_glass::input::Key;
 use rust_glass::prelude::{
-    Color, Corner, Glass, Icon, Id, Order, Panel, Rect, Sense, TextEdit, TextStyle, Ui, Weight,
-    rect, vec2,
+    Color, Corner, Glass, Icon, Id, Order, Panel, Rect, Sense, Spinner, TextEdit, TextStyle, Ui,
+    Weight, rect, vec2,
 };
 
 use crate::composer_edit::ComposerEditState;
-use crate::media_cards::{format_bytes, truncate_ellipsis};
+use crate::media_cards::{format_bytes, format_duration_secs, truncate_ellipsis};
 use crate::message_row::{effect_display_name, is_screen_effect};
 
 /// Stable widget ID for the floating multiline composer input field.
@@ -82,6 +86,50 @@ const TEXT_EFFECT_CHIPS: [(&str, Option<&str>); 9] = [
     ("Jitter", Some("jitter")),
 ];
 
+/// Voice message recorder UI lifecycle state inside the composer capsule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceRecorderPhase {
+    Idle,
+    Recording,
+    Encoding,
+}
+
+enum VoiceCaptureSource {
+    Live(VoiceRecorder),
+    #[cfg(test)]
+    Mock {
+        caf_bytes: Vec<u8>,
+        duration_secs: f32,
+        peaks: Vec<f32>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        encode_gate: Option<crossbeam_channel::Receiver<()>>,
+    },
+}
+
+struct VoiceRecordSession {
+    source: VoiceCaptureSource,
+    meter_rx: crossbeam_channel::Receiver<VoiceMeterUpdate>,
+    waveform: [f32; WAVEFORM_BARS],
+    elapsed_secs: f32,
+    started_at_s: f64,
+    reply_to_guid: Option<String>,
+}
+
+enum VoiceEncodeResult {
+    Ready {
+        caf_bytes: Vec<u8>,
+        local_path: Option<PathBuf>,
+        duration_secs: f32,
+        waveform_peaks: Vec<f32>,
+        reply_to_guid: Option<String>,
+        chat_id: String,
+        recipients: Vec<String>,
+        group_id: Option<String>,
+        group_name: Option<String>,
+    },
+    Failed(String),
+}
+
 /// Persistent UI state for the Floating Liquid Glass Compose Capsule.
 pub struct ComposerState {
     pub edit: ComposerEditState,
@@ -103,11 +151,16 @@ pub struct ComposerState {
     next_temp_seq: u64,
     picker_tx: Sender<Vec<PathBuf>>,
     picker_rx: Receiver<Vec<PathBuf>>,
+    voice_recording: Option<VoiceRecordSession>,
+    voice_encoding: bool,
+    voice_encode_tx: Sender<VoiceEncodeResult>,
+    voice_encode_rx: Receiver<VoiceEncodeResult>,
 }
 
 impl Default for ComposerState {
     fn default() -> Self {
         let (picker_tx, picker_rx) = mpsc::channel();
+        let (voice_encode_tx, voice_encode_rx) = mpsc::channel();
         Self {
             edit: ComposerEditState::new(),
             capsule_height: Spring::new(52.0),
@@ -128,6 +181,10 @@ impl Default for ComposerState {
             next_temp_seq: 1,
             picker_tx,
             picker_rx,
+            voice_recording: None,
+            voice_encoding: false,
+            voice_encode_tx,
+            voice_encode_rx,
         }
     }
 }
@@ -160,6 +217,92 @@ impl ComposerState {
         self.plus_menu_open = false;
         self.effect_picker_open = false;
         had
+    }
+
+    /// Current voice message recorder phase (`Idle`, `Recording`, or `Encoding`).
+    pub fn voice_phase(&self) -> VoiceRecorderPhase {
+        if self.voice_recording.is_some() {
+            VoiceRecorderPhase::Recording
+        } else if self.voice_encoding {
+            VoiceRecorderPhase::Encoding
+        } else {
+            VoiceRecorderPhase::Idle
+        }
+    }
+
+    /// Returns `true` while actively recording a voice message from the microphone.
+    pub fn is_recording_voice(&self) -> bool {
+        self.voice_recording.is_some()
+    }
+
+    /// Returns `true` while encoding a finished voice recording on a background thread.
+    pub fn is_encoding_voice(&self) -> bool {
+        self.voice_encoding
+    }
+
+    /// Current scrolling 36-bar voice recorder waveform (`0.0..=1.0`).
+    pub fn voice_waveform(&self) -> [f32; WAVEFORM_BARS] {
+        self.voice_recording
+            .as_ref()
+            .map(|s| s.waveform)
+            .unwrap_or([0.0; WAVEFORM_BARS])
+    }
+
+    /// Current elapsed recording duration in seconds (`0.0` when idle).
+    pub fn voice_elapsed_secs(&self) -> f32 {
+        self.voice_recording
+            .as_ref()
+            .map(|s| s.elapsed_secs)
+            .unwrap_or(0.0)
+    }
+
+    /// Cancel an active voice recording immediately, dropping [`VoiceRecorder`] and
+    /// reaping its capture subprocess without sending.
+    /// Returns `true` if an active recording was cancelled.
+    pub fn cancel_voice_recording(&mut self) -> bool {
+        let Some(session) = self.voice_recording.take() else {
+            return false;
+        };
+        match session.source {
+            VoiceCaptureSource::Live(recorder) => recorder.cancel(),
+            #[cfg(test)]
+            VoiceCaptureSource::Mock { cancelled, .. } => {
+                cancelled.store(true, Ordering::Release);
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_mock_voice_recording(
+        &mut self,
+        meter_rx: crossbeam_channel::Receiver<VoiceMeterUpdate>,
+        reply_to_guid: Option<String>,
+        started_at_s: f64,
+        caf_bytes: Vec<u8>,
+        duration_secs: f32,
+        peaks: Vec<f32>,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        encode_gate: Option<crossbeam_channel::Receiver<()>>,
+    ) {
+        self.plus_menu_open = false;
+        self.effect_picker_open = false;
+        self.voice_encoding = false;
+        self.voice_recording = Some(VoiceRecordSession {
+            source: VoiceCaptureSource::Mock {
+                caf_bytes,
+                duration_secs,
+                peaks,
+                cancelled,
+                encode_gate,
+            },
+            meter_rx,
+            waveform: [0.0; WAVEFORM_BARS],
+            elapsed_secs: 0.0,
+            started_at_s,
+            reply_to_guid,
+        });
     }
 
     /// Enter Edit Mode on the latest outgoing non-unsent message in the active chat.
@@ -271,15 +414,76 @@ pub fn paint_composer_capsule(
         ui.ctx.request_repaint();
     }
 
-    // Stop outgoing typing indicator if the user switched conversations.
+    // Drain any background voice-message encode completion results.
+    while let Ok(res) = composer.voice_encode_rx.try_recv() {
+        composer.voice_encoding = false;
+        match res {
+            VoiceEncodeResult::Ready {
+                caf_bytes,
+                local_path,
+                duration_secs,
+                waveform_peaks,
+                reply_to_guid,
+                chat_id,
+                recipients,
+                group_id,
+                group_name,
+            } => {
+                dispatch_voice_message_send(
+                    ui,
+                    composer,
+                    state,
+                    backend,
+                    chat_id,
+                    recipients,
+                    group_id,
+                    group_name,
+                    caf_bytes,
+                    local_path,
+                    duration_secs,
+                    waveform_peaks,
+                    reply_to_guid,
+                );
+            }
+            VoiceEncodeResult::Failed(err) => {
+                log::warn!("Voice message encode failed: {err}");
+                ui.ctx
+                    .toast(Some(Icon::Warning), format!("Voice message failed: {err}"));
+                ui.ctx.request_repaint();
+            }
+        }
+    }
+
+    // Stop outgoing typing indicator and cancel active voice recording on conversation switch.
     let draft_key = state.active_draft_key();
     if composer.last_chat_key.as_deref() != Some(draft_key.as_str()) {
         composer.stop_typing_if_needed(state, backend);
+        if composer.cancel_voice_recording() {
+            ui.ctx.request_repaint();
+        }
         composer.last_chat_key = Some(draft_key.clone());
         composer.plus_menu_open = false;
         composer.effect_picker_open = false;
         if let Some(d) = state.drafts.get(&draft_key) {
             composer.edit.move_to_end(&d.text);
+        }
+    }
+
+    // Poll live voice-recorder meter updates & handle Escape cancel cleanly (0 idle repaints when not recording).
+    if composer.voice_recording.is_some() {
+        if ui.ctx.input.take_key(Key::Escape) {
+            composer.cancel_voice_recording();
+            ui.ctx.request_repaint();
+        } else if let Some(session) = composer.voice_recording.as_mut() {
+            while let Ok(update) = session.meter_rx.try_recv() {
+                session.waveform = update.waveform;
+                session.elapsed_secs = update.elapsed.as_secs_f32();
+            }
+            let wall_elapsed = (now - session.started_at_s).max(0.0) as f32;
+            if wall_elapsed > session.elapsed_secs {
+                session.elapsed_secs = wall_elapsed;
+            }
+            ui.ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 
@@ -296,24 +500,42 @@ pub fn paint_composer_capsule(
 
     // Ensure draft exists and inspect expandable shelves to compute exact target height.
     let draft_snapshot = state.active_draft_mut().clone();
+    let voice_phase = composer.voice_phase();
+    let in_voice_bar = voice_phase != VoiceRecorderPhase::Idle;
+    let show_mic_btn = !in_voice_bar
+        && draft_snapshot.is_empty()
+        && draft_snapshot.editing_guid.is_none();
+
     let capsule_w = (stage_rect.width() - 28.0).max(260.0);
     let capsule_pad_x = 10.0f32;
     let capsule_pad_y = 9.0f32;
     let inner_w = (capsule_w - capsule_pad_x * 2.0).max(200.0);
-    let input_w = (inner_w - 34.0 - 34.0 - 16.0).max(120.0);
+    let input_w = if show_mic_btn {
+        (inner_w - 34.0 - 34.0 - 34.0 - 22.0).max(120.0)
+    } else {
+        (inner_w - 34.0 - 34.0 - 16.0).max(120.0)
+    };
 
-    let has_banner = draft_snapshot.reply_to_guid.is_some() || draft_snapshot.editing_guid.is_some();
-    let has_files = !draft_snapshot.staged_files.is_empty();
-    let has_subject = draft_snapshot.show_subject;
-    let has_rich_bar = draft_snapshot.show_rich_toolbar;
-    let has_pending_fx = draft_snapshot.pending_effect.is_some();
+    let has_banner = if in_voice_bar {
+        draft_snapshot.reply_to_guid.is_some()
+    } else {
+        draft_snapshot.reply_to_guid.is_some() || draft_snapshot.editing_guid.is_some()
+    };
+    let has_files = !in_voice_bar && !draft_snapshot.staged_files.is_empty();
+    let has_subject = !in_voice_bar && draft_snapshot.show_subject;
+    let has_rich_bar = !in_voice_bar && draft_snapshot.show_rich_toolbar;
+    let has_pending_fx = !in_voice_bar && draft_snapshot.pending_effect.is_some();
 
     let banner_h = if has_banner { 36.0 } else { 0.0 };
     let files_h = if has_files { 64.0 } else { 0.0 };
     let subject_h = if has_subject { 34.0 } else { 0.0 };
     let rich_h = if has_rich_bar { 36.0 } else { 0.0 };
     let fx_badge_h = if has_pending_fx { 28.0 } else { 0.0 };
-    let input_h = ComposerEditState::measure_box_height(ui, &draft_snapshot.text, input_w);
+    let input_h = if in_voice_bar {
+        34.0
+    } else {
+        ComposerEditState::measure_box_height(ui, &draft_snapshot.text, input_w)
+    };
 
     let target_h =
         capsule_pad_y * 2.0 + banner_h + files_h + subject_h + rich_h + fx_badge_h + input_h;
@@ -339,6 +561,9 @@ pub fn paint_composer_capsule(
     let mut should_send_with: Option<Option<MessageEffect>> = None;
     let mut trigger_edit_last = false;
     let mut text_changed_this_frame = false;
+    let mut trigger_start_voice = false;
+    let mut trigger_cancel_voice = false;
+    let mut trigger_send_voice = false;
 
     // Resolve reply banner metadata outside the panel borrow.
     let reply_preview = draft_snapshot.reply_to_guid.as_deref().map(|guid| {
@@ -587,7 +812,9 @@ pub fn paint_composer_capsule(
             }
 
             // 5. Pending Send-with-Effect badge (if chosen from Effect Picker).
-            if let Some(fx_name) = draft_snapshot.pending_effect.clone() {
+            if has_pending_fx
+                && let Some(fx_name) = draft_snapshot.pending_effect.clone()
+            {
                 let label = format!("✨ Send with {fx_name}");
                 let ll = ui.layout_text(&label, &TextStyle::new(11.5).weight(Weight::Semibold));
                 let pw = ll.size.x + 30.0;
@@ -620,214 +847,411 @@ pub fn paint_composer_capsule(
                 y += fx_badge_h;
             }
 
-            // 6. Bottom Control Row: `[ + ]`  `[ Multiline ComposerEdit ]`  `[ ↑ Send ]`
+            // 6. Bottom Control Row: Recording Bar OR `[ + ] [ Multiline ComposerEdit ] [ Mic? ] [ ↑ Send ]`
             let row_bottom = content.max.y;
             let row_h = (row_bottom - y).max(34.0);
             let btn_y = row_bottom - 34.0;
 
-            // Left `+` circular button.
-            plus_rect = Rect::from_min_size(vec2(content.min.x, btn_y), vec2(34.0, 34.0));
-            state.marks.set("composer_plus_btn", plus_rect);
-            let plus_id = ui.make_id("composer_plus");
-            let plus_resp = ui.interact(plus_id, plus_rect, Sense::Click);
-            if plus_resp.hovered {
-                ui.ctx.cursor = Cursor::Pointer;
-            }
-            let plus_rot = ui.ctx.animate_bool(
-                plus_id.with("rot"),
-                composer.plus_menu_open,
-                Tuning::BOUNCY,
-            );
-            let plus_bg = if composer.plus_menu_open {
-                tokens.imessage_blue_solid
-            } else {
-                ui.surface
-                    .fill_color()
-                    .fade(if plus_resp.hovered { 1.35 } else { 1.0 })
-            };
-            let plus_fg = if composer.plus_menu_open {
-                Color::WHITE
-            } else {
-                ui.surface.text_color()
-            };
-            ui.painter().fill(plus_rect, Corner::Capsule, plus_bg);
-            // Draw crisp rotating `+` -> `×` cross lines.
-            let c = plus_rect.center();
-            let base_angle = plus_rot * std::f32::consts::FRAC_PI_4;
-            for k in 0..2 {
-                let a = base_angle + k as f32 * std::f32::consts::FRAC_PI_2;
-                let v = vec2(a.cos(), a.sin()) * 6.5;
-                ui.painter().line(c - v, c + v, 2.0, plus_fg);
-            }
-            if plus_resp.clicked {
-                composer.plus_menu_open = !composer.plus_menu_open;
-                composer.plus_menu_born = ui.ctx.frame;
-                if composer.plus_menu_open {
-                    composer.effect_picker_open = false;
+            if voice_phase == VoiceRecorderPhase::Recording {
+                composer.input_focused = false;
+                let rec_red = Color::hex(0xFF3B30);
+
+                // Left Trash / Cancel circular button.
+                let cancel_rect =
+                    Rect::from_min_size(vec2(content.min.x, btn_y), vec2(34.0, 34.0));
+                state.marks.set("voice_cancel_btn", cancel_rect);
+                let cancel_id = ui.make_id("voice_cancel");
+                let cancel_resp = ui.interact(cancel_id, cancel_rect, Sense::Click);
+                if cancel_resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
                 }
-                ui.ctx.request_repaint();
-            }
-
-            // Center multiline auto-growing input well.
-            let input_rect = Rect::from_min_size(
-                vec2(plus_rect.max.x + 8.0, y),
-                vec2(input_w, row_h),
-            );
-            state.marks.set("composer_input", input_rect);
-            let input_id = Id::new(COMPOSER_INPUT_ID);
-            let hint = if draft_snapshot.editing_guid.is_some() {
-                "Edit message…"
-            } else {
-                "iMessage"
-            };
-
-            // On `Ctrl+V` while the composer input is focused, attempt clipboard image paste
-            // before falling through to plain text paste (never polled per-frame).
-            let has_ctrl_v = ui.ctx.input.keys.iter().any(|(k, m)| {
-                *k == Key::Char('v') && (m.command || m.ctrl) && !m.alt
-            });
-            let mut image_pasted_this_frame = false;
-            if has_ctrl_v && (composer.input_focused || request_focus)
-                && let Some(att) = try_paste_clipboard_image()
-            {
-                let draft = state.active_draft_mut();
-                if !draft.staged_files.contains(&att.path) {
-                    draft.staged_files.push(att.path);
+                ui.painter().fill(
+                    cancel_rect,
+                    Corner::Capsule,
+                    rec_red.alpha(if cancel_resp.hovered { 0.24 } else { 0.14 }),
+                );
+                paint_icon(ui, cancel_rect.center(), 16.0, MsgIcon::TrashCan, rec_red);
+                if cancel_resp.clicked {
+                    trigger_cancel_voice = true;
                 }
-                ui.ctx.input.keys.retain(|(k, m)| {
-                    !(*k == Key::Char('v') && (m.command || m.ctrl) && !m.alt)
-                });
-                ui.ctx.input.text.clear();
-                ui.ctx.request_repaint();
-                image_pasted_this_frame = true;
-            }
 
-            let edit_out = {
-                let draft = state.active_draft_mut();
-                composer.edit.show(
+                // Right Stop & Send circular button.
+                send_rect =
+                    Rect::from_min_size(vec2(content.max.x - 34.0, btn_y), vec2(34.0, 34.0));
+                state.marks.set("voice_send_btn", send_rect);
+                let vsend_id = ui.make_id("voice_send");
+                let vsend_resp = ui.interact(vsend_id, send_rect, Sense::Click);
+                if vsend_resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                ui.painter().fill(
+                    send_rect,
+                    Corner::Capsule,
+                    if vsend_resp.hovered {
+                        tokens.imessage_blue_solid.fade(0.92)
+                    } else {
+                        tokens.imessage_blue_solid
+                    },
+                );
+                paint_icon(
                     ui,
-                    input_id,
-                    input_rect,
-                    &mut draft.text,
-                    hint,
-                    has_banner,
-                    request_focus,
-                    tokens,
-                )
-            };
-            composer.input_focused = edit_out.focused;
-            if has_ctrl_v && !image_pasted_this_frame && edit_out.focused
-                && let Some(att) = try_paste_clipboard_image()
-            {
-                let draft = state.active_draft_mut();
-                if !draft.staged_files.contains(&att.path) {
-                    draft.staged_files.push(att.path);
+                    send_rect.center(),
+                    17.0,
+                    MsgIcon::SendArrow,
+                    Color::WHITE,
+                );
+                if vsend_resp.clicked {
+                    trigger_send_voice = true;
                 }
-                ui.ctx.input.keys.retain(|(k, m)| {
-                    !(*k == Key::Char('v') && (m.command || m.ctrl) && !m.alt)
-                });
-                ui.ctx.request_repaint();
-            }
 
-            text_changed_this_frame = edit_out.changed;
-            if edit_out.toggle_bold {
-                let d = state.active_draft_mut();
-                d.active_bold = !d.active_bold;
-                d.show_rich_toolbar = true;
-            }
-            if edit_out.toggle_italic {
-                let d = state.active_draft_mut();
-                d.active_italic = !d.active_italic;
-                d.show_rich_toolbar = true;
-            }
-            if edit_out.toggle_underline {
-                let d = state.active_draft_mut();
-                d.active_underline = !d.active_underline;
-                d.show_rich_toolbar = true;
-            }
-            if edit_out.cancel_banner {
-                let d = state.active_draft_mut();
-                d.reply_to_guid = None;
-                if d.editing_guid.take().is_some() {
-                    d.text.clear();
-                }
-            }
-            if edit_out.edit_last_outgoing {
-                trigger_edit_last = true;
-            }
-            if edit_out.open_effect_picker {
-                composer.effect_picker_open = true;
-                composer.effect_picker_born = ui.ctx.frame;
-                composer.plus_menu_open = false;
-                ui.ctx.request_repaint();
-            }
-            if edit_out.submitted && can_send_now {
-                should_send_with = Some(None);
-            }
-
-            // Right circular Send button (click sends; right-click or >= 0.38s long-press opens Effect Picker).
-            send_rect = Rect::from_min_size(vec2(content.max.x - 34.0, btn_y), vec2(34.0, 34.0));
-            state.marks.set("send_button", send_rect);
-            let send_id = ui.make_id("composer_send");
-            let send_resp = ui.interact(send_id, send_rect, Sense::Click);
-            if send_resp.hovered && can_send_now {
-                ui.ctx.cursor = Cursor::Pointer;
-            }
-
-            let ready_t = ui
-                .ctx
-                .animate_bool(send_id.with("ready"), can_send_now, Tuning::BOUNCY);
-            let btn_scale = 0.90 + 0.10 * ready_t;
-            let draw_send = send_rect.scale_from_center(btn_scale, btn_scale);
-            let send_bg = ui
-                .surface
-                .fill_color()
-                .lerp(tokens.imessage_blue_solid, ready_t.clamp(0.0, 1.0));
-            let send_fg = ui
-                .surface
-                .tertiary_color()
-                .lerp(Color::WHITE, ready_t.clamp(0.0, 1.0));
-            ui.painter().fill(draw_send, Corner::Capsule, send_bg);
-            if draft_snapshot.editing_guid.is_some() {
+                // Pulsing red record dot + live `M:SS` elapsed timer.
+                let (elapsed_secs, started_at, waveform) = composer
+                    .voice_recording
+                    .as_ref()
+                    .map(|s| (s.elapsed_secs, s.started_at_s, s.waveform))
+                    .unwrap_or((0.0, now, [0.0; WAVEFORM_BARS]));
+                let pulse = 0.5 + 0.5 * ((now - started_at) * 4.5).sin() as f32;
+                let dot_center = vec2(cancel_rect.max.x + 15.0, btn_y + 17.0);
+                let halo_r = Rect::from_center_size(dot_center, vec2(14.0, 14.0));
                 ui.painter()
-                    .icon(draw_send.center(), 16.0, Icon::Check, send_fg);
-            } else {
-                paint_icon(ui, draw_send.center(), 17.0, MsgIcon::SendArrow, send_fg);
-            }
+                    .fill(halo_r, Corner::Capsule, rec_red.alpha(0.16 + 0.18 * pulse));
+                let dot_r = Rect::from_center_size(dot_center, vec2(8.0, 8.0));
+                ui.painter()
+                    .fill(dot_r, Corner::Capsule, rec_red.alpha(0.65 + 0.35 * pulse));
 
-            // Detect long-press (`>= 0.38s` held) or secondary-click on Send button -> Effect Picker!
-            if send_resp.pressed {
-                composer.send_press_started = Some(now);
-                composer.send_long_press_fired = false;
-            }
-            if send_resp.held
-                && let Some(t0) = composer.send_press_started
-            {
-                let held_for = now - t0;
-                if held_for >= LONG_PRESS_THRESHOLD_S && !composer.send_long_press_fired {
-                    composer.send_long_press_fired = true;
+                let time_label = format_duration_secs(elapsed_secs);
+                let time_layout = ui.layout_text(
+                    &time_label,
+                    &TextStyle::new(13.0).weight(Weight::Semibold),
+                );
+                let time_x = dot_center.x + 11.0;
+                let time_col = ui.surface.text_color();
+                ui.painter().text(
+                    vec2(time_x, btn_y + 17.0 - time_layout.size.y * 0.5),
+                    &time_layout,
+                    time_col,
+                );
+
+                // Live scrolling 36-bar waveform track inside rounded Liquid Glass well.
+                let wave_left = (time_x + time_layout.size.x.max(32.0) + 10.0)
+                    .min(send_rect.min.x - 40.0);
+                let wave_w = (send_rect.min.x - 10.0 - wave_left).max(32.0);
+                let well_rect = Rect::from_min_size(vec2(wave_left, btn_y), vec2(wave_w, 34.0));
+                state.marks.set("voice_waveform", well_rect);
+                ui.painter()
+                    .fill(well_rect, Corner::Capsule, tokens.compose_well_fill);
+                ui.painter().stroke(
+                    well_rect,
+                    Corner::Capsule,
+                    0.75,
+                    tokens.compose_well_stroke,
+                );
+
+                let pad_x = 12.0f32;
+                let inner_wave_w = (well_rect.width() - pad_x * 2.0).max(16.0);
+                let slot = inner_wave_w / WAVEFORM_BARS as f32;
+                let bar_w = (slot * 0.56).clamp(1.8, 3.2);
+                let cy = well_rect.center().y;
+                for (i, &lvl) in waveform.iter().enumerate() {
+                    let level = lvl.clamp(0.0, 1.0);
+                    let bh = (3.5 + level * 20.5).min(24.0);
+                    let bx = well_rect.min.x + pad_x + i as f32 * slot + (slot - bar_w) * 0.5;
+                    let br = Rect::from_min_size(vec2(bx, cy - bh * 0.5), vec2(bar_w, bh));
+                    let col = if level > 0.04 {
+                        rec_red.alpha(0.55 + 0.45 * level)
+                    } else {
+                        ui.surface.tertiary_color().fade(0.55)
+                    };
+                    ui.painter().fill(br, Corner::Capsule, col);
+                }
+            } else if voice_phase == VoiceRecorderPhase::Encoding {
+                composer.input_focused = false;
+                let well_rect = Rect::from_min_size(
+                    vec2(content.min.x, btn_y),
+                    vec2((content.width() - 42.0).max(120.0), 34.0),
+                );
+                state.marks.set("voice_encoding_bar", well_rect);
+                ui.painter()
+                    .fill(well_rect, Corner::Capsule, tokens.compose_well_fill);
+                let spin_rect = Rect::from_center_size(
+                    vec2(well_rect.min.x + 19.0, well_rect.center().y),
+                    vec2(16.0, 16.0),
+                );
+                ui.in_rect("voice_encode_spin", spin_rect, |ui| {
+                    ui.add(Spinner::new().size(15.0));
+                });
+                let el = ui.layout_text(
+                    "Encoding voice message…",
+                    &TextStyle::new(13.0).weight(Weight::Medium),
+                );
+                let sec_col = ui.surface.secondary_color();
+                ui.painter().text(
+                    vec2(well_rect.min.x + 34.0, well_rect.center().y - el.size.y * 0.5),
+                    &el,
+                    sec_col,
+                );
+
+                // Disabled trailing send badge while encoding finishes.
+                send_rect =
+                    Rect::from_min_size(vec2(content.max.x - 34.0, btn_y), vec2(34.0, 34.0));
+                ui.painter().fill(
+                    send_rect,
+                    Corner::Capsule,
+                    tokens.imessage_blue_solid.alpha(0.35),
+                );
+                paint_icon(
+                    ui,
+                    send_rect.center(),
+                    17.0,
+                    MsgIcon::SendArrow,
+                    Color::white(0.75),
+                );
+            } else {
+                // Left `+` circular button.
+                plus_rect = Rect::from_min_size(vec2(content.min.x, btn_y), vec2(34.0, 34.0));
+                state.marks.set("composer_plus_btn", plus_rect);
+                let plus_id = ui.make_id("composer_plus");
+                let plus_resp = ui.interact(plus_id, plus_rect, Sense::Click);
+                if plus_resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                let plus_rot = ui.ctx.animate_bool(
+                    plus_id.with("rot"),
+                    composer.plus_menu_open,
+                    Tuning::BOUNCY,
+                );
+                let plus_bg = if composer.plus_menu_open {
+                    tokens.imessage_blue_solid
+                } else {
+                    ui.surface
+                        .fill_color()
+                        .fade(if plus_resp.hovered { 1.35 } else { 1.0 })
+                };
+                let plus_fg = if composer.plus_menu_open {
+                    Color::WHITE
+                } else {
+                    ui.surface.text_color()
+                };
+                ui.painter().fill(plus_rect, Corner::Capsule, plus_bg);
+                // Draw crisp rotating `+` -> `×` cross lines.
+                let c = plus_rect.center();
+                let base_angle = plus_rot * std::f32::consts::FRAC_PI_4;
+                for k in 0..2 {
+                    let a = base_angle + k as f32 * std::f32::consts::FRAC_PI_2;
+                    let v = vec2(a.cos(), a.sin()) * 6.5;
+                    ui.painter().line(c - v, c + v, 2.0, plus_fg);
+                }
+                if plus_resp.clicked {
+                    composer.plus_menu_open = !composer.plus_menu_open;
+                    composer.plus_menu_born = ui.ctx.frame;
+                    if composer.plus_menu_open {
+                        composer.effect_picker_open = false;
+                    }
+                    ui.ctx.request_repaint();
+                }
+
+                // Center multiline auto-growing input well.
+                let input_rect = Rect::from_min_size(
+                    vec2(plus_rect.max.x + 8.0, y),
+                    vec2(input_w, row_h),
+                );
+                state.marks.set("composer_input", input_rect);
+                let input_id = Id::new(COMPOSER_INPUT_ID);
+                let hint = if draft_snapshot.editing_guid.is_some() {
+                    "Edit message…"
+                } else {
+                    "iMessage"
+                };
+
+                // On `Ctrl+V` while the composer input is focused, attempt clipboard image paste
+                // before falling through to plain text paste (never polled per-frame).
+                let has_ctrl_v = ui.ctx.input.keys.iter().any(|(k, m)| {
+                    *k == Key::Char('v') && (m.command || m.ctrl) && !m.alt
+                });
+                let mut image_pasted_this_frame = false;
+                if has_ctrl_v
+                    && (composer.input_focused || request_focus)
+                    && let Some(att) = try_paste_clipboard_image()
+                {
+                    let draft = state.active_draft_mut();
+                    if !draft.staged_files.contains(&att.path) {
+                        draft.staged_files.push(att.path);
+                    }
+                    ui.ctx.input.keys.retain(|(k, m)| {
+                        !(*k == Key::Char('v') && (m.command || m.ctrl) && !m.alt)
+                    });
+                    ui.ctx.input.text.clear();
+                    ui.ctx.request_repaint();
+                    image_pasted_this_frame = true;
+                }
+
+                let edit_out = {
+                    let draft = state.active_draft_mut();
+                    composer.edit.show(
+                        ui,
+                        input_id,
+                        input_rect,
+                        &mut draft.text,
+                        hint,
+                        has_banner,
+                        request_focus,
+                        tokens,
+                    )
+                };
+                composer.input_focused = edit_out.focused;
+                if has_ctrl_v
+                    && !image_pasted_this_frame
+                    && edit_out.focused
+                    && let Some(att) = try_paste_clipboard_image()
+                {
+                    let draft = state.active_draft_mut();
+                    if !draft.staged_files.contains(&att.path) {
+                        draft.staged_files.push(att.path);
+                    }
+                    ui.ctx.input.keys.retain(|(k, m)| {
+                        !(*k == Key::Char('v') && (m.command || m.ctrl) && !m.alt)
+                    });
+                    ui.ctx.request_repaint();
+                }
+
+                text_changed_this_frame = edit_out.changed;
+                if edit_out.toggle_bold {
+                    let d = state.active_draft_mut();
+                    d.active_bold = !d.active_bold;
+                    d.show_rich_toolbar = true;
+                }
+                if edit_out.toggle_italic {
+                    let d = state.active_draft_mut();
+                    d.active_italic = !d.active_italic;
+                    d.show_rich_toolbar = true;
+                }
+                if edit_out.toggle_underline {
+                    let d = state.active_draft_mut();
+                    d.active_underline = !d.active_underline;
+                    d.show_rich_toolbar = true;
+                }
+                if edit_out.cancel_banner {
+                    let d = state.active_draft_mut();
+                    d.reply_to_guid = None;
+                    if d.editing_guid.take().is_some() {
+                        d.text.clear();
+                    }
+                }
+                if edit_out.edit_last_outgoing {
+                    trigger_edit_last = true;
+                }
+                if edit_out.open_effect_picker {
                     composer.effect_picker_open = true;
                     composer.effect_picker_born = ui.ctx.frame;
                     composer.plus_menu_open = false;
                     ui.ctx.request_repaint();
-                } else if !composer.send_long_press_fired {
-                    ui.ctx.request_repaint_after(Duration::from_secs_f64(
-                        (LONG_PRESS_THRESHOLD_S - held_for).max(0.01),
-                    ));
+                }
+                if edit_out.submitted && can_send_now {
+                    should_send_with = Some(None);
+                }
+
+                // Voice Message Mic button (shown beside Send when composer text & attachments are empty).
+                if show_mic_btn {
+                    let mic_rect = Rect::from_min_size(
+                        vec2(content.max.x - 34.0 - 6.0 - 34.0, btn_y),
+                        vec2(34.0, 34.0),
+                    );
+                    state.marks.set("composer_mic_btn", mic_rect);
+                    let mic_id = ui.make_id("composer_mic");
+                    let mic_resp = ui.interact(mic_id, mic_rect, Sense::Click);
+                    if mic_resp.hovered {
+                        ui.ctx.cursor = Cursor::Pointer;
+                    }
+                    let mic_bg = ui
+                        .surface
+                        .fill_color()
+                        .fade(if mic_resp.hovered { 1.35 } else { 1.0 });
+                    let mic_fg = if mic_resp.hovered {
+                        tokens.imessage_blue_solid
+                    } else {
+                        ui.surface.secondary_color()
+                    };
+                    ui.painter().fill(mic_rect, Corner::Capsule, mic_bg);
+                    paint_icon(ui, mic_rect.center(), 16.5, MsgIcon::Microphone, mic_fg);
+                    if mic_resp.clicked {
+                        trigger_start_voice = true;
+                    }
+                }
+
+                // Right circular Send button (click sends; right-click or >= 0.38s long-press opens Effect Picker).
+                send_rect =
+                    Rect::from_min_size(vec2(content.max.x - 34.0, btn_y), vec2(34.0, 34.0));
+                state.marks.set("send_button", send_rect);
+                let send_id = ui.make_id("composer_send");
+                let send_resp = ui.interact(send_id, send_rect, Sense::Click);
+                if send_resp.hovered && can_send_now {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+
+                let ready_t = ui
+                    .ctx
+                    .animate_bool(send_id.with("ready"), can_send_now, Tuning::BOUNCY);
+                let btn_scale = 0.90 + 0.10 * ready_t;
+                let draw_send = send_rect.scale_from_center(btn_scale, btn_scale);
+                let send_bg = ui
+                    .surface
+                    .fill_color()
+                    .lerp(tokens.imessage_blue_solid, ready_t.clamp(0.0, 1.0));
+                let send_fg = ui
+                    .surface
+                    .tertiary_color()
+                    .lerp(Color::WHITE, ready_t.clamp(0.0, 1.0));
+                ui.painter().fill(draw_send, Corner::Capsule, send_bg);
+                if draft_snapshot.editing_guid.is_some() {
+                    ui.painter()
+                        .icon(draw_send.center(), 16.0, Icon::Check, send_fg);
+                } else {
+                    paint_icon(ui, draw_send.center(), 17.0, MsgIcon::SendArrow, send_fg);
+                }
+
+                // Detect long-press (`>= 0.38s` held) or secondary-click on Send button -> Effect Picker!
+                if send_resp.pressed {
+                    composer.send_press_started = Some(now);
+                    composer.send_long_press_fired = false;
+                }
+                if send_resp.held
+                    && let Some(t0) = composer.send_press_started
+                {
+                    let held_for = now - t0;
+                    if held_for >= LONG_PRESS_THRESHOLD_S && !composer.send_long_press_fired {
+                        composer.send_long_press_fired = true;
+                        composer.effect_picker_open = true;
+                        composer.effect_picker_born = ui.ctx.frame;
+                        composer.plus_menu_open = false;
+                        ui.ctx.request_repaint();
+                    } else if !composer.send_long_press_fired {
+                        ui.ctx.request_repaint_after(Duration::from_secs_f64(
+                            (LONG_PRESS_THRESHOLD_S - held_for).max(0.01),
+                        ));
+                    }
+                }
+                if send_resp.released {
+                    composer.send_press_started = None;
+                }
+                if send_resp.secondary_clicked {
+                    composer.effect_picker_open = !composer.effect_picker_open;
+                    composer.effect_picker_born = ui.ctx.frame;
+                    composer.plus_menu_open = false;
+                    ui.ctx.request_repaint();
+                } else if send_resp.clicked && !composer.send_long_press_fired && can_send_now {
+                    should_send_with = Some(None);
                 }
             }
-            if send_resp.released {
-                composer.send_press_started = None;
-            }
-            if send_resp.secondary_clicked {
-                composer.effect_picker_open = !composer.effect_picker_open;
-                composer.effect_picker_born = ui.ctx.frame;
-                composer.plus_menu_open = false;
-                ui.ctx.request_repaint();
-            } else if send_resp.clicked && !composer.send_long_press_fired && can_send_now {
-                should_send_with = Some(None);
-            }
         });
+
+    if trigger_start_voice {
+        start_live_voice_recording(ui, composer, state, backend, now);
+    } else if trigger_cancel_voice {
+        composer.cancel_voice_recording();
+        ui.ctx.request_repaint();
+    } else if trigger_send_voice {
+        stop_and_encode_voice_recording(ui, composer, state);
+    }
 
     if trigger_edit_last {
         composer.begin_edit_last_outgoing(state);
@@ -1473,6 +1897,263 @@ fn dispatch_composer_submit(
         state.new_chat_input.clear();
     }
     composer.edit.move_to_end("");
+    ui.ctx.request_repaint();
+}
+
+fn resolve_composer_target(
+    state: &UiState,
+) -> Result<(String, Vec<String>, Option<String>, Option<String>), &'static str> {
+    if state.composing_new_chat {
+        if state.new_chat_recipients.is_empty() {
+            return Err("Add at least one recipient first");
+        }
+        let recips = state.new_chat_recipients.clone();
+        let cid = if recips.len() == 1 {
+            recips[0].clone()
+        } else {
+            format!("group:{}", recips.join(","))
+        };
+        let gid = (recips.len() > 1).then(|| cid.clone());
+        Ok((cid, recips, gid, None))
+    } else if let Some(chat) = state.active_chat() {
+        Ok((
+            chat.id.clone(),
+            chat.participants.clone(),
+            chat.group_id.clone(),
+            chat.is_group.then(|| chat.display_title.clone()),
+        ))
+    } else {
+        Err("Select a conversation first")
+    }
+}
+
+fn start_live_voice_recording(
+    ui: &mut Ui,
+    composer: &mut ComposerState,
+    state: &UiState,
+    backend: &dyn BackendHandle,
+    now: f64,
+) {
+    if composer.voice_recording.is_some() || composer.voice_encoding {
+        return;
+    }
+    if let Err(msg) = resolve_composer_target(state) {
+        ui.ctx.toast(Some(Icon::Warning), msg);
+        return;
+    }
+    composer.plus_menu_open = false;
+    composer.effect_picker_open = false;
+    composer.stop_typing_if_needed(state, backend);
+
+    match VoiceRecorder::start(VoiceRecorderConfig::default()) {
+        Ok(recorder) => {
+            let meter_rx = recorder.meter_receiver().clone();
+            let reply_to_guid = state
+                .active_draft()
+                .and_then(|d| d.reply_to_guid.clone());
+            composer.voice_recording = Some(VoiceRecordSession {
+                source: VoiceCaptureSource::Live(recorder),
+                meter_rx,
+                waveform: [0.0; WAVEFORM_BARS],
+                elapsed_secs: 0.0,
+                started_at_s: now,
+                reply_to_guid,
+            });
+            ui.ctx.request_repaint();
+        }
+        Err(err) => {
+            log::warn!("Failed to start voice recording: {err}");
+            ui.ctx
+                .toast(Some(Icon::Warning), format!("Microphone unavailable: {err}"));
+            ui.ctx.request_repaint();
+        }
+    }
+}
+
+fn stop_and_encode_voice_recording(
+    ui: &mut Ui,
+    composer: &mut ComposerState,
+    state: &UiState,
+) {
+    let Some(session) = composer.voice_recording.take() else {
+        return;
+    };
+    let (chat_id, recipients, group_id, group_name) = match resolve_composer_target(state) {
+        Ok(target) => target,
+        Err(msg) => {
+            match session.source {
+                VoiceCaptureSource::Live(recorder) => recorder.cancel(),
+                #[cfg(test)]
+                VoiceCaptureSource::Mock { cancelled, .. } => {
+                    cancelled.store(true, Ordering::Release);
+                }
+            }
+            ui.ctx.toast(Some(Icon::Warning), msg);
+            ui.ctx.request_repaint();
+            return;
+        }
+    };
+
+    let reply_to_guid = state
+        .active_draft()
+        .and_then(|d| d.reply_to_guid.clone())
+        .or(session.reply_to_guid);
+    let tx = composer.voice_encode_tx.clone();
+    let waker = ui.ctx.waker();
+    composer.voice_encoding = true;
+
+    let spawn_res = std::thread::Builder::new()
+        .name("enclave-voice-encode".to_owned())
+        .spawn(move || {
+            let result = match session.source {
+                VoiceCaptureSource::Live(recorder) => match recorder.stop_and_encode() {
+                    Ok(rec) => match std::fs::read(&rec.path) {
+                        Ok(caf_bytes) if !caf_bytes.is_empty() => VoiceEncodeResult::Ready {
+                            caf_bytes,
+                            local_path: Some(rec.path),
+                            duration_secs: rec.duration.as_secs_f32(),
+                            waveform_peaks: rec.peaks,
+                            reply_to_guid,
+                            chat_id,
+                            recipients,
+                            group_id,
+                            group_name,
+                        },
+                        Ok(_) => VoiceEncodeResult::Failed("encoded audio file is empty".into()),
+                        Err(err) => {
+                            VoiceEncodeResult::Failed(format!("failed reading audio file: {err}"))
+                        }
+                    },
+                    Err(err) => VoiceEncodeResult::Failed(err.to_string()),
+                },
+                #[cfg(test)]
+                VoiceCaptureSource::Mock {
+                    caf_bytes,
+                    duration_secs,
+                    peaks,
+                    encode_gate,
+                    ..
+                } => {
+                    if let Some(gate) = encode_gate {
+                        let _ = gate.recv();
+                    }
+                    VoiceEncodeResult::Ready {
+                        caf_bytes,
+                        local_path: None,
+                        duration_secs,
+                        waveform_peaks: peaks,
+                        reply_to_guid,
+                        chat_id,
+                        recipients,
+                        group_id,
+                        group_name,
+                    }
+                }
+            };
+            let _ = tx.send(result);
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+
+    if let Err(err) = spawn_res {
+        composer.voice_encoding = false;
+        log::warn!("Failed to spawn voice encode thread: {err}");
+        ui.ctx
+            .toast(Some(Icon::Warning), "Voice message encode unavailable");
+    }
+    ui.ctx.request_repaint();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_voice_message_send(
+    ui: &mut Ui,
+    composer: &mut ComposerState,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    chat_id: String,
+    recipients: Vec<String>,
+    group_id: Option<String>,
+    group_name: Option<String>,
+    caf_bytes: Vec<u8>,
+    local_path: Option<PathBuf>,
+    duration_secs: f32,
+    waveform_peaks: Vec<f32>,
+    reply_to_guid: Option<String>,
+) {
+    composer.next_temp_seq += 1;
+    let client_temp_guid = format!("TEMP-LOCAL-{:06}", composer.next_temp_seq);
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+
+    let peaks = if waveform_peaks.is_empty() {
+        vec![0.25; WAVEFORM_BARS]
+    } else {
+        waveform_peaks
+    };
+
+    let optimistic_att = messages_types::StoredAttachment {
+        guid: format!("{client_temp_guid}-att-0"),
+        filename: Some("Audio Message.caf".to_owned()),
+        mime_type: Some(VOICE_CAF_MIME.to_owned()),
+        uti: Some(VOICE_CAF_UTI.to_owned()),
+        mmcs_url: None,
+        mmcs_owner: None,
+        size: Some(caf_bytes.len() as u64),
+        local_path: local_path.map(|p| p.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+
+    let optimistic_msg = messages_types::MessageItem {
+        guid: client_temp_guid.clone(),
+        chat_id: chat_id.clone(),
+        sender: state.self_handle.clone().unwrap_or_default(),
+        is_from_me: true,
+        timestamp_ns: Some(now_ns),
+        text: Some(format_duration_secs(duration_secs)),
+        subject: None,
+        rich_runs: Vec::new(),
+        reply_to_guid: reply_to_guid.clone(),
+        effect: None,
+        balloon: None,
+        link_preview_image_path: None,
+        attachments: vec![optimistic_att],
+        is_audio_message: true,
+        audio_peaks: Some(peaks.clone()),
+        active_reactions: Vec::new(),
+        edits: Vec::new(),
+        unsent: false,
+        delivery: messages_types::DeliveryStatus::Sending,
+        verified_pq3: true,
+        read_by: Vec::new(),
+    };
+    state
+        .messages_by_chat
+        .entry(chat_id.clone())
+        .or_default()
+        .push(optimistic_msg);
+
+    backend.send(BackendCommand::SendVoiceMessage {
+        client_temp_guid,
+        chat_id: chat_id.clone(),
+        recipients,
+        group_id,
+        group_name,
+        caf_bytes,
+        duration_secs,
+        waveform_peaks: peaks,
+        reply_to_guid,
+    });
+
+    state.active_draft_mut().reply_to_guid = None;
+    if state.composing_new_chat {
+        state.composing_new_chat = false;
+        state.selected_chat_id = Some(chat_id);
+        state.new_chat_recipients.clear();
+        state.new_chat_input.clear();
+    }
     ui.ctx.request_repaint();
 }
 

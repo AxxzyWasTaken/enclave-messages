@@ -309,6 +309,8 @@ impl EnclaveApp {
             {
                 self.tapback_overlay.reset();
                 handled = true;
+            } else if self.composer.cancel_voice_recording() {
+                handled = true;
             } else if self.composer.close_popovers() {
                 handled = true;
             } else if self.state.icloud_unlock_open && !self.state.pcs_recovery_running {
@@ -698,6 +700,22 @@ impl App for EnclaveApp {
             );
         }
 
+        // Dispatch one-shot `c = 103` Played receipts for newly started incoming audio messages.
+        for (chat_id, guid) in self.timeline.take_pending_played_receipts() {
+            let recipients = self
+                .state
+                .chats
+                .iter()
+                .find(|c| c.id == chat_id)
+                .map(|c| c.participants.clone())
+                .unwrap_or_else(|| vec![chat_id.clone()]);
+            backend.send(BackendCommand::SendPlayedReceipt {
+                chat_id,
+                recipients,
+                guid,
+            });
+        }
+
         // Wire Tapback context-menu "Replay Effect" request into ScreenEffectsEngine or TimelineState.
         if let Some(guid) = self.tapback_overlay.replay_effect_req.take() {
             let effect = self
@@ -856,6 +874,7 @@ impl App for EnclaveApp {
     }
 
     fn close_requested(&mut self, _ctx: &mut Context) -> bool {
+        self.composer.cancel_voice_recording();
         self.flush_prefs_now();
         if let Some(backend) = self.backend() {
             backend.send(BackendCommand::Shutdown);
@@ -1014,6 +1033,48 @@ mod tests {
         t += 0.016;
         run_frame(&mut app, &mut ctx, (640.0, 720.0), t, &[]);
         assert!(app.sidebar_modals.header.compact_show_back);
+    }
+
+    #[test]
+    fn app_dispatches_one_shot_played_receipt_when_timeline_audio_starts() {
+        let mock = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut app = EnclaveApp::with_backend(Box::new(mock), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        let mut t = 0.016;
+        app.state.selected_chat_id = Some(MOCK_GROUP_CHAT.to_owned());
+        if let Some(b) = app.backend() {
+            b.request_chat_history(MOCK_GROUP_CHAT);
+        }
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+
+        // Simulate audio pill queuing Played receipt for incoming group voice message.
+        assert!(
+            app.timeline
+                .audio
+                .queue_played_receipt(MOCK_GROUP_CHAT, "MSG-GRP-AUDIO")
+        );
+        // Duplicate queue for same GUID is ignored.
+        assert!(
+            !app.timeline
+                .audio
+                .queue_played_receipt(MOCK_GROUP_CHAT, "MSG-GRP-AUDIO")
+        );
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+
+        let msg = app
+            .state
+            .message_by_guid(MOCK_GROUP_CHAT, "MSG-GRP-AUDIO")
+            .expect("incoming audio message present");
+        assert!(
+            matches!(msg.delivery, messages_types::DeliveryStatus::Played { .. }),
+            "EnclaveApp must dispatch SendPlayedReceipt and mark incoming audio Played"
+        );
     }
 }
 
