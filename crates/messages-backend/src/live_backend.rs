@@ -68,6 +68,7 @@ use crate::contacts::{
 };
 use crate::daemon::GuiLeaseGuard;
 use crate::desktop::{DesktopNotifier, ensure_dir_0700, load_ui_prefs, write_atomic_0600};
+use crate::diagnostics::guid_prefix;
 
 const MSG_ZONE: &str = "messageManateeZone";
 const ATTACHMENTS_DIRNAME: &str = "attachments";
@@ -791,6 +792,7 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                log::warn!("APNs connect failed: {err}");
                 self.handle_transport_drop(&err.to_string());
             }
         }
@@ -819,6 +821,7 @@ impl BackendWorker {
                     self.next_reconnect_at = None;
                     self.last_keepalive_at = Instant::now();
                     if token_changed {
+                        log::warn!("APNs rotated push token on reconnect; IDS re-registration may be required");
                         self.emit(BackendEvent::Toast {
                             is_warning: true,
                             message: "APNs rotated push token; IDS re-registration may be required"
@@ -837,6 +840,11 @@ impl BackendWorker {
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         let backoff_secs = (1u64 << self.reconnect_attempt.min(5)).min(30);
         self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
+        log::warn!(
+            "APNs transport drop (attempt={}, backoff={}s): {error}",
+            self.reconnect_attempt,
+            backoff_secs
+        );
         self.emit(BackendEvent::ConnectionChanged(
             ConnectionState::Reconnecting {
                 attempt: self.reconnect_attempt,
@@ -961,6 +969,7 @@ impl BackendWorker {
                 if let Some(partial) = store {
                     self.merge_synced_cloud_store(partial, &[]);
                 }
+                log::error!("CloudKit sync failed: {error}");
                 let msg = format!("CloudKit sync error: {error}");
                 self.emit(BackendEvent::CloudKitSyncProgress {
                     synced_messages: self.store.message_count(),
@@ -1059,11 +1068,19 @@ impl BackendWorker {
                     log::debug!(
                         "Skipping CloudKit attachment {attachment_guid} with no asset field"
                     );
-                } else if !is_prefetch {
-                    self.emit(BackendEvent::Toast {
-                        is_warning: true,
-                        message: format!("Attachment download failed: {error}"),
-                    });
+                } else {
+                    log::warn!(
+                        "DownloadAttachment failed (msg={}, att={}, prefetch={}): {error}",
+                        guid_prefix(&msg_guid),
+                        guid_prefix(&attachment_guid),
+                        is_prefetch
+                    );
+                    if !is_prefetch {
+                        self.emit(BackendEvent::Toast {
+                            is_warning: true,
+                            message: format!("Attachment download failed: {error}"),
+                        });
+                    }
                 }
             }
             BgResult::VideoThumbReady {
@@ -1153,6 +1170,9 @@ impl BackendWorker {
                 needs_backup_password,
             } => {
                 self.apple_import_running = false;
+                log::warn!(
+                    "ImportAppleMessages failed (needs_password={needs_backup_password}): {error}"
+                );
                 self.emit(BackendEvent::AppleImportFinished {
                     ok: false,
                     summary: error.clone(),
@@ -1441,6 +1461,7 @@ impl BackendWorker {
                     });
                 }
                 Err(err) => {
+                    log::warn!("ImportVCard failed: {err}");
                     self.emit(BackendEvent::Toast {
                         is_warning: true,
                         message: format!("vCard import failed: {err}"),
@@ -1543,6 +1564,7 @@ impl BackendWorker {
                 self.attempt_connect();
             }
             Err(err) => {
+                log::error!("RegisterAllHandles failed: {err}");
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
                     message: format!("Sync all handles failed: {err}"),
@@ -1596,6 +1618,10 @@ impl BackendWorker {
 
     fn cmd_send_message(&mut self, req: SendMessageReq) {
         let Some(handle) = self.self_handle.clone() else {
+            log::warn!(
+                "SendMessage rejected (guid={}): account not configured",
+                guid_prefix(&req.client_temp_guid)
+            );
             self.emit(BackendEvent::MessageSendFailed {
                 chat_id: req.chat_id,
                 guid: req.client_temp_guid,
@@ -1604,6 +1630,10 @@ impl BackendWorker {
             return;
         };
         if self.bundle.is_none() {
+            log::warn!(
+                "SendMessage rejected (guid={}): not connected to iMessage",
+                guid_prefix(&req.client_temp_guid)
+            );
             self.emit(BackendEvent::MessageSendFailed {
                 chat_id: req.chat_id,
                 guid: req.client_temp_guid,
@@ -1860,7 +1890,10 @@ impl BackendWorker {
             }
             Err(err) => {
                 let err_str = err.to_string();
-                log::warn!("SendMessage failed: {err_str}");
+                log::error!(
+                    "SendMessage failed (guid={}): {err_str}",
+                    guid_prefix(&req.client_temp_guid)
+                );
                 if matches!(
                     err,
                     IMessageError::Apns(_) | IMessageError::Network(_) | IMessageError::Io(_)
@@ -1942,6 +1975,10 @@ impl BackendWorker {
                 self.persist_messenger_state();
             }
             Err(err) => {
+                log::warn!(
+                    "SendReaction failed (target={}): {err}",
+                    guid_prefix(&target_guid)
+                );
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
                     message: format!("Tapback failed: {err}"),
@@ -1993,6 +2030,10 @@ impl BackendWorker {
                 self.persist_messenger_state();
             }
             Err(err) => {
+                log::warn!(
+                    "EditMessage failed (target={}): {err}",
+                    guid_prefix(&target_guid)
+                );
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
                     message: format!("Edit failed: {err}"),
@@ -2035,6 +2076,10 @@ impl BackendWorker {
                 self.persist_messenger_state();
             }
             Err(err) => {
+                log::warn!(
+                    "UnsendMessage failed (target={}): {err}",
+                    guid_prefix(&target_guid)
+                );
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
                     message: format!("Unsend failed: {err}"),
@@ -2164,6 +2209,7 @@ impl BackendWorker {
                     });
                 }
                 Err(err) => {
+                    log::warn!("QueryHandle failed: {err}");
                     self.emit(BackendEvent::HandleReachability {
                         uri,
                         state: ReachabilityState::Error(err.to_string()),
@@ -2281,6 +2327,11 @@ impl BackendWorker {
             .cloned()
             .or_else(|| stored_att_clone.as_ref().and_then(reconstruct_attachment_xml));
         let Some(att_xml) = att_xml else {
+            log::warn!(
+                "DownloadAttachment metadata unavailable (msg={}, att={})",
+                guid_prefix(&msg_guid),
+                guid_prefix(&attachment_guid)
+            );
             self.emit(BackendEvent::Toast {
                 is_warning: true,
                 message: "Attachment download metadata unavailable for this message".to_owned(),
@@ -2321,6 +2372,11 @@ impl BackendWorker {
             Ok(auth) => auth,
             Err(err) => {
                 self.in_flight_downloads.remove(&dedup_key);
+                log::error!(
+                    "DownloadAttachment MMCS auth failed (msg={}, att={}): {err}",
+                    guid_prefix(&msg_guid),
+                    guid_prefix(&attachment_guid)
+                );
                 append_redacted_wire_error(
                     &self.state_dir,
                     151,
@@ -2395,6 +2451,11 @@ impl BackendWorker {
             });
         if let Err(err) = spawn_res {
             self.in_flight_downloads.remove(&dedup_key);
+            log::error!(
+                "DownloadAttachment thread spawn failed (msg={}, att={}): {err}",
+                guid_prefix(&msg_guid),
+                guid_prefix(&attachment_guid)
+            );
             self.emit(BackendEvent::AttachmentProgress {
                 msg_guid,
                 attachment_guid,
@@ -2464,6 +2525,7 @@ impl BackendWorker {
             });
         if let Err(err) = spawn_res {
             self.apple_import_running = false;
+            log::error!("ImportAppleMessages thread spawn failed: {err}");
             let msg = format!("Failed to start Apple Messages import thread: {err}");
             self.emit(BackendEvent::AppleImportFinished {
                 ok: false,
@@ -2523,6 +2585,7 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                log::warn!("RenameGroup failed: {err}");
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
                     message: format!("Group rename failed: {err}"),
@@ -2600,6 +2663,7 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                log::warn!("UpdateGroupParticipants failed: {err}");
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
                     message: format!("Updating participants failed: {err}"),
@@ -2705,6 +2769,7 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                log::warn!("SetGroupPhoto failed: {err}");
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
                     message: format!("Group photo update failed: {err}"),
@@ -2781,37 +2846,54 @@ impl BackendWorker {
                         let mut local_path: Option<String> = None;
                         if should_auto_dl {
                             if let Some(bundle) = self.bundle.as_mut() {
-                                if let Ok(bytes) =
-                                    bundle.messenger.download_attachment(att, &mmcs_cfg)
-                                {
-                                    if let Ok(saved_path) = save_downloaded_attachment(
-                                        &att_dir, &msg_guid, idx, &att.name, &bytes,
-                                    ) {
-                                        let final_path = maybe_convert_heic_to_png(
-                                            &saved_path,
-                                            att.mime_type.as_deref(),
-                                            &bytes,
-                                        );
-                                        local_path =
-                                            Some(final_path.to_string_lossy().into_owned());
-                                        if is_video_path_or_mime(
-                                            &final_path,
-                                            att.mime_type.as_deref(),
+                                match bundle.messenger.download_attachment(att, &mmcs_cfg) {
+                                    Ok(bytes) => {
+                                        match save_downloaded_attachment(
+                                            &att_dir, &msg_guid, idx, &att.name, &bytes,
                                         ) {
-                                            let _ = self.media_tx.send(
-                                                MediaJob::GenerateVideoThumb {
+                                            Ok(saved_path) => {
+                                                let final_path = maybe_convert_heic_to_png(
+                                                    &saved_path,
+                                                    att.mime_type.as_deref(),
+                                                    &bytes,
+                                                );
+                                                local_path = Some(
+                                                    final_path.to_string_lossy().into_owned(),
+                                                );
+                                                if is_video_path_or_mime(
+                                                    &final_path,
+                                                    att.mime_type.as_deref(),
+                                                ) {
+                                                    let _ = self.media_tx.send(
+                                                        MediaJob::GenerateVideoThumb {
+                                                            msg_guid: msg_guid.clone(),
+                                                            attachment_guid: att_guid.clone(),
+                                                            video_path: final_path.clone(),
+                                                            mime_type: att.mime_type.clone(),
+                                                        },
+                                                    );
+                                                }
+                                                self.emit(BackendEvent::AttachmentReady {
                                                     msg_guid: msg_guid.clone(),
                                                     attachment_guid: att_guid.clone(),
-                                                    video_path: final_path.clone(),
-                                                    mime_type: att.mime_type.clone(),
-                                                },
-                                            );
+                                                    local_path: final_path,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                log::warn!(
+                                                    "AutoDownloadAttachment save failed (msg={}, att={}): {err}",
+                                                    guid_prefix(&msg_guid),
+                                                    guid_prefix(&att_guid)
+                                                );
+                                            }
                                         }
-                                        self.emit(BackendEvent::AttachmentReady {
-                                            msg_guid: msg_guid.clone(),
-                                            attachment_guid: att_guid.clone(),
-                                            local_path: final_path,
-                                        });
+                                    }
+                                    Err(err) => {
+                                        log::warn!(
+                                            "AutoDownloadAttachment MMCS failed (msg={}, att={}): {err}",
+                                            guid_prefix(&msg_guid),
+                                            guid_prefix(&att_guid)
+                                        );
                                     }
                                 }
                             }
@@ -3222,6 +3304,10 @@ impl BackendWorker {
                 }
                 ReceivedEvent::SendConfirm { uuid, status } => {
                     if status != 0 {
+                        log::error!(
+                            "SendConfirm delivery failed (guid={}, status={status})",
+                            uuid.as_deref().map(guid_prefix).unwrap_or("-")
+                        );
                         if let Some(u) = uuid {
                             if let Some(msg) = self.store.get_message(&u) {
                                 self.emit(BackendEvent::MessageSendFailed {
@@ -3239,6 +3325,10 @@ impl BackendWorker {
                     error,
                 } => {
                     let detail = error.unwrap_or_else(|| format!("status={status:?}"));
+                    log::error!(
+                        "Received wire Error (guid={}, status={status:?}): {detail}",
+                        for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
+                    );
                     if let Some(u) = for_uuid {
                         if let Some(msg) = self.store.get_message(&u) {
                             self.emit(BackendEvent::MessageSendFailed {
@@ -3310,6 +3400,7 @@ impl BackendWorker {
                 });
             }
             Err(err) => {
+                log::warn!("ListEscrowDevices failed: {err}");
                 self.emit(BackendEvent::EscrowDevicesListed {
                     devices: Vec::new(),
                     error: Some(err.to_string()),
@@ -3394,6 +3485,7 @@ impl BackendWorker {
                 } else {
                     format!("{err}")
                 };
+                log::warn!("PcsRecovery failed (needs_pw={needs_pw}): {err}");
                 self.emit(BackendEvent::PcsRecoveryFinished {
                     ok: false,
                     message: msg.clone(),
@@ -3687,6 +3779,7 @@ impl BackendWorker {
         }
         let key_path = pcs_messages3_path(&self.state_dir);
         if !key_path.exists() {
+            log::warn!("CloudKitSync skipped: PCS Messages3 key missing");
             let msg = format!(
                 "PCS Messages3 key not found at {} — unlock iCloud Keychain to sync history",
                 key_path.display()
@@ -3771,6 +3864,7 @@ impl BackendWorker {
                 ));
             }
             Err(err) => {
+                log::warn!("SetupProvisionAdi failed: {err}");
                 self.emit(BackendEvent::SetupStepChanged(
                     SetupStep::AppleIdCredentials {
                         adi_ready: false,
@@ -3831,6 +3925,7 @@ impl BackendWorker {
             }
             Err(err) => {
                 self.pending_2fa.clear();
+                log::warn!("SetupSignIn failed: {err}");
                 self.emit(BackendEvent::SetupStepChanged(
                     SetupStep::AppleIdCredentials {
                         adi_ready: true,
@@ -3878,6 +3973,7 @@ impl BackendWorker {
                 self.advance_to_handle_selection(&email);
             }
             Err(err) => {
+                log::warn!("SetupSubmit2fa failed: {err}");
                 self.emit(BackendEvent::SetupStepChanged(SetupStep::TwoFactorCode {
                     email,
                     error: Some(format!("2FA verification failed: {err}")),
@@ -3992,6 +4088,7 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                log::error!("SetupCompleteRegistration failed: {err}");
                 self.emit(BackendEvent::SetupStepChanged(
                     SetupStep::SelectHandleAndRegister {
                         candidate_handles: vec![norm_handle],

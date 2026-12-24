@@ -17,7 +17,8 @@ use rust_glass::prelude::{
 };
 
 use crate::helpers::{
-    color_seed_for, modal_card_fill, modal_card_stroke, truncate_chars, try_texture,
+    color_seed_for, modal_card_fill, modal_card_stroke, open_local_file, truncate_chars,
+    try_texture,
 };
 
 /// Persistent UI controller state for the Liquid Glass Settings Modal.
@@ -36,6 +37,8 @@ pub struct SettingsModalState {
     pub form_avatar_path: Option<PathBuf>,
     /// Masked encrypted iPhone backup password (zeroized immediately on submit or close).
     pub apple_backup_password: String,
+    /// One-shot flag set when the user clicks "Copy Recent Log" in Account & Doctor.
+    pub copy_diagnostic_log_req: bool,
 }
 
 impl Drop for SettingsModalState {
@@ -126,6 +129,8 @@ pub fn paint_settings_modal(
     let mut submit_apple_backup_password = false;
     let mut trigger_doctor = false;
     let mut trigger_register_all = false;
+    let mut copy_diagnostic_log = false;
+    let mut open_diagnostic_log = false;
     let mut sync_icloud_contacts = false;
     let mut import_vcard = false;
     let mut pick_contact_avatar = false;
@@ -245,6 +250,8 @@ pub fn paint_settings_modal(
                     &mut trigger_doctor,
                     &mut trigger_register_all,
                     &mut open_wizard,
+                    &mut copy_diagnostic_log,
+                    &mut open_diagnostic_log,
                 ),
             }
         });
@@ -317,6 +324,18 @@ pub fn paint_settings_modal(
     if trigger_register_all {
         backend.send(BackendCommand::RegisterAllHandles);
         ctx.toast(Some(Icon::Info), "Syncing all confirmed iMessage handles…");
+    }
+    if copy_diagnostic_log {
+        modal_state.copy_diagnostic_log_req = true;
+    }
+    if open_diagnostic_log {
+        if let Some(path) = state.diagnostic_log_path.as_deref() {
+            if path.exists() {
+                open_local_file(path);
+            } else {
+                ctx.toast(Some(Icon::Info), "Diagnostic log file not created yet");
+            }
+        }
     }
     if sync_icloud_contacts {
         backend.send(BackendCommand::SyncICloudContacts);
@@ -956,6 +975,7 @@ fn paint_icloud_tab(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_doctor_tab(
     ui: &mut Ui,
     state: &mut UiState,
@@ -963,6 +983,8 @@ fn paint_doctor_tab(
     trigger_doctor: &mut bool,
     trigger_register_all: &mut bool,
     open_wizard: &mut bool,
+    copy_diagnostic_log: &mut bool,
+    open_diagnostic_log: &mut bool,
 ) {
     let doc = &state.doctor;
 
@@ -1105,6 +1127,96 @@ fn paint_doctor_tab(
             *trigger_register_all = true;
         }
     });
+
+    // Flat shape-filled Diagnostic Log card (0 nested glass, 0 extra GPU passes).
+    settings_card(ui, tokens, "Diagnostic Log", |ui| {
+        let display_path = state
+            .diagnostic_log_path
+            .as_deref()
+            .map(format_compact_path)
+            .unwrap_or_else(|| "In-memory only (mock mode)".to_owned());
+        doctor_row(
+            ui,
+            "Log File",
+            &display_path,
+            ui.surface.secondary_color(),
+        );
+
+        let err_count = state.diagnostic_error_count;
+        let err_label = if err_count == 1 {
+            "1 warning/error this session".to_owned()
+        } else {
+            format!("{err_count} warnings/errors this session")
+        };
+        let err_color = if err_count == 0 {
+            tokens.pq3_verified_pill_fg
+        } else {
+            tokens.status_warning
+        };
+        doctor_row(ui, "Session Status", &err_label, err_color);
+
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            let copy_resp = ui.add(Button::new("Copy Recent Log").icon(Icon::Copy).small());
+            state.marks.set("doctor_copy_log_btn", copy_resp.rect);
+            if copy_resp.clicked {
+                *copy_diagnostic_log = true;
+            }
+            let can_open = state.diagnostic_log_path.is_some();
+            ui.add_enabled(can_open, |ui| {
+                let open_resp = ui.add(Button::new("Open Log").icon(Icon::Folder).small());
+                state.marks.set("doctor_open_log_btn", open_resp.rect);
+                if open_resp.clicked {
+                    *open_diagnostic_log = true;
+                }
+            });
+        });
+
+        if state.diagnostic_recent_errors.is_empty() {
+            ui.caption("No errors logged this session");
+        } else {
+            let preview_lines: Vec<&str> = state
+                .diagnostic_recent_errors
+                .iter()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(String::as_str)
+                .collect();
+            let line_h = 15.0;
+            let box_h = preview_lines.len() as f32 * line_h + 12.0;
+            let box_r = ui.allocate(vec2(ui.available_width(), box_h));
+            let inset_bg = if tokens.dark {
+                Color::black(0.24)
+            } else {
+                Color::black(0.045)
+            };
+            ui.painter().fill(box_r, Corner::Radius(10.0), inset_bg);
+            ui.painter()
+                .stroke(box_r, Corner::Radius(10.0), 0.75, modal_card_stroke(tokens));
+            let style = TextStyle::new(10.5).mono();
+            let sc = ui.surface.secondary_color();
+            for (idx, line) in preview_lines.iter().enumerate() {
+                let clipped = truncate_chars(line, 74);
+                let tl = ui.layout_text(&clipped, &style);
+                let y = box_r.min.y + 6.0 + idx as f32 * line_h;
+                ui.painter().text(vec2(box_r.min.x + 8.0, y), &tl, sc);
+            }
+        }
+    });
+}
+
+fn format_compact_path(path: &std::path::Path) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            if let Ok(rel) = path.strip_prefix(&home) {
+                return format!("~/{}", rel.display());
+            }
+        }
+    }
+    path.display().to_string()
 }
 
 fn settings_card(ui: &mut Ui, tokens: &ThemeTokens, title: &str, f: impl FnOnce(&mut Ui)) {

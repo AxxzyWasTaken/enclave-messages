@@ -4,6 +4,7 @@
 pub mod contacts;
 pub mod daemon;
 pub mod desktop;
+pub mod diagnostics;
 pub mod live_backend;
 
 pub use contacts::{
@@ -17,6 +18,11 @@ pub use daemon::{
 pub use desktop::{
     DesktopNotifier, PersistedUiPrefs, UI_STATE_FILENAME, load_ui_prefs, save_ui_prefs,
     ui_prefs_path,
+};
+pub use diagnostics::{
+    DEFAULT_LOG_FILTER, ENCLAVE_LOG_BACKUP_FILENAME, ENCLAVE_LOG_FILENAME, MAX_LOG_FILE_BYTES,
+    enclave_log_path, init_logging, install_panic_hook, recent_error_lines, redact_log_message,
+    tail_enclave_log, tail_log_file, total_error_count,
 };
 pub use live_backend::{
     LiveImsgBackend, compute_audio_peaks, compute_doctor_report, parse_reaction_label,

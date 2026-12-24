@@ -245,6 +245,9 @@ pub struct UiState {
     pub apple_import_needs_password: bool,
     pub apple_import_copy_attachments: bool,
     pub apple_import_pending_path: Option<PathBuf>,
+    pub diagnostic_log_path: Option<PathBuf>,
+    pub diagnostic_recent_errors: Vec<String>,
+    pub diagnostic_error_count: usize,
     pub marks: Marks,
 }
 
@@ -301,6 +304,9 @@ impl Default for UiState {
             apple_import_needs_password: false,
             apple_import_copy_attachments: false,
             apple_import_pending_path: None,
+            diagnostic_log_path: None,
+            diagnostic_recent_errors: Vec::new(),
+            diagnostic_error_count: 0,
             marks: Marks::default(),
         }
     }

@@ -25,6 +25,7 @@ use crate::contacts::ContactsStore;
 use crate::desktop::{
     DesktopNotifier, ensure_dir_0700, load_ui_prefs, ui_prefs_path, write_atomic_0600,
 };
+use crate::diagnostics::guid_prefix;
 use crate::live_backend::{
     CourierBundle, KEEPALIVE_INTERVAL, append_redacted_wire_error, base64_encode_standard,
     has_courier_credentials, hex_encode, is_handle_in_set, load_self_aliases,
@@ -906,6 +907,23 @@ impl ActiveDaemonState {
                     if self.store.apply_event(&ev) {
                         mutated = true;
                     }
+                }
+                ReceivedEvent::SendConfirm { uuid, status } if status != 0 => {
+                    log::error!(
+                        "Daemon SendConfirm delivery failed (guid={}, status={status})",
+                        uuid.as_deref().map(guid_prefix).unwrap_or("-")
+                    );
+                }
+                ReceivedEvent::Error {
+                    for_uuid,
+                    status,
+                    error,
+                } => {
+                    let detail = error.unwrap_or_else(|| format!("status={status:?}"));
+                    log::error!(
+                        "Daemon received wire Error (guid={}, status={status:?}): {detail}",
+                        for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
+                    );
                 }
                 ReceivedEvent::DecodeError {
                     command,

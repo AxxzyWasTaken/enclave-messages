@@ -523,6 +523,7 @@ impl App for EnclaveApp {
                 let dir = live.state_dir().to_path_buf();
                 let prefs = load_ui_prefs(&dir);
                 prefs.apply_to_ui_state(&mut self.state);
+                self.state.diagnostic_log_path = Some(messages_backend::enclave_log_path(&dir));
                 self.state_dir = Some(dir);
                 self.backend = BackendSlot::Ready(Box::new(live));
             }
@@ -751,6 +752,15 @@ impl App for EnclaveApp {
             &glass,
             viewport,
         );
+        if self.state.settings_open && self.sidebar_modals.settings.active_tab == 3 {
+            let err_total = messages_backend::total_error_count();
+            if err_total != self.state.diagnostic_error_count
+                || (err_total > 0 && self.state.diagnostic_recent_errors.is_empty())
+            {
+                self.state.diagnostic_error_count = err_total;
+                self.state.diagnostic_recent_errors = messages_backend::recent_error_lines(4);
+            }
+        }
         paint_settings_modal(
             ctx,
             &mut self.sidebar_modals.settings,
@@ -761,6 +771,28 @@ impl App for EnclaveApp {
             &glass,
             viewport,
         );
+        if self.sidebar_modals.settings.copy_diagnostic_log_req {
+            self.sidebar_modals.settings.copy_diagnostic_log_req = false;
+            let text = if let Some(dir) =
+                (!self.is_mock).then_some(self.state_dir.as_deref()).flatten()
+            {
+                let tail = messages_backend::tail_enclave_log(dir, 120);
+                if tail.is_empty() {
+                    messages_backend::recent_error_lines(120).join("\n")
+                } else {
+                    tail
+                }
+            } else {
+                messages_backend::recent_error_lines(120).join("\n")
+            };
+            let payload = if text.trim().is_empty() {
+                "No diagnostic log entries recorded yet.".to_owned()
+            } else {
+                text
+            };
+            ctx.copy_text(payload);
+            ctx.toast(Some(Icon::Check), "Copied recent diagnostic log");
+        }
         paint_setup_wizard(
             ctx,
             &mut self.sidebar_modals.setup_wizard,

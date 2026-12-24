@@ -11,6 +11,8 @@ use rust_glass::prelude::{Options, run};
 
 use crate::app::EnclaveApp;
 
+const DEFAULT_LOGS_LINES: usize = 80;
+
 const HELP_TEXT: &str = "\
 Enclave — Pure-Rust macOS 26 Tahoe Liquid Glass iMessage client
 
@@ -22,6 +24,7 @@ OPTIONS:
     --daemon                   Run headless zero-GPU background sync & notification daemon
     --mock                     Run interactive desktop window backed by offline MockBackend
     --state-dir <PATH>         Override imsg state directory (default: ~/.local/share/imsg)
+    --logs [N]                 Print the last N lines of enclave.log (default: 80) and exit
     --qa-capture <DIR>         Run 12-shot headless Visual QA capture & exit-gate assertions
     --showcase-frames <DIR>    Export headless stills & animated 30fps showcase PNG sequences
     -h, --help                 Print this help message
@@ -33,20 +36,43 @@ struct CliArgs {
     daemon: bool,
     mock: bool,
     state_dir: Option<PathBuf>,
+    logs_lines: Option<usize>,
     qa_capture: Option<PathBuf>,
     showcase_frames: Option<PathBuf>,
     show_help: bool,
 }
 
+fn parse_logs_count(raw: &str) -> Result<usize, String> {
+    let n = raw
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --logs line count '{raw}' (expected a positive integer)"))?;
+    if n == 0 {
+        return Err("--logs line count must be at least 1".to_owned());
+    }
+    Ok(n)
+}
+
 fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
     let mut args = CliArgs::default();
-    let mut it = iter.into_iter().skip(1);
+    let mut it = iter.into_iter().skip(1).peekable();
     while let Some(arg) = it.next() {
+        if let Some(raw_n) = arg.strip_prefix("--logs=") {
+            args.logs_lines = Some(parse_logs_count(raw_n)?);
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => args.show_help = true,
             "--setup" => args.open_setup = true,
             "--daemon" => args.daemon = true,
             "--mock" => args.mock = true,
+            "--logs" => {
+                if it.peek().is_some_and(|next| !next.starts_with('-')) {
+                    let val = it.next().expect("peeked Some");
+                    args.logs_lines = Some(parse_logs_count(&val)?);
+                } else {
+                    args.logs_lines = Some(DEFAULT_LOGS_LINES);
+                }
+            }
             "--state-dir" => {
                 let val = it
                     .next()
@@ -73,10 +99,31 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     Ok(args)
 }
 
-fn init_logging() {
-    let env = env_logger::Env::default()
-        .default_filter_or("warn,enclave_messages=info,messages_backend=info");
-    env_logger::Builder::from_env(env).init();
+fn print_diagnostic_logs(state_dir_override: Option<PathBuf>, max_lines: usize) -> ExitCode {
+    let state_dir = messages_backend::resolve_state_dir(state_dir_override);
+    let enclave_path = messages_backend::enclave_log_path(&state_dir);
+    let enclave_tail = messages_backend::tail_enclave_log(&state_dir, max_lines);
+
+    println!("=== {} (last {max_lines} lines) ===", enclave_path.display());
+    if enclave_tail.is_empty() {
+        println!("(no log entries yet)");
+    } else {
+        println!("{enclave_tail}");
+    }
+
+    let wire_path = state_dir.join("wire_errors.log");
+    if wire_path.exists() {
+        if let Ok(wire_tail) = messages_backend::tail_log_file(&wire_path, max_lines) {
+            if !wire_tail.is_empty() {
+                println!(
+                    "\n=== {} (last {max_lines} lines) ===",
+                    wire_path.display()
+                );
+                println!("{wire_tail}");
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn configure_vulkan_env() {
@@ -112,11 +159,17 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if let Some(max_lines) = cli.logs_lines {
+        return print_diagnostic_logs(cli.state_dir, max_lines);
+    }
+
     if cli.daemon {
-        init_logging();
-        return match messages_backend::run_sync_daemon(cli.state_dir) {
+        let state_dir = messages_backend::resolve_state_dir(cli.state_dir);
+        messages_backend::init_logging(Some(&state_dir), "daemon");
+        return match messages_backend::run_sync_daemon(Some(state_dir)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
+                log::error!("enclave-messages --daemon failed: {err}");
                 eprintln!("enclave-messages --daemon failed: {err}");
                 ExitCode::FAILURE
             }
@@ -124,9 +177,9 @@ fn main() -> ExitCode {
     }
 
     configure_vulkan_env();
-    init_logging();
 
     if let Some(dir) = cli.qa_capture {
+        messages_backend::init_logging(None, "qa");
         return match qa_harness::run_qa_capture(&dir) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -137,6 +190,7 @@ fn main() -> ExitCode {
     }
 
     if let Some(dir) = cli.showcase_frames {
+        messages_backend::init_logging(None, "showcase");
         return match qa_harness::run_showcase_frames(&dir) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -147,12 +201,15 @@ fn main() -> ExitCode {
     }
 
     let app = if cli.mock {
+        messages_backend::init_logging(None, "mock");
         log::info!("Starting Enclave in interactive --mock mode");
         EnclaveApp::with_backend(Box::new(MockBackend::new()), cli.state_dir, true, false)
             .with_setup_wizard(cli.open_setup)
     } else {
+        let resolved_state_dir = messages_backend::resolve_state_dir(cli.state_dir.clone());
+        messages_backend::init_logging(Some(&resolved_state_dir), "gui");
         log::info!("Starting Enclave in live enclave-imsg mode");
-        EnclaveApp::new_live(cli.state_dir).with_setup_wizard(cli.open_setup)
+        EnclaveApp::new_live(Some(resolved_state_dir)).with_setup_wizard(cli.open_setup)
     };
 
     let options = Options {
@@ -187,6 +244,7 @@ mod tests {
                 && !def.mock
                 && !def.show_help
                 && def.state_dir.is_none()
+                && def.logs_lines.is_none()
                 && def.qa_capture.is_none()
                 && def.showcase_frames.is_none()
         );
@@ -242,6 +300,41 @@ mod tests {
             Some(PathBuf::from("/tmp/showcase-out"))
         );
 
+        let logs_default = parse_args(["enclave-messages".into(), "--logs".into()]).unwrap();
+        assert_eq!(logs_default.logs_lines, Some(DEFAULT_LOGS_LINES));
+
+        let logs_explicit = parse_args([
+            "enclave-messages".into(),
+            "--logs".into(),
+            "25".into(),
+            "--state-dir".into(),
+            "/tmp/imsg-logs".into(),
+        ])
+        .unwrap();
+        assert_eq!(logs_explicit.logs_lines, Some(25));
+        assert_eq!(
+            logs_explicit.state_dir,
+            Some(PathBuf::from("/tmp/imsg-logs"))
+        );
+
+        let logs_before_flag = parse_args([
+            "enclave-messages".into(),
+            "--logs".into(),
+            "--state-dir".into(),
+            "/tmp/imsg-logs2".into(),
+        ])
+        .unwrap();
+        assert_eq!(logs_before_flag.logs_lines, Some(DEFAULT_LOGS_LINES));
+        assert_eq!(
+            logs_before_flag.state_dir,
+            Some(PathBuf::from("/tmp/imsg-logs2"))
+        );
+
+        let logs_eq = parse_args(["enclave-messages".into(), "--logs=40".into()]).unwrap();
+        assert_eq!(logs_eq.logs_lines, Some(40));
+
+        assert!(parse_args(["enclave-messages".into(), "--logs".into(), "0".into()]).is_err());
+        assert!(parse_args(["enclave-messages".into(), "--logs".into(), "abc".into()]).is_err());
         assert!(parse_args(["enclave-messages".into(), "--bogus".into()]).is_err());
     }
 }
