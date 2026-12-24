@@ -18,7 +18,10 @@ use imsg::apns::{
 use imsg::aurora_baa::AuroraBaaClient;
 use imsg::balloons::{ParsedBalloon, classify_balloon};
 use imsg::client::{AuthOutcome, Client};
-use imsg::cloud_records::sync_messages_from_icloud;
+use imsg::cloud_records::{
+    ATTACHMENT_MANATEE_ZONE, CLOUD_ENRICHMENT_VERSION, sync_messages_from_icloud,
+    sync_recent_messages_fast,
+};
 use imsg::csr::{IdsRegistrationRsaKeyPair, cert_validity_unix};
 use imsg::error::{IMessageError, Result as ImsgResult};
 use imsg::ids::{
@@ -580,7 +583,13 @@ impl BackendWorker {
         match msg {
             WorkerMsg::RequestChatHistory(chat_id) => {
                 let messages = self.project_chat_messages(&chat_id);
-                self.emit(BackendEvent::ChatMessagesLoaded { chat_id, messages });
+                self.emit(BackendEvent::ChatMessagesLoaded {
+                    chat_id: chat_id.clone(),
+                    messages,
+                });
+                if pcs_messages3_path(&self.state_dir).exists() {
+                    self.prefetch_recent_cloud_images(&chat_id, 4);
+                }
             }
             WorkerMsg::Command(cmd) => self.handle_command(cmd),
         }
@@ -1403,7 +1412,8 @@ impl BackendWorker {
         msg_guid: String,
         attachment_guid: String,
     ) {
-        // Return immediately if already cached on disk.
+        // Return immediately if already cached on disk, and detect CloudKit-backed attachments.
+        let mut cloudkit_locator: Option<(String, String, Option<String>, Option<String>)> = None;
         if let Some(msg) = self.store.get_message(&msg_guid) {
             if let Some(att) = msg.attachments.iter().find(|a| a.guid == attachment_guid) {
                 if let Some(existing_path) = att.local_path.as_deref() {
@@ -1417,7 +1427,60 @@ impl BackendWorker {
                         return;
                     }
                 }
+                if let Some(url) = att.mmcs_url.as_deref() {
+                    if let Some(rest) = url.strip_prefix("cloudkit:") {
+                        if let Some((zone_name, rec_name)) = rest.split_once(':') {
+                            cloudkit_locator = Some((
+                                zone_name.to_string(),
+                                rec_name.to_string(),
+                                att.filename.clone(),
+                                att.mime_type.clone(),
+                            ));
+                        }
+                    }
+                }
             }
+        }
+
+        if let Some((zone_name, rec_name, filename_opt, mime_opt)) = cloudkit_locator {
+            self.emit(BackendEvent::AttachmentProgress {
+                msg_guid: msg_guid.clone(),
+                attachment_guid: attachment_guid.clone(),
+                fraction: 0.25,
+            });
+            match self.download_cloudkit_attachment(
+                &zone_name,
+                &rec_name,
+                &msg_guid,
+                filename_opt.as_deref(),
+                mime_opt.as_deref(),
+            ) {
+                Ok(out_path) => {
+                    self.update_attachment_local_path(
+                        &chat_id,
+                        &msg_guid,
+                        &attachment_guid,
+                        &out_path,
+                    );
+                    self.emit(BackendEvent::AttachmentProgress {
+                        msg_guid: msg_guid.clone(),
+                        attachment_guid: attachment_guid.clone(),
+                        fraction: 1.0,
+                    });
+                    self.emit(BackendEvent::AttachmentReady {
+                        msg_guid,
+                        attachment_guid,
+                        local_path: out_path,
+                    });
+                }
+                Err(err) => {
+                    self.emit(BackendEvent::Toast {
+                        is_warning: true,
+                        message: format!("iCloud attachment download failed: {err}"),
+                    });
+                }
+            }
+            return;
         }
 
         let key = (msg_guid.to_uppercase(), attachment_guid.clone());
@@ -2635,6 +2698,53 @@ impl BackendWorker {
             }
         }
 
+        // If history was synced before attachments/balloons/tapbacks were supported,
+        // run a fast ~5-second newest-first enrichment pass FIRST so recent photos,
+        // links, tapbacks, and replies appear live immediately without wiping history!
+        if self.store.cloud_enrichment_version() < CLOUD_ENRICHMENT_VERSION {
+            let event_tx = self.event_tx.clone();
+            let waker = self.waker.clone();
+            if let Ok(fast_summary) = sync_recent_messages_fast(
+                &ck,
+                &raw_key,
+                &mut self.store,
+                self.self_handle.as_deref(),
+                &mut *ani,
+                6,
+                4,
+                |count, running, status| {
+                    let _ = event_tx.send(BackendEvent::CloudKitSyncProgress {
+                        synced_messages: count,
+                        running,
+                        status_text: status.to_owned(),
+                    });
+                    if let Some(w) = &waker {
+                        w.wake();
+                    }
+                },
+            ) {
+                let _ = self.store.save();
+                self.emit_all_chat_summaries();
+                let top_chats: Vec<String> = self
+                    .project_all_chats()
+                    .into_iter()
+                    .take(8)
+                    .map(|c| c.id)
+                    .collect();
+                for chat_id in &top_chats {
+                    let messages = self.project_chat_messages(chat_id);
+                    self.emit(BackendEvent::ChatMessagesLoaded {
+                        chat_id: chat_id.clone(),
+                        messages,
+                    });
+                }
+                if let Some(first_chat) = top_chats.first() {
+                    self.prefetch_recent_cloud_images(first_chat, 4);
+                }
+                let _ = fast_summary;
+            }
+        }
+
         let event_tx = self.event_tx.clone();
         let waker = self.waker.clone();
         let sync_res = sync_messages_from_icloud(
@@ -2674,12 +2784,15 @@ impl BackendWorker {
                     .take(8)
                     .map(|c| c.id)
                     .collect();
-                for chat_id in top_chats {
-                    let messages = self.project_chat_messages(&chat_id);
+                for chat_id in &top_chats {
+                    let messages = self.project_chat_messages(chat_id);
                     self.emit(BackendEvent::ChatMessagesLoaded {
-                        chat_id,
+                        chat_id: chat_id.clone(),
                         messages,
                     });
+                }
+                if let Some(first_chat) = top_chats.first() {
+                    self.prefetch_recent_cloud_images(first_chat, 4);
                 }
 
                 let total_stored = self.store.message_count();
@@ -3016,12 +3129,140 @@ impl BackendWorker {
         let _ = self.store.save();
     }
 
+    fn download_cloudkit_attachment(
+        &self,
+        zone_name: &str,
+        record_name: &str,
+        msg_guid: &str,
+        filename_opt: Option<&str>,
+        mime_opt: Option<&str>,
+    ) -> ImsgResult<PathBuf> {
+        let key_path = pcs_messages3_path(&self.state_dir);
+        let mut raw_key = std::fs::read(&key_path).map_err(|e| {
+            IMessageError::CloudKit(format!("PCS key missing ({}): {e}", key_path.display()))
+        })?;
+        let (_pubx, svc_priv) = imsg::pcs_zone::parse_pcs_private_key(&raw_key)?;
+        wipe_bytes(&mut raw_key);
+
+        let (client, mut ani, mme_token) = ensure_mme_client(&self.state_dir)?;
+        let mut ck = client.cloudkit_messages_client()?;
+        let ani_data = ani.get_data()?;
+        ck.ck_app_init(&mme_token, &ani_data)?;
+        let owner = ck.owner_id();
+
+        let target_zone = if zone_name.is_empty() {
+            ATTACHMENT_MANATEE_ZONE
+        } else {
+            zone_name
+        };
+        let zone_obj = ck.fetch_zone(&mut *ani, target_zone, &owner)?;
+        let zone_pi = zone_obj
+            .protection_info
+            .as_ref()
+            .and_then(|p| p.protection_info.clone())
+            .ok_or_else(|| IMessageError::CloudKit("attachment zone has no protection info".into()))?;
+        let (zone_master, zone_priv) = imsg::pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
+        let record_key = zone_obj
+            .record_protection_info
+            .as_ref()
+            .and_then(|p| p.protection_info.clone())
+            .and_then(|der| imsg::pcs_zone::unwrap_record(&der, &zone_priv).ok())
+            .unwrap_or(zone_master);
+
+        let agent = imsg::mmcs::mmcs_agent();
+        let (field_name, plaintext) = imsg::mmcs::download_record_asset(
+            &agent,
+            &ck,
+            &mut *ani,
+            &record_key,
+            target_zone,
+            &owner,
+            record_name,
+            None,
+        )?;
+        let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
+        let fallback_name = format!("{record_name}_{field_name}.bin");
+        let name = filename_opt.unwrap_or(&fallback_name);
+        let saved = save_downloaded_attachment(&att_dir, msg_guid, 0, name, &plaintext)
+            .map_err(|e| IMessageError::Storage(format!("save attachment: {e}")))?;
+
+        Ok(maybe_convert_heic_to_png(&saved, mime_opt, &plaintext))
+    }
+
+    fn prefetch_recent_cloud_images(&mut self, chat_id: &str, max_count: usize) {
+        let candidates: Vec<(String, String, String, String, Option<String>, Option<String>)> = self
+            .store
+            .messages_for_chat(chat_id)
+            .into_iter()
+            .rev()
+            .take(60)
+            .flat_map(|m| {
+                let mg = m.guid.clone();
+                m.attachments.iter().filter_map(move |a| {
+                    if a.local_path.as_deref().is_some_and(|p| Path::new(p).exists()) {
+                        return None;
+                    }
+                    let is_img = a
+                        .mime_type
+                        .as_deref()
+                        .is_some_and(|mt| mt.starts_with("image/"))
+                        || a.filename.as_deref().is_some_and(|f| {
+                            let l = f.to_ascii_lowercase();
+                            l.ends_with(".jpg")
+                                || l.ends_with(".jpeg")
+                                || l.ends_with(".png")
+                                || l.ends_with(".heic")
+                                || l.ends_with(".heif")
+                                || l.ends_with(".webp")
+                                || l.ends_with(".gif")
+                        });
+                    if !is_img {
+                        return None;
+                    }
+                    let rest = a.mmcs_url.as_deref()?.strip_prefix("cloudkit:")?;
+                    let (z, rec) = rest.split_once(':')?;
+                    Some((
+                        mg.clone(),
+                        a.guid.clone(),
+                        z.to_string(),
+                        rec.to_string(),
+                        a.filename.clone(),
+                        a.mime_type.clone(),
+                    ))
+                })
+            })
+            .take(max_count)
+            .collect();
+
+        for (msg_guid, att_guid, zone, rec, fname, mime) in candidates {
+            if let Ok(out_path) = self.download_cloudkit_attachment(
+                &zone,
+                &rec,
+                &msg_guid,
+                fname.as_deref(),
+                mime.as_deref(),
+            ) {
+                self.update_attachment_local_path(chat_id, &msg_guid, &att_guid, &out_path);
+                self.emit(BackendEvent::AttachmentReady {
+                    msg_guid,
+                    attachment_guid: att_guid,
+                    local_path: out_path,
+                });
+            }
+        }
+    }
+
     fn project_stored_message(&self, stored: &StoredMessage) -> MessageItem {
         let key = stored.guid.to_uppercase();
+        let balloon = self
+            .msg_balloons
+            .get(&key)
+            .cloned()
+            .or_else(|| decode_stored_balloon(stored));
         project_message_item(
             stored,
             self.self_handle.as_deref(),
-            self.msg_balloons.get(&key).cloned(),
+            balloon,
             self.msg_rich_runs.get(&key).cloned().unwrap_or_default(),
         )
     }
@@ -3592,6 +3833,145 @@ fn decode_wav_pcm16_peaks(bytes: &[u8], bars: usize) -> Option<Vec<f32>> {
 // ---------------------------------------------------------------------------
 // Internal aurora-imsg session, CloudKit, IDS & setup helpers
 // ---------------------------------------------------------------------------
+
+/// Decode persisted CloudKit balloon metadata (`URLBalloonProvider` `LPLinkMetadata`,
+/// polls, Find My, etc.) or fall back to extracting a clickable URL card from plain text.
+fn decode_stored_balloon(stored: &StoredMessage) -> Option<ParsedBalloon> {
+    if let Some(bundle_id) = stored.balloon_bundle_id.as_deref() {
+        let payload = stored
+            .balloon_payload_b64
+            .as_deref()
+            .and_then(decode_b64_bytes)
+            .unwrap_or_default();
+        if !payload.is_empty() {
+            let bp = imsg::message_ops::BalloonPayload {
+                app: imsg::message_ops::ExtensionApp {
+                    name: String::new(),
+                    adam_id: None,
+                    bundle_id: bundle_id.to_string(),
+                },
+                text: stored.text.clone().unwrap_or_default(),
+                xml: None,
+                participants: Vec::new(),
+                sender_guid: None,
+                group_name: None,
+                balloon_part: Some(payload),
+            };
+            if let Ok(parsed) = classify_balloon(&bp) {
+                if !matches!(parsed, ParsedBalloon::Unknown(_)) {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    if let Some(text) = stored.text.as_deref() {
+        if let Some(url) = extract_first_http_url(text) {
+            let site_name = url
+                .split("://")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .map(|host| host.strip_prefix("www.").unwrap_or(host).to_string());
+            return Some(ParsedBalloon::UrlPreview(UrlPreviewPayload {
+                url: url.clone(),
+                original_url: None,
+                title: Some(url),
+                summary: None,
+                site_name,
+                participants: Vec::new(),
+                group_id: None,
+                group_name: None,
+            }));
+        }
+    }
+    None
+}
+
+fn extract_first_http_url(text: &str) -> Option<String> {
+    for tok in text.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | ',' | ';'));
+        if clean.starts_with("https://") || clean.starts_with("http://") {
+            if clean.len() > 10 {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn decode_b64_bytes(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Convert Apple HEIC/HEIF photos downloaded from `attachmentManateeZone` into
+/// PNG (`0600`) using `heif-dec` or `ffmpeg` so inline image textures decode natively.
+fn maybe_convert_heic_to_png(saved: &Path, mime_opt: Option<&str>, bytes: &[u8]) -> PathBuf {
+    let is_heic_ext = saved
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("heic") || e.eq_ignore_ascii_case("heif"));
+    let is_heic_mime = mime_opt
+        .is_some_and(|m| m.to_ascii_lowercase().contains("heic") || m.to_ascii_lowercase().contains("heif"));
+    let is_heic_magic = bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1");
+    if !(is_heic_ext || is_heic_mime || is_heic_magic) {
+        return saved.to_path_buf();
+    }
+    let png_path = saved.with_extension("png");
+    if png_path.exists() {
+        return png_path;
+    }
+    let converted = std::process::Command::new("heif-dec")
+        .arg(saved)
+        .arg(&png_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success() && png_path.exists())
+        || std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(saved)
+            .args(["-frames:v", "1"])
+            .arg(&png_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success() && png_path.exists());
+    if converted {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&png_path, std::fs::Permissions::from_mode(0o600));
+        }
+        return png_path;
+    }
+    saved.to_path_buf()
+}
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -4482,6 +4862,8 @@ mod tests {
             reply_to_guid: Some("MSG-000".to_owned()),
             effect_id: Some(MessageEffect::Confetti.as_id().to_owned()),
             is_audio_message: false,
+            balloon_bundle_id: None,
+            balloon_payload_b64: None,
             attachments: Vec::new(),
             reactions: vec![
                 StoredReaction {
