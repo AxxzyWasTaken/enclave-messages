@@ -18,6 +18,7 @@ USAGE:
     aurora-messages [OPTIONS]
 
 OPTIONS:
+    --setup                Open straight into the guided visual Setup Wizard
     --daemon               Run headless zero-GPU background sync & notification daemon
     --mock                 Run interactive desktop window backed by offline MockBackend
     --state-dir <PATH>     Override imsg state directory (default: ~/.local/share/imsg)
@@ -27,6 +28,7 @@ OPTIONS:
 
 #[derive(Default)]
 struct CliArgs {
+    open_setup: bool,
     daemon: bool,
     mock: bool,
     state_dir: Option<PathBuf>,
@@ -40,6 +42,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => args.show_help = true,
+            "--setup" => args.open_setup = true,
             "--daemon" => args.daemon = true,
             "--mock" => args.mock = true,
             "--state-dir" => {
@@ -128,9 +131,10 @@ fn main() -> ExitCode {
     let app = if cli.mock {
         log::info!("Starting Aurora Messages in interactive --mock mode");
         AuroraMessagesApp::with_backend(Box::new(MockBackend::new()), cli.state_dir, true, false)
+            .with_setup_wizard(cli.open_setup)
     } else {
         log::info!("Starting Aurora Messages in live aurora-imsg mode");
-        AuroraMessagesApp::new_live(cli.state_dir)
+        AuroraMessagesApp::new_live(cli.state_dir).with_setup_wizard(cli.open_setup)
     };
 
     let options = Options {
@@ -160,12 +164,24 @@ mod tests {
     fn cli_parser_handles_all_flags() {
         let def = parse_args(["aurora-messages".into()]).unwrap();
         assert!(
-            !def.daemon
+            !def.open_setup
+                && !def.daemon
                 && !def.mock
                 && !def.show_help
                 && def.state_dir.is_none()
                 && def.qa_capture.is_none()
         );
+
+        let setup = parse_args([
+            "aurora-messages".into(),
+            "--setup".into(),
+            "--state-dir".into(),
+            "/tmp/imsg-setup".into(),
+        ])
+        .unwrap();
+        assert!(setup.open_setup);
+        assert!(!setup.daemon);
+        assert_eq!(setup.state_dir, Some(PathBuf::from("/tmp/imsg-setup")));
 
         let daemon = parse_args([
             "aurora-messages".into(),

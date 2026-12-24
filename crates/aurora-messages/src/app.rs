@@ -70,6 +70,14 @@ impl AuroraMessagesApp {
         Self::build(BackendSlot::PendingLive(state_dir), None, false, false)
     }
 
+    /// Open directly into the guided Setup Wizard modal on startup (e.g. from `--setup`).
+    pub fn with_setup_wizard(mut self, open: bool) -> Self {
+        if open {
+            self.state.setup_wizard_open = true;
+        }
+        self
+    }
+
     /// Construct an application backed by an already-instantiated [`BackendHandle`] (e.g. [`MockBackend`]).
     pub fn with_backend(
         backend: Box<dyn BackendHandle>,
