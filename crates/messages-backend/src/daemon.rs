@@ -27,10 +27,11 @@ use crate::desktop::{
 };
 use crate::diagnostics::guid_prefix;
 use crate::live_backend::{
-    CourierBundle, KEEPALIVE_INTERVAL, append_redacted_wire_error, base64_encode_standard,
-    has_courier_credentials, hex_encode, is_handle_in_set, load_self_aliases,
-    normalize_timestamp_ns, now_unix_ns, now_unix_secs, open_courier_bundle, project_message_item,
-    resolve_handle_opt, resolve_incoming_chat_id_for_store, resolve_state_dir,
+    CourierBundle, KEEPALIVE_INTERVAL, MESSENGER_STATE_FILENAME, append_redacted_wire_error,
+    base64_encode_standard, has_courier_credentials, hex_encode, is_handle_in_set,
+    load_self_aliases, normalize_timestamp_ns, now_unix_ns, now_unix_secs, open_courier_bundle,
+    project_message_item, resolve_handle_opt, resolve_incoming_chat_id_for_store,
+    resolve_state_dir, restore_messenger_state_with_legacy_fallback, save_messenger_state_atomic,
 };
 
 /// Exclusive `flock` lock file held by the GUI (`LiveImsgBackend`) for its entire lifetime.
@@ -40,7 +41,7 @@ pub const DAEMON_LOCK_FILENAME: &str = "daemon.lock";
 /// Mode-`0600` Unix domain control socket for GUI <-> daemon handoff and status queries.
 pub const DAEMON_CTL_SOCKET_FILENAME: &str = "daemon.ctl";
 
-const PAUSE_READ_TIMEOUT: Duration = Duration::from_millis(2_500);
+const PAUSE_READ_TIMEOUT: Duration = Duration::from_millis(5_000);
 const CTL_IO_TIMEOUT: Duration = Duration::from_millis(200);
 const CTL_SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const PAUSE_WAIT_SLICE: Duration = Duration::from_secs(1);
@@ -421,12 +422,22 @@ struct ActiveDaemonState {
     self_aliases: HashSet<String>,
     device_target_cache: HashMap<String, (Instant, Vec<DeviceTarget>)>,
     bundle: Option<CourierBundle>,
+    messenger_dirty: bool,
     store_dirty: bool,
     first_dirty_at: Option<Instant>,
     last_mutation_at: Option<Instant>,
     reconnect_attempt: u32,
     next_reconnect_at: Option<Instant>,
     last_keepalive_at: Instant,
+}
+
+impl Drop for ActiveDaemonState {
+    fn drop(&mut self) {
+        if self.bundle.is_some() {
+            self.flush_messenger_state_now();
+            self.bundle = None;
+        }
+    }
 }
 
 impl ActiveDaemonState {
@@ -462,6 +473,7 @@ impl ActiveDaemonState {
             self_aliases,
             device_target_cache: HashMap::new(),
             bundle: None,
+            messenger_dirty: false,
             store_dirty: false,
             first_dirty_at: None,
             last_mutation_at: None,
@@ -508,10 +520,34 @@ impl ActiveDaemonState {
         }
     }
 
-    /// Snapshot PQ3/Tetra ratchets from `bundle.messenger` (if connected) and save `store.json`
-    /// atomically. Called on debounce expiry, before reconnect, before pause, and on shutdown.
+    /// Atomically persist the active messenger's PQ3/Tetra sessions and EC counters
+    /// to `<state_dir>/messenger_state.json` ONLY when the daemon has uncommitted
+    /// ratchet/counter changes (preventing a post-timeout stale flush from clobbering
+    /// newer state written by the GUI).
+    fn flush_messenger_state_now(&mut self) {
+        if !self.messenger_dirty {
+            return;
+        }
+        if let Some(bundle) = self.bundle.as_ref() {
+            match save_messenger_state_atomic(&self.state_dir, &bundle.messenger) {
+                Ok(()) => {
+                    self.messenger_dirty = false;
+                }
+                Err(err) => {
+                    log::warn!(
+                        "Daemon failed to persist {}: {err}",
+                        MESSENGER_STATE_FILENAME
+                    );
+                }
+            }
+        }
+    }
+
+    /// Persist `messenger_state.json` atomically and save `store.json` when dirty.
+    /// Called on debounce expiry, before reconnect, before pause handoff, and on shutdown.
     fn flush_now(&mut self) {
-        if !self.store_dirty && self.bundle.is_none() {
+        self.flush_messenger_state_now();
+        if !self.store_dirty {
             return;
         }
         if let Some(bundle) = self.bundle.as_ref() {
@@ -558,7 +594,18 @@ impl ActiveDaemonState {
 
         match open_courier_bundle(&self.state_dir, &handle) {
             Ok(mut bundle) => {
-                let _ = self.store.restore_messenger(&mut bundle.messenger);
+                // If the GUI acquired the lease while we were connecting to APNs,
+                // abort immediately without touching messenger_state.json or polling.
+                if is_gui_active(&self.state_dir) {
+                    log::info!("GUI took lease during daemon APNs connect; dropping bundle");
+                    return false;
+                }
+                restore_messenger_state_with_legacy_fallback(
+                    &self.state_dir,
+                    &self.store,
+                    &mut bundle.messenger,
+                    bundle.state_load_outcome,
+                );
                 let signer = IdSigningKey::Rsa {
                     key: &bundle.ids_key,
                     cert_der: &bundle.ids_cert,
@@ -586,6 +633,7 @@ impl ActiveDaemonState {
     }
 
     fn schedule_backoff(&mut self) {
+        self.flush_messenger_state_now();
         self.bundle = None;
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         // Exponential backoff: 2s -> 4s -> 8s -> 16s -> 32s -> 60s.
@@ -600,12 +648,15 @@ impl ActiveDaemonState {
     /// Snapshot state and attempt one fast in-place APNs reconnect before falling back to
     /// exponential backoff. Returns `true` if still connected.
     fn handle_transport_drop(&mut self) -> bool {
+        self.flush_messenger_state_now();
         if let Some(bundle) = self.bundle.as_mut() {
             let _ = self.store.snapshot_messenger(&bundle.messenger);
-            let _ = self.store.save();
-            self.store_dirty = false;
-            self.first_dirty_at = None;
-            self.last_mutation_at = None;
+            if self.store_dirty {
+                let _ = self.store.save();
+                self.store_dirty = false;
+                self.first_dirty_at = None;
+                self.last_mutation_at = None;
+            }
 
             match bundle.messenger.reconnect(&mut bundle.lifecycle) {
                 Ok(_token_changed) => {
@@ -946,6 +997,10 @@ impl ActiveDaemonState {
             }
         }
 
+        // Persist PQ3/Tetra ratchets and EC replay windows immediately after every incoming
+        // event batch (including c=100, c=101, c=120/130 eviction, and DecodeError).
+        self.messenger_dirty = true;
+        self.flush_messenger_state_now();
         if mutated {
             self.mark_dirty();
         }

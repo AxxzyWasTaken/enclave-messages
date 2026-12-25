@@ -80,6 +80,9 @@ use crate::facetime_bridge::{
 const MSG_ZONE: &str = "messageManateeZone";
 const ATTACHMENTS_DIRNAME: &str = "attachments";
 const DELETED_CHATS_FILENAME: &str = "deleted_chats.json";
+/// Dedicated atomic (`0600`) ratchet & EC counter state file persisted independently
+/// of `store.json` so PQ3/Tetra sessions survive GUI<->daemon handoffs, crashes, and reboots.
+pub const MESSENGER_STATE_FILENAME: &str = "messenger_state.json";
 const APPLE_EPOCH_OFFSET_SECS: u64 = 978_307_200;
 pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(240);
 const STORE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
@@ -209,6 +212,7 @@ pub(crate) struct CourierBundle {
     pub(crate) ids_cert: Vec<u8>,
     pub(crate) ids_key: RsaPrivateKey,
     pub(crate) sep_baa_active: bool,
+    pub(crate) state_load_outcome: MessengerStateLoadOutcome,
 }
 
 /// Pending Apple ID credentials held briefly in RAM during 2FA submission (cleared immediately after).
@@ -529,6 +533,22 @@ struct BackendWorker {
     _gui_lease: Option<GuiLeaseGuard>,
 }
 
+impl Drop for BackendWorker {
+    fn drop(&mut self) {
+        // Ensure the latest PQ3/Tetra ratchets are persisted to `messenger_state.json`
+        // and the APNs bundle is dropped strictly BEFORE `_gui_lease` (last field)
+        // unlocks `gui_active.lock` and wakes the background daemon.
+        if self.bundle.is_some() {
+            self.flush_messenger_state_now();
+            self.bundle = None;
+        }
+        if self.store_dirty {
+            let _ = self.store.save();
+            self.store_dirty = false;
+        }
+    }
+}
+
 impl BackendWorker {
     fn new(
         state_dir: PathBuf,
@@ -666,6 +686,14 @@ impl BackendWorker {
         }
     }
 
+    fn flush_messenger_state_now(&self) {
+        if let Some(bundle) = self.bundle.as_ref() {
+            if let Err(err) = save_messenger_state_atomic(&self.state_dir, &bundle.messenger) {
+                log::warn!("Failed to persist {}: {err}", MESSENGER_STATE_FILENAME);
+            }
+        }
+    }
+
     fn flush_store_if_due(&mut self) {
         if self.store_dirty && self.last_store_save_at.elapsed() >= STORE_SAVE_DEBOUNCE {
             self.flush_store_now();
@@ -673,6 +701,7 @@ impl BackendWorker {
     }
 
     fn flush_store_now(&mut self) {
+        self.flush_messenger_state_now();
         if let Some(bundle) = self.bundle.as_ref() {
             let _ = self.store.snapshot_messenger(&bundle.messenger);
         }
@@ -897,7 +926,12 @@ impl BackendWorker {
 
         match open_courier_bundle(&self.state_dir, &handle) {
             Ok(mut bundle) => {
-                let _ = self.store.restore_messenger(&mut bundle.messenger);
+                restore_messenger_state_with_legacy_fallback(
+                    &self.state_dir,
+                    &self.store,
+                    &mut bundle.messenger,
+                    bundle.state_load_outcome,
+                );
                 // Warm self/peer targets so incoming PQ3 initiations verify immediately.
                 let signer = IdSigningKey::Rsa {
                     key: &bundle.ids_key,
@@ -941,6 +975,7 @@ impl BackendWorker {
     fn handle_transport_drop(&mut self, error: &str) {
         // Attempt one fast in-place APNs reconnect preserving the existing CourierLifecycle
         // (and PQ3/Tetra ratchet state) before dropping into exponential backoff.
+        self.flush_messenger_state_now();
         if let Some(bundle) = self.bundle.as_mut() {
             let _ = self.store.snapshot_messenger(&bundle.messenger);
             let _ = self.store.save();
@@ -976,6 +1011,7 @@ impl BackendWorker {
             }
         }
 
+        self.flush_messenger_state_now();
         self.bundle = None;
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         let backoff_secs = (1u64 << self.reconnect_attempt.min(5)).min(30);
@@ -2306,6 +2342,7 @@ impl BackendWorker {
                                 guid_prefix(&params.group_id)
                             );
                         }
+                        self.flush_messenger_state_now();
                     }
                 }
                 FaceTimeAction::SendAccept { params, targets } => {
@@ -2316,6 +2353,7 @@ impl BackendWorker {
                                 guid_prefix(&params.group_id)
                             );
                         }
+                        self.flush_messenger_state_now();
                     }
                 }
                 FaceTimeAction::SendPreKey {
@@ -2336,6 +2374,7 @@ impl BackendWorker {
                                 guid_prefix(&call_uuid)
                             );
                         }
+                        self.flush_messenger_state_now();
                     }
                 }
                 FaceTimeAction::SendWrappedKeysPayload {
@@ -2364,6 +2403,7 @@ impl BackendWorker {
                                 guid_prefix(&call_uuid)
                             );
                         }
+                        self.flush_messenger_state_now();
                     }
                 }
                 FaceTimeAction::SendLeave {
@@ -2384,6 +2424,7 @@ impl BackendWorker {
                                 guid_prefix(&call_uuid)
                             );
                         }
+                        self.flush_messenger_state_now();
                     }
                 }
                 FaceTimeAction::SendDecline { call_uuid, targets } => {
@@ -2394,6 +2435,7 @@ impl BackendWorker {
                                 guid_prefix(&call_uuid)
                             );
                         }
+                        self.flush_messenger_state_now();
                     }
                 }
                 FaceTimeAction::SendControl {
@@ -2412,6 +2454,7 @@ impl BackendWorker {
                                 message.r#type
                             );
                         }
+                        self.flush_messenger_state_now();
                     }
                 }
             }
@@ -2464,6 +2507,7 @@ impl BackendWorker {
                 });
                 self.emit_all_chat_summaries();
                 // Reconnect APNs courier with the refreshed IDS identity certificate.
+                self.flush_messenger_state_now();
                 self.bundle = None;
                 self.attempt_connect();
             }
@@ -2903,6 +2947,8 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                // Persist any ratchet state committed before a partial failure.
+                self.flush_messenger_state_now();
                 let err_str = err.to_string();
                 log::error!(
                     "SendMessage failed (guid={}): {err_str}",
@@ -3226,6 +3272,7 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                self.flush_messenger_state_now();
                 let err_str = err.to_string();
                 log::error!(
                     "SendVoiceMessage failed (guid={}): {err_str}",
@@ -3556,6 +3603,7 @@ impl BackendWorker {
         };
         if let Some(bundle) = self.bundle.as_mut() {
             let _ = bundle.messenger.send_typing(&payload, &targets);
+            self.flush_messenger_state_now();
         }
     }
 
@@ -4869,6 +4917,9 @@ impl BackendWorker {
             }
         }
 
+        // Persist updated PQ3/Tetra ratchets and EC replay windows immediately after every
+        // incoming event batch (including c=100, c=118, c=120/130 eviction, DecodeError, and FaceTime).
+        self.flush_messenger_state_now();
         if mutated {
             self.mark_store_dirty();
         }
@@ -5662,6 +5713,7 @@ impl BackendWorker {
     }
 
     fn persist_messenger_state(&mut self) {
+        self.flush_messenger_state_now();
         self.mark_store_dirty();
     }
 
@@ -8120,13 +8172,193 @@ pub(crate) fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<Courie
     if let Some(ngm) = NgmIdentity::load_json(&dir.join("ngm_identity.json"))? {
         messenger.set_ngm(ngm);
     }
+    let state_load_outcome = load_messenger_state(dir, &mut messenger).map_err(|err| {
+        IMessageError::Storage(format!(
+            "transient I/O error reading {MESSENGER_STATE_FILENAME}: {err}"
+        ))
+    })?;
     Ok(CourierBundle {
         lifecycle,
         messenger,
         ids_cert,
         ids_key,
         sep_baa_active,
+        state_load_outcome,
     })
+}
+
+/// Outcome of loading `<state_dir>/messenger_state.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MessengerStateLoadOutcome {
+    /// File did not exist yet (first run or pre-migration state directory).
+    Missing,
+    /// File existed and parsed cleanly.
+    Loaded,
+    /// File existed but contained corrupt JSON (quarantined to `.corrupt-<ts>`).
+    Corrupt,
+}
+
+/// Persisted PQ3/Tetra ratchet and NGM-EC counter snapshot stored atomically in
+/// `<state_dir>/messenger_state.json` (`0600`).
+///
+/// Redacts key material in `Debug` and zeroizes all string fields on drop.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PersistedMessengerState {
+    #[serde(default)]
+    pub(crate) tetra_sessions: String,
+    #[serde(default)]
+    pub(crate) ec_counters: String,
+    #[serde(default)]
+    pub(crate) ec_recv_windows: String,
+}
+
+impl std::fmt::Debug for PersistedMessengerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedMessengerState")
+            .field("tetra_sessions_bytes", &self.tetra_sessions.len())
+            .field("ec_counters_bytes", &self.ec_counters.len())
+            .field("ec_recv_windows_bytes", &self.ec_recv_windows.len())
+            .finish()
+    }
+}
+
+impl Drop for PersistedMessengerState {
+    fn drop(&mut self) {
+        wipe_string(&mut self.tetra_sessions);
+        wipe_string(&mut self.ec_counters);
+        wipe_string(&mut self.ec_recv_windows);
+    }
+}
+
+/// Path to `<state_dir>/messenger_state.json`.
+pub(crate) fn messenger_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(MESSENGER_STATE_FILENAME)
+}
+
+/// Atomically write a [`PersistedMessengerState`] to `<state_dir>/messenger_state.json` (`0600`).
+pub(crate) fn save_persisted_messenger_state_atomic(
+    state_dir: &Path,
+    payload: &PersistedMessengerState,
+) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(payload)
+        .map_err(|e| io::Error::other(format!("encode {MESSENGER_STATE_FILENAME}: {e}")))?;
+    let res = write_atomic_0600(&messenger_state_path(state_dir), &bytes);
+    wipe_bytes(&mut bytes);
+    res
+}
+
+/// Atomically persist `messenger`'s Tetra/PQ3 sessions, EC send counters, and EC
+/// receive replay windows to `<state_dir>/messenger_state.json` (`0600` temp + fsync + rename).
+pub(crate) fn save_messenger_state_atomic(
+    state_dir: &Path,
+    messenger: &Messenger,
+) -> io::Result<()> {
+    let tetra_sessions = messenger.dump_tetra_sessions().map_err(|e| {
+        io::Error::other(format!("dump_tetra_sessions: {e}"))
+    })?;
+    let payload = PersistedMessengerState {
+        tetra_sessions,
+        ec_counters: messenger.dump_ec_counters(),
+        ec_recv_windows: messenger.dump_ec_recv_windows(),
+    };
+    save_persisted_messenger_state_atomic(state_dir, &payload)
+}
+
+/// Read and parse `<state_dir>/messenger_state.json`.
+///
+/// - Missing file -> `Ok((MessengerStateLoadOutcome::Missing, None))`.
+/// - Corrupt JSON -> quarantines file to `messenger_state.json.corrupt-<ts>` and
+///   returns `Ok((MessengerStateLoadOutcome::Corrupt, None))`.
+/// - Transient filesystem I/O error (`EIO`, `EMFILE`, etc.) -> `Err(io::Error)`
+///   so callers retry instead of overwriting a healthy file with empty state.
+pub(crate) fn read_persisted_messenger_state(
+    state_dir: &Path,
+) -> io::Result<(MessengerStateLoadOutcome, Option<PersistedMessengerState>)> {
+    let path = messenger_state_path(state_dir);
+    let mut text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok((MessengerStateLoadOutcome::Missing, None));
+        }
+        Err(err) => return Err(err),
+    };
+    let parsed: Result<PersistedMessengerState, _> = serde_json::from_str(&text);
+    wipe_string(&mut text);
+    match parsed {
+        Ok(s) => Ok((MessengerStateLoadOutcome::Loaded, Some(s))),
+        Err(err) => {
+            let quarantine =
+                state_dir.join(format!("{MESSENGER_STATE_FILENAME}.corrupt-{}", now_unix_secs()));
+            let _ = std::fs::rename(&path, &quarantine);
+            log::warn!(
+                "Corrupt {} ({err}); quarantined to {} and continuing cleanly",
+                path.display(),
+                quarantine.display()
+            );
+            Ok((MessengerStateLoadOutcome::Corrupt, None))
+        }
+    }
+}
+
+/// Load `<state_dir>/messenger_state.json` into `messenger` if present.
+///
+/// Distinguishes missing, loaded, corrupt (quarantined), and transient I/O errors.
+pub(crate) fn load_messenger_state(
+    state_dir: &Path,
+    messenger: &mut Messenger,
+) -> io::Result<MessengerStateLoadOutcome> {
+    let (outcome, state_opt) = read_persisted_messenger_state(state_dir)?;
+    let Some(state) = state_opt else {
+        return Ok(outcome);
+    };
+    if !state.ec_counters.is_empty() {
+        messenger.load_ec_counters(&state.ec_counters);
+    }
+    if !state.ec_recv_windows.is_empty() {
+        if let Err(err) = messenger.load_ec_recv_windows(&state.ec_recv_windows) {
+            log::warn!(
+                "Failed to restore ec_recv_windows from {}: {err}",
+                messenger_state_path(state_dir).display()
+            );
+        }
+    }
+    if !state.tetra_sessions.is_empty() {
+        if let Err(err) = messenger.load_tetra_sessions(&state.tetra_sessions) {
+            log::warn!(
+                "Failed to restore tetra_sessions from {}: {err}",
+                messenger_state_path(state_dir).display()
+            );
+        }
+    }
+    Ok(MessengerStateLoadOutcome::Loaded)
+}
+
+/// Migrate legacy `store.json` messenger ratchet state into `messenger_state.json`
+/// ONLY when `messenger_state.json` was missing (never overwrites loaded state, and
+/// never replays stale Tetra send chains after a corrupt file was quarantined).
+pub(crate) fn restore_messenger_state_with_legacy_fallback(
+    state_dir: &Path,
+    store: &LocalStore,
+    messenger: &mut Messenger,
+    outcome: MessengerStateLoadOutcome,
+) {
+    if outcome != MessengerStateLoadOutcome::Missing {
+        return;
+    }
+    match store.restore_messenger(messenger) {
+        Ok(true) => {
+            log::info!(
+                "Migrated legacy ratchet state from store.json to {MESSENGER_STATE_FILENAME}"
+            );
+            if let Err(err) = save_messenger_state_atomic(state_dir, messenger) {
+                log::warn!("Failed to write migrated {MESSENGER_STATE_FILENAME}: {err}");
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            log::warn!("Failed to migrate legacy messenger state from store.json: {err}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9090,5 +9322,152 @@ mod tests {
                 .is_none(),
             "evicted GUID must no longer trigger retry"
         );
+    }
+
+    #[test]
+    fn messenger_state_json_roundtrip_survives_handoff_and_kem768_continuation() {
+        use imsg::messages::TOPIC_MADRID;
+        use imsg::tetra_session::{TetraConversationIds, TetraSessionState};
+
+        let (_, id) = random_uuid();
+        let dir = std::env::temp_dir().join(format!("enclave-msg-state-rt-{}", &id[..8]));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_dir_0700(&dir).unwrap();
+
+        // Missing file is tolerated cleanly.
+        assert_eq!(
+            read_persisted_messenger_state(&dir).unwrap(),
+            (MessengerStateLoadOutcome::Missing, None)
+        );
+
+        // Corrupt file is quarantined to `.corrupt-<ts>` and tolerated cleanly without panicking.
+        std::fs::write(messenger_state_path(&dir), b"{not valid json").unwrap();
+        assert_eq!(
+            read_persisted_messenger_state(&dir).unwrap(),
+            (MessengerStateLoadOutcome::Corrupt, None)
+        );
+        assert!(
+            !messenger_state_path(&dir).exists(),
+            "corrupt messenger_state.json must be quarantined"
+        );
+        let quarantined = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{MESSENGER_STATE_FILENAME}.corrupt-"))
+            });
+        assert!(quarantined, "quarantined .corrupt-* backup must exist");
+
+        // Real PQ3 session across simulated daemon -> GUI -> daemon handoff.
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let alice_pub = alice_ngm.device_public_compact();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = imsg::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: alice_tok.clone(),
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: bob_tok,
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+        let mut alice = TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &ids).unwrap();
+
+        // 1. Daemon receives msg 1 (initiation), saves messenger_state.json atomically (0600).
+        let msg1 = alice
+            .seal_message_with_aad(&alice_ngm, b"hello init", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        let mut bob_daemon =
+            TetraSessionState::from_receiver_wire(&bob_ngm, msg1.wire(), &ids, &alice_pub)
+                .unwrap();
+        assert_eq!(
+            bob_daemon
+                .open_message_with_aad(&msg1, TOPIC_MADRID.as_bytes())
+                .unwrap(),
+            b"hello init"
+        );
+        let state_after_daemon = PersistedMessengerState {
+            tetra_sessions: bob_daemon.dump_state().unwrap(),
+            ec_counters: "{\"a1\":3}".to_owned(),
+            ec_recv_windows: "{}".to_owned(),
+        };
+        save_persisted_messenger_state_atomic(&dir, &state_after_daemon).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(messenger_state_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "messenger_state.json must be mode 0600");
+        }
+        drop(bob_daemon);
+
+        // 2. GUI loads messenger_state.json, decrypts continuation msg 2 (no registered keys),
+        //    sends a reply (publishing ML-KEM-768 key), and flushes before closing.
+        let (outcome_gui, loaded_gui_opt) = read_persisted_messenger_state(&dir).unwrap();
+        assert_eq!(outcome_gui, MessengerStateLoadOutcome::Loaded);
+        let loaded_gui = loaded_gui_opt.expect("GUI loads messenger_state");
+        // Verify Debug redacts serialized ratchet key material.
+        let dbg_str = format!("{loaded_gui:?}");
+        assert!(!dbg_str.contains("rootKey"), "Debug must redact ratchet keys");
+        assert_eq!(loaded_gui.ec_counters, "{\"a1\":3}");
+        let mut bob_gui = TetraSessionState::load_state(&loaded_gui.tetra_sessions).unwrap();
+        let msg2 = alice
+            .seal_message_with_aad(&alice_ngm, b"continuation after handoff", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        assert_eq!(
+            bob_gui
+                .open_message_with_aad(&msg2, TOPIC_MADRID.as_bytes())
+                .unwrap(),
+            b"continuation after handoff"
+        );
+        let gui_reply = bob_gui
+            .seal_message_with_aad(&bob_ngm, b"reply from gui", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        let state_after_gui = PersistedMessengerState {
+            tetra_sessions: bob_gui.dump_state().unwrap(),
+            ec_counters: "{\"a1\":4}".to_owned(),
+            ec_recv_windows: "{}".to_owned(),
+        };
+        save_persisted_messenger_state_atomic(&dir, &state_after_gui).unwrap();
+        drop(bob_gui);
+
+        // 3. Alice processes GUI's reply and sends msg 3 carrying a 1088-byte ML-KEM-768 encap
+        //    with used_registered_keys = None. Resumed daemon reloads and decrypts cleanly!
+        assert_eq!(
+            alice
+                .open_message_with_aad(&gui_reply, TOPIC_MADRID.as_bytes())
+                .unwrap(),
+            b"reply from gui"
+        );
+        let msg3 = alice
+            .seal_message_with_aad(&alice_ngm, b"kem768 after reboot", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        assert!(msg3.wire().used_registered_keys.is_none());
+        assert_eq!(msg3.wire().kem_encap.as_deref().map(<[u8]>::len), Some(1088));
+
+        let (outcome_d2, loaded_daemon2_opt) = read_persisted_messenger_state(&dir).unwrap();
+        assert_eq!(outcome_d2, MessengerStateLoadOutcome::Loaded);
+        let loaded_daemon2 = loaded_daemon2_opt.expect("Daemon reloads messenger_state");
+        assert_eq!(loaded_daemon2.ec_counters, "{\"a1\":4}");
+        let mut bob_daemon2 =
+            TetraSessionState::load_state(&loaded_daemon2.tetra_sessions).unwrap();
+        assert_eq!(
+            bob_daemon2
+                .open_message_with_aad(&msg3, TOPIC_MADRID.as_bytes())
+                .unwrap(),
+            b"kem768 after reboot"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
