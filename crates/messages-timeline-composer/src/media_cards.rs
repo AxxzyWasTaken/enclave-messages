@@ -17,6 +17,86 @@ use rust_glass::prelude::{
 
 use crate::video_player::{InlineVideoState, format_video_time};
 
+const PATH_CACHE_POS_TTL_S: f64 = 2.0;
+const PATH_CACHE_NEG_TTL_S: f64 = 0.5;
+const PATH_CACHE_MAX_ENTRIES: usize = 512;
+
+/// Bounded TTL cache for local attachment path existence and byte sizes.
+/// Eliminates synchronous per-frame `stat()` syscalls while scrolling at 120 Hz.
+#[derive(Clone, Debug, Default)]
+pub struct PathStatusCache {
+    entries: HashMap<PathBuf, (f64, bool, u64)>,
+}
+
+impl PathStatusCache {
+    /// Return whether `path` exists on disk, reusing a recent `metadata()` result within TTL.
+    pub fn exists(&mut self, path: &Path, now_s: f64) -> bool {
+        if let Some(&(checked_at, exists, _)) = self.entries.get(path) {
+            let ttl = if exists {
+                PATH_CACHE_POS_TTL_S
+            } else {
+                PATH_CACHE_NEG_TTL_S
+            };
+            let age = now_s - checked_at;
+            if age >= 0.0 && age < ttl {
+                return exists;
+            }
+        }
+        let (exists, len) = match std::fs::metadata(path) {
+            Ok(meta) => (true, meta.len()),
+            Err(_) => (false, 0),
+        };
+        self.insert(path, now_s, exists, len);
+        exists
+    }
+
+    /// Return byte length of `path` (`0` if missing/unreadable), cached within TTL.
+    pub fn file_len(&mut self, path: &Path, now_s: f64) -> u64 {
+        if let Some(&(checked_at, exists, len)) = self.entries.get(path) {
+            let ttl = if exists {
+                PATH_CACHE_POS_TTL_S
+            } else {
+                PATH_CACHE_NEG_TTL_S
+            };
+            let age = now_s - checked_at;
+            if age >= 0.0 && age < ttl {
+                return len;
+            }
+        }
+        let (exists, len) = match std::fs::metadata(path) {
+            Ok(meta) => (true, meta.len()),
+            Err(_) => (false, 0),
+        };
+        self.insert(path, now_s, exists, len);
+        len
+    }
+
+    fn insert(&mut self, path: &Path, now_s: f64, exists: bool, len: u64) {
+        if self.entries.len() >= PATH_CACHE_MAX_ENTRIES && !self.entries.contains_key(path) {
+            self.entries.clear();
+        }
+        self.entries.insert(path.to_path_buf(), (now_s, exists, len));
+    }
+
+    /// Invalidate all cached path entries (e.g., when a background attachment download finishes).
+    pub fn invalidate_all(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Invalidate a specific path entry.
+    pub fn invalidate_path(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+}
+
+#[inline]
+fn path_exists_opt(cache: Option<&mut PathStatusCache>, path: &Path, now_s: f64) -> bool {
+    match cache {
+        Some(c) => c.exists(path, now_s),
+        None => path.exists(),
+    }
+}
+
 /// Playback & scrub state for interactive Audio Message waveform pills.
 /// Audio playback is strictly user-initiated on click (never on idle or during tests)
 /// and owns any active `mpv`/`ffplay` child process so [`Drop`] always reaps it cleanly.
@@ -590,11 +670,75 @@ pub fn paint_video_card(
     textures: &mut TextureCache,
     tokens: &ThemeTokens,
 ) -> (Rect, bool) {
+    paint_video_card_inner(
+        ui,
+        msg,
+        att,
+        origin,
+        max_width,
+        download_progress,
+        video,
+        state,
+        backend,
+        textures,
+        tokens,
+        None,
+    )
+}
+
+/// Cached variant of [`paint_video_card`] that avoids per-frame filesystem `stat()` syscalls.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_video_card_cached(
+    ui: &mut Ui,
+    msg: &MessageItem,
+    att: &StoredAttachment,
+    origin: Vec2,
+    max_width: f32,
+    download_progress: Option<f32>,
+    video: &mut InlineVideoState,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    textures: &mut TextureCache,
+    tokens: &ThemeTokens,
+    path_cache: &mut PathStatusCache,
+) -> (Rect, bool) {
+    paint_video_card_inner(
+        ui,
+        msg,
+        att,
+        origin,
+        max_width,
+        download_progress,
+        video,
+        state,
+        backend,
+        textures,
+        tokens,
+        Some(path_cache),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_video_card_inner(
+    ui: &mut Ui,
+    msg: &MessageItem,
+    att: &StoredAttachment,
+    origin: Vec2,
+    max_width: f32,
+    download_progress: Option<f32>,
+    video: &mut InlineVideoState,
+    state: &mut UiState,
+    backend: &dyn BackendHandle,
+    textures: &mut TextureCache,
+    tokens: &ThemeTokens,
+    mut path_cache: Option<&mut PathStatusCache>,
+) -> (Rect, bool) {
+    let now_s = ui.ctx.time;
     let ready_path = att
         .local_path
         .as_deref()
         .map(PathBuf::from)
-        .filter(|p| p.exists());
+        .filter(|p| path_exists_opt(path_cache.as_deref_mut(), p, now_s));
     let is_ready = ready_path.is_some();
     let is_downloading = !is_ready && download_progress.is_some();
     let is_unavailable =
@@ -622,7 +766,7 @@ pub fn paint_video_card(
     let thumb_path = ready_path
         .as_deref()
         .map(video_thumbnail_path)
-        .filter(|p| p.exists());
+        .filter(|p| path_exists_opt(path_cache.as_deref_mut(), p, now_s));
     let tex_state = match &thumb_path {
         Some(p) => textures.get_or_request(ui.ctx, p, ImageRole::TimelineThumb),
         None => TextureState::Pending,
@@ -925,11 +1069,7 @@ pub fn paint_video_card(
 
 const FILE_CARD_CHROME_W: f32 = 108.0; // 10 left + 40 badge + 10 gap + 10 gap + 28 button + 10 right
 
-fn file_size_subtitle(att: &StoredAttachment, download_progress: Option<f32>) -> String {
-    let is_ready = att
-        .local_path
-        .as_deref()
-        .is_some_and(|p| Path::new(p).exists());
+fn file_size_subtitle(att: &StoredAttachment, is_ready: bool, download_progress: Option<f32>) -> String {
     let is_downloading = !is_ready && download_progress.is_some();
     let is_unavailable =
         !is_ready && !is_downloading && (att.has_cloud_asset == Some(false) || att.mmcs_url.is_none());
@@ -965,8 +1105,34 @@ pub fn measure_file_card_width(
     download_progress: Option<f32>,
     max_width: f32,
 ) -> f32 {
+    measure_file_card_width_inner(ui, att, download_progress, max_width, None)
+}
+
+/// Cached variant of [`measure_file_card_width`] avoiding per-frame `stat()` syscalls.
+pub fn measure_file_card_width_cached(
+    ui: &mut Ui,
+    att: &StoredAttachment,
+    download_progress: Option<f32>,
+    max_width: f32,
+    path_cache: &mut PathStatusCache,
+) -> f32 {
+    measure_file_card_width_inner(ui, att, download_progress, max_width, Some(path_cache))
+}
+
+fn measure_file_card_width_inner(
+    ui: &mut Ui,
+    att: &StoredAttachment,
+    download_progress: Option<f32>,
+    max_width: f32,
+    path_cache: Option<&mut PathStatusCache>,
+) -> f32 {
     let filename = att.filename.as_deref().unwrap_or("Attachment");
-    let subtitle = file_size_subtitle(att, download_progress);
+    let now_s = ui.ctx.time;
+    let is_ready = att
+        .local_path
+        .as_deref()
+        .is_some_and(|p| path_exists_opt(path_cache, Path::new(p), now_s));
+    let subtitle = file_size_subtitle(att, is_ready, download_progress);
     let name_w = ui
         .layout_text(filename, &TextStyle::new(13.0).weight(Weight::Semibold))
         .size
@@ -1020,15 +1186,67 @@ pub fn paint_file_card(
     backend: &dyn BackendHandle,
     tokens: &ThemeTokens,
 ) -> (Rect, bool) {
+    paint_file_card_inner(
+        ui,
+        msg,
+        att,
+        origin,
+        max_width,
+        download_progress,
+        backend,
+        tokens,
+        None,
+    )
+}
+
+/// Cached variant of [`paint_file_card`] avoiding per-frame `stat()` syscalls.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_file_card_cached(
+    ui: &mut Ui,
+    msg: &MessageItem,
+    att: &StoredAttachment,
+    origin: Vec2,
+    max_width: f32,
+    download_progress: Option<f32>,
+    backend: &dyn BackendHandle,
+    tokens: &ThemeTokens,
+    path_cache: &mut PathStatusCache,
+) -> (Rect, bool) {
+    paint_file_card_inner(
+        ui,
+        msg,
+        att,
+        origin,
+        max_width,
+        download_progress,
+        backend,
+        tokens,
+        Some(path_cache),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_file_card_inner(
+    ui: &mut Ui,
+    msg: &MessageItem,
+    att: &StoredAttachment,
+    origin: Vec2,
+    max_width: f32,
+    download_progress: Option<f32>,
+    backend: &dyn BackendHandle,
+    tokens: &ThemeTokens,
+    path_cache: Option<&mut PathStatusCache>,
+) -> (Rect, bool) {
     let w = max_width.max(220.0);
     let h = 60.0f32;
     let card_rect = Rect::from_min_size(origin, vec2(w, h));
 
+    let now_s = ui.ctx.time;
     let ready_path = att
         .local_path
         .as_deref()
         .map(PathBuf::from)
-        .filter(|p| p.exists());
+        .filter(|p| path_exists_opt(path_cache, p, now_s));
     let is_ready = ready_path.is_some();
     let is_downloading = !is_ready && download_progress.is_some();
     let is_unavailable =
@@ -1121,7 +1339,7 @@ pub fn paint_file_card(
         },
     );
 
-    let size_label = file_size_subtitle(att, download_progress);
+    let size_label = file_size_subtitle(att, is_ready, download_progress);
     let sz_layout = layout_single_line_ellipsis(
         ui,
         &size_label,
@@ -1219,6 +1437,44 @@ pub fn paint_audio_waveform_pill(
     backend: &dyn BackendHandle,
     tokens: &ThemeTokens,
 ) -> (Rect, bool) {
+    paint_audio_waveform_pill_inner(ui, msg, origin, audio, state, backend, tokens, None)
+}
+
+/// Cached variant of [`paint_audio_waveform_pill`] avoiding per-frame `stat()` syscalls.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_audio_waveform_pill_cached(
+    ui: &mut Ui,
+    msg: &MessageItem,
+    origin: Vec2,
+    audio: &mut AudioPlaybackState,
+    state: &UiState,
+    backend: &dyn BackendHandle,
+    tokens: &ThemeTokens,
+    path_cache: &mut PathStatusCache,
+) -> (Rect, bool) {
+    paint_audio_waveform_pill_inner(
+        ui,
+        msg,
+        origin,
+        audio,
+        state,
+        backend,
+        tokens,
+        Some(path_cache),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_audio_waveform_pill_inner(
+    ui: &mut Ui,
+    msg: &MessageItem,
+    origin: Vec2,
+    audio: &mut AudioPlaybackState,
+    state: &UiState,
+    backend: &dyn BackendHandle,
+    tokens: &ThemeTokens,
+    path_cache: Option<&mut PathStatusCache>,
+) -> (Rect, bool) {
     let w = 252.0f32;
     let h = 48.0f32;
     let pill_rect = Rect::from_min_size(origin, vec2(w, h));
@@ -1228,10 +1484,11 @@ pub fn paint_audio_waveform_pill(
         .iter()
         .find(|a| is_audio_attachment(a))
         .or_else(|| msg.attachments.first());
+    let now_s = ui.ctx.time;
     let ready_path = audio_att
         .and_then(|a| a.local_path.as_deref())
         .map(PathBuf::from)
-        .filter(|p| p.exists());
+        .filter(|p| path_exists_opt(path_cache, p, now_s));
     let download_progress = audio_att.and_then(|a| state.downloading_attachments.get(&a.guid).copied());
     let is_downloading = ready_path.is_none() && download_progress.is_some();
     let is_unavailable = ready_path.is_none()
@@ -1952,5 +2209,41 @@ pub(crate) fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
         format!("{taken}…")
     } else {
         taken
+    }
+}
+
+#[cfg(test)]
+mod path_cache_tests {
+    use super::*;
+
+    #[test]
+    fn path_status_cache_respects_ttl_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!(
+            "enclave-path-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("sample.bin");
+        let _ = std::fs::remove_file(&file);
+
+        let mut cache = PathStatusCache::default();
+        assert!(!cache.exists(&file, 1.0));
+        assert_eq!(cache.file_len(&file, 1.1), 0);
+
+        // Create file on disk: within negative TTL (0.5s), cached false holds without stat().
+        std::fs::write(&file, b"hello world").unwrap();
+        assert!(!cache.exists(&file, 1.2));
+
+        // Explicit invalidation (AttachmentReady) immediately reflects new file & byte length!
+        cache.invalidate_all();
+        assert!(cache.exists(&file, 1.2));
+        assert_eq!(cache.file_len(&file, 1.3), 11);
+
+        // After TTL expiry without explicit invalidation, re-stats cleanly.
+        let _ = std::fs::remove_file(&file);
+        assert!(cache.exists(&file, 2.5)); // still within 2.0s positive TTL
+        assert!(!cache.exists(&file, 3.6)); // expired -> re-stat sees removal
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

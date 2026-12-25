@@ -217,7 +217,7 @@ fn main() -> ExitCode {
         size: (1180.0, 800.0),
         min_size: (620.0, 460.0),
         vsync: true,
-        low_power: false,
+        low_power: std::env::var_os("ENCLAVE_HIGH_PERF_GPU").is_none(),
         title_bar_follows_theme: true,
         ..Options::default()
     };

@@ -194,6 +194,46 @@ impl Marks {
     }
 }
 
+/// Cached normalized lookup tables over `UiState::contacts` for O(1) hit & miss queries.
+#[derive(Clone, Debug, Default)]
+struct ContactLookupIndex {
+    built: bool,
+    built_len: usize,
+    built_revision: u64,
+    norm_lower: HashMap<String, String>,
+    phone_suffix: HashMap<([u8; 10], usize), Option<String>>,
+}
+
+/// Extract trailing 9..=10 ASCII digits of a phone-like handle without heap allocation.
+fn phone_suffix10(raw_uri: &str) -> Option<([u8; 10], usize)> {
+    let raw = raw_uri.strip_prefix("tel:").unwrap_or(raw_uri);
+    if raw.contains('@') {
+        return None;
+    }
+    let mut ring = [0u8; 10];
+    let mut total = 0usize;
+    for b in raw.bytes() {
+        if b.is_ascii_digit() {
+            ring[total % 10] = b;
+            total += 1;
+        }
+    }
+    if total < 9 {
+        return None;
+    }
+    let len = total.min(10);
+    let mut out = [0u8; 10];
+    if total <= 10 {
+        out[..len].copy_from_slice(&ring[..len]);
+    } else {
+        let start = total % 10;
+        let first = 10 - start;
+        out[..first].copy_from_slice(&ring[start..10]);
+        out[first..10].copy_from_slice(&ring[..start]);
+    }
+    Some((out, len))
+}
+
 /// Shared UI state consumed by sidebar, timeline, composer, modals, and app shell.
 pub struct UiState {
     pub self_handle: Option<String>,
@@ -253,6 +293,18 @@ pub struct UiState {
     pub incoming_facetime_call: Option<FaceTimeCallInfo>,
     pub last_facetime_link: Option<(String, Option<String>)>,
     pub marks: Marks,
+    /// Monotonic revision bumped whenever messages, attachments, chats, or contacts mutate
+    /// (excludes ephemeral typing indicators so background typing never invalidates caches).
+    pub data_revision: u64,
+    /// Monotonic revision bumped on full snapshot reloads (`InitialSnapshot`).
+    pub global_snapshot_revision: u64,
+    /// Per-chat monotonic revision so background-chat events never rebuild the active timeline.
+    pub chat_revisions: HashMap<String, u64>,
+    /// Monotonic revision bumped whenever `chats`, pins, mutes, or contacts mutate.
+    pub chats_revision: u64,
+    /// Monotonic revision bumped whenever `contacts` mutate.
+    pub contacts_revision: u64,
+    contact_index: ContactLookupIndex,
 }
 
 impl Default for UiState {
@@ -315,6 +367,12 @@ impl Default for UiState {
             incoming_facetime_call: None,
             last_facetime_link: None,
             marks: Marks::default(),
+            data_revision: 0,
+            global_snapshot_revision: 0,
+            chat_revisions: HashMap::new(),
+            chats_revision: 0,
+            contacts_revision: 0,
+            contact_index: ContactLookupIndex::default(),
         }
     }
 }
@@ -325,9 +383,61 @@ impl UiState {
         Self::default()
     }
 
+    /// Return a monotonic revision token scoped to `chat_id` (plus full-snapshot reloads).
+    /// Unrelated background-chat activity does not change this token.
+    pub fn chat_revision(&self, chat_id: &str) -> u64 {
+        let per_chat = self.chat_revisions.get(chat_id).copied().unwrap_or(0);
+        per_chat ^ self.global_snapshot_revision.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    fn bump_chat_revision(&mut self, chat_id: &str) {
+        if let Some(rev) = self.chat_revisions.get_mut(chat_id) {
+            *rev = rev.wrapping_add(1);
+        } else {
+            self.chat_revisions.insert(chat_id.to_owned(), 1);
+        }
+    }
+
+    /// Rebuild the O(1) normalized contact lookup index if `contacts` has changed.
+    pub fn sync_contact_index(&mut self) {
+        if self.contact_index.built
+            && self.contact_index.built_revision == self.contacts_revision
+            && self.contact_index.built_len == self.contacts.len()
+        {
+            return;
+        }
+        self.rebuild_contact_index();
+    }
+
+    fn rebuild_contact_index(&mut self) {
+        let mut norm_lower = HashMap::with_capacity(self.contacts.len());
+        let mut phone_suffix: HashMap<([u8; 10], usize), Option<String>> =
+            HashMap::with_capacity(self.contacts.len());
+        for k in self.contacts.keys() {
+            let nl = normalize_handle(k).to_ascii_lowercase();
+            norm_lower.entry(nl).or_insert_with(|| k.clone());
+            if let Some(suf) = phone_suffix10(k) {
+                phone_suffix
+                    .entry(suf)
+                    .and_modify(|slot| *slot = None) // ambiguous suffix
+                    .or_insert_with(|| Some(k.clone()));
+            }
+        }
+        self.contact_index = ContactLookupIndex {
+            built: true,
+            built_len: self.contacts.len(),
+            built_revision: self.contacts_revision,
+            norm_lower,
+            phone_suffix,
+        };
+    }
+
     /// Look up a [`ContactEntry`] by exact URI, normalized URI, case-insensitive match,
     /// or unambiguous last-10-digit phone suffix (bridging national vs E.164 CardDAV numbers).
     pub fn find_contact(&self, uri: &str) -> Option<&ContactEntry> {
+        if self.contacts.is_empty() {
+            return None;
+        }
         if let Some(entry) = self.contacts.get(uri) {
             return Some(entry);
         }
@@ -335,6 +445,28 @@ impl UiState {
         if let Some(entry) = self.contacts.get(&normalized) {
             return Some(entry);
         }
+
+        // Fast O(1) path via cached contact index (zero linear scan even on misses).
+        let index_fresh = self.contact_index.built
+            && self.contact_index.built_revision == self.contacts_revision
+            && self.contact_index.built_len == self.contacts.len();
+        if index_fresh {
+            let nl = normalized.to_ascii_lowercase();
+            if let Some(orig_key) = self.contact_index.norm_lower.get(&nl)
+                && let Some(entry) = self.contacts.get(orig_key)
+            {
+                return Some(entry);
+            }
+            if let Some(suf) = phone_suffix10(&normalized)
+                && let Some(Some(orig_key)) = self.contact_index.phone_suffix.get(&suf)
+                && let Some(entry) = self.contacts.get(orig_key)
+            {
+                return Some(entry);
+            }
+            return None;
+        }
+
+        // Fallback linear scan if `contacts` was directly mutated without syncing.
         if let Some((_, entry)) = self
             .contacts
             .iter()
@@ -342,27 +474,17 @@ impl UiState {
         {
             return Some(entry);
         }
-        let raw = normalized.strip_prefix("tel:").unwrap_or(&normalized);
-        if !raw.contains('@') {
-            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() >= 9 {
-                let suffix = &digits[digits.len().saturating_sub(10)..];
-                let mut found: Option<&ContactEntry> = None;
-                for (k, entry) in &self.contacts {
-                    let kr = k.strip_prefix("tel:").unwrap_or(k);
-                    if kr.contains('@') {
-                        continue;
+        if let Some(suffix) = phone_suffix10(&normalized) {
+            let mut found: Option<&ContactEntry> = None;
+            for (k, entry) in &self.contacts {
+                if phone_suffix10(k) == Some(suffix) {
+                    if found.is_some() {
+                        return None; // ambiguous suffix
                     }
-                    let kd: String = kr.chars().filter(|c| c.is_ascii_digit()).collect();
-                    if kd.len() >= 9 && &kd[kd.len().saturating_sub(10)..] == suffix {
-                        if found.is_some() {
-                            return None; // ambiguous suffix
-                        }
-                        found = Some(entry);
-                    }
+                    found = Some(entry);
                 }
-                return found;
             }
+            return found;
         }
         None
     }
@@ -447,11 +569,14 @@ impl UiState {
     }
 
     /// Look up a message by GUID within a chat (normalizing Apple reply prefixes like `r:0:0:39:<UUID>`).
+    /// Searches in reverse chronological order since replies and live mutations overwhelmingly
+    /// reference recent messages.
     pub fn message_by_guid(&self, chat_id: &str, guid: &str) -> Option<&MessageItem> {
         let target = extract_core_guid(guid);
         self.messages_by_chat
             .get(chat_id)?
             .iter()
+            .rev()
             .find(|m| extract_core_guid(&m.guid).eq_ignore_ascii_case(target))
     }
 
@@ -464,8 +589,10 @@ impl UiState {
     pub fn toggle_pin(&mut self, chat_id: &str) {
         if let Some(pos) = self.pinned_chat_ids.iter().position(|id| id == chat_id) {
             self.pinned_chat_ids.remove(pos);
+            self.chats_revision = self.chats_revision.wrapping_add(1);
         } else if self.pinned_chat_ids.len() < 9 {
             self.pinned_chat_ids.push(chat_id.to_owned());
+            self.chats_revision = self.chats_revision.wrapping_add(1);
         }
     }
 
@@ -479,6 +606,7 @@ impl UiState {
         if !self.muted_chat_ids.remove(chat_id) {
             self.muted_chat_ids.insert(chat_id.to_owned());
         }
+        self.chats_revision = self.chats_revision.wrapping_add(1);
     }
 
     /// Apply a [`BackendEvent`] to mutate [`UiState`] cleanly.
@@ -497,6 +625,12 @@ impl UiState {
                 self.contacts = contacts;
                 self.connection = connection;
                 self.doctor = doctor;
+                self.contacts_revision = self.contacts_revision.wrapping_add(1);
+                self.chats_revision = self.chats_revision.wrapping_add(1);
+                self.data_revision = self.data_revision.wrapping_add(1);
+                self.global_snapshot_revision = self.global_snapshot_revision.wrapping_add(1);
+                self.chat_revisions.clear();
+                self.rebuild_contact_index();
                 if let Some((chat_id, msgs)) = active_chat_messages {
                     if self.selected_chat_id.is_none() {
                         self.selected_chat_id = Some(chat_id.clone());
@@ -511,7 +645,9 @@ impl UiState {
                 self.connection = conn;
             }
             BackendEvent::ChatMessagesLoaded { chat_id, messages } => {
+                self.bump_chat_revision(&chat_id);
                 self.messages_by_chat.insert(chat_id, messages);
+                self.data_revision = self.data_revision.wrapping_add(1);
             }
             BackendEvent::MessageUpserted {
                 chat_id,
@@ -523,6 +659,7 @@ impl UiState {
                 let list = self.messages_by_chat.entry(chat_id.clone()).or_default();
                 if let Some(existing) = list
                     .iter_mut()
+                    .rev()
                     .find(|m| m.guid.eq_ignore_ascii_case(&message.guid))
                 {
                     *existing = message;
@@ -560,6 +697,9 @@ impl UiState {
                             .then_with(|| a.id.cmp(&b.id))
                     });
                 }
+                self.bump_chat_revision(&chat_id);
+                self.chats_revision = self.chats_revision.wrapping_add(1);
+                self.data_revision = self.data_revision.wrapping_add(1);
             }
             BackendEvent::MessageSendConfirmed {
                 chat_id,
@@ -568,10 +708,10 @@ impl UiState {
             } => {
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
                     let wire_already_present = !client_temp_guid.eq_ignore_ascii_case(&wire_guid)
-                        && list.iter().any(|m| m.guid.eq_ignore_ascii_case(&wire_guid));
+                        && list.iter().rev().any(|m| m.guid.eq_ignore_ascii_case(&wire_guid));
                     if wire_already_present {
                         list.retain(|m| !m.guid.eq_ignore_ascii_case(&client_temp_guid));
-                    } else if let Some(msg) = list.iter_mut().find(|m| {
+                    } else if let Some(msg) = list.iter_mut().rev().find(|m| {
                         m.guid.eq_ignore_ascii_case(&client_temp_guid)
                             || m.guid.eq_ignore_ascii_case(&wire_guid)
                     }) {
@@ -580,6 +720,8 @@ impl UiState {
                             msg.delivery = DeliveryStatus::Sent;
                         }
                     }
+                    self.bump_chat_revision(&chat_id);
+                    self.data_revision = self.data_revision.wrapping_add(1);
                 }
             }
             BackendEvent::MessageSendFailed {
@@ -588,9 +730,11 @@ impl UiState {
                 error: _,
             } => {
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
-                    if let Some(msg) = list.iter_mut().find(|m| m.guid == guid) {
+                    if let Some(msg) = list.iter_mut().rev().find(|m| m.guid == guid) {
                         msg.delivery = DeliveryStatus::Failed;
                     }
+                    self.bump_chat_revision(&chat_id);
+                    self.data_revision = self.data_revision.wrapping_add(1);
                 }
             }
             BackendEvent::PeerTyping {
@@ -629,9 +773,11 @@ impl UiState {
                 self.auto_download_requested.remove(&attachment_guid);
                 let path_str = local_path.to_string_lossy().into_owned();
                 let target_msg = extract_core_guid(&msg_guid);
-                for list in self.messages_by_chat.values_mut() {
+                let mut touched_chats: Vec<String> = Vec::new();
+                for (cid, list) in self.messages_by_chat.iter_mut() {
                     if let Some(msg) = list
                         .iter_mut()
+                        .rev()
                         .find(|m| extract_core_guid(&m.guid).eq_ignore_ascii_case(target_msg))
                     {
                         if let Some(att) = msg
@@ -640,9 +786,14 @@ impl UiState {
                             .find(|a| a.guid == attachment_guid)
                         {
                             att.local_path = Some(path_str.clone());
+                            touched_chats.push(cid.clone());
                         }
                     }
                 }
+                for cid in touched_chats {
+                    self.bump_chat_revision(&cid);
+                }
+                self.data_revision = self.data_revision.wrapping_add(1);
             }
             BackendEvent::HandleReachability {
                 uri,
@@ -656,6 +807,7 @@ impl UiState {
                         chat.peer_devices.extend(devices.clone());
                     }
                 }
+                self.chats_revision = self.chats_revision.wrapping_add(1);
             }
             BackendEvent::GroupMetadataUpdated { chat } => {
                 let chat_id = chat.id.clone();
@@ -670,11 +822,16 @@ impl UiState {
                         .then_with(|| a.id.cmp(&b.id))
                 });
                 if self.selected_chat_id.is_none() && !self.composing_new_chat {
-                    self.selected_chat_id = Some(chat_id);
+                    self.selected_chat_id = Some(chat_id.clone());
                 }
+                self.bump_chat_revision(&chat_id);
+                self.chats_revision = self.chats_revision.wrapping_add(1);
+                self.data_revision = self.data_revision.wrapping_add(1);
             }
             BackendEvent::ContactsUpdated(contacts) => {
                 self.contacts = contacts;
+                self.contacts_revision = self.contacts_revision.wrapping_add(1);
+                self.rebuild_contact_index();
                 // Refresh 1:1 conversation titles immediately when CardDAV/Nickname contacts sync.
                 let updates: Vec<(usize, String)> = self
                     .chats
@@ -690,6 +847,8 @@ impl UiState {
                 for (idx, name) in updates {
                     self.chats[idx].display_title = name;
                 }
+                self.chats_revision = self.chats_revision.wrapping_add(1);
+                self.data_revision = self.data_revision.wrapping_add(1);
             }
             BackendEvent::CloudKitSyncProgress {
                 synced_messages,

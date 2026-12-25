@@ -302,8 +302,9 @@ impl BubblePainter {
         tokens: &ThemeTokens,
     ) {
         let reduce_motion = ui.ctx.theme.reduce_motion;
-        let t = if reduce_motion { 0.0 } else { time_s as f32 };
-        let pulse = if reduce_motion {
+        let animate = !reduce_motion && ui.ctx.input.focused && bubble_rect.intersects(&ui.clip);
+        let t = if animate { time_s as f32 } else { 0.0 };
+        let pulse = if !animate {
             1.0
         } else {
             1.0 + 0.014 * (t * 3.1).sin()
@@ -322,7 +323,7 @@ impl BubblePainter {
         let cx = animated_rect.center().x;
         for i in 0..3 {
             let offset_x = (i as f32 - 1.0) * 11.5;
-            let wave = if reduce_motion {
+            let wave = if !animate {
                 0.55
             } else {
                 ((t * 5.2 - i as f32 * 0.85).sin()).max(0.0)
@@ -337,8 +338,10 @@ impl BubblePainter {
                 .fill(dot, Corner::Capsule, tokens.incoming_text_secondary.alpha(alpha));
         }
 
-        if !reduce_motion {
-            ui.ctx.request_repaint();
+        // Pace typing dots at ~30fps ONLY while visible and focused (0 Hz when offscreen or unfocused).
+        if animate {
+            ui.ctx
+                .request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
 

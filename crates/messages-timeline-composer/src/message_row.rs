@@ -22,14 +22,16 @@ use rust_glass::prelude::{Color, Corner, Rect, Sense, TextStyle, Ui, Vec2, Weigh
 
 use crate::clustering::{format_clock_time, vertical_gap_after_cluster};
 use crate::media_cards::{
-    AudioPlaybackState, fit_video_card_size, is_image_attachment, is_video_attachment,
-    measure_file_card_width, paint_audio_waveform_pill, paint_balloon_card, paint_file_card,
-    paint_inline_photo, paint_video_card, truncate_ellipsis,
+    AudioPlaybackState, PathStatusCache, fit_video_card_size, is_image_attachment,
+    is_video_attachment, measure_file_card_width_cached, paint_audio_waveform_pill_cached,
+    paint_balloon_card, paint_file_card_cached, paint_inline_photo, paint_video_card_cached,
+    truncate_ellipsis,
 };
 use crate::tapback_ui::paint_bubble_tapback_badges;
 use crate::video_player::InlineVideoState;
 use crate::virtual_list::{
     DRAG_REPLY_SETTLE_EPS_PT, DRAG_REPLY_THRESHOLD_PT, DragReplyState, HIGHLIGHT_PULSE_DURATION_S,
+    HeightIndex,
 };
 
 const ROW_PAD_X: f32 = 18.0;
@@ -50,6 +52,8 @@ pub struct MessageRowContext<'a> {
     pub tokens: &'a ThemeTokens,
     pub viewport_grad: ViewportGradient,
     pub is_group: bool,
+    pub rows: &'a [TimelineRow],
+    pub index: &'a HeightIndex,
     pub last_outgoing_guid: Option<&'a str>,
     pub editing_guid: Option<&'a str>,
     pub edited_counter: &'a mut usize,
@@ -57,6 +61,7 @@ pub struct MessageRowContext<'a> {
     pub marked_first_photo_bubble: &'a mut bool,
     pub audio: &'a mut AudioPlaybackState,
     pub video: &'a mut InlineVideoState,
+    pub path_cache: &'a mut PathStatusCache,
     pub local_poll_votes: &'a mut HashMap<String, String>,
     pub bubble_effect_replays: &'a mut HashMap<String, f64>,
     pub hover_since: &'a mut Option<(String, f64)>,
@@ -156,11 +161,6 @@ fn paint_typing_row(ui: &mut Ui, senders: &[String], ctx: &mut MessageRowContext
 
     ctx.bubbles
         .paint_typing_bubble(ui, bubble_rect, ui.ctx.time, ctx.tokens);
-
-    // Animate 3-dot wave ONLY while this typing bubble intersects the visible clip rect!
-    if bubble_rect.intersects(&ui.clip) && !ui.ctx.theme.reduce_motion {
-        ui.ctx.request_repaint();
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -243,13 +243,9 @@ fn paint_message_item(
         ui.opacity = prev_op * 0.58;
         for (edit_idx, edit) in item.edits.iter().enumerate() {
             let text_w_cap = (bubble_max_w - BUBBLE_PAD_X * 2.0).max(60.0);
-            let measured = RichTextPainter::measure_message_text(
-                ui,
-                &edit.text,
-                &[],
-                text_w_cap,
-                14.0,
-            );
+            let prepared =
+                RichTextPainter::prepare_message_text(ui, &edit.text, &[], text_w_cap, 14.0);
+            let measured = prepared.size();
             let bw = (measured.x + BUBBLE_PAD_X * 2.0).clamp(BUBBLE_MIN_W, bubble_max_w);
             let bh = (measured.y + BUBBLE_PAD_Y * 2.0).max(32.0);
             let row_rect = ui.allocate(vec2(avail_w, bh + 3.0));
@@ -277,13 +273,9 @@ fn paint_message_item(
             } else {
                 ctx.tokens.incoming_text_primary
             };
-            RichTextPainter::paint_message_text(
+            prepared.paint(
                 ui,
                 brect.min + vec2(BUBBLE_PAD_X, BUBBLE_PAD_Y),
-                text_w_cap,
-                &edit.text,
-                &[],
-                14.0,
                 fg,
                 item.is_from_me,
                 ctx.tokens,
@@ -357,7 +349,7 @@ fn paint_message_item(
         } else {
             row_rect.min.x + row_left
         };
-        let (pill_rect, sec) = paint_audio_waveform_pill(
+        let (pill_rect, sec) = paint_audio_waveform_pill_cached(
             ui,
             item,
             vec2(bx, row_rect.min.y),
@@ -365,6 +357,7 @@ fn paint_message_item(
             ctx.state,
             ctx.backend,
             ctx.tokens,
+            ctx.path_cache,
         );
         main_bubble_rect = Some(pill_rect);
         tapback_anchor_rect = Some(pill_rect);
@@ -414,7 +407,8 @@ fn paint_message_item(
         // 6a-2. Inline Video cards (single-click inline playback, double-click external open).
         for att in &video_atts {
             let vid_w_cap = bubble_max_w.min(340.0);
-            let est_size = estimate_video_size(ui, ctx.textures, ctx.video, att, vid_w_cap);
+            let est_size =
+                estimate_video_size(ui, ctx.textures, ctx.video, ctx.path_cache, att, vid_w_cap);
             let row_rect = ui.allocate(vec2(avail_w, est_size.y + 3.0));
             let vx = if item.is_from_me {
                 row_rect.min.x + row_right - est_size.x
@@ -422,7 +416,7 @@ fn paint_message_item(
                 row_rect.min.x + row_left
             };
             let dl_progress = ctx.state.downloading_attachments.get(&att.guid).copied();
-            let (vrect, sec) = paint_video_card(
+            let (vrect, sec) = paint_video_card_cached(
                 ui,
                 item,
                 att,
@@ -434,6 +428,7 @@ fn paint_message_item(
                 ctx.backend,
                 ctx.textures,
                 ctx.tokens,
+                ctx.path_cache,
             );
             media_or_card_active |=
                 ui.ctx.is_active(ui.make_id(("video_card", &item.guid, &att.guid)));
@@ -552,24 +547,31 @@ fn paint_message_item(
                         &TextStyle::new(15.0).weight(Weight::Bold).wrap(text_w_cap),
                     )
                 });
-            let text_size = if display_text.is_some() || has_rich {
-                RichTextPainter::measure_message_text(
+            let prepared_text = if display_text.is_some() || has_rich {
+                Some(RichTextPainter::prepare_message_text(
                     ui,
                     display_text.unwrap_or(""),
                     &item.rich_runs,
                     text_w_cap,
                     15.0,
-                )
+                ))
             } else {
-                Vec2::ZERO
+                None
             };
+            let text_size = prepared_text.as_ref().map_or(Vec2::ZERO, |p| p.size());
 
             let files_w = if has_files {
                 file_atts
                     .iter()
                     .map(|att| {
                         let dl_progress = ctx.state.downloading_attachments.get(&att.guid).copied();
-                        measure_file_card_width(ui, att, dl_progress, text_w_cap)
+                        measure_file_card_width_cached(
+                            ui,
+                            att,
+                            dl_progress,
+                            text_w_cap,
+                            ctx.path_cache,
+                        )
                     })
                     .fold(220.0_f32, f32::max)
                     .min(text_w_cap)
@@ -644,19 +646,18 @@ fn paint_message_item(
                 ui.painter().text(vec2(text_x, cur_y), &sl, fg);
                 cur_y += sl.size.y + 4.0;
             }
-            if display_text.is_some() || has_rich {
-                let anim_elapsed = if item.rich_runs.iter().any(|r| r.effect.is_some()) && resp.hovered {
+            if let Some(prepared) = &prepared_text {
+                let anim_elapsed = if item.rich_runs.iter().any(|r| r.effect.is_some())
+                    && resp.hovered
+                    && ui.ctx.input.focused
+                {
                     Some(((ui.ctx.time % 2.4) as f32).max(0.0))
                 } else {
                     None
                 };
-                RichTextPainter::paint_message_text(
+                prepared.paint(
                     ui,
                     vec2(text_x, cur_y),
-                    text_w_cap,
-                    display_text.unwrap_or(""),
-                    &item.rich_runs,
-                    15.0,
                     fg,
                     item.is_from_me,
                     ctx.tokens,
@@ -667,7 +668,7 @@ fn paint_message_item(
             let file_card_w = inner_w.min(text_w_cap).max(files_w);
             for att in &file_atts {
                 let dl_progress = ctx.state.downloading_attachments.get(&att.guid).copied();
-                let (_, sec) = paint_file_card(
+                let (_, sec) = paint_file_card_cached(
                     ui,
                     item,
                     att,
@@ -676,6 +677,7 @@ fn paint_message_item(
                     dl_progress,
                     ctx.backend,
                     ctx.tokens,
+                    ctx.path_cache,
                 );
                 media_or_card_active |=
                     ui.ctx.is_active(ui.make_id(("file_card", &item.guid, &att.guid)));
@@ -986,7 +988,22 @@ fn paint_reply_quote_card(
     bubble_max_w: f32,
     ctx: &mut MessageRowContext<'_>,
 ) -> Rect {
-    let parent = ctx.state.message_by_guid(&item.chat_id, parent_guid);
+    // O(1) lookup via the timeline's `HeightIndex` GUID map with core-GUID verification
+    // so equal-length reorders can never quote the wrong message.
+    let target_core = extract_core_guid(parent_guid);
+    let parent = ctx
+        .index
+        .index_of_guid(parent_guid)
+        .and_then(|idx| ctx.rows.get(idx))
+        .and_then(|row| match row {
+            TimelineRow::Message { item, .. }
+                if extract_core_guid(&item.guid).eq_ignore_ascii_case(target_core) =>
+            {
+                Some(item)
+            }
+            _ => None,
+        })
+        .or_else(|| ctx.state.message_by_guid(&item.chat_id, parent_guid));
     let author = match parent {
         Some(p) if p.is_from_me => "You".to_owned(),
         Some(p) => ctx.state.display_name_for(&p.sender),
@@ -1346,47 +1363,7 @@ fn lookup_contact_avatar(
     textures: &mut TextureCache,
     handle: &str,
 ) -> Option<rust_glass::ImageId> {
-    let norm = messages_types::normalize_handle(handle);
-    let path = state
-        .contacts
-        .get(handle)
-        .or_else(|| state.contacts.get(&norm))
-        .or_else(|| {
-            state
-                .contacts
-                .iter()
-                .find(|(k, _)| messages_types::normalize_handle(k).eq_ignore_ascii_case(&norm))
-                .map(|(_, c)| c)
-        })
-        .or_else(|| {
-            let digits: String = norm
-                .strip_prefix("tel:")
-                .unwrap_or(&norm)
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .collect();
-            if digits.len() < 9 || norm.contains('@') {
-                return None;
-            }
-            let suffix = &digits[digits.len().saturating_sub(10)..];
-            let mut found = None;
-            for (k, c) in &state.contacts {
-                let kd: String = k
-                    .strip_prefix("tel:")
-                    .unwrap_or(k)
-                    .chars()
-                    .filter(|ch| ch.is_ascii_digit())
-                    .collect();
-                if kd.len() >= 9 && &kd[kd.len().saturating_sub(10)..] == suffix {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some(c);
-                }
-            }
-            found
-        })
-        .and_then(|c| c.avatar_path.as_deref())?;
+    let path = state.find_contact(handle)?.avatar_path.as_deref()?;
     match textures.get_or_request(ui.ctx, path, ImageRole::Avatar) {
         TextureState::Ready(entry) => Some(entry.image_id),
         _ => None,
@@ -1397,12 +1374,13 @@ fn estimate_video_size(
     ui: &mut Ui,
     textures: &mut TextureCache,
     video: &InlineVideoState,
+    path_cache: &mut PathStatusCache,
     att: &messages_types::StoredAttachment,
     max_w: f32,
 ) -> Vec2 {
     if let Some(p) = att.local_path.as_deref() {
         let thumb = crate::media_cards::video_thumbnail_path(std::path::Path::new(p));
-        if thumb.exists()
+        if path_cache.exists(&thumb, ui.ctx.time)
             && let TextureState::Ready(entry) =
                 textures.get_or_request(ui.ctx, &thumb, ImageRole::TimelineThumb)
             && entry.width > 0

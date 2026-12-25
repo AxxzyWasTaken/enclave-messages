@@ -35,10 +35,14 @@ pub struct HeaderState {
     pub compact_back_clicked: bool,
     /// Cached widget ID for the `"To:"` text input.
     to_input_id: Option<Id>,
+    /// Whether the `"To:"` text input currently holds focus.
+    to_input_focused: bool,
     /// Cached widget ID for the in-chat search text input.
     in_chat_search_id: Option<Id>,
-    /// Memoized in-chat search cache key `(chat_id, msg_count, query)` and matching GUIDs.
-    cached_in_chat_key: Option<(Option<String>, usize, String)>,
+    /// Whether the in-chat search text input currently holds focus.
+    in_chat_search_focused: bool,
+    /// Memoized in-chat search cache key `(chat_id, msg_count, data_rev, query)` and matching GUIDs.
+    cached_in_chat_key: Option<(Option<String>, usize, u64, String)>,
     cached_in_chat_matches: Vec<String>,
 }
 
@@ -46,6 +50,17 @@ impl HeaderState {
     /// Create a fresh [`HeaderState`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return the widget `Id` of whichever header text input currently holds keyboard focus.
+    pub fn focused_input_id(&self) -> Option<Id> {
+        if self.in_chat_search_focused {
+            self.in_chat_search_id
+        } else if self.to_input_focused {
+            self.to_input_id
+        } else {
+            None
+        }
     }
 }
 
@@ -174,6 +189,8 @@ fn paint_conversation_header(
     cap_y: f32,
     cap_w: f32,
 ) -> Rect {
+    header.in_chat_search_focused = false;
+    header.to_input_focused = false;
     if header.focus_in_chat_search_req && state.in_chat_search_query.is_none() {
         state.in_chat_search_query = Some(String::new());
     }
@@ -186,19 +203,31 @@ fn paint_conversation_header(
         Corner::Capsule
     };
 
-    let active_chat = state.active_chat().cloned();
+    // Index into `state.chats` rather than cloning `ChatSummary` (and its peer devices/participants)
+    // every scroll frame.
+    let active_chat_idx = state
+        .selected_chat_id
+        .as_deref()
+        .and_then(|id| state.chats.iter().position(|c| c.id == id));
+    let has_active_chat = active_chat_idx.is_some();
     let mut toggle_search = false;
     let mut toggle_info = false;
     let mut start_ft_call: Option<FaceTimeCallKind> = None;
     let mut create_ft_link = false;
     let mut jump_to_guid: Option<String> = None;
 
-    // Memoized in-chat search (avoids O(85k) scan every frame at 120 Hz while search bar is open)
+    // Memoized in-chat search (avoids O(85k) scan every frame at 120 Hz and ignores
+    // unrelated background-chat activity by keying on the active chat's revision).
     if let Some(q) = state.in_chat_search_query.as_deref() {
         let msgs = state.active_messages();
+        let active_chat_rev = state
+            .selected_chat_id
+            .as_deref()
+            .map_or(0, |cid| state.chat_revision(cid));
         let cache_key = (
             state.selected_chat_id.clone(),
             msgs.len(),
+            active_chat_rev,
             q.to_owned(),
         );
         if header.cached_in_chat_key.as_ref() != Some(&cache_key) {
@@ -296,14 +325,14 @@ fn paint_conversation_header(
                 min: vec2(ft_video_rect.min.x - ft_pill_pad, top_row.center().y - 18.0),
                 max: vec2(ft_link_rect.max.x + ft_pill_pad, top_row.center().y + 18.0),
             };
-            if active_chat.is_some() {
+            if has_active_chat {
                 state.marks.set("header_facetime_video_btn", ft_video_rect);
                 state.marks.set("header_facetime_audio_btn", ft_audio_rect);
                 state.marks.set("header_facetime_link_btn", ft_link_rect);
             }
 
             // Avatar + Title + PQ3 Status stack (clickable to toggle Group/Contact Info)
-            let identity_max_x = if active_chat.is_some() {
+            let identity_max_x = if has_active_chat {
                 ft_group_rect.min.x - 10.0
             } else {
                 search_rect.min.x - 10.0
@@ -316,11 +345,11 @@ fn paint_conversation_header(
             if id_resp.hovered {
                 ui.ctx.cursor = Cursor::Pointer;
             }
-            if id_resp.clicked && active_chat.is_some() {
+            if id_resp.clicked && has_active_chat {
                 toggle_info = true;
             }
 
-            if let Some(chat) = &active_chat {
+            if let Some(chat) = active_chat_idx.and_then(|i| state.chats.get(i)) {
                 let av_rect = Rect::from_min_size(
                     vec2(left_x, top_row.center().y - 17.0),
                     Vec2::splat(34.0),
@@ -429,7 +458,7 @@ fn paint_conversation_header(
             }
 
             // FaceTime Video / Audio / Link grouped Liquid Glass pill
-            if let Some(chat) = &active_chat {
+            if let Some(chat) = active_chat_idx.and_then(|i| state.chats.get(i)) {
                 let ft_green = if tokens.dark {
                     Color::hex(0x30D158)
                 } else {
@@ -598,7 +627,7 @@ fn paint_conversation_header(
             };
             ui.painter().fill(info_rect, Corner::Capsule, i_bg);
             ui.painter().icon(info_rect.center(), 17.5, Icon::Info, i_fg);
-            if i_resp.clicked && active_chat.is_some() {
+            if i_resp.clicked && has_active_chat {
                 toggle_info = true;
             }
             i_resp.on_hover_text(ui, "Conversation Info & PQ3 Keys (Ctrl+I)");
@@ -615,8 +644,10 @@ fn paint_conversation_header(
                             .width(field_w),
                     );
                     header.in_chat_search_id = Some(q_resp.id);
+                    header.in_chat_search_focused = q_resp.focused;
                     if header.focus_in_chat_search_req {
                         ui.ctx.set_focus(Some(q_resp.id));
+                        header.in_chat_search_focused = true;
                         header.focus_in_chat_search_req = false;
                     }
 
@@ -671,7 +702,7 @@ fn paint_conversation_header(
         });
 
     if let Some(kind) = start_ft_call
-        && let Some(chat) = &active_chat
+        && let Some(chat) = active_chat_idx.and_then(|i| state.chats.get(i))
     {
         let recipients = if chat.participants.is_empty() {
             vec![chat.id.clone()]
@@ -685,7 +716,7 @@ fn paint_conversation_header(
         });
     }
     if create_ft_link
-        && let Some(chat) = &active_chat
+        && let Some(chat) = active_chat_idx.and_then(|i| state.chats.get(i))
     {
         backend.send(BackendCommand::CreateFaceTimeLink {
             chat_id: Some(chat.id.clone()),
@@ -725,6 +756,8 @@ fn paint_new_chat_to_bar(
     cap_y: f32,
     cap_w: f32,
 ) -> Rect {
+    header.in_chat_search_focused = false;
+    header.to_input_focused = false;
     // Pre-estimate how many chip rows are needed so the glass capsule sizes smoothly.
     let inner_w = (cap_w - 24.0).max(180.0);
     let chip_h = 26.0_f32;
@@ -971,6 +1004,7 @@ fn paint_new_chat_to_bar(
                 header.focus_to_input_req = false;
                 input_focused = true;
             }
+            header.to_input_focused = input_focused;
 
             // Commit on comma/semicolon typed directly into the field
             if state.new_chat_input.contains(',') || state.new_chat_input.contains(';') {

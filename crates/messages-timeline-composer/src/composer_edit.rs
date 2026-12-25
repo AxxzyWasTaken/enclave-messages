@@ -538,11 +538,13 @@ impl ComposerEditState {
         };
         ui.painter().stroke(rect, corner, 1.0, stroke_col);
 
-        // Zero-idle-CPU caret blink: schedule a single timer wakeup ONLY when focused.
+        // Zero-idle-CPU caret blink: schedule a single timer wakeup ONLY when both widget and
+        // OS window are focused (0 Hz GPU/CPU idle in background).
+        let active_focus = resp.focused && ui.ctx.input.focused;
         let caret_on =
-            resp.focused && (composing_range.is_some() || ((now - self.blink_at) % 1.06) < 0.56);
+            active_focus && (composing_range.is_some() || ((now - self.blink_at) % 1.06) < 0.56);
         let origin = inner.min - vec2(0.0, self.scroll_y);
-        if resp.focused {
+        if active_focus {
             if resp.held {
                 ui.ctx.request_repaint();
             } else if composing_range.is_none() {

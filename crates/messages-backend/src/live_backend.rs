@@ -514,6 +514,7 @@ struct BackendWorker {
 
     window_focused: bool,
     user_typing: bool,
+    last_cmd_at: Instant,
     auto_sync_icloud: bool,
     pending_2fa: PendingTwoFa,
     pending_pcs_auth: PendingPcsRecoveryAuth,
@@ -638,6 +639,7 @@ impl BackendWorker {
             sync_read_chats: Vec::new(),
             window_focused: true,
             user_typing: false,
+            last_cmd_at: Instant::now() - Duration::from_secs(10),
             auto_sync_icloud: ui_prefs.auto_sync_icloud,
             pending_2fa: PendingTwoFa::default(),
             pending_pcs_auth: PendingPcsRecoveryAuth::default(),
@@ -867,11 +869,13 @@ impl BackendWorker {
 
             // Adaptive kernel-blocking read timeout on APNs TCP socket (0% CPU idle, 0ms RX latency).
             // During an active/incoming FaceTime call, cap slice at 50ms so session control signals
-            // (WrappedPeerKeysReady, Disconnected, mute/hangup) react instantaneously.
+            // (WrappedPeerKeysReady, Disconnected, mute/hangup) react instantaneously; during active
+            // typing or recent UI commands use 120ms for snappy command turnaround; relax to 300ms
+            // focused-idle and 2000ms unfocused-idle to minimize periodic CPU wakeups.
             let poll_slice = if self.facetime.has_active_or_incoming_call() {
                 Duration::from_millis(50)
-            } else if self.user_typing {
-                Duration::from_millis(150)
+            } else if self.user_typing || self.last_cmd_at.elapsed() < Duration::from_secs(2) {
+                Duration::from_millis(120)
             } else if self.window_focused {
                 Duration::from_millis(300)
             } else {
@@ -1489,6 +1493,9 @@ impl BackendWorker {
     }
 
     fn handle_worker_msg(&mut self, msg: WorkerMsg) {
+        if !matches!(msg, WorkerMsg::Command(BackendCommand::SetActivityHint { .. })) {
+            self.last_cmd_at = Instant::now();
+        }
         match msg {
             WorkerMsg::RequestChatHistory(chat_id) => {
                 let messages = self.project_chat_messages(&chat_id);

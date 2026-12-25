@@ -1169,8 +1169,11 @@ fn run_sync_daemon_with_hooks(
                 let (lock, cvar) = &*shared;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if !guard.pause_requested && !should_stop() {
+                    let wait = UNCONFIGURED_RECHECK_INTERVAL
+                        .saturating_sub(last_unconfigured_check.elapsed())
+                        .clamp(Duration::from_millis(50), PAUSE_WAIT_SLICE);
                     let _ = cvar
-                        .wait_timeout(guard, PAUSE_WAIT_SLICE)
+                        .wait_timeout(guard, wait)
                         .unwrap_or_else(|e| e.into_inner());
                 }
                 continue;

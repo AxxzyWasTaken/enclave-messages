@@ -22,7 +22,7 @@ pub use composer::{
 };
 pub use composer_edit::{ComposerEditOutput, ComposerEditState, selection_rects};
 pub use media_cards::{
-    AudioPlaybackState, format_bytes, format_duration_secs, is_audio_attachment,
+    AudioPlaybackState, PathStatusCache, format_bytes, format_duration_secs, is_audio_attachment,
     is_image_attachment, parse_ffprobe_duration,
 };
 pub use message_row::{effect_display_name, is_screen_effect};

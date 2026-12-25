@@ -26,7 +26,7 @@ use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
 
 use crate::clustering::{build_timeline_rows, vertical_gap_after_cluster};
 use crate::composer::COMPOSER_INPUT_ID;
-use crate::media_cards::AudioPlaybackState;
+use crate::media_cards::{AudioPlaybackState, PathStatusCache};
 use crate::message_row::{MessageRowContext, paint_timeline_row};
 use crate::video_player::InlineVideoState;
 
@@ -261,11 +261,18 @@ impl DragReplyState {
     }
 }
 
-/// Prefix-sum variable-height index enabling `O(log N)` visible-window slicing.
+/// Maximum cached measured row heights retained across rebuilds & chat switches.
+const MEASURED_HEIGHT_CACHE_LIMIT: usize = 32_768;
+
+/// Fenwick-tree (Binary Indexed Tree) variable-height index enabling `O(log N)` height
+/// updates, `O(log N)` row top queries, `O(log N)` visible-window slicing, and `O(1)` total height
+/// without cumulative floating-point drift on 50k–100k+ message conversations.
 #[derive(Clone, Debug, Default)]
 pub struct HeightIndex {
     heights: Vec<f32>,
-    prefix_y: Vec<f32>,
+    /// 1-indexed `f64` Fenwick tree (`len == heights.len() + 1`).
+    bit: Vec<f64>,
+    total_h: f64,
     edited_prefix: Vec<usize>,
     photo_prefix: Vec<usize>,
     guid_to_index: HashMap<String, usize>,
@@ -285,20 +292,20 @@ impl HeightIndex {
         column_width: f32,
         prev_heights: Option<&HashMap<String, f32>>,
     ) {
+        let n = rows.len();
         self.heights.clear();
-        self.prefix_y.clear();
+        self.bit.clear();
         self.edited_prefix.clear();
         self.photo_prefix.clear();
         self.guid_to_index.clear();
-        self.heights.reserve(rows.len());
-        self.prefix_y.reserve(rows.len() + 1);
-        self.edited_prefix.reserve(rows.len() + 1);
-        self.photo_prefix.reserve(rows.len() + 1);
+        self.heights.reserve(n);
+        self.bit.resize(n + 1, 0.0);
+        self.edited_prefix.reserve(n + 1);
+        self.photo_prefix.reserve(n + 1);
 
-        let mut acc = 0.0f32;
+        let mut acc = 0.0f64;
         let mut edited_acc = 0usize;
         let mut photo_acc = 0usize;
-        self.prefix_y.push(0.0);
         self.edited_prefix.push(0);
         self.photo_prefix.push(0);
         for (idx, row) in rows.iter().enumerate() {
@@ -322,11 +329,82 @@ impl HeightIndex {
                 .unwrap_or_else(|| estimate_row_height(row, column_width))
                 .max(1.0);
             self.heights.push(h);
-            acc += h;
-            self.prefix_y.push(acc);
+            let hf = h as f64;
+            acc += hf;
+            // O(N) bottom-up Fenwick tree construction.
+            let i = idx + 1;
+            self.bit[i] += hf;
+            let parent = i + (i & i.wrapping_neg());
+            if parent <= n {
+                self.bit[parent] += self.bit[i];
+            }
             self.edited_prefix.push(edited_acc);
             self.photo_prefix.push(photo_acc);
         }
+        self.total_h = acc;
+    }
+
+    /// Rebuild using a persistent `(guid, width_bucket, shape_sig) -> height` map without
+    /// allocating an intermediate per-rebuild `HashMap`.
+    fn reset_with_bucket_cache(
+        &mut self,
+        rows: &[TimelineRow],
+        column_width: f32,
+        bucket: u16,
+        measured_cache: &HashMap<(String, u16, u64), f32>,
+    ) {
+        let n = rows.len();
+        self.heights.clear();
+        self.bit.clear();
+        self.edited_prefix.clear();
+        self.photo_prefix.clear();
+        self.guid_to_index.clear();
+        self.heights.reserve(n);
+        self.bit.resize(n + 1, 0.0);
+        self.edited_prefix.reserve(n + 1);
+        self.photo_prefix.reserve(n + 1);
+
+        let mut acc = 0.0f64;
+        let mut edited_acc = 0usize;
+        let mut photo_acc = 0usize;
+        self.edited_prefix.push(0);
+        self.photo_prefix.push(0);
+        for (idx, row) in rows.iter().enumerate() {
+            let mut preserved_h = None;
+            if let TimelineRow::Message { item, .. } = row {
+                self.guid_to_index
+                    .insert(extract_core_guid(&item.guid).to_ascii_lowercase(), idx);
+                if !measured_cache.is_empty() {
+                    let sig = message_shape_signature(item);
+                    preserved_h = measured_cache
+                        .get(&(item.guid.clone(), bucket, sig))
+                        .copied();
+                }
+                if !item.edits.is_empty() && !item.unsent {
+                    edited_acc += 1;
+                }
+                photo_acc += item
+                    .attachments
+                    .iter()
+                    .filter(|a| crate::media_cards::is_image_attachment(a))
+                    .count();
+            }
+            let h = preserved_h
+                .unwrap_or_else(|| estimate_row_height(row, column_width))
+                .max(1.0);
+            self.heights.push(h);
+            let hf = h as f64;
+            acc += hf;
+            let i = idx + 1;
+            self.bit[i] += hf;
+            let parent = i + (i & i.wrapping_neg());
+            if parent <= n {
+                self.bit[parent] += self.bit[i];
+            }
+            self.edited_prefix.push(edited_acc);
+            self.photo_prefix.push(photo_acc);
+        }
+        self.total_h = acc;
     }
 
     /// Number of edited messages strictly before row `idx` (`O(1)`).
@@ -349,17 +427,23 @@ impl HeightIndex {
         self.heights.is_empty()
     }
 
-    /// Total accumulated height of all rows in points.
+    /// Total accumulated height of all rows in points (`O(1)`).
     pub fn total_height(&self) -> f32 {
-        self.prefix_y.last().copied().unwrap_or(0.0)
+        self.total_h as f32
     }
 
-    /// Top Y offset of row `idx` in content coordinates.
+    /// Top Y offset of row `idx` in content coordinates (`O(log N)`).
     pub fn row_top(&self, idx: usize) -> f32 {
-        self.prefix_y.get(idx).copied().unwrap_or(0.0)
+        let mut i = idx.min(self.heights.len());
+        let mut sum = 0.0f64;
+        while i > 0 {
+            sum += self.bit[i];
+            i &= i - 1;
+        }
+        sum as f32
     }
 
-    /// Cached height of row `idx`.
+    /// Cached height of row `idx` (`O(1)`).
     pub fn row_height(&self, idx: usize) -> f32 {
         self.heights.get(idx).copied().unwrap_or(0.0)
     }
@@ -371,21 +455,66 @@ impl HeightIndex {
             .copied()
     }
 
-    /// Return the visible `[first..last)` row range intersecting `[vis_top, vis_bottom]`.
+    /// Largest `pos` in `0..=n` with `prefix(pos) < target` (`O(log N)` binary lifting).
+    fn count_prefix_lt(&self, target: f64) -> usize {
+        let n = self.heights.len();
+        if n == 0 || target <= 0.0 {
+            return 0;
+        }
+        let mut pos = 0usize;
+        let mut acc = 0.0f64;
+        let mut step = n.next_power_of_two();
+        while step > 0 {
+            let next = pos + step;
+            if next <= n && acc + self.bit[next] < target {
+                acc += self.bit[next];
+                pos = next;
+            }
+            step >>= 1;
+        }
+        pos
+    }
+
+    /// Largest `pos` in `0..=n` with `prefix(pos) <= target` (`O(log N)` binary lifting).
+    fn count_prefix_le(&self, target: f64) -> usize {
+        let n = self.heights.len();
+        if n == 0 || target < 0.0 {
+            return 0;
+        }
+        let mut pos = 0usize;
+        let mut acc = 0.0f64;
+        let mut step = n.next_power_of_two();
+        while step > 0 {
+            let next = pos + step;
+            if next <= n && acc + self.bit[next] <= target {
+                acc += self.bit[next];
+                pos = next;
+            }
+            step >>= 1;
+        }
+        pos
+    }
+
+    /// Return the visible `[first..last)` row range intersecting `[vis_top, vis_bottom]` (`O(log N)`).
     pub fn visible_range(&self, vis_top: f32, vis_bottom: f32) -> Range<usize> {
         let n = self.heights.len();
         if n == 0 {
             return 0..0;
         }
-        // First row whose bottom (`prefix_y[i + 1]`) is >= vis_top.
-        let first = self.prefix_y[1..].partition_point(|&bot| bot < vis_top);
-        // First row whose top (`prefix_y[i]`) is > vis_bottom.
-        let last = self.prefix_y[..n].partition_point(|&top| top <= vis_bottom);
-        first.min(n)..last.min(n)
+        // First row whose bottom (`prefix(i + 1)`) is >= vis_top.
+        let first = self.count_prefix_lt(vis_top as f64).min(n);
+        // First row whose top (`prefix(i)`) is > vis_bottom.
+        let last = if vis_bottom < 0.0 {
+            0
+        } else {
+            (self.count_prefix_le(vis_bottom as f64) + 1).min(n)
+        };
+        first..last.max(first)
     }
 
-    /// Update row `idx`'s height if it differs by `> 0.5 pt`, returning `(changed, delta)`.
+    /// Update row `idx`'s height if it differs by `> 0.5 pt`, returning `(changed, delta)` in `O(log N)`.
     pub fn update_height(&mut self, idx: usize, actual_h: f32) -> (bool, f32) {
+        let n = self.heights.len();
         let Some(slot) = self.heights.get_mut(idx) else {
             return (false, 0.0);
         };
@@ -395,9 +524,12 @@ impl HeightIndex {
             return (false, 0.0);
         }
         *slot = clamped;
-        // Shift subsequent prefix sums in-place (`O(N)` over f32 = < 2 us for 10k rows).
-        for y in &mut self.prefix_y[(idx + 1)..] {
-            *y += delta;
+        let delta_f64 = delta as f64;
+        self.total_h += delta_f64;
+        let mut i = idx + 1;
+        while i <= n {
+            self.bit[i] += delta_f64;
+            i += i & i.wrapping_neg();
         }
         (true, delta)
     }
@@ -408,7 +540,7 @@ pub fn estimate_row_height(row: &TimelineRow, column_width: f32) -> f32 {
     match row {
         TimelineRow::DateDivider { .. } => 34.0,
         TimelineRow::SystemEvent { .. } => 28.0,
-        TimelineRow::TypingIndicator { .. } => 48.0,
+        TimelineRow::TypingIndicator { .. } => 46.0,
         TimelineRow::Message {
             item,
             cluster,
@@ -416,65 +548,94 @@ pub fn estimate_row_height(row: &TimelineRow, column_width: f32) -> f32 {
             ..
         } => {
             if item.unsent {
-                return 34.0 + vertical_gap_after_cluster(*cluster);
+                return 30.0 + vertical_gap_after_cluster(*cluster);
             }
             let mut h = 0.0f32;
             if *show_sender_label {
-                h += 18.0;
+                h += 17.0;
             }
             if !item.active_reactions.is_empty() {
                 h += 12.0;
             }
             if item.reply_to_guid.is_some() {
-                h += 48.0;
+                h += 50.0;
             }
 
-            let bubble_max_w = (column_width * 0.66).clamp(220.0, 520.0);
-            let chars_per_line = ((bubble_max_w - 26.0) / 8.2).max(12.0);
+            let content_w = (column_width - 36.0).max(120.0);
+            let bubble_max_w = (content_w * 0.66).clamp(220.0, 520.0);
+            let chars_per_line = ((bubble_max_w - 26.0) / 8.0).max(12.0);
 
             if item.is_audio_message {
-                h += 54.0;
+                h += 48.0;
             } else {
                 let mut body_h = 0.0f32;
+                let mut media_h = 0.0f32;
                 if item.subject.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                    body_h += 24.0;
+                    body_h += 23.0;
                 }
                 if let Some(text) = item.text.as_deref().filter(|s| !s.is_empty()) {
                     if let Some(count) = messages_theme::is_jumbo_emoji(text) {
-                        body_h += if count <= 1 { 48.0 } else { 36.0 };
+                        body_h += if count <= 1 { 42.0 } else { 30.0 };
                     } else {
                         let lines = text
                             .split('\n')
                             .map(|seg| ((seg.chars().count() as f32) / chars_per_line).ceil().max(1.0))
                             .sum::<f32>();
-                        body_h += (lines * 19.5 + 16.0).max(34.0);
+                        body_h += (lines * 19.2 + 16.0).max(34.0);
                     }
                 }
                 for att in &item.attachments {
                     if crate::media_cards::is_image_attachment(att) {
-                        body_h += 206.0;
+                        media_h += 192.0;
                     } else if crate::media_cards::is_video_attachment(att) {
-                        body_h += 280.0;
+                        media_h += 194.0;
                     } else {
-                        body_h += 66.0;
+                        body_h += 64.0;
                     }
                 }
                 if let Some(balloon) = &item.balloon {
-                    body_h += match balloon {
+                    media_h += match balloon {
                         ParsedBalloon::UrlPreview(_) => 104.0,
                         ParsedBalloon::Poll(p) => 56.0 + p.options.len() as f32 * 40.0,
                         _ => 84.0,
                     };
                 }
-                h += body_h.max(34.0);
+                h += (media_h + body_h).max(34.0);
             }
 
             if !item.edits.is_empty() || item.effect.is_some() {
-                h += 20.0;
+                h += 18.0;
             }
             h + vertical_gap_after_cluster(*cluster)
         }
     }
+}
+
+#[inline]
+fn column_width_bucket(column_width: f32) -> u16 {
+    (column_width.max(0.0) / 4.0).round() as u16
+}
+
+/// Compact shape signature for a [`MessageItem`] so measured-height cache entries are
+/// automatically invalidated if an off-screen message is edited, unsent, or receives reactions.
+#[inline]
+fn message_shape_signature(item: &messages_types::MessageItem) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, u64::from(item.unsent));
+    mix(&mut h, u64::from(item.is_audio_message));
+    mix(&mut h, u64::from(item.reply_to_guid.is_some()));
+    mix(&mut h, u64::from(item.effect.is_some()));
+    mix(&mut h, u64::from(item.balloon.is_some()));
+    mix(&mut h, item.text.as_ref().map_or(0, |s| s.len() as u64));
+    mix(&mut h, item.subject.as_ref().map_or(0, |s| s.len() as u64));
+    mix(&mut h, item.edits.len() as u64);
+    mix(&mut h, item.active_reactions.len() as u64);
+    mix(&mut h, item.attachments.len() as u64);
+    h
 }
 
 /// Persistent UI controller state for the virtualized message timeline.
@@ -489,12 +650,28 @@ pub struct TimelineState {
     last_content_fingerprint: u64,
     last_total_content_h: f32,
     last_max_scroll: f32,
+    last_rendered_scroll_y: f32,
+    /// Temporary visual anchor offset accumulated when off-screen rows above the viewport
+    /// refine their height mid-fling; keeps visible bubbles anchored without killing spring
+    /// velocity, and folds atomically into `set_scroll_offset` once the scroll spring settles.
+    fling_anchor_bias: f32,
+    last_outgoing_guid: Option<String>,
     forced_scroll_y: Option<f32>,
     pinned_to_bottom: bool,
     scroll_initialized: bool,
     pending_scroll_to_bottom: bool,
     unread_while_scrolled_up: usize,
     jump_spring: Option<(Spring, f32)>,
+    jump_target_guid: Option<String>,
+    jump_is_continuation: bool,
+    /// Number of full `build_timeline_rows` rebuilds executed (diagnostic/test metric).
+    rebuild_count: u64,
+    /// Persistent measured heights `(msg_guid, width_bucket, shape_sig) -> actual_h`.
+    measured_heights: HashMap<(String, u16, u64), f32>,
+    /// Reused per-frame scratch buffer for `(row_idx, screen_y_before, actual_h)` updates.
+    measured_scratch: Vec<(usize, f32, f32)>,
+    /// Bounded TTL cache for local attachment path existence (0 syscalls during scroll).
+    pub path_cache: PathStatusCache,
     /// Per-bubble effect replay timestamps (`guid -> ctx.time`).
     pub bubble_effect_replays: HashMap<String, f64>,
     /// Local interactive state for audio waveform playback & scrubbing.
@@ -538,6 +715,14 @@ impl TimelineState {
         self.pending_scroll_to_bottom = true;
         self.unread_while_scrolled_up = 0;
         self.jump_spring = None;
+        self.jump_target_guid = None;
+        self.jump_is_continuation = false;
+        self.fling_anchor_bias = 0.0;
+    }
+
+    /// Number of full `build_timeline_rows` rebuilds performed so far.
+    pub fn rebuild_count(&self) -> u64 {
+        self.rebuild_count
     }
 
     /// Drain newly triggered incoming voice-message `(chat_id, guid)` Played receipts.
@@ -557,6 +742,9 @@ impl TimelineState {
             self.pinned_to_bottom = false;
             self.pending_scroll_to_bottom = false;
             self.jump_spring = None;
+            self.jump_target_guid = None;
+            self.jump_is_continuation = false;
+            self.fling_anchor_bias = 0.0;
         }
     }
 
@@ -629,32 +817,36 @@ impl TimelineState {
 
         let active_chat = state.active_chat();
         let messages = state.active_messages();
-        let typers: Vec<String> = chat_id
-            .and_then(|cid| state.active_typers.get(cid))
-            .map(|entries| entries.iter().map(|(s, _)| s.clone()).collect())
-            .unwrap_or_default();
-        let typers_key = typers.join("|");
+        let raw_typers = chat_id.and_then(|cid| state.active_typers.get(cid));
+        let has_typers = raw_typers.is_some_and(|v| !v.is_empty());
 
         let width_changed = (self.last_column_w - column_width).abs() > 2.0;
 
         // Lightweight O(1)+tail fingerprint so huge chats (10k–100k+ messages)
         // never rebuild all `TimelineRow`s every frame at 120 Hz.
+        // Mixing only the active chat's per-chat revision catches older-history mutations
+        // (>128 messages back) in this chat while ignoring unrelated background-chat events.
         let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, v: u64| {
             *h ^= v;
             *h = h.wrapping_mul(0x0000_0100_0000_01b3);
         };
+        let active_chat_rev = chat_id.map_or(0, |cid| state.chat_revision(cid));
+        mix(&mut fp, active_chat_rev);
         mix(&mut fp, messages.len() as u64);
-        mix(&mut fp, (column_width * 0.5) as u64);
         if let Some(c) = active_chat {
             mix(&mut fp, u64::from(c.is_group));
             mix(&mut fp, c.display_title.len() as u64);
         }
-        for b in typers_key.bytes() {
-            mix(&mut fp, u64::from(b));
+        if let Some(entries) = raw_typers {
+            for (s, _) in entries {
+                mix(&mut fp, b'|' as u64);
+                for b in s.bytes() {
+                    mix(&mut fp, u64::from(b));
+                }
+            }
         }
-        // Sample first message + last 128 messages (covers live edits, reactions,
-        // delivery/read receipts, retractions, and new messages in O(1)).
+        // Sample first message + last 128 messages (covers direct mutations in tests/QA as well).
         let sample_start = messages.len().saturating_sub(128);
         let first_iter = if sample_start > 0 { &messages[..1] } else { &messages[..0] };
         for m in first_iter.iter().chain(messages[sample_start..].iter()) {
@@ -684,6 +876,23 @@ impl TimelineState {
             }
         }
 
+        if !chat_changed && fp == self.last_content_fingerprint && !width_changed {
+            return;
+        }
+
+        let (typers, typers_key) = if has_typers {
+            let list: Vec<String> = raw_typers
+                .into_iter()
+                .flatten()
+                .map(|(s, _)| s.clone())
+                .collect();
+            let key = list.join("|");
+            (list, key)
+        } else {
+            (Vec::new(), String::new())
+        };
+        let bucket = column_width_bucket(column_width);
+
         if chat_changed {
             self.video.stop(ctx);
             self.active_chat_id = chat_id.map(str::to_owned);
@@ -693,6 +902,9 @@ impl TimelineState {
             self.pending_scroll_to_bottom = true;
             self.unread_while_scrolled_up = 0;
             self.jump_spring = None;
+            self.jump_target_guid = None;
+            self.jump_is_continuation = false;
+            self.fling_anchor_bias = 0.0;
             self.hover_since = None;
             self.drag_reply.cancel();
             self.last_message_count = messages.len();
@@ -700,13 +912,13 @@ impl TimelineState {
             self.last_column_w = column_width;
             self.last_content_fingerprint = fp;
             self.rows = build_timeline_rows(active_chat, messages, &typers);
-            self.index.reset(&self.rows, column_width);
+            self.rebuild_count = self.rebuild_count.wrapping_add(1);
+            self.refresh_last_outgoing_guid();
+            self.index
+                .reset_with_bucket_cache(&self.rows, column_width, bucket, &self.measured_heights);
             return;
         }
 
-        if fp == self.last_content_fingerprint && !width_changed {
-            return;
-        }
         self.last_content_fingerprint = fp;
 
         let prev_msg_count = self.last_message_count;
@@ -717,23 +929,33 @@ impl TimelineState {
         // Always rebuild lightweight row wrappers so edits/reactions/delivery status stay live,
         // while preserving refined heights when structure & width are unchanged!
         let new_rows = build_timeline_rows(active_chat, messages, &typers);
-        let structural_change =
-            new_rows.len() != self.rows.len() || msg_changed || typers_changed || width_changed;
+        self.rebuild_count = self.rebuild_count.wrapping_add(1);
+        let guid_order_changed = new_rows.len() == self.rows.len()
+            && new_rows.iter().zip(self.rows.iter()).any(|(a, b)| match (a, b) {
+                (TimelineRow::Message { item: ma, .. }, TimelineRow::Message { item: mb, .. }) => {
+                    !ma.guid.eq_ignore_ascii_case(&mb.guid)
+                }
+                (TimelineRow::DateDivider { .. }, TimelineRow::DateDivider { .. })
+                | (TimelineRow::SystemEvent { .. }, TimelineRow::SystemEvent { .. })
+                | (TimelineRow::TypingIndicator { .. }, TimelineRow::TypingIndicator { .. }) => {
+                    false
+                }
+                _ => true,
+            });
+        let structural_change = new_rows.len() != self.rows.len()
+            || msg_changed
+            || typers_changed
+            || width_changed
+            || guid_order_changed;
 
         if structural_change {
-            // Preserve measured heights for matching message GUIDs across rebuilds.
-            let mut prev_heights: HashMap<String, f32> = HashMap::new();
-            if !width_changed {
-                for (i, row) in self.rows.iter().enumerate() {
-                    if let TimelineRow::Message { item, .. } = row {
-                        prev_heights.insert(item.guid.clone(), self.index.row_height(i));
-                    }
-                }
-            }
             self.rows = new_rows;
-            let preserved = (!width_changed).then_some(&prev_heights);
+            self.refresh_last_outgoing_guid();
+            if width_changed {
+                self.fling_anchor_bias = 0.0;
+            }
             self.index
-                .reset_with_preserved(&self.rows, column_width, preserved);
+                .reset_with_bucket_cache(&self.rows, column_width, bucket, &self.measured_heights);
             self.last_message_count = messages.len();
             self.last_typers_key = typers_key;
             self.last_column_w = column_width;
@@ -756,7 +978,17 @@ impl TimelineState {
             }
         } else {
             self.rows = new_rows;
+            self.refresh_last_outgoing_guid();
         }
+    }
+
+    fn refresh_last_outgoing_guid(&mut self) {
+        self.last_outgoing_guid = self.rows.iter().rev().find_map(|r| match r {
+            TimelineRow::Message { item, .. } if item.is_from_me && !item.unsent => {
+                Some(item.guid.clone())
+            }
+            _ => None,
+        });
     }
 }
 
@@ -793,23 +1025,29 @@ pub fn paint_timeline(
         }
     }
 
-    // Clear expired jump highlight pulse.
+    // Prune expired bubble-effect replay timestamps so settled bubbles never keep checking.
+    if !timeline.bubble_effect_replays.is_empty() {
+        timeline
+            .bubble_effect_replays
+            .retain(|_, started| (now_s - *started) <= 3.5);
+    }
+
+    // Clear expired jump highlight pulse (schedule one-shot expiry wakeup when unfocused
+    // so a highlight never remains stuck lit in a side-by-side window).
     if let Some((_, started)) = &state.highlighted_guid {
-        if now_s - *started > HIGHLIGHT_PULSE_DURATION_S {
+        let elapsed = now_s - *started;
+        if elapsed > HIGHLIGHT_PULSE_DURATION_S {
             state.highlighted_guid = None;
-        } else {
+        } else if ui.ctx.input.focused {
             ui.ctx.request_repaint();
+        } else {
+            let rem = (HIGHLIGHT_PULSE_DURATION_S - elapsed + 0.02).max(0.02);
+            ui.ctx
+                .request_repaint_after(std::time::Duration::from_secs_f64(rem));
         }
     }
 
-    // Subtle full-stage ambient vertical gradient + screen-effect backdrop.
-    ui.painter().gradient(
-        stage_rect,
-        0.0,
-        tokens.stage_ambient_top,
-        tokens.stage_ambient_bottom,
-        vec2(0.0, 1.0),
-    );
+    // Screen-effect backdrop (`Order::Background` already paints the opaque ambient stage gradient).
     effects.paint_backdrop(ui, stage_rect, now_s, tokens);
 
     // Compute centered readable column width.
@@ -876,8 +1114,15 @@ pub fn paint_timeline(
             let total_content = timeline.index.total_height() + header_inset + compose_inset;
             let max_scroll = (total_content - view_h).max(0.0);
             let target_y = (row_y + header_inset - view_h * 0.38).clamp(0.0, max_scroll);
-            let cur_y = scroll_offset_in_stage(ui, stage_rect);
+            let cur_y = if timeline.scroll_initialized {
+                timeline.last_rendered_scroll_y
+            } else {
+                scroll_offset_in_stage(ui, stage_rect)
+            };
             timeline.jump_spring = Some((Spring::new(cur_y), target_y));
+            timeline.jump_target_guid = Some(target_guid.clone());
+            timeline.jump_is_continuation = false;
+            timeline.fling_anchor_bias = 0.0;
             timeline.pinned_to_bottom = target_y >= max_scroll - PIN_BOTTOM_THRESHOLD_PT;
             timeline.pending_scroll_to_bottom = false;
             state.highlighted_guid = Some((target_guid, now_s));
@@ -910,12 +1155,29 @@ pub fn paint_timeline(
 
         // Read existing scroll offset before applying any jump/pin adjustments.
         let mut cur_y = scroll_offset(ui, TIMELINE_SCROLL_ID).y;
-        let user_wheeled = ui.ctx.input.scroll.y.abs() > 0.01;
-        let user_scrolling =
-            user_wheeled || (ui.ctx.input.down && !timeline.drag_reply.is_engaged());
+        let pointer_in_stage = ui
+            .ctx
+            .input
+            .pointer
+            .is_none_or(|p| stage_shifted.contains(p));
+        let user_wheeled = ui.ctx.input.scroll.y.abs() > 0.01 && pointer_in_stage;
+        let pointer_dragging = ui.ctx.input.down && !timeline.drag_reply.is_engaged();
+        let user_scrolling = user_wheeled || pointer_dragging;
         if user_wheeled {
-            timeline.jump_spring = None;
+            if timeline.jump_is_continuation {
+                if let Some((_, ref mut target_y)) = timeline.jump_spring {
+                    *target_y = (*target_y - ui.ctx.input.scroll.y).clamp(0.0, max_scroll);
+                }
+            } else {
+                timeline.jump_spring = None;
+                timeline.jump_target_guid = None;
+            }
             timeline.pending_scroll_to_bottom = false;
+        } else if pointer_dragging && timeline.jump_is_continuation {
+            // Stop scroll continuation immediately if the user grabs the scrollbar or interacts.
+            timeline.jump_spring = None;
+            timeline.jump_target_guid = None;
+            timeline.jump_is_continuation = false;
         }
 
         // Frame-2 safe bottom anchoring: wait until ScrollArea has recorded content height once,
@@ -927,7 +1189,15 @@ pub fn paint_timeline(
             timeline.scroll_initialized = true;
             timeline.pinned_to_bottom = false;
             timeline.pending_scroll_to_bottom = false;
+            timeline.jump_spring = None;
+            timeline.jump_target_guid = None;
+            timeline.jump_is_continuation = false;
+            timeline.fling_anchor_bias = 0.0;
         } else if timeline.pending_scroll_to_bottom {
+            timeline.jump_spring = None;
+            timeline.jump_target_guid = None;
+            timeline.jump_is_continuation = false;
+            timeline.fling_anchor_bias = 0.0;
             if timeline.scroll_initialized {
                 set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, max_scroll));
                 cur_y = max_scroll;
@@ -938,7 +1208,16 @@ pub fn paint_timeline(
                 timeline.scroll_initialized = true;
                 ui.ctx.request_repaint();
             }
-        } else if let Some((mut spring, target_y)) = timeline.jump_spring {
+        } else if let Some((mut spring, mut target_y)) = timeline.jump_spring {
+            // For GUID jumps, recompute `target_y` from live `row_top` each frame so height
+            // refinements above OR below the target never drift its landing position.
+            if !timeline.jump_is_continuation
+                && let Some(ref guid) = timeline.jump_target_guid
+                && let Some(row_idx) = timeline.index.index_of_guid(guid)
+            {
+                target_y = (timeline.index.row_top(row_idx) + header_inset - view_h * 0.38)
+                    .clamp(0.0, max_scroll);
+            }
             let moving = spring.step_within(
                 target_y.clamp(0.0, max_scroll),
                 ui.ctx.tuning(Tuning::new(0.32, 0.92)),
@@ -952,6 +1231,8 @@ pub fn paint_timeline(
                 ui.ctx.request_repaint();
             } else {
                 timeline.jump_spring = None;
+                timeline.jump_target_guid = None;
+                timeline.jump_is_continuation = false;
             }
         } else if timeline.pinned_to_bottom
             && !user_scrolling
@@ -964,39 +1245,15 @@ pub fn paint_timeline(
         }
         timeline.last_total_content_h = total_content_h;
 
-        // Compute O(log N) visible range with overscan.
-        let vis_top = (cur_y - header_inset - OVERSCAN_PT).max(0.0);
-        let vis_bottom = (cur_y - header_inset + view_h + OVERSCAN_PT).max(0.0);
-        let visible_rows = timeline.index.visible_range(vis_top, vis_bottom);
-
-        // Identify the last outgoing message GUID so delivery/read receipt renders beneath it.
-        let last_outgoing_guid = timeline
-            .rows
-            .iter()
-            .rev()
-            .find_map(|r| match r {
-                TimelineRow::Message { item, .. } if item.is_from_me && !item.unsent => {
-                    Some(item.guid.clone())
-                }
-                _ => None,
-            });
-        let editing_guid = state
-            .active_draft()
-            .and_then(|d| d.editing_guid.clone());
+        let editing_guid = state.active_draft().and_then(|d| d.editing_guid.clone());
         let is_group = state.active_chat().is_some_and(|c| c.is_group);
-
-        // O(1) prefix lookup for deterministic QA marks (`edited_toggle_1`, `inline_photo_1`, `bubble_photo`).
-        let mut edited_counter = timeline.index.edited_before(visible_rows.start);
-        let mut photo_counter = timeline.index.photos_before(visible_rows.start);
-        let mut marked_first_photo_bubble = photo_counter > 0;
-
-        // Snapshot rows slice length and clone only the visible slice (`~15..30` items)
-        // so `timeline` can be mutably accessed for height/audio/replay updates.
-        let visible_slice: Vec<TimelineRow> = timeline.rows[visible_rows.clone()].to_vec();
-        let first_idx = visible_rows.start;
-        let leading_space = timeline.index.row_top(first_idx);
+        let width_bucket = column_width_bucket(timeline.last_column_w);
 
         let mut updated_total = total_h;
+        let mut rendered_y = cur_y;
+        let mut effective_scroll_y = cur_y;
+        let mut last_raw_leading = 0.0f32;
+        let mut fold_near_top = false;
         ScrollArea::new()
             .id(TIMELINE_SCROLL_ID)
             .content_width(TIMELINE_MAX_COLUMN_W)
@@ -1005,68 +1262,153 @@ pub fn paint_timeline(
             .bar_inset(4.0)
             .show(ui, |ui| {
                 ui.spacing = 0.0;
+                // Read exact live spring-interpolated scroll offset from `ScrollArea`'s positioned
+                // content rect (`ui.max_rect.min.y == stage_shifted.min.y - shown_y + header_inset`),
+                // eliminating blank flashes during rapid flings when `target` jumps ahead of `offset`.
+                rendered_y = (stage_shifted.min.y + header_inset - ui.max_rect.min.y).max(0.0);
+
+                // Clamp positive bias to `rendered_y` so row 0 can never be pushed downward into a
+                // blank top gap when flinging into over-estimated history.
+                let raw_bias = timeline.fling_anchor_bias;
+                let clamped_bias = if raw_bias > 0.0 {
+                    if raw_bias >= rendered_y - 1.0 {
+                        fold_near_top = true;
+                    }
+                    raw_bias.min(rendered_y)
+                } else {
+                    raw_bias
+                };
+                effective_scroll_y = (rendered_y - clamped_bias).max(0.0);
+
+                // Compute O(log N) visible range with overscan around live rendered viewport.
+                let vis_top = (effective_scroll_y - header_inset - OVERSCAN_PT).max(0.0);
+                let vis_bottom = (effective_scroll_y - header_inset + view_h + OVERSCAN_PT).max(0.0);
+                let visible_rows = timeline.index.visible_range(vis_top, vis_bottom);
+
+                // O(1) prefix lookup for deterministic QA marks (`edited_toggle_1`, `inline_photo_1`, `bubble_photo`).
+                let mut edited_counter = timeline.index.edited_before(visible_rows.start);
+                let mut photo_counter = timeline.index.photos_before(visible_rows.start);
+                let mut marked_first_photo_bubble = photo_counter > 0;
+
+                let raw_leading = timeline.index.row_top(visible_rows.start);
+                last_raw_leading = raw_leading;
+                // If negative bias is approaching `raw_leading` near row 0, schedule a zero-jump
+                // fold before `raw_leading + bias` can ever go negative and skip content.
+                if clamped_bias < -0.5 && raw_leading + clamped_bias <= 128.0 {
+                    fold_near_top = true;
+                }
+                let applied_bias = if clamped_bias < 0.0 {
+                    clamped_bias.max(-raw_leading)
+                } else {
+                    clamped_bias
+                };
+                let leading_space = (raw_leading + applied_bias).max(0.0);
                 if leading_space > 0.0 {
                     ui.space(leading_space);
                 }
 
-                let mut row_ctx = MessageRowContext {
-                    state,
-                    backend,
-                    textures,
-                    bubbles,
-                    effects,
-                    tokens,
-                    viewport_grad,
-                    is_group,
-                    last_outgoing_guid: last_outgoing_guid.as_deref(),
-                    editing_guid: editing_guid.as_deref(),
-                    edited_counter: &mut edited_counter,
-                    photo_counter: &mut photo_counter,
-                    marked_first_photo_bubble: &mut marked_first_photo_bubble,
-                    audio: &mut timeline.audio,
-                    video: &mut timeline.video,
-                    local_poll_votes: &mut timeline.local_poll_votes,
-                    bubble_effect_replays: &mut timeline.bubble_effect_replays,
-                    hover_since: &mut timeline.hover_since,
-                    last_effect_origin: &mut timeline.last_effect_origin,
-                    drag_reply: &mut timeline.drag_reply,
-                    unoccluded_top_y: stage_rect.min.y + header_inset,
-                    unoccluded_bottom_y: stage_rect.max.y - compose_inset,
-                };
+                // Borrow `&timeline.rows` & `&timeline.index` directly with zero row cloning;
+                // record measured row heights into a reused scratch buffer and commit after painting.
+                timeline.measured_scratch.clear();
+                {
+                    let rows_slice = timeline.rows.as_slice();
+                    let height_index = &timeline.index;
+                    let last_outgoing_guid = timeline.last_outgoing_guid.as_deref();
+                    let mut row_ctx = MessageRowContext {
+                        state,
+                        backend,
+                        textures,
+                        bubbles,
+                        effects,
+                        tokens,
+                        viewport_grad,
+                        is_group,
+                        rows: rows_slice,
+                        index: height_index,
+                        last_outgoing_guid,
+                        editing_guid: editing_guid.as_deref(),
+                        edited_counter: &mut edited_counter,
+                        photo_counter: &mut photo_counter,
+                        marked_first_photo_bubble: &mut marked_first_photo_bubble,
+                        audio: &mut timeline.audio,
+                        video: &mut timeline.video,
+                        path_cache: &mut timeline.path_cache,
+                        local_poll_votes: &mut timeline.local_poll_votes,
+                        bubble_effect_replays: &mut timeline.bubble_effect_replays,
+                        hover_since: &mut timeline.hover_since,
+                        last_effect_origin: &mut timeline.last_effect_origin,
+                        drag_reply: &mut timeline.drag_reply,
+                        unoccluded_top_y: stage_rect.min.y + header_inset,
+                        unoccluded_bottom_y: stage_rect.max.y - compose_inset,
+                    };
 
-                for (offset, row) in visible_slice.iter().enumerate() {
-                    let row_idx = first_idx + offset;
-                    let y_before = ui.cursor.y;
-                    paint_timeline_row(ui, row_idx, row, &mut row_ctx);
-                    let actual_h = (ui.cursor.y - y_before).max(1.0);
-
-                    let old_top = timeline.index.row_top(row_idx);
-                    let (changed, delta) = timeline.index.update_height(row_idx, actual_h);
-                    if changed {
-                        // Preserve viewport stability when a row above the top edge refines its height.
-                        if old_top < cur_y - header_inset && !timeline.pinned_to_bottom {
-                            scroll_delta_adjust += delta;
-                        }
-                        ui.ctx.request_repaint();
+                    for row_idx in visible_rows {
+                        let row = &rows_slice[row_idx];
+                        let y_before = ui.cursor.y;
+                        paint_timeline_row(ui, row_idx, row, &mut row_ctx);
+                        let actual_h = (ui.cursor.y - y_before).max(1.0);
+                        timeline.measured_scratch.push((row_idx, y_before, actual_h));
                     }
                 }
 
+                let mut any_height_changed = false;
+                for &(row_idx, y_before, actual_h) in &timeline.measured_scratch {
+                    let (changed, delta) = timeline.index.update_height(row_idx, actual_h);
+                    if changed {
+                        any_height_changed = true;
+                        if let Some(TimelineRow::Message { item, .. }) = timeline.rows.get(row_idx)
+                        {
+                            if timeline.measured_heights.len() >= MEASURED_HEIGHT_CACHE_LIMIT {
+                                timeline
+                                    .measured_heights
+                                    .retain(|(_, b, _), _| *b == width_bucket);
+                                if timeline.measured_heights.len() >= MEASURED_HEIGHT_CACHE_LIMIT {
+                                    timeline.measured_heights.clear();
+                                }
+                            }
+                            let sig = message_shape_signature(item);
+                            timeline
+                                .measured_heights
+                                .insert((item.guid.clone(), width_bucket, sig), actual_h);
+                        }
+                        // Preserve viewport stability when a row above the visible top refines height.
+                        if y_before < stage_shifted.min.y && !timeline.pinned_to_bottom {
+                            scroll_delta_adjust += delta;
+                        }
+                    }
+                }
+                if any_height_changed {
+                    ui.ctx.request_repaint();
+                }
+
                 updated_total = timeline.index.total_height();
-                ui.reserve(vec2(ui.available_width(), updated_total));
+                // Never reserve less than `updated_total` so `ScrollArea`'s recorded max_scroll
+                // never clips a folded offset near the bottom edge.
+                let reserved_h = updated_total.max(updated_total + applied_bias).max(1.0);
+                ui.reserve(vec2(ui.available_width(), reserved_h));
             });
 
         let updated_content_h = updated_total + header_inset + compose_inset;
         let updated_max_scroll = (updated_content_h - view_h).max(0.0);
         timeline.last_max_scroll = updated_max_scroll;
+        timeline.last_rendered_scroll_y = effective_scroll_y;
         current_max_scroll = updated_max_scroll;
         let after_y = scroll_offset(ui, TIMELINE_SCROLL_ID).y;
-        current_scroll_y = after_y;
+        current_scroll_y = effective_scroll_y;
 
         if timeline.forced_scroll_y.is_none() {
-            // Only allow explicit user wheel/drag interactions to unpin the bottom camera.
+            // Only allow explicit user wheel/drag interactions to unpin/repin the bottom camera.
             // Incoming messages or refined row heights MUST keep `pinned_to_bottom = true`.
-            if user_scrolling && timeline.jump_spring.is_none() {
-                let near_bottom = after_y >= updated_max_scroll - PIN_BOTTOM_THRESHOLD_PT
+            if user_scrolling && (timeline.jump_spring.is_none() || timeline.jump_is_continuation) {
+                let effective_target_y = if timeline.jump_is_continuation {
+                    timeline
+                        .jump_spring
+                        .map_or(after_y, |(_, tgt)| tgt)
+                        .max(0.0)
+                } else {
+                    (after_y - timeline.fling_anchor_bias).max(0.0)
+                };
+                let near_bottom = effective_target_y >= updated_max_scroll - PIN_BOTTOM_THRESHOLD_PT
                     || updated_max_scroll <= 1.0;
                 timeline.pinned_to_bottom = near_bottom;
                 if near_bottom {
@@ -1074,25 +1416,84 @@ pub fn paint_timeline(
                 }
             }
 
+            let spring_settled = (after_y - rendered_y).abs() <= 1.5 && !user_wheeled;
+
             if (timeline.pinned_to_bottom || timeline.pending_scroll_to_bottom)
                 && timeline.scroll_initialized
                 && !user_scrolling
                 && timeline.jump_spring.is_none()
             {
+                timeline.fling_anchor_bias = 0.0;
                 if (after_y - updated_max_scroll).abs() > 0.5 || (updated_total - total_h).abs() > 0.5
                 {
                     set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, updated_max_scroll));
                     current_scroll_y = updated_max_scroll;
+                    timeline.last_rendered_scroll_y = updated_max_scroll;
                     timeline.last_total_content_h = updated_content_h;
                     ui.ctx.request_repaint();
                 } else {
                     timeline.pending_scroll_to_bottom = false;
                     timeline.unread_while_scrolled_up = 0;
                 }
-            } else if scroll_delta_adjust.abs() > 0.5 {
-                let next_y = (after_y + scroll_delta_adjust).max(0.0);
-                set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, next_y));
-                current_scroll_y = next_y;
+            } else {
+                // Accumulate height refinements above the viewport without killing scroll spring
+                // velocity mid-fling; fold accumulated bias atomically into `set_scroll_offset`
+                // once the spring settles OR before approaching row 0 (preventing top gaps/skips).
+                if scroll_delta_adjust.abs() > 0.5 {
+                    timeline.fling_anchor_bias -= scroll_delta_adjust;
+                }
+                if timeline.fling_anchor_bias < -0.5
+                    && last_raw_leading + timeline.fling_anchor_bias <= 128.0
+                {
+                    fold_near_top = true;
+                } else if timeline.fling_anchor_bias > 0.5
+                    && timeline.fling_anchor_bias >= rendered_y - 1.0
+                {
+                    fold_near_top = true;
+                }
+                if timeline.fling_anchor_bias.abs() > 0.5 && (spring_settled || fold_near_top) {
+                    let bias = timeline.fling_anchor_bias;
+                    timeline.fling_anchor_bias = 0.0;
+                    if let Some((spring, target)) = timeline.jump_spring.as_mut() {
+                        // Rebase `spring.value` in-place (preserving velocity). For continuations,
+                        // rebase `*target` by the same delta; for GUID jumps, recompute `*target`
+                        // from the target row's true `row_top` so rows between target and viewport
+                        // never push the jump off-target.
+                        spring.value = (spring.value - bias).clamp(0.0, updated_max_scroll);
+                        if timeline.jump_is_continuation {
+                            *target = (*target - bias).clamp(0.0, updated_max_scroll);
+                        } else if let Some(ref guid) = timeline.jump_target_guid
+                            && let Some(row_idx) = timeline.index.index_of_guid(guid)
+                        {
+                            *target = (timeline.index.row_top(row_idx) + header_inset
+                                - view_h * 0.38)
+                                .clamp(0.0, updated_max_scroll);
+                        }
+                        let next_y = spring.value;
+                        set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, next_y));
+                        current_scroll_y = next_y;
+                        timeline.last_rendered_scroll_y = next_y;
+                    } else {
+                        let next_y = if spring_settled {
+                            (after_y - bias).clamp(0.0, updated_max_scroll)
+                        } else {
+                            (rendered_y - bias).clamp(0.0, updated_max_scroll)
+                        };
+                        set_scroll_offset(ui, TIMELINE_SCROLL_ID, vec2(0.0, next_y));
+                        current_scroll_y = next_y;
+                        timeline.last_rendered_scroll_y = next_y;
+                        // Preserve remaining coast/wheel travel smoothly when folding mid-motion
+                        // near the top edge instead of dropping pending travel, unless dragging.
+                        if !spring_settled && !(pointer_dragging && !user_wheeled) {
+                            let target_y = (after_y - bias).clamp(0.0, updated_max_scroll);
+                            if (target_y - next_y).abs() > 4.0 {
+                                timeline.jump_spring = Some((Spring::new(next_y), target_y));
+                                timeline.jump_is_continuation = true;
+                            }
+                        }
+                    }
+                    ui.ctx.request_repaint();
+                }
             }
         }
     });
@@ -1396,5 +1797,1527 @@ mod tests {
         assert_eq!(idx.index_of_guid(&format!("r:0:0:39:{uuid}")), Some(0));
         assert_eq!(idx.index_of_guid(&format!("p:0/{}", uuid.to_ascii_lowercase())), Some(0));
         assert_eq!(idx.index_of_guid(&format!("bp:{uuid}")), Some(0));
+    }
+
+    #[test]
+    fn fenwick_height_index_matches_naive_prefix_reference() {
+        let rows: Vec<TimelineRow> = (0..1_024).map(make_row).collect();
+        let mut idx = HeightIndex::default();
+        idx.reset(&rows, 760.0);
+
+        let mut naive_h: Vec<f32> = (0..rows.len()).map(|i| idx.row_height(i)).collect();
+        let naive_prefix = |hs: &[f32]| -> Vec<f64> {
+            let mut p = Vec::with_capacity(hs.len() + 1);
+            p.push(0.0);
+            let mut acc = 0.0f64;
+            for &h in hs {
+                acc += h as f64;
+                p.push(acc);
+            }
+            p
+        };
+
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for step in 0..400 {
+            let i = (next_u64() as usize) % rows.len();
+            let new_h = 20.0 + ((next_u64() % 320) as f32) + ((step % 5) as f32) * 0.25;
+            let (changed, delta) = idx.update_height(i, new_h);
+            if (new_h.max(1.0) - naive_h[i]).abs() > 0.5 {
+                assert!(changed);
+                assert!((delta - (new_h.max(1.0) - naive_h[i])).abs() < 1e-4);
+                naive_h[i] = new_h.max(1.0);
+            } else {
+                assert!(!changed);
+            }
+
+            if step % 20 == 0 {
+                let pref = naive_prefix(&naive_h);
+                assert!((idx.total_height() as f64 - *pref.last().unwrap()).abs() < 1e-2);
+                for probe in [0, 1, 7, 63, 64, 511, 512, 1023] {
+                    assert!(
+                        (idx.row_top(probe) as f64 - pref[probe]).abs() < 1e-2,
+                        "row_top({probe}) mismatch"
+                    );
+                }
+                let total = *pref.last().unwrap() as f32;
+                for (vt, vb) in [
+                    (0.0, 0.0),
+                    (0.0, 400.0),
+                    (pref[10] as f32, pref[25] as f32),
+                    (pref[500] as f32 - 0.01, pref[520] as f32 + 0.01),
+                    (total - 500.0, total + 200.0),
+                    (total + 50.0, total + 100.0),
+                    (500.0, 100.0),
+                    (-10.0, -5.0),
+                ] {
+                    let got = idx.visible_range(vt, vb);
+                    let exp_first = pref[1..].partition_point(|&b| b < vt as f64);
+                    let exp_last = pref[..rows.len()].partition_point(|&t| t <= vb as f64);
+                    let exp = exp_first.min(rows.len())..exp_last.min(rows.len()).max(exp_first.min(rows.len()));
+                    assert_eq!(got, exp, "visible_range({vt}, {vb}) mismatch");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn virtual_timeline_handles_scroll_edges_fling_resize_auto_scroll_and_old_attachment_ready() {
+        use messages_theme::{glass_presets, tokens};
+        use messages_types::{
+            BackendEvent, ChatSummary, EncryptionTier, MockBackend, QualityPreset, StoredAttachment,
+        };
+        use rust_glass::input::Event;
+        use rust_glass::prelude::{Context, Order, Ui, rect};
+
+        let backend = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut state = UiState::new();
+        let chat_id = "chat:virt-edge".to_owned();
+        let base_ns = 1_798_000_000_000_000_000u64;
+        state.chats.push(ChatSummary {
+            id: chat_id.clone(),
+            display_title: "Edge Test".to_owned(),
+            participants: vec!["mailto:peer@example.com".to_owned()],
+            is_group: false,
+            group_id: None,
+            group_version: 0,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 400 * 60_000_000_000),
+            last_preview: "Latest".to_owned(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+
+        let mut msgs = Vec::with_capacity(300);
+        for i in 0..300usize {
+            let mut attachments = Vec::new();
+            if i == 5 {
+                attachments.push(StoredAttachment {
+                    guid: "ATT-OLD-5".to_owned(),
+                    filename: Some("old_doc.pdf".to_owned()),
+                    mime_type: Some("application/pdf".to_owned()),
+                    size: Some(12_345),
+                    local_path: None,
+                    mmcs_url: Some("cloudkit:old-doc".to_owned()),
+                    ..Default::default()
+                });
+            }
+            let text = if i % 9 == 0 {
+                format!("Line 1 of tall bubble #{i}\nLine 2 with extra details\nLine 3 wrapping nicely across the column width.")
+            } else if i % 11 == 0 {
+                "🔥".to_owned()
+            } else {
+                format!("Message #{i}")
+            };
+            msgs.push(MessageItem {
+                guid: format!("EDGE-MSG-{i:04}"),
+                chat_id: chat_id.clone(),
+                sender: if i % 2 == 0 {
+                    "mailto:me@example.com".to_owned()
+                } else {
+                    "mailto:peer@example.com".to_owned()
+                },
+                is_from_me: i % 2 == 0,
+                text: Some(text),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + (i as u64) * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: (i > 10 && i % 13 == 0).then(|| format!("EDGE-MSG-{:04}", i - 3)),
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments,
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+        }
+        state.messages_by_chat.insert(chat_id.clone(), msgs);
+        state.selected_chat_id = Some(chat_id.clone());
+
+        let mut ctx = Context::new();
+        let mut timeline = TimelineState::new();
+        let mut textures = TextureCache::new(None);
+        let mut bubbles = BubblePainter::new();
+        let mut effects = ScreenEffectsEngine::new();
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+
+        let mut t = 0.0;
+        let step = |ctx: &mut Context,
+                    timeline: &mut TimelineState,
+                    state: &mut UiState,
+                    textures: &mut TextureCache,
+                    bubbles: &mut BubblePainter,
+                    effects: &mut ScreenEffectsEngine,
+                    size: (f32, f32),
+                    time: f64,
+                    ev: &[Event]| {
+            ctx.begin_frame(vec2(size.0, size.1), 2.0, time, ev);
+            let layer = ctx.layer(Id::new("edge_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, size.0, size.1);
+            let mut ui = Ui::new(ctx, layer, Id::new("edge_ui"), stage);
+            paint_timeline(
+                &mut ui, timeline, state, &backend, textures, bubbles, effects, &tok, &gl, stage,
+                80.0, 96.0,
+            );
+            ctx.end_frame();
+        };
+
+        // 1. Initial bottom pin settles cleanly with latest message visible.
+        for _ in 0..8 {
+            t += 0.016;
+            step(&mut ctx, &mut timeline, &mut state, &mut textures, &mut bubbles, &mut effects, (900.0, 760.0), t, &[]);
+        }
+        assert!(timeline.is_pinned_to_bottom());
+        assert!(state.marks.get("bubble_EDGE-MSG-0299").is_some());
+
+        // 2. Incoming message while pinned stays pinned with unseen_count == 0.
+        state.apply_backend_event(BackendEvent::MessageUpserted {
+            chat_id: chat_id.clone(),
+            message: MessageItem {
+                guid: "EDGE-MSG-0300".to_owned(),
+                chat_id: chat_id.clone(),
+                sender: "mailto:peer@example.com".to_owned(),
+                is_from_me: false,
+                text: Some("New incoming while pinned".to_owned()),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + 301 * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            },
+            is_new_incoming: true,
+        });
+        for _ in 0..6 {
+            t += 0.016;
+            step(&mut ctx, &mut timeline, &mut state, &mut textures, &mut bubbles, &mut effects, (900.0, 760.0), t, &[]);
+        }
+        assert!(timeline.is_pinned_to_bottom());
+        assert_eq!(timeline.unseen_count(), 0);
+        assert!(state.marks.get("bubble_EDGE-MSG-0300").is_some());
+
+        // 3. Large upward fling unpins bottom without ANY blank viewport frame!
+        let center = vec2(450.0, 380.0);
+        t += 0.008;
+        state.marks.0.clear();
+        step(
+            &mut ctx,
+            &mut timeline,
+            &mut state,
+            &mut textures,
+            &mut bubbles,
+            &mut effects,
+            (900.0, 760.0),
+            t,
+            &[Event::PointerMoved(center), Event::Scroll(vec2(0.0, 2600.0))],
+        );
+        let vis_on_fling = state
+            .marks
+            .0
+            .iter()
+            .filter(|(k, r)| k.starts_with("bubble_EDGE-MSG-") && r.max.y > 80.0 && r.min.y < 660.0)
+            .count();
+        assert!(
+            vis_on_fling > 0,
+            "rapid fling frame must render visible bubbles at live offset (0 blanking)"
+        );
+        for _ in 0..30 {
+            t += 0.008;
+            state.marks.0.clear();
+            step(
+                &mut ctx,
+                &mut timeline,
+                &mut state,
+                &mut textures,
+                &mut bubbles,
+                &mut effects,
+                (900.0, 760.0),
+                t,
+                &[Event::PointerMoved(center)],
+            );
+            let vis = state
+                .marks
+                .0
+                .iter()
+                .filter(|(k, r)| k.starts_with("bubble_EDGE-MSG-") && r.max.y > 80.0 && r.min.y < 660.0)
+                .count();
+            assert!(vis > 0, "coast frame must never go blank");
+        }
+        assert!(!timeline.is_pinned_to_bottom());
+
+        // 4. Incoming message while scrolled up increments unseen_count and stays unpinned.
+        state.apply_backend_event(BackendEvent::MessageUpserted {
+            chat_id: chat_id.clone(),
+            message: MessageItem {
+                guid: "EDGE-MSG-0301".to_owned(),
+                chat_id: chat_id.clone(),
+                sender: "mailto:peer@example.com".to_owned(),
+                is_from_me: false,
+                text: Some("Unread while scrolled up".to_owned()),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + 302 * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            },
+            is_new_incoming: true,
+        });
+        t += 0.016;
+        step(&mut ctx, &mut timeline, &mut state, &mut textures, &mut bubbles, &mut effects, (900.0, 760.0), t, &[]);
+        assert!(!timeline.is_pinned_to_bottom());
+        assert_eq!(timeline.unseen_count(), 1);
+
+        // 5. Dynamic resize rebuilds height estimates smoothly across width buckets.
+        for sz in [(620.0, 580.0), (1240.0, 860.0), (900.0, 760.0)] {
+            t += 0.016;
+            step(&mut ctx, &mut timeline, &mut state, &mut textures, &mut bubbles, &mut effects, sz, t, &[]);
+        }
+        assert!(timeline.index.total_height() > 1000.0);
+
+        // 6. Scroll-to-GUID jump reaches an old message (#5, >128 msgs back) and highlights it.
+        state.scroll_to_guid_req = Some("EDGE-MSG-0005".to_owned());
+        for _ in 0..90 {
+            t += 0.016;
+            step(&mut ctx, &mut timeline, &mut state, &mut textures, &mut bubbles, &mut effects, (900.0, 760.0), t, &[]);
+        }
+        assert!(
+            state.marks.get("bubble_EDGE-MSG-0005").is_some(),
+            "scroll_to_guid_req must navigate to old message #5"
+        );
+
+        // 7. AttachmentReady on message #5 (>128 messages back) MUST refresh TimelineState rows via data_revision!
+        state.apply_backend_event(BackendEvent::AttachmentReady {
+            msg_guid: "EDGE-MSG-0005".to_owned(),
+            attachment_guid: "ATT-OLD-5".to_owned(),
+            local_path: std::path::PathBuf::from("/tmp/downloaded_old_doc.pdf"),
+        });
+        t += 0.016;
+        step(&mut ctx, &mut timeline, &mut state, &mut textures, &mut bubbles, &mut effects, (900.0, 760.0), t, &[]);
+        let row5_path = timeline.rows().iter().find_map(|r| match r {
+            TimelineRow::Message { item, .. } if item.guid == "EDGE-MSG-0005" => {
+                item.attachments.first().and_then(|a| a.local_path.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(
+            row5_path.as_deref(),
+            Some("/tmp/downloaded_old_doc.pdf"),
+            "AttachmentReady on messages >128 rows back must propagate into cached TimelineRows"
+        );
+
+        // 8. Sending own message while scrolled up snaps cleanly back to bottom & clears unseen_count.
+        state.apply_backend_event(BackendEvent::MessageUpserted {
+            chat_id: chat_id.clone(),
+            message: MessageItem {
+                guid: "EDGE-MSG-0302".to_owned(),
+                chat_id: chat_id.clone(),
+                sender: "mailto:me@example.com".to_owned(),
+                is_from_me: true,
+                text: Some("My outgoing reply".to_owned()),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + 303 * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Sent,
+                read_by: Vec::new(),
+            },
+            is_new_incoming: false,
+        });
+        for _ in 0..8 {
+            t += 0.016;
+            step(&mut ctx, &mut timeline, &mut state, &mut textures, &mut bubbles, &mut effects, (900.0, 760.0), t, &[]);
+        }
+        assert!(timeline.is_pinned_to_bottom());
+        assert_eq!(timeline.unseen_count(), 0);
+        assert!(state.marks.get("bubble_EDGE-MSG-0302").is_some());
+    }
+
+    #[test]
+    fn equal_length_guid_reorder_updates_index_and_reply_quote_target() {
+        use messages_theme::{glass_presets, tokens};
+        use messages_types::{BackendEvent, ChatSummary, EncryptionTier, MockBackend, QualityPreset};
+        use rust_glass::prelude::{Context, Order, Ui, rect};
+
+        let backend = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut state = UiState::new();
+        let chat_id = "chat:reorder".to_owned();
+        let base_ns = 1_798_000_000_000_000_000u64;
+        state.chats.push(ChatSummary {
+            id: chat_id.clone(),
+            display_title: "Reorder Test".to_owned(),
+            participants: vec!["mailto:peer@example.com".to_owned()],
+            is_group: false,
+            group_id: None,
+            group_version: 0,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 50_000_000_000),
+            last_preview: "Latest".to_owned(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+
+        let make_msg = |guid: &str, ts_off: u64, text: &str, reply_to: Option<&str>| MessageItem {
+            guid: guid.to_owned(),
+            chat_id: chat_id.clone(),
+            sender: "mailto:me@example.com".to_owned(),
+            is_from_me: true,
+            text: Some(text.to_owned()),
+            subject: None,
+            rich_runs: Vec::new(),
+            timestamp_ns: Some(base_ns + ts_off * 1_000_000_000),
+            verified_pq3: true,
+            reply_to_guid: reply_to.map(str::to_owned),
+            effect: None,
+            is_audio_message: false,
+            audio_peaks: None,
+            attachments: Vec::new(),
+            balloon: None,
+            link_preview_image_path: None,
+            active_reactions: Vec::new(),
+            edits: Vec::new(),
+            unsent: false,
+            delivery: DeliveryStatus::Sent,
+            read_by: Vec::new(),
+        };
+
+        // Initial list: [TEMP-1, MSG-X, MSG-REPLY-TO-X]
+        state.messages_by_chat.insert(
+            chat_id.clone(),
+            vec![
+                make_msg("TEMP-1", 10, "Optimistic send", None),
+                make_msg("MSG-X", 20, "Quoted original X", None),
+                make_msg("MSG-REPLY", 30, "Reply referencing X", Some("MSG-X")),
+            ],
+        );
+        state.selected_chat_id = Some(chat_id.clone());
+
+        let mut ctx = Context::new();
+        let mut timeline = TimelineState::new();
+        let mut textures = TextureCache::new(None);
+        let mut bubbles = BubblePainter::new();
+        let mut effects = ScreenEffectsEngine::new();
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+
+        let mut paint_once = |time: f64, state: &mut UiState, timeline: &mut TimelineState| {
+            ctx.begin_frame(vec2(900.0, 760.0), 2.0, time, &[]);
+            let layer = ctx.layer(Id::new("reorder_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, 900.0, 760.0);
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("reorder_ui"), stage);
+            paint_timeline(
+                &mut ui, timeline, state, &backend, &mut textures, &mut bubbles, &mut effects,
+                &tok, &gl, stage, 80.0, 96.0,
+            );
+            ctx.end_frame();
+        };
+
+        paint_once(0.016, &mut state, &mut timeline);
+        let idx_before = timeline.index.index_of_guid("MSG-X").expect("MSG-X indexed");
+        assert!(matches!(
+            &timeline.rows()[idx_before],
+            TimelineRow::Message { item, .. } if item.guid == "MSG-X"
+        ));
+
+        // Same-frame upsert of WIRE-1 at end + confirmation removing TEMP-1 ->
+        // equal total message count (3), but order is now [MSG-X, MSG-REPLY, WIRE-1]!
+        state.apply_backend_event(BackendEvent::MessageUpserted {
+            chat_id: chat_id.clone(),
+            message: make_msg("WIRE-1", 40, "Confirmed wire message", None),
+            is_new_incoming: false,
+        });
+        state.apply_backend_event(BackendEvent::MessageSendConfirmed {
+            chat_id: chat_id.clone(),
+            client_temp_guid: "TEMP-1".to_owned(),
+            wire_guid: "WIRE-1".to_owned(),
+        });
+
+        paint_once(0.032, &mut state, &mut timeline);
+        let idx_after = timeline.index.index_of_guid("MSG-X").expect("MSG-X still indexed");
+        assert_ne!(idx_before, idx_after, "MSG-X shifted row index after equal-length reorder");
+        assert!(
+            matches!(
+                &timeline.rows()[idx_after],
+                TimelineRow::Message { item, .. } if item.guid == "MSG-X"
+            ),
+            "HeightIndex::guid_to_index must point to MSG-X after equal-length GUID reorder"
+        );
+    }
+
+    #[test]
+    fn upward_scroll_height_refinement_preserves_anchor_without_losing_compensation() {
+        use messages_theme::{glass_presets, tokens};
+        use messages_types::{ChatSummary, EncryptionTier, MockBackend, QualityPreset};
+        use rust_glass::input::Event;
+        use rust_glass::prelude::{Context, Order, Ui, rect};
+
+        let backend = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut state = UiState::new();
+        let chat_id = "chat:anchor-stability".to_owned();
+        let base_ns = 1_798_000_000_000_000_000u64;
+        state.chats.push(ChatSummary {
+            id: chat_id.clone(),
+            display_title: "Anchor Stability".to_owned(),
+            participants: vec!["mailto:peer@example.com".to_owned()],
+            is_group: false,
+            group_id: None,
+            group_version: 0,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 200 * 60_000_000_000),
+            last_preview: "Latest".to_owned(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+
+        // Mix short messages near bottom with tall multi-line messages above so upward scrolling
+        // triggers substantial above-viewport height refinements mid-fling.
+        let mut msgs = Vec::with_capacity(120);
+        for i in 0..120usize {
+            let text = if i < 95 && i % 2 == 0 {
+                format!("Tall unmeasured row #{i}\nline two\nline three\nline four\nline five\nline six\nline seven")
+            } else {
+                format!("Short message #{i}")
+            };
+            msgs.push(MessageItem {
+                guid: format!("ANC-{i:03}"),
+                chat_id: chat_id.clone(),
+                sender: if i % 2 == 0 {
+                    "mailto:me@example.com".to_owned()
+                } else {
+                    "mailto:peer@example.com".to_owned()
+                },
+                is_from_me: i % 2 == 0,
+                text: Some(text),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + (i as u64) * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+        }
+        state.messages_by_chat.insert(chat_id.clone(), msgs);
+        state.selected_chat_id = Some(chat_id.clone());
+
+        let mut ctx = Context::new();
+        let mut timeline = TimelineState::new();
+        let mut textures = TextureCache::new(None);
+        let mut bubbles = BubblePainter::new();
+        let mut effects = ScreenEffectsEngine::new();
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+
+        let mut t = 0.0;
+        let step = |ctx: &mut Context,
+                    timeline: &mut TimelineState,
+                    state: &mut UiState,
+                    textures: &mut TextureCache,
+                    bubbles: &mut BubblePainter,
+                    effects: &mut ScreenEffectsEngine,
+                    time: f64,
+                    ev: &[Event]| {
+            ctx.begin_frame(vec2(900.0, 760.0), 2.0, time, ev);
+            let layer = ctx.layer(Id::new("anchor_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, 900.0, 760.0);
+            let mut ui = Ui::new(ctx, layer, Id::new("anchor_ui"), stage);
+            paint_timeline(
+                &mut ui, timeline, state, &backend, textures, bubbles, effects, &tok, &gl, stage,
+                80.0, 96.0,
+            );
+            ctx.end_frame();
+        };
+
+        for _ in 0..8 {
+            t += 0.016;
+            step(&mut ctx, &mut timeline, &mut state, &mut textures, &mut bubbles, &mut effects, t, &[]);
+        }
+
+        // Scroll upward smoothly into unmeasured tall rows; track an on-screen anchor bubble
+        // during the settle handoff to verify zero jump when `fling_anchor_bias` folds in.
+        let center = vec2(450.0, 380.0);
+        for _ in 0..10 {
+            t += 0.008;
+            step(
+                &mut ctx,
+                &mut timeline,
+                &mut state,
+                &mut textures,
+                &mut bubbles,
+                &mut effects,
+                t,
+                &[Event::PointerMoved(center), Event::Scroll(vec2(0.0, 120.0))],
+            );
+        }
+
+        // Coast to full settle and verify the bias folds seamlessly with zero big jump on the
+        // settle frame and settles to 0 Hz!
+        let mut prev_anchor: Option<(String, f32)> = None;
+        let mut max_settle_jump = 0.0f32;
+        for f in 0..140 {
+            t += 0.016;
+            state.marks.0.clear();
+            step(
+                &mut ctx,
+                &mut timeline,
+                &mut state,
+                &mut textures,
+                &mut bubbles,
+                &mut effects,
+                t,
+                &[Event::PointerMoved(center)],
+            );
+            if f >= 40 {
+                // Once coasting has nearly stopped, any bias fold-in must cause <= 2.5pt visual shift.
+                if let Some((ref key, prev_y)) = prev_anchor {
+                    if let Some(r) = state.marks.get(key) {
+                        max_settle_jump = max_settle_jump.max((r.min.y - prev_y).abs());
+                        prev_anchor = Some((key.clone(), r.min.y));
+                    }
+                } else if let Some((k, r)) = state
+                    .marks
+                    .0
+                    .iter()
+                    .find(|(k, r)| k.starts_with("bubble_ANC-") && r.min.y > 200.0 && r.max.y < 560.0)
+                {
+                    prev_anchor = Some((k.clone(), r.min.y));
+                }
+            }
+        }
+        assert!(prev_anchor.is_some(), "expected a visible anchor bubble after upward scroll");
+        assert!(
+            timeline.fling_anchor_bias.abs() < 0.01,
+            "fling_anchor_bias must fold cleanly to 0 on settle, got {}",
+            timeline.fling_anchor_bias
+        );
+        assert!(
+            max_settle_jump <= 2.5,
+            "folding height-refinement bias on settle must not cause a visual jump (got {max_settle_jump:.2}pt)"
+        );
+        assert!(
+            !ctx.wants_repaint() && ctx.repaint_deadline().is_none(),
+            "settled timeline after upward scroll must reach 0 Hz idle"
+        );
+    }
+
+    #[test]
+    fn sustained_fling_to_row0_and_bottom_edge_tall_reveal_have_zero_blank_gaps_or_drift() {
+        use messages_theme::{glass_presets, tokens};
+        use messages_types::{
+            ChatSummary, EncryptionTier, MockBackend, QualityPreset, StoredAttachment,
+        };
+        use rust_glass::input::Event;
+        use rust_glass::prelude::{Context, Order, Ui, rect};
+
+        let backend = MockBackend::with_base_unix_s(1_798_062_120);
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+
+        // Part A: Sustained fling all the way to row 0 with BOTH over-estimated (short/jumbo)
+        // and under-estimated (tall multiline/file) histories must never show blank frames or a
+        // gap above row 0!
+        for (case_name, under_estimate) in [("under_estimated", true), ("over_estimated", false)] {
+            let mut state = UiState::new();
+            let chat_id = format!("chat:edge-top-{case_name}");
+            let base_ns = 1_798_000_000_000_000_000u64;
+            state.chats.push(ChatSummary {
+                id: chat_id.clone(),
+                display_title: case_name.to_owned(),
+                participants: vec!["mailto:peer@example.com".to_owned()],
+                is_group: false,
+                group_id: None,
+                group_version: 0,
+                group_photo_path: None,
+                last_message_ns: Some(base_ns + 400 * 60_000_000_000),
+                last_preview: "Latest".to_owned(),
+                unread_count: 0,
+                encryption: EncryptionTier::Pq3Tetra,
+                peer_devices: Vec::new(),
+            });
+
+            let mut msgs = Vec::with_capacity(200);
+            for i in 0..200usize {
+                let text = if under_estimate && i % 3 == 0 {
+                    // Long unbroken wrapping + explicit newlines tends to grow taller than estimate
+                    format!("Row {i}\nwrapped line 1 with content\nwrapped line 2 with content\nwrapped line 3\nwrapped line 4\nwrapped line 5")
+                } else if !under_estimate && i % 3 == 0 {
+                    // Short narrow-glyph text that measures slightly shorter than conservative char width estimate
+                    "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii".to_owned()
+                } else {
+                    format!("Normal message {i}")
+                };
+                msgs.push(MessageItem {
+                    guid: format!("TOP-{i:04}"),
+                    chat_id: chat_id.clone(),
+                    sender: if i % 2 == 0 {
+                        "mailto:me@example.com".to_owned()
+                    } else {
+                        "mailto:peer@example.com".to_owned()
+                    },
+                    is_from_me: i % 2 == 0,
+                    text: Some(text),
+                    subject: None,
+                    rich_runs: Vec::new(),
+                    timestamp_ns: Some(base_ns + (i as u64) * 60_000_000_000),
+                    verified_pq3: true,
+                    reply_to_guid: None,
+                    effect: None,
+                    is_audio_message: false,
+                    audio_peaks: None,
+                    attachments: Vec::new(),
+                    balloon: None,
+                    link_preview_image_path: None,
+                    active_reactions: Vec::new(),
+                    edits: Vec::new(),
+                    unsent: false,
+                    delivery: DeliveryStatus::Delivered,
+                    read_by: Vec::new(),
+                });
+            }
+            state.messages_by_chat.insert(chat_id.clone(), msgs);
+            state.selected_chat_id = Some(chat_id.clone());
+
+            let mut ctx = Context::new();
+            let mut timeline = TimelineState::new();
+            let mut textures = TextureCache::new(None);
+            let mut bubbles = BubblePainter::new();
+            let mut effects = ScreenEffectsEngine::new();
+            let mut t = 0.0;
+            let center = vec2(450.0, 380.0);
+
+            for _ in 0..6 {
+                t += 0.016;
+                ctx.begin_frame(vec2(900.0, 760.0), 2.0, t, &[]);
+                let layer = ctx.layer(Id::new("top_stage"), Order::Content);
+                let stage = rect(0.0, 0.0, 900.0, 760.0);
+                let mut ui = Ui::new(&mut ctx, layer, Id::new("top_ui"), stage);
+                paint_timeline(
+                    &mut ui, &mut timeline, &mut state, &backend, &mut textures, &mut bubbles,
+                    &mut effects, &tok, &gl, stage, 80.0, 96.0,
+                );
+                ctx.end_frame();
+            }
+            if under_estimate {
+                // Force large negative bias on off-screen tall rows (like CJK/rich-wrapped text).
+                for r in 1..120usize {
+                    if timeline.index.row_height(r) > 90.0 {
+                        let _ = timeline.index.update_height(r, 24.0);
+                    }
+                }
+                for _ in 0..2 {
+                    t += 0.016;
+                    ctx.begin_frame(vec2(900.0, 760.0), 2.0, t, &[]);
+                    let layer = ctx.layer(Id::new("top_stage"), Order::Content);
+                    let stage = rect(0.0, 0.0, 900.0, 760.0);
+                    let mut ui = Ui::new(&mut ctx, layer, Id::new("top_ui"), stage);
+                    paint_timeline(
+                        &mut ui, &mut timeline, &mut state, &backend, &mut textures, &mut bubbles,
+                        &mut effects, &tok, &gl, stage, 80.0, 96.0,
+                    );
+                    ctx.end_frame();
+                }
+            }
+
+            // Sustained rapid fling all the way up to row 0!
+            let mut blank_frames = 0usize;
+            for f in 0..160usize {
+                t += 0.008;
+                state.marks.0.clear();
+                let ev: Vec<Event> = if f < 90 {
+                    vec![Event::PointerMoved(center), Event::Scroll(vec2(0.0, 420.0))]
+                } else {
+                    vec![Event::PointerMoved(center)]
+                };
+                ctx.begin_frame(vec2(900.0, 760.0), 2.0, t, &ev);
+                let layer = ctx.layer(Id::new("top_stage"), Order::Content);
+                let stage = rect(0.0, 0.0, 900.0, 760.0);
+                let mut ui = Ui::new(&mut ctx, layer, Id::new("top_ui"), stage);
+                paint_timeline(
+                    &mut ui, &mut timeline, &mut state, &backend, &mut textures, &mut bubbles,
+                    &mut effects, &tok, &gl, stage, 80.0, 96.0,
+                );
+                ctx.end_frame();
+
+                let vis = state
+                    .marks
+                    .0
+                    .iter()
+                    .filter(|(k, r)| k.starts_with("bubble_TOP-") && r.max.y > 80.0 && r.min.y < 664.0)
+                    .count();
+                if vis == 0 {
+                    blank_frames += 1;
+                }
+                if let Some(r0) = state.marks.get("bubble_TOP-0000") {
+                    assert!(
+                        r0.min.y <= 150.0,
+                        "{case_name}: row 0 must not sit in a blank gap below header (got min.y={:.1})",
+                        r0.min.y
+                    );
+                }
+            }
+            assert_eq!(blank_frames, 0, "{case_name}: sustained fling to row 0 had {blank_frames} blank frames");
+            assert!(
+                state.marks.get("bubble_TOP-0000").is_some(),
+                "{case_name}: sustained fling must reach row 0 cleanly"
+            );
+            assert!(
+                timeline.fling_anchor_bias.abs() < 0.01,
+                "{case_name}: bias must fold cleanly to 0 at row 0 (got {})",
+                timeline.fling_anchor_bias
+            );
+        }
+
+        // Part B: Small scroll up from bottom revealing a tall attachment row must not drift
+        // backward when `fling_anchor_bias` folds near the bottom edge.
+        let mut state = UiState::new();
+        let chat_id = "chat:edge-bottom".to_owned();
+        let base_ns = 1_798_000_000_000_000_000u64;
+        state.chats.push(ChatSummary {
+            id: chat_id.clone(),
+            display_title: "Bottom Edge".to_owned(),
+            participants: vec!["mailto:peer@example.com".to_owned()],
+            is_group: false,
+            group_id: None,
+            group_version: 0,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 100 * 60_000_000_000),
+            last_preview: "Latest".to_owned(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+        let mut msgs = Vec::with_capacity(40);
+        for i in 0..40usize {
+            let mut atts = Vec::new();
+            if i == 24 {
+                // Multiple stacked file attachments that expand row #24 well above initial estimate
+                for j in 0..4 {
+                    atts.push(StoredAttachment {
+                        guid: format!("BOT-ATT-{j}"),
+                        filename: Some(format!("doc_{j}.pdf")),
+                        mime_type: Some("application/pdf".to_owned()),
+                        size: Some(4096),
+                        ..Default::default()
+                    });
+                }
+            }
+            msgs.push(MessageItem {
+                guid: format!("BOT-{i:03}"),
+                chat_id: chat_id.clone(),
+                sender: if i % 2 == 0 { "mailto:me@example.com".to_owned() } else { "mailto:peer@example.com".to_owned() },
+                is_from_me: i % 2 == 0,
+                text: Some(format!("Bottom edge test #{i}")),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + (i as u64) * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: atts,
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+        }
+        state.messages_by_chat.insert(chat_id.clone(), msgs);
+        state.selected_chat_id = Some(chat_id.clone());
+
+        let mut ctx = Context::new();
+        let mut timeline = TimelineState::new();
+        let mut textures = TextureCache::new(None);
+        let mut bubbles = BubblePainter::new();
+        let mut effects = ScreenEffectsEngine::new();
+        let mut t = 0.0;
+        let center = vec2(450.0, 380.0);
+
+        for _ in 0..8 {
+            t += 0.016;
+            ctx.begin_frame(vec2(900.0, 760.0), 2.0, t, &[]);
+            let layer = ctx.layer(Id::new("bot_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, 900.0, 760.0);
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("bot_ui"), stage);
+            paint_timeline(
+                &mut ui, &mut timeline, &mut state, &backend, &mut textures, &mut bubbles,
+                &mut effects, &tok, &gl, stage, 80.0, 96.0,
+            );
+            ctx.end_frame();
+        }
+
+        // One small upward notch (120pt) near bottom to reveal tall row #24
+        t += 0.016;
+        ctx.begin_frame(
+            vec2(900.0, 760.0),
+            2.0,
+            t,
+            &[Event::PointerMoved(center), Event::Scroll(vec2(0.0, 120.0))],
+        );
+        {
+            let layer = ctx.layer(Id::new("bot_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, 900.0, 760.0);
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("bot_ui"), stage);
+            paint_timeline(
+                &mut ui, &mut timeline, &mut state, &backend, &mut textures, &mut bubbles,
+                &mut effects, &tok, &gl, stage, 80.0, 96.0,
+            );
+        }
+        ctx.end_frame();
+
+        let mut y_after_settle: Option<f32> = None;
+        let mut drift_after_fold = 0.0f32;
+        for f in 0..100usize {
+            t += 0.016;
+            state.marks.0.clear();
+            ctx.begin_frame(vec2(900.0, 760.0), 2.0, t, &[Event::PointerMoved(center)]);
+            let layer = ctx.layer(Id::new("bot_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, 900.0, 760.0);
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("bot_ui"), stage);
+            paint_timeline(
+                &mut ui, &mut timeline, &mut state, &backend, &mut textures, &mut bubbles,
+                &mut effects, &tok, &gl, stage, 80.0, 96.0,
+            );
+            ctx.end_frame();
+            if f >= 50 && let Some(r) = state.marks.get("bubble_BOT-035") {
+                if let Some(prev) = y_after_settle {
+                    drift_after_fold = drift_after_fold.max((r.min.y - prev).abs());
+                }
+                y_after_settle = Some(r.min.y);
+            }
+        }
+        assert!(y_after_settle.is_some());
+        assert!(
+            drift_after_fold <= 1.0,
+            "bottom-edge settle must not drift back to a stale max_scroll (drift={drift_after_fold:.2}pt)"
+        );
+        assert!(timeline.fling_anchor_bias.abs() < 0.01);
+
+        // Part C: Single flick near top with under-estimated rows that stops short of row 0
+        // must preserve exact net bubble travel (no lost anchor during continuation rebase).
+        let mut state_c = UiState::new();
+        let chat_c = "chat:flick-travel".to_owned();
+        state_c.chats.push(ChatSummary {
+            id: chat_c.clone(),
+            display_title: "Flick Travel".to_owned(),
+            participants: vec!["mailto:peer@example.com".to_owned()],
+            is_group: false,
+            group_id: None,
+            group_version: 0,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 100 * 60_000_000_000),
+            last_preview: "Latest".to_owned(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+        let mut msgs_c = Vec::with_capacity(60);
+        for i in 0..60usize {
+            let text = if i < 42 && i % 3 == 0 {
+                format!("Row {i}\nline two\nline three\nline four\nline five\nline six")
+            } else {
+                format!("Short {i}")
+            };
+            msgs_c.push(MessageItem {
+                guid: format!("FLK-{i:03}"),
+                chat_id: chat_c.clone(),
+                sender: if i % 2 == 0 { "mailto:me@example.com".to_owned() } else { "mailto:peer@example.com".to_owned() },
+                is_from_me: i % 2 == 0,
+                text: Some(text),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + (i as u64) * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+        }
+        state_c.messages_by_chat.insert(chat_c.clone(), msgs_c);
+        state_c.selected_chat_id = Some(chat_c.clone());
+
+        let mut ctx_c = Context::new();
+        let mut tl_c = TimelineState::new();
+        let mut tex_c = TextureCache::new(None);
+        let mut bub_c = BubblePainter::new();
+        let mut fx_c = ScreenEffectsEngine::new();
+        let mut tc = 0.0;
+
+        for _ in 0..8 {
+            tc += 0.016;
+            ctx_c.begin_frame(vec2(900.0, 760.0), 2.0, tc, &[]);
+            let layer = ctx_c.layer(Id::new("flk_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, 900.0, 760.0);
+            let mut ui = Ui::new(&mut ctx_c, layer, Id::new("flk_ui"), stage);
+            paint_timeline(
+                &mut ui, &mut tl_c, &mut state_c, &backend, &mut tex_c, &mut bub_c, &mut fx_c,
+                &tok, &gl, stage, 80.0, 96.0,
+            );
+            ctx_c.end_frame();
+        }
+        // Under-estimate off-screen tall rows above overscan so the 320pt flick accumulates
+        // substantial negative bias (>300pt) while refining rows above the viewport.
+        for r in 25..42usize {
+            if tl_c.index.row_height(r) > 90.0 {
+                let _ = tl_c.index.update_height(r, 24.0);
+            }
+        }
+        for _ in 0..2 {
+            tc += 0.016;
+            ctx_c.begin_frame(vec2(900.0, 760.0), 2.0, tc, &[]);
+            let layer = ctx_c.layer(Id::new("flk_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, 900.0, 760.0);
+            let mut ui = Ui::new(&mut ctx_c, layer, Id::new("flk_ui"), stage);
+            paint_timeline(
+                &mut ui, &mut tl_c, &mut state_c, &backend, &mut tex_c, &mut bub_c, &mut fx_c,
+                &tok, &gl, stage, 80.0, 96.0,
+            );
+            ctx_c.end_frame();
+        }
+        let anchor_y_before = state_c
+            .marks
+            .get("bubble_FLK-050")
+            .expect("anchor bubble visible before flick")
+            .min
+            .y;
+
+        // Single 320pt upward flick (stops well short of row 0, refining tall rows above).
+        tc += 0.008;
+        ctx_c.begin_frame(
+            vec2(900.0, 760.0),
+            2.0,
+            tc,
+            &[Event::PointerMoved(center), Event::Scroll(vec2(0.0, 320.0))],
+        );
+        {
+            let layer = ctx_c.layer(Id::new("flk_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, 900.0, 760.0);
+            let mut ui = Ui::new(&mut ctx_c, layer, Id::new("flk_ui"), stage);
+            paint_timeline(
+                &mut ui, &mut tl_c, &mut state_c, &backend, &mut tex_c, &mut bub_c, &mut fx_c,
+                &tok, &gl, stage, 80.0, 96.0,
+            );
+        }
+        ctx_c.end_frame();
+
+        for _ in 0..140 {
+            tc += 0.016;
+            state_c.marks.0.clear();
+            ctx_c.begin_frame(vec2(900.0, 760.0), 2.0, tc, &[Event::PointerMoved(center)]);
+            let layer = ctx_c.layer(Id::new("flk_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, 900.0, 760.0);
+            let mut ui = Ui::new(&mut ctx_c, layer, Id::new("flk_ui"), stage);
+            paint_timeline(
+                &mut ui, &mut tl_c, &mut state_c, &backend, &mut tex_c, &mut bub_c, &mut fx_c,
+                &tok, &gl, stage, 80.0, 96.0,
+            );
+            ctx_c.end_frame();
+        }
+        let anchor_y_after = state_c
+            .marks
+            .get("bubble_FLK-050")
+            .expect("anchor bubble still visible after 320pt flick")
+            .min
+            .y;
+        let net_travel = anchor_y_after - anchor_y_before;
+        assert!(
+            (net_travel - 320.0).abs() <= 6.0,
+            "320pt upward flick with unmeasured rows above must produce ~320pt net bubble travel (got {net_travel:.1}pt)"
+        );
+        assert!(tl_c.fling_anchor_bias.abs() < 0.01);
+        assert!(tl_c.jump_spring.is_none());
+
+        // Part D: Top-edge continuation fold + mid-continuation wheel tick preserves net travel,
+        // AND scroll-to-GUID jump across unmeasured tall rows lands accurately at ~38% of view.
+        let mut state_d = UiState::new();
+        let chat_d = "chat:top-continuation-and-guid-jump".to_owned();
+        state_d.chats.push(ChatSummary {
+            id: chat_d.clone(),
+            display_title: "Continuation & Jump".to_owned(),
+            participants: vec!["mailto:peer@example.com".to_owned()],
+            is_group: false,
+            group_id: None,
+            group_version: 0,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 100 * 60_000_000_000),
+            last_preview: "Latest".to_owned(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+        let mut msgs_d = Vec::with_capacity(70);
+        for i in 0..70usize {
+            let text = if i % 2 == 0 {
+                format!("Tall row {i}\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7")
+            } else {
+                format!("Short row {i}")
+            };
+            msgs_d.push(MessageItem {
+                guid: format!("DJMP-{i:03}"),
+                chat_id: chat_d.clone(),
+                sender: if i % 2 == 0 { "mailto:me@example.com".to_owned() } else { "mailto:peer@example.com".to_owned() },
+                is_from_me: i % 2 == 0,
+                text: Some(text),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + (i as u64) * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+        }
+        state_d.messages_by_chat.insert(chat_d.clone(), msgs_d);
+        state_d.selected_chat_id = Some(chat_d.clone());
+
+        let mut ctx_d = Context::new();
+        let mut tl_d = TimelineState::new();
+        let mut tex_d = TextureCache::new(None);
+        let mut bub_d = BubblePainter::new();
+        let mut fx_d = ScreenEffectsEngine::new();
+        let mut td = 0.0;
+
+        let step_d = |ctx: &mut Context,
+                      tl: &mut TimelineState,
+                      st: &mut UiState,
+                      tex: &mut TextureCache,
+                      bub: &mut BubblePainter,
+                      fx: &mut ScreenEffectsEngine,
+                      time: f64,
+                      ev: &[Event]| {
+            st.marks.0.clear();
+            ctx.begin_frame(vec2(900.0, 760.0), 2.0, time, ev);
+            let layer = ctx.layer(Id::new("d_stage"), Order::Content);
+            let stage = rect(0.0, 0.0, 900.0, 760.0);
+            let mut ui = Ui::new(ctx, layer, Id::new("d_ui"), stage);
+            paint_timeline(
+                &mut ui, tl, st, &backend, tex, bub, fx, &tok, &gl, stage, 80.0, 96.0,
+            );
+            ctx.end_frame();
+        };
+
+        for _ in 0..8 {
+            td += 0.016;
+            step_d(&mut ctx_d, &mut tl_d, &mut state_d, &mut tex_d, &mut bub_d, &mut fx_d, td, &[]);
+        }
+
+        // 1. Scroll-to-GUID jump upward across heavily mis-estimated off-screen tall rows
+        // (both above AND between DJMP-025 and the bottom) so naive `-bias` shifting would drift
+        // off-target by hundreds of points, while live `row_top` recomputation lands within ~2pt.
+        let target_row_idx = tl_d
+            .index
+            .index_of_guid("DJMP-025")
+            .expect("DJMP-025 row present");
+        let mut shrunk_below = 0usize;
+        let mut shrunk_above = 0usize;
+        for r in 1..tl_d.index.len().saturating_sub(20) {
+            if tl_d.index.row_height(r) > 90.0 {
+                let _ = tl_d.index.update_height(r, 24.0);
+                if r < target_row_idx {
+                    shrunk_above += 1;
+                } else if r > target_row_idx {
+                    shrunk_below += 1;
+                }
+            }
+        }
+        assert!(
+            shrunk_above >= 8 && shrunk_below >= 8,
+            "D.1 must inject large errors both above ({shrunk_above}) and below ({shrunk_below}) DJMP-025"
+        );
+        for _ in 0..3 {
+            td += 0.016;
+            step_d(&mut ctx_d, &mut tl_d, &mut state_d, &mut tex_d, &mut bub_d, &mut fx_d, td, &[]);
+        }
+        state_d.scroll_to_guid_req = Some("DJMP-025".to_owned());
+        for _ in 0..160 {
+            td += 0.016;
+            step_d(&mut ctx_d, &mut tl_d, &mut state_d, &mut tex_d, &mut bub_d, &mut fx_d, td, &[]);
+        }
+        let landed_r = state_d
+            .marks
+            .get("bubble_DJMP-025")
+            .expect("GUID jump target DJMP-025 must be visible after jump settles");
+        let expected_y = 760.0 * 0.38;
+        assert!(
+            (landed_r.min.y - expected_y).abs() <= 2.5,
+            "GUID jump across heavily mis-estimated tall rows must land at ~38% of view (~{expected_y:.1}pt, got {:.1}pt)",
+            landed_r.min.y
+        );
+        assert!(tl_d.jump_spring.is_none());
+
+        // 2. Fresh chat where tall top rows 1..5 are under-estimated and stay strictly above top
+        // overscan while settled at bottom, then enter overscan mid-flick near row 0, directly
+        // exercising `fold_near_top` -> `jump_is_continuation` + a mid-continuation wheel tick!
+        let mut state_e = UiState::new();
+        let chat_e = "chat:cont-exercise".to_owned();
+        state_e.chats.push(ChatSummary {
+            id: chat_e.clone(),
+            display_title: "Cont Exercise".to_owned(),
+            participants: vec!["mailto:peer@example.com".to_owned()],
+            is_group: false,
+            group_id: None,
+            group_version: 0,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 100 * 60_000_000_000),
+            last_preview: "Latest".to_owned(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+        let mut msgs_e = Vec::with_capacity(26);
+        for i in 0..26usize {
+            let text = if i < 4 {
+                format!("Very tall top row {i}\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9")
+            } else {
+                format!("Bottom row {i}")
+            };
+            msgs_e.push(MessageItem {
+                guid: format!("CNT-{i:02}"),
+                chat_id: chat_e.clone(),
+                sender: if i % 2 == 0 { "mailto:me@example.com".to_owned() } else { "mailto:peer@example.com".to_owned() },
+                is_from_me: i % 2 == 0,
+                text: Some(text),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + (i as u64) * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+        }
+        state_e.messages_by_chat.insert(chat_e.clone(), msgs_e);
+        state_e.selected_chat_id = Some(chat_e.clone());
+
+        let mut ctx_e = Context::new();
+        let mut tl_e = TimelineState::new();
+        let mut te = 0.0;
+        for _ in 0..8 {
+            te += 0.016;
+            step_d(&mut ctx_e, &mut tl_e, &mut state_e, &mut tex_d, &mut bub_d, &mut fx_d, te, &[]);
+        }
+        // Under-estimate off-screen tall rows 1..5 (row 0 is DatePill) to 24pt while keeping them
+        // strictly above top overscan (`vis_top > row_top(5)`), then settle bottom pin.
+        for r in 1..5usize {
+            let _ = tl_e.index.update_height(r, 24.0);
+        }
+        for _ in 0..4 {
+            te += 0.016;
+            step_d(&mut ctx_e, &mut tl_e, &mut state_e, &mut tex_d, &mut bub_d, &mut fx_d, te, &[]);
+        }
+        assert!(
+            tl_e.index.row_height(1) < 30.0,
+            "tall row 1 must remain unmeasured above overscan prior to upward flick (got {:.1})",
+            tl_e.index.row_height(1)
+        );
+        let anchor_e_before = state_e
+            .marks
+            .get("bubble_CNT-20")
+            .expect("CNT-20 visible at bottom")
+            .min
+            .y;
+
+        // Flick upward 240pt + send a second 80pt tick while continuation is active (total 320pt).
+        te += 0.008;
+        step_d(
+            &mut ctx_e,
+            &mut tl_e,
+            &mut state_e,
+            &mut tex_d,
+            &mut bub_d,
+            &mut fx_d,
+            te,
+            &[Event::PointerMoved(center), Event::Scroll(vec2(0.0, 240.0))],
+        );
+        let mut saw_continuation = tl_e.jump_is_continuation;
+        let mut sent_second_tick = false;
+        for _ in 0..140 {
+            te += 0.016;
+            if tl_e.jump_is_continuation {
+                saw_continuation = true;
+            }
+            let ev: Vec<Event> = if saw_continuation && !sent_second_tick {
+                sent_second_tick = true;
+                vec![Event::PointerMoved(center), Event::Scroll(vec2(0.0, 80.0))]
+            } else {
+                vec![Event::PointerMoved(center)]
+            };
+            step_d(&mut ctx_e, &mut tl_e, &mut state_e, &mut tex_d, &mut bub_d, &mut fx_d, te, &ev);
+        }
+        assert!(
+            saw_continuation,
+            "near-top upward flick with under-estimated rows must exercise jump_is_continuation"
+        );
+        let anchor_e_after = state_e
+            .marks
+            .get("bubble_CNT-20")
+            .expect("CNT-20 visible after 240+80pt flick")
+            .min
+            .y;
+        let net_e_travel = anchor_e_after - anchor_e_before;
+        assert!(
+            (net_e_travel - 320.0).abs() <= 8.0,
+            "near-top continuation + mid-continuation wheel tick must preserve full ~320pt travel (got {net_e_travel:.1}pt)"
+        );
+
+        // 3. Regression: continuation -> wheel hard to bottom (`pinned_to_bottom = true`) ->
+        // incoming message sets `pending_scroll_to_bottom` -> settle -> small upward wheel tick
+        // MUST clear stale continuation and scroll cleanly from bottom without teleporting up.
+        let mut state_f = UiState::new();
+        let chat_f = "chat:cont-pending-bottom".to_owned();
+        state_f.chats.push(ChatSummary {
+            id: chat_f.clone(),
+            display_title: "Cont Pending Bottom".to_owned(),
+            participants: vec!["mailto:peer@example.com".to_owned()],
+            is_group: false,
+            group_id: None,
+            group_version: 0,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 100 * 60_000_000_000),
+            last_preview: "Latest".to_owned(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+        let mut msgs_f = Vec::with_capacity(26);
+        for i in 0..26usize {
+            let text = if i < 4 {
+                format!("Very tall top row {i}\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9")
+            } else {
+                format!("Bottom row {i}")
+            };
+            msgs_f.push(MessageItem {
+                guid: format!("CPB-{i:02}"),
+                chat_id: chat_f.clone(),
+                sender: if i % 2 == 0 { "mailto:me@example.com".to_owned() } else { "mailto:peer@example.com".to_owned() },
+                is_from_me: i % 2 == 0,
+                text: Some(text),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + (i as u64) * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+        }
+        state_f.messages_by_chat.insert(chat_f.clone(), msgs_f);
+        state_f.selected_chat_id = Some(chat_f.clone());
+
+        let mut ctx_f = Context::new();
+        let mut tl_f = TimelineState::new();
+        let mut tf = 0.0;
+        for _ in 0..8 {
+            tf += 0.016;
+            step_d(&mut ctx_f, &mut tl_f, &mut state_f, &mut tex_d, &mut bub_d, &mut fx_d, tf, &[]);
+        }
+        for r in 1..5usize {
+            let _ = tl_f.index.update_height(r, 24.0);
+        }
+        for _ in 0..4 {
+            tf += 0.016;
+            step_d(&mut ctx_f, &mut tl_f, &mut state_f, &mut tex_d, &mut bub_d, &mut fx_d, tf, &[]);
+        }
+        // Trigger upward flick -> near-top fold -> active continuation spring.
+        tf += 0.008;
+        step_d(
+            &mut ctx_f,
+            &mut tl_f,
+            &mut state_f,
+            &mut tex_d,
+            &mut bub_d,
+            &mut fx_d,
+            tf,
+            &[Event::PointerMoved(center), Event::Scroll(vec2(0.0, 240.0))],
+        );
+        let mut triggered_cont = tl_f.jump_is_continuation;
+        for _ in 0..30 {
+            if triggered_cont {
+                break;
+            }
+            tf += 0.016;
+            step_d(&mut ctx_f, &mut tl_f, &mut state_f, &mut tex_d, &mut bub_d, &mut fx_d, tf, &[Event::PointerMoved(center)]);
+            if tl_f.jump_is_continuation {
+                triggered_cont = true;
+            }
+        }
+        assert!(triggered_cont, "D.3 must trigger an active continuation spring first");
+
+        // Wheel down hard to bottom while continuation is still active (`pinned_to_bottom = true`).
+        tf += 0.016;
+        step_d(
+            &mut ctx_f,
+            &mut tl_f,
+            &mut state_f,
+            &mut tex_d,
+            &mut bub_d,
+            &mut fx_d,
+            tf,
+            &[Event::PointerMoved(center), Event::Scroll(vec2(0.0, -800.0))],
+        );
+        assert!(tl_f.pinned_to_bottom, "hard wheel down during continuation must pin to bottom");
+
+        // Incoming message arrives immediately while spring is still mid-travel -> pending bottom snap.
+        state_f.apply_backend_event(messages_types::BackendEvent::MessageUpserted {
+            chat_id: chat_f.clone(),
+            message: MessageItem {
+                guid: "CPB-NEW".to_owned(),
+                chat_id: chat_f.clone(),
+                sender: "mailto:peer@example.com".to_owned(),
+                is_from_me: false,
+                text: Some("Incoming right during continuation".to_owned()),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + 200 * 60_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            },
+            is_new_incoming: true,
+        });
+        for _ in 0..10 {
+            tf += 0.016;
+            step_d(&mut ctx_f, &mut tl_f, &mut state_f, &mut tex_d, &mut bub_d, &mut fx_d, tf, &[Event::PointerMoved(center)]);
+        }
+        assert!(
+            tl_f.jump_spring.is_none() && !tl_f.jump_is_continuation && !tl_f.pending_scroll_to_bottom,
+            "pending bottom snap must clear stale continuation spring and settle cleanly"
+        );
+        let newest_y_before = state_f
+            .marks
+            .get("bubble_CPB-NEW")
+            .expect("incoming CPB-NEW visible at bottom")
+            .min
+            .y;
+
+        // Now deliver a small 60pt upward wheel tick: must NOT teleport up to old spring value!
+        tf += 0.016;
+        step_d(
+            &mut ctx_f,
+            &mut tl_f,
+            &mut state_f,
+            &mut tex_d,
+            &mut bub_d,
+            &mut fx_d,
+            tf,
+            &[Event::PointerMoved(center), Event::Scroll(vec2(0.0, 60.0))],
+        );
+        for _ in 0..60 {
+            tf += 0.016;
+            step_d(&mut ctx_f, &mut tl_f, &mut state_f, &mut tex_d, &mut bub_d, &mut fx_d, tf, &[Event::PointerMoved(center)]);
+        }
+        let newest_y_after = state_f
+            .marks
+            .get("bubble_CPB-NEW")
+            .expect("CPB-NEW still visible after small 60pt upward scroll")
+            .min
+            .y;
+        let delta_f = newest_y_after - newest_y_before;
+        assert!(
+            (delta_f - 60.0).abs() <= 4.0,
+            "small upward wheel after pending bottom snap must travel ~60pt without stale continuation teleport (got {delta_f:.1}pt)"
+        );
     }
 }

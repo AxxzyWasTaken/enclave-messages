@@ -266,18 +266,138 @@ pub fn effect_word_transform(
     }
 }
 
+enum PreparedTextInner {
+    Plain(Rc<TextLayout>),
+    Rich(Vec<PositionedFragment>),
+}
+
+/// Pre-shaped message text ready for zero-recomputation sizing and painting in the same frame.
+pub struct PreparedMessageText {
+    inner: PreparedTextInner,
+    size: Vec2,
+}
+
+impl PreparedMessageText {
+    /// Measured bounding box of the prepared text in points.
+    pub fn size(&self) -> Vec2 {
+        self.size
+    }
+
+    /// Paint the already-shaped plain or rich text at `origin`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &self,
+        ui: &mut Ui,
+        origin: Vec2,
+        color: Color,
+        is_from_me: bool,
+        tokens: &ThemeTokens,
+        anim_elapsed_s: Option<f32>,
+    ) {
+        match &self.inner {
+            PreparedTextInner::Plain(layout) => {
+                ui.painter().text(origin, layout, color);
+            }
+            PreparedTextInner::Rich(fragments) => {
+                let block_center = origin + self.size * 0.5;
+                let reduce_motion = ui.ctx.theme.reduce_motion;
+                let active_t = if reduce_motion || !ui.ctx.input.focused {
+                    None
+                } else {
+                    anim_elapsed_s.filter(|&t| (0.0..TEXT_EFFECT_DURATION_S).contains(&t))
+                };
+
+                let mut animated_any = false;
+                for frag in fragments {
+                    let base_pos = origin + frag.pos;
+                    let word_center = base_pos + frag.size * 0.5;
+
+                    let (offset, scale) = match (frag.effect, active_t) {
+                        (Some(fx), Some(t)) if !frag.is_whitespace => {
+                            animated_any = true;
+                            effect_word_transform(fx, t, frag.word_idx, word_center, block_center)
+                        }
+                        _ => (Vec2::ZERO, 1.0),
+                    };
+
+                    let draw_pos = base_pos + offset;
+                    let frag_color = if frag.has_mention {
+                        if is_from_me {
+                            Color::WHITE
+                        } else {
+                            tokens.imessage_blue_solid
+                        }
+                    } else if frag.italic {
+                        color.fade(0.90)
+                    } else {
+                        color
+                    };
+
+                    if frag.has_mention && !frag.is_whitespace {
+                        let pill_bg = if is_from_me {
+                            Color::white(0.22)
+                        } else {
+                            tokens.imessage_blue_solid.alpha(0.14)
+                        };
+                        let pill =
+                            Rect::from_min_size(draw_pos, frag.size).expand2(vec2(2.5, 0.5));
+                        ui.painter().fill(pill, Corner::Radius(5.0), pill_bg);
+                    }
+
+                    if (scale - 1.0).abs() > 0.002 {
+                        ui.painter().text_scaled(
+                            draw_pos,
+                            &frag.layout,
+                            frag_color,
+                            scale,
+                            word_center + offset,
+                        );
+                    } else {
+                        ui.painter().text(draw_pos, &frag.layout, frag_color);
+                    }
+
+                    if !frag.is_whitespace {
+                        let w = frag.size.x * scale;
+                        let h = frag.size.y * scale;
+                        let line_x0 = draw_pos.x;
+                        let line_x1 = line_x0 + w;
+                        if frag.underline {
+                            let y = draw_pos.y + h - 1.5;
+                            ui.painter()
+                                .line(vec2(line_x0, y), vec2(line_x1, y), 1.2, frag_color);
+                        }
+                        if frag.strikethrough {
+                            let y = draw_pos.y + h * 0.54;
+                            ui.painter()
+                                .line(vec2(line_x0, y), vec2(line_x1, y), 1.2, frag_color);
+                        }
+                    }
+                }
+
+                if animated_any {
+                    ui.ctx.request_repaint();
+                }
+            }
+        }
+    }
+}
+
 impl RichTextPainter {
-    /// Measure wrapped text dimensions within `max_width` points at `font_size`.
-    pub fn measure_message_text(
+    /// Shape plain or rich-text runs once into a [`PreparedMessageText`] that provides both
+    /// bounding size and immediate painting without shaping twice in one frame.
+    pub fn prepare_message_text(
         ui: &mut Ui,
         text: &str,
         runs: &[RichTextRun],
         max_width: f32,
         font_size: f32,
-    ) -> Vec2 {
+    ) -> PreparedMessageText {
         if !runs.is_empty() && needs_rich_flow(runs) {
-            let (_, size) = layout_rich_runs(ui, runs, max_width, font_size);
-            return size;
+            let (fragments, size) = layout_rich_runs(ui, runs, max_width, font_size);
+            return PreparedMessageText {
+                inner: PreparedTextInner::Rich(fragments),
+                size,
+            };
         }
         let combined;
         let display = if !text.is_empty() {
@@ -287,7 +407,23 @@ impl RichTextPainter {
             &combined
         };
         let style = TextStyle::new(font_size).wrap(max_width.max(16.0));
-        ui.layout_text(display, &style).size
+        let layout = ui.layout_text(display, &style);
+        let size = layout.size;
+        PreparedMessageText {
+            inner: PreparedTextInner::Plain(layout),
+            size,
+        }
+    }
+
+    /// Measure wrapped text dimensions within `max_width` points at `font_size`.
+    pub fn measure_message_text(
+        ui: &mut Ui,
+        text: &str,
+        runs: &[RichTextRun],
+        max_width: f32,
+        font_size: f32,
+    ) -> Vec2 {
+        Self::prepare_message_text(ui, text, runs, max_width, font_size).size()
     }
 
     /// Paint plain or rich-text runs at `origin`, optionally animating iOS 18 `TextEffect`s.
@@ -304,92 +440,7 @@ impl RichTextPainter {
         tokens: &ThemeTokens,
         anim_elapsed_s: Option<f32>,
     ) {
-        if runs.is_empty() || !needs_rich_flow(runs) {
-            let combined;
-            let display = if !text.is_empty() {
-                text
-            } else {
-                combined = runs.iter().map(|r| r.text.as_str()).collect::<String>();
-                &combined
-            };
-            let style = TextStyle::new(font_size).wrap(max_width.max(16.0));
-            let layout = ui.layout_text(display, &style);
-            ui.painter().text(origin, &layout, color);
-            return;
-        }
-
-        let (fragments, total_size) = layout_rich_runs(ui, runs, max_width, font_size);
-        let block_center = origin + total_size * 0.5;
-        let reduce_motion = ui.ctx.theme.reduce_motion;
-        let active_t = if reduce_motion {
-            None
-        } else {
-            anim_elapsed_s.filter(|&t| (0.0..TEXT_EFFECT_DURATION_S).contains(&t))
-        };
-
-        let mut animated_any = false;
-        for frag in &fragments {
-            let base_pos = origin + frag.pos;
-            let word_center = base_pos + frag.size * 0.5;
-
-            let (offset, scale) = match (frag.effect, active_t) {
-                (Some(fx), Some(t)) if !frag.is_whitespace => {
-                    animated_any = true;
-                    effect_word_transform(fx, t, frag.word_idx, word_center, block_center)
-                }
-                _ => (Vec2::ZERO, 1.0),
-            };
-
-            let draw_pos = base_pos + offset;
-            let frag_color = if frag.has_mention {
-                if is_from_me {
-                    Color::WHITE
-                } else {
-                    tokens.imessage_blue_solid
-                }
-            } else if frag.italic {
-                color.fade(0.90)
-            } else {
-                color
-            };
-
-            if frag.has_mention && !frag.is_whitespace {
-                let pill_bg = if is_from_me {
-                    Color::white(0.22)
-                } else {
-                    tokens.imessage_blue_solid.alpha(0.14)
-                };
-                let pill = Rect::from_min_size(draw_pos, frag.size).expand2(vec2(2.5, 0.5));
-                ui.painter().fill(pill, Corner::Radius(5.0), pill_bg);
-            }
-
-            if (scale - 1.0).abs() > 0.002 {
-                ui.painter()
-                    .text_scaled(draw_pos, &frag.layout, frag_color, scale, word_center + offset);
-            } else {
-                ui.painter().text(draw_pos, &frag.layout, frag_color);
-            }
-
-            if !frag.is_whitespace {
-                let w = frag.size.x * scale;
-                let h = frag.size.y * scale;
-                let line_x0 = draw_pos.x;
-                let line_x1 = line_x0 + w;
-                if frag.underline {
-                    let y = draw_pos.y + h - 1.5;
-                    ui.painter()
-                        .line(vec2(line_x0, y), vec2(line_x1, y), 1.2, frag_color);
-                }
-                if frag.strikethrough {
-                    let y = draw_pos.y + h * 0.54;
-                    ui.painter()
-                        .line(vec2(line_x0, y), vec2(line_x1, y), 1.2, frag_color);
-                }
-            }
-        }
-
-        if animated_any {
-            ui.ctx.request_repaint();
-        }
+        let prepared = Self::prepare_message_text(ui, text, runs, max_width, font_size);
+        prepared.paint(ui, origin, color, is_from_me, tokens, anim_elapsed_s);
     }
 }

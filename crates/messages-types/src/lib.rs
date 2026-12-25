@@ -642,4 +642,92 @@ mod tests {
         assert_eq!(FaceTimeCallInfo::format_duration(65), "01:05");
         assert_eq!(FaceTimeCallInfo::format_duration(3661), "1:01:01");
     }
+
+    #[test]
+    fn contact_index_matches_linear_lookup_for_hits_misses_and_ambiguous_suffixes() {
+        let mut state = UiState::new();
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "mailto:Alice@Example.COM".to_owned(),
+            ContactEntry {
+                uri: "mailto:Alice@Example.COM".to_owned(),
+                display_name: "Alice".to_owned(),
+                nickname: None,
+                avatar_path: None,
+                color_seed: 1,
+            },
+        );
+        map.insert(
+            "tel:+14155550100".to_owned(),
+            ContactEntry {
+                uri: "tel:+14155550100".to_owned(),
+                display_name: "Bob".to_owned(),
+                nickname: Some("Bobby".to_owned()),
+                avatar_path: None,
+                color_seed: 2,
+            },
+        );
+        // Two different country codes sharing the exact same last 10 digits -> ambiguous suffix.
+        map.insert(
+            "tel:+12125559999".to_owned(),
+            ContactEntry {
+                uri: "tel:+12125559999".to_owned(),
+                display_name: "US Dup".to_owned(),
+                nickname: None,
+                avatar_path: None,
+                color_seed: 3,
+            },
+        );
+        map.insert(
+            "tel:+442125559999".to_owned(),
+            ContactEntry {
+                uri: "tel:+442125559999".to_owned(),
+                display_name: "UK Dup".to_owned(),
+                nickname: None,
+                avatar_path: None,
+                color_seed: 4,
+            },
+        );
+
+        state.apply_backend_event(BackendEvent::ContactsUpdated(map));
+        assert_eq!(
+            state.find_contact("alice@example.com").map(|c| c.display_name.as_str()),
+            Some("Alice")
+        );
+        assert_eq!(
+            state.find_contact("(415) 555-0100").map(|c| c.display_name.as_str()),
+            Some("Bob")
+        );
+        assert_eq!(state.display_name_for("+1 (415) 555-0100"), "Bobby");
+        // Ambiguous suffix (only matches exact URI, rejects different-prefix suffix lookup)
+        assert_eq!(
+            state.find_contact("tel:+12125559999").map(|c| c.display_name.as_str()),
+            Some("US Dup")
+        );
+        assert!(state.find_contact("tel:+332125559999").is_none());
+        // Unsaved miss returns None cleanly
+        assert!(state.find_contact("mailto:nobody@example.org").is_none());
+        assert!(state.find_contact("tel:+19995550000").is_none());
+
+        // Direct mutation without event falls back and still finds new contact after sync_contact_index.
+        state.contacts.insert(
+            "tel:+16505550123".to_owned(),
+            ContactEntry {
+                uri: "tel:+16505550123".to_owned(),
+                display_name: "Direct".to_owned(),
+                nickname: None,
+                avatar_path: None,
+                color_seed: 5,
+            },
+        );
+        assert_eq!(
+            state.find_contact("650-555-0123").map(|c| c.display_name.as_str()),
+            Some("Direct")
+        );
+        state.sync_contact_index();
+        assert_eq!(
+            state.find_contact("650-555-0123").map(|c| c.display_name.as_str()),
+            Some("Direct")
+        );
+    }
 }

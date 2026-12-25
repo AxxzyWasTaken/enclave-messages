@@ -1,7 +1,9 @@
 //! Messages-specific `zeno` vector icons, sculpted Apple Tapback glyphs, and emoji font bootstrap.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use messages_types::{Reaction, ThemeTokens};
 use rust_glass::prelude::{Color, Context, Corner, Id, ImageId, Rect, TextStyle, Ui, Vec2, rect};
@@ -461,28 +463,37 @@ pub fn rasterize_icon_mask(icon: MsgIcon, px: u32) -> Vec<u8> {
     out
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MsgIconCache {
-    sprites: HashMap<(MsgIcon, u32), ImageId>,
+    sprites: Rc<RefCell<HashMap<(MsgIcon, u32), ImageId>>>,
 }
 
 fn cached_icon_sprite(ui: &mut Ui, icon: MsgIcon, px: u32) -> ImageId {
     let cache_id = Id::new("messages_theme::msg_icon_cache");
-    let mut cache: MsgIconCache = ui.ctx.take(cache_id);
-    let img_id = if let Some(&id) = cache.sprites.get(&(icon, px)) {
-        id
-    } else {
+    if let Some(cache) = ui.ctx.try_get::<MsgIconCache>(cache_id) {
+        if let Some(&id) = cache.sprites.borrow().get(&(icon, px)) {
+            return id;
+        }
         let mask = rasterize_icon_mask(icon, px);
         let mut rgba = Vec::with_capacity(mask.len() * 4);
         for a in mask {
             rgba.extend_from_slice(&[255, 255, 255, a]);
         }
         let id = ui.ctx.add_image(px, px, rgba);
-        cache.sprites.insert((icon, px), id);
-        id
-    };
+        cache.sprites.borrow_mut().insert((icon, px), id);
+        return id;
+    }
+
+    let cache = MsgIconCache::default();
+    let mask = rasterize_icon_mask(icon, px);
+    let mut rgba = Vec::with_capacity(mask.len() * 4);
+    for a in mask {
+        rgba.extend_from_slice(&[255, 255, 255, a]);
+    }
+    let id = ui.ctx.add_image(px, px, rgba);
+    cache.sprites.borrow_mut().insert((icon, px), id);
     ui.ctx.set(cache_id, cache);
-    img_id
+    id
 }
 
 /// Paint a Messages vector icon centered at `center` with nominal `size` points and `color` tint.

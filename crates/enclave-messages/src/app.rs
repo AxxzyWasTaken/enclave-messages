@@ -62,6 +62,7 @@ pub struct EnclaveApp {
     prefs_dirty_since: Option<f64>,
     last_selected_chat: Option<String>,
     last_window_focused: Option<bool>,
+    suspended_focus_on_blur: Option<Id>,
     last_user_typing: bool,
     last_header_inset: f32,
 }
@@ -122,8 +123,29 @@ impl EnclaveApp {
             prefs_dirty_since: None,
             last_selected_chat: None,
             last_window_focused: None,
+            suspended_focus_on_blur: None,
             last_user_typing: false,
             last_header_inset: 80.0,
+        }
+    }
+
+    fn any_modal_or_transient_input_open(&self) -> bool {
+        self.state.setup_wizard_open
+            || self.state.icloud_unlock_open
+            || self.state.settings_open
+            || self.state.group_info_open
+            || self.sidebar_modals.sidebar.editing_contact_uri.is_some()
+            || self
+                .state
+                .active_draft()
+                .is_some_and(|d| d.show_subject)
+    }
+
+    fn active_focused_chrome_text_id(&self) -> Option<Id> {
+        if let Some(id) = self.sidebar_modals.sidebar.focused_input_id() {
+            Some(id)
+        } else {
+            self.sidebar_modals.header.focused_input_id()
         }
     }
 
@@ -272,6 +294,9 @@ impl EnclaveApp {
                     {
                         ctx.toast(Some(Icon::Info), format!("FaceTime: {reason}"));
                     }
+                }
+                BackendEvent::AttachmentReady { .. } => {
+                    self.timeline.path_cache.invalidate_all();
                 }
                 _ => {}
             }
@@ -582,10 +607,38 @@ impl App for EnclaveApp {
     }
 
     fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
-        // 1. Drain backend events & upload decoded images (max 2/frame).
+        // 1. Drain backend events, keep contact lookup index fresh, & upload decoded images (max 2/frame).
         self.drain_backend_events(ctx);
+        self.state.sync_contact_index();
         if self.textures.pump_uploads(ctx) > 0 {
             ctx.request_repaint();
+        }
+
+        // Clear any pending blur-restore if a pointer press arrived.
+        if ctx.input.pressed {
+            self.suspended_focus_on_blur = None;
+        }
+        // On the OS window blur transition, suspend focus ONLY for main-chrome `rust-glass::TextEdit`
+        // fields whose exact Id we can restore (sidebar search, header search, header "To:").
+        // Never clear modal/2FA/subject inputs (so Alt+Tabbing to read a 2FA code preserves focus)
+        // and never clear the Composer (its own `ComposerEditState` gates caret blinking on
+        // `ui.ctx.input.focused`).
+        let now_focused = ctx.input.focused;
+        if self.last_window_focused == Some(true) && !now_focused {
+            if !self.any_modal_or_transient_input_open()
+                && let Some(id) = self.active_focused_chrome_text_id()
+            {
+                self.suspended_focus_on_blur = Some(id);
+                ctx.set_focus(None);
+            }
+        } else if self.last_window_focused == Some(false) && now_focused {
+            if let Some(id) = self.suspended_focus_on_blur.take()
+                && !self.any_modal_or_transient_input_open()
+                && !ctx.input.pressed
+                && !ctx.input.down
+            {
+                ctx.set_focus(Some(id));
+            }
         }
 
         let viewport = ctx.screen;
@@ -668,6 +721,8 @@ impl App for EnclaveApp {
                 &glass,
                 sidebar_rect,
             );
+        } else {
+            self.sidebar_modals.sidebar.clear_focus_tracking();
         }
 
         // Route Doctor status pill click -> Settings modal on the Doctor tab.
@@ -945,9 +1000,20 @@ fn prefs_fingerprint(state: &UiState) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     state.sidebar_width.to_bits().hash(&mut h);
     state.pinned_chat_ids.hash(&mut h);
-    let mut muted: Vec<&String> = state.muted_chat_ids.iter().collect();
-    muted.sort();
-    muted.hash(&mut h);
+
+    let mut muted_xor = 0u64;
+    let mut muted_sum = 0u64;
+    for id in &state.muted_chat_ids {
+        let mut ih = std::hash::DefaultHasher::new();
+        id.hash(&mut ih);
+        let v = ih.finish();
+        muted_xor ^= v;
+        muted_sum = muted_sum.wrapping_add(v);
+    }
+    state.muted_chat_ids.len().hash(&mut h);
+    muted_xor.hash(&mut h);
+    muted_sum.hash(&mut h);
+
     (state.appearance as u8).hash(&mut h);
     (state.quality_preset as u8).hash(&mut h);
     state.glass_tint.to_bits().hash(&mut h);
@@ -955,22 +1021,31 @@ fn prefs_fingerprint(state: &UiState) -> u64 {
     state.notifications_enabled.hash(&mut h);
     state.show_notification_previews.hash(&mut h);
     state.auto_sync_icloud.hash(&mut h);
-    let mut draft_keys: Vec<&String> = state.drafts.keys().collect();
-    draft_keys.sort();
-    for k in draft_keys {
-        let d = &state.drafts[k];
+
+    let mut draft_count = 0usize;
+    let mut draft_xor = 0u64;
+    let mut draft_sum = 0u64;
+    for (k, d) in &state.drafts {
         if d.is_empty() && d.reply_to_guid.is_none() && d.editing_guid.is_none() {
             continue;
         }
-        k.hash(&mut h);
-        d.text.hash(&mut h);
-        d.subject.hash(&mut h);
-        d.show_subject.hash(&mut h);
-        d.reply_to_guid.hash(&mut h);
-        d.editing_guid.hash(&mut h);
-        d.staged_files.hash(&mut h);
-        d.pending_effect.hash(&mut h);
+        let mut dh = std::hash::DefaultHasher::new();
+        k.hash(&mut dh);
+        d.text.hash(&mut dh);
+        d.subject.hash(&mut dh);
+        d.show_subject.hash(&mut dh);
+        d.reply_to_guid.hash(&mut dh);
+        d.editing_guid.hash(&mut dh);
+        d.staged_files.hash(&mut dh);
+        d.pending_effect.hash(&mut dh);
+        let v = dh.finish();
+        draft_count += 1;
+        draft_xor ^= v;
+        draft_sum = draft_sum.wrapping_add(v);
     }
+    draft_count.hash(&mut h);
+    draft_xor.hash(&mut h);
+    draft_sum.hash(&mut h);
     h.finish()
 }
 
@@ -1236,6 +1311,487 @@ mod tests {
         assert!(app.facetime.active_call.is_none());
         assert!(app.facetime.remote_video_tex.is_none());
         assert!(app.facetime.local_video_tex.is_none());
+    }
+
+    #[test]
+    fn bench_large_chat_scroll_and_power_profile() {
+        use messages_types::{
+            ChatSummary, ContactEntry, DeliveryStatus, EncryptionTier, MessageEffect, MessageItem,
+            RichTextRun, StoredAttachment,
+        };
+        use std::time::Instant;
+
+        let mock = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut app = EnclaveApp::with_backend(Box::new(mock), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        // Populate 200 chats, 300 contacts, and a 20,000-message active group chat with replies,
+        // rich text, attachments, and unsaved senders to stress every hot path.
+        let bench_chat = "chat:bench-20k".to_owned();
+        app.state.contacts.clear();
+        for c in 0..300usize {
+            let uri = if c % 2 == 0 {
+                format!("tel:+1415555{:04}", c)
+            } else {
+                format!("mailto:contact{c}@example.com")
+            };
+            app.state.contacts.insert(
+                uri.clone(),
+                ContactEntry {
+                    uri,
+                    display_name: format!("Contact {c}"),
+                    nickname: None,
+                    avatar_path: None,
+                    color_seed: (c % 7) as u8,
+                },
+            );
+        }
+
+        let base_ns = 1_798_000_000_000_000_000u64;
+        app.state.chats.clear();
+        app.state.pinned_chat_ids.clear();
+        for i in 0..200usize {
+            let id = if i == 0 {
+                bench_chat.clone()
+            } else {
+                format!("mailto:peer{i}@example.com")
+            };
+            if i < 6 {
+                app.state.pinned_chat_ids.push(id.clone());
+            }
+            app.state.chats.push(ChatSummary {
+                id,
+                display_title: format!("Conversation {i}"),
+                participants: vec![
+                    "tel:+14155550002".to_owned(),
+                    "mailto:unsaved-member@example.org".to_owned(),
+                    "tel:+19995550199".to_owned(),
+                ],
+                is_group: i == 0,
+                group_id: (i == 0).then(|| "GRP-BENCH".to_owned()),
+                group_version: 1,
+                group_photo_path: None,
+                last_message_ns: Some(base_ns + ((200 - i) as u64) * 60_000_000_000),
+                last_preview: format!("Latest message preview #{i} with enough text to wrap"),
+                unread_count: u64::from(i % 7 == 0),
+                encryption: EncryptionTier::Pq3Tetra,
+                peer_devices: Vec::new(),
+            });
+        }
+
+        let mut msgs = Vec::with_capacity(20_000);
+        for i in 0..20_000usize {
+            let is_from_me = i % 3 == 0;
+            // Deliberately mix saved phone (different formatting) and unsaved handles
+            let sender = if is_from_me {
+                "mailto:me@example.com".to_owned()
+            } else if i % 4 == 1 {
+                "tel:+19995550199".to_owned() // unsaved -> tests contact-miss hot path!
+            } else {
+                "(415) 555-0002".to_owned() // phone suffix match -> tests normalization hot path!
+            };
+            let reply_to_guid = (i > 10 && i % 5 == 0).then(|| format!("BENCH-MSG-{}", i - 2));
+            let rich_runs = if i % 8 == 0 {
+                vec![
+                    RichTextRun {
+                        text: "Check out ".to_owned(),
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                        strikethrough: false,
+                        effect: None,
+                        mention_uri: None,
+                    },
+                    RichTextRun {
+                        text: "this bold detail".to_owned(),
+                        bold: true,
+                        italic: true,
+                        underline: false,
+                        strikethrough: false,
+                        effect: None,
+                        mention_uri: None,
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            let mut attachments = Vec::new();
+            if i % 10 == 0 {
+                attachments.push(StoredAttachment {
+                    guid: format!("BENCH-FILE-{i}"),
+                    filename: Some(format!("quarterly_report_{i}.pdf")),
+                    mime_type: Some("application/pdf".to_owned()),
+                    size: Some(245_760),
+                    local_path: Some(format!("/nonexistent/bench_file_{i}.pdf")),
+                    ..Default::default()
+                });
+            } else if i % 15 == 0 {
+                attachments.push(StoredAttachment {
+                    guid: format!("BENCH-VID-{i}"),
+                    filename: Some(format!("clip_{i}.mov")),
+                    mime_type: Some("video/quicktime".to_owned()),
+                    size: Some(12_400_000),
+                    local_path: Some(format!("/nonexistent/bench_clip_{i}.mov")),
+                    ..Default::default()
+                });
+            }
+            msgs.push(MessageItem {
+                guid: format!("BENCH-MSG-{i}"),
+                chat_id: bench_chat.clone(),
+                sender,
+                is_from_me,
+                text: Some(format!(
+                    "Bench message #{i}: testing 120fps scrolling performance across twenty thousand messages."
+                )),
+                subject: None,
+                rich_runs,
+                timestamp_ns: Some(base_ns + (i as u64) * 5_000_000_000),
+                verified_pq3: true,
+                reply_to_guid,
+                effect: (i == 19_998).then_some(MessageEffect::InvisibleInk),
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments,
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+        }
+        app.state.messages_by_chat.insert(bench_chat.clone(), msgs);
+        app.state.selected_chat_id = Some(bench_chat.clone());
+
+        let mut t = 0.0;
+        let dt = 1.0 / 120.0;
+        let stage_pt = vec2(740.0, 390.0);
+        // Warm up initial layout + settle at bottom
+        for _ in 0..6 {
+            t += dt;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::PointerMoved(stage_pt)]);
+        }
+
+        // Measure 240 scroll frames (wheel upward 120 frames, rapid fling, then downward 120 frames)
+        // while injecting background-chat messages & typing events to verify ZERO active-chat rebuilds.
+        let rebuilds_before_scroll = app.timeline.rebuild_count();
+        let mut frame_us = Vec::with_capacity(240);
+        let mut blank_fling_frames = 0usize;
+        for f in 0..240usize {
+            t += dt;
+            if f % 12 == 3 {
+                // Inject unrelated background-chat message + typing event mid-scroll.
+                app.state.apply_backend_event(BackendEvent::MessageUpserted {
+                    chat_id: "mailto:peer5@example.com".to_owned(),
+                    message: MessageItem {
+                        guid: format!("BG-LIVE-{f}"),
+                        chat_id: "mailto:peer5@example.com".to_owned(),
+                        sender: "mailto:peer5@example.com".to_owned(),
+                        is_from_me: false,
+                        text: Some(format!("Background ping #{f}")),
+                        subject: None,
+                        rich_runs: Vec::new(),
+                        timestamp_ns: Some(base_ns + ((300 + f) as u64) * 60_000_000_000),
+                        verified_pq3: true,
+                        reply_to_guid: None,
+                        effect: None,
+                        is_audio_message: false,
+                        audio_peaks: None,
+                        attachments: Vec::new(),
+                        balloon: None,
+                        link_preview_image_path: None,
+                        active_reactions: Vec::new(),
+                        edits: Vec::new(),
+                        unsent: false,
+                        delivery: DeliveryStatus::Delivered,
+                        read_by: Vec::new(),
+                    },
+                    is_new_incoming: true,
+                });
+                app.state.apply_backend_event(BackendEvent::PeerTyping {
+                    chat_id: "mailto:peer7@example.com".to_owned(),
+                    sender: "mailto:peer7@example.com".to_owned(),
+                    is_typing: true,
+                    expires_at_unix_ms: u64::MAX,
+                });
+            }
+            app.state.marks.0.clear();
+            let ev: Vec<Event> = if f < 100 {
+                // Smooth upward touchpad scroll
+                vec![Event::PointerMoved(stage_pt), Event::Scroll(vec2(0.0, 85.0))]
+            } else if f == 100 {
+                // Big fling impulse (creates huge target vs offset.value gap!)
+                vec![Event::PointerMoved(stage_pt), Event::Scroll(vec2(0.0, 2600.0))]
+            } else if f < 140 {
+                // Glide coasting frames
+                vec![Event::PointerMoved(stage_pt)]
+            } else {
+                // Downward scroll back toward recent
+                vec![Event::PointerMoved(stage_pt), Event::Scroll(vec2(0.0, -90.0))]
+            };
+            let t0 = Instant::now();
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &ev);
+            let us = t0.elapsed().as_micros() as u64;
+            frame_us.push(us);
+
+            // Check whether at least one rendered bubble intersects the visible viewport
+            let visible_bubbles = app
+                .state
+                .marks
+                .0
+                .iter()
+                .filter(|(k, r)| {
+                    k.starts_with("bubble_BENCH-MSG-") && r.max.y > 90.0 && r.min.y < 690.0
+                })
+                .count();
+            if (100..140).contains(&f) && visible_bubbles == 0 {
+                blank_fling_frames += 1;
+            }
+        }
+
+        let rebuilds_during_scroll = app.timeline.rebuild_count() - rebuilds_before_scroll;
+
+        frame_us.sort_unstable();
+        let avg_us = frame_us.iter().sum::<u64>() as f64 / frame_us.len() as f64;
+        let p50_us = frame_us[frame_us.len() / 2];
+        let p95_us = frame_us[(frame_us.len() * 95) / 100];
+        let p99_us = frame_us[(frame_us.len() * 99) / 100];
+        let max_us = *frame_us.last().unwrap();
+
+        // Benchmark 500 HeightIndex::update_height calls near the top of 20k rows
+        let hi_t0 = Instant::now();
+        for k in 0..500usize {
+            let idx = (k * 3) % app.timeline.index.len().max(1);
+            let h = 60.0 + (k % 17) as f32 * 5.0;
+            let _ = app.timeline.index.update_height(idx, h);
+        }
+        let hi_us = hi_t0.elapsed().as_micros();
+
+        // Check idle quiescence diagnostics after full spring & scrollbar fade settle (> 2.0s)
+        app.timeline.scroll_to_bottom();
+        for _ in 0..140 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let inv_ink_wants_repaint = ctx.wants_repaint();
+        let inv_ink_deadline = ctx.repaint_deadline().is_some();
+
+        // Focus composer, then blur OS window and confirm 0 Hz background quiescence
+        let comp_pt = app.state.marks.get("composer_input").unwrap().center();
+        t += 0.016;
+        run_frame(
+            &mut app,
+            &mut ctx,
+            (1180.0, 780.0),
+            t,
+            &[Event::PointerMoved(comp_pt), Event::PointerDown],
+        );
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::PointerUp]);
+        assert!(app.composer.is_focused(), "composer should hold focus after click");
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Focus(false)]);
+        for _ in 0..45 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let unfocused_comp_wants = ctx.wants_repaint();
+        let unfocused_comp_deadline = ctx.repaint_deadline().is_some();
+
+        // Refocus OS window -> composer focus must seamlessly restore!
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Focus(true)]);
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert!(
+            app.composer.is_focused(),
+            "composer focus should restore cleanly when OS window regains focus"
+        );
+
+        // Focus Sidebar Search TextEdit, then blur OS window -> 0 Hz background quiescence!
+        let search_pt = app.state.marks.get("sidebar_search").unwrap().center();
+        t += 0.016;
+        run_frame(
+            &mut app,
+            &mut ctx,
+            (1180.0, 780.0),
+            t,
+            &[Event::PointerMoved(search_pt), Event::PointerDown],
+        );
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::PointerUp]);
+        assert!(
+            app.sidebar_modals.sidebar.focused_input_id().is_some(),
+            "sidebar search should hold focus after click"
+        );
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Focus(false)]);
+        for _ in 0..45 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let unfocused_search_wants = ctx.wants_repaint();
+        let unfocused_search_deadline = ctx.repaint_deadline().is_some();
+
+        // Refocus OS window -> sidebar search focus restores cleanly!
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Focus(true)]);
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert!(
+            app.sidebar_modals.sidebar.focused_input_id().is_some(),
+            "sidebar search focus should restore cleanly when OS window regains focus"
+        );
+
+        // Active TypingIndicator while unfocused -> 0 Hz; while focused & visible -> paced 30fps timer!
+        app.state.active_typers.insert(
+            bench_chat.clone(),
+            vec![("tel:+14155550002".to_owned(), u64::MAX)],
+        );
+        app.state.data_revision = app.state.data_revision.wrapping_add(1);
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Focus(false)]);
+        for _ in 0..140 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let unfocused_typing_wants = ctx.wants_repaint();
+        let unfocused_typing_deadline = ctx.repaint_deadline().is_some();
+
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Focus(true)]);
+        for _ in 0..40 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let focused_typing_wants = ctx.wants_repaint();
+        let focused_typing_deadline = ctx.repaint_deadline().is_some();
+
+        println!(
+            "PERF_PROFILE: avg={avg_us:.1}us p50={p50_us}us p95={p95_us}us p99={p99_us}us max={max_us}us | blank_fling_frames={blank_fling_frames}/40 | bg_scroll_rebuilds={rebuilds_during_scroll} | height_index_500_updates={hi_us}us | inv_ink=(repaint:{inv_ink_wants_repaint},dl:{inv_ink_deadline}) | unfocused_comp=(repaint:{unfocused_comp_wants},dl:{unfocused_comp_deadline}) | unfocused_search=(repaint:{unfocused_search_wants},dl:{unfocused_search_deadline}) | unfocused_typing=(repaint:{unfocused_typing_wants},dl:{unfocused_typing_deadline}) | focused_typing=(repaint:{focused_typing_wants},dl:{focused_typing_deadline})"
+        );
+
+        assert_eq!(
+            rebuilds_during_scroll, 0,
+            "background-chat messages and typing events must never trigger O(N) active-chat rebuilds"
+        );
+        assert_eq!(blank_fling_frames, 0, "rapid flings must never produce blank viewport frames");
+        assert!(
+            !inv_ink_wants_repaint && !inv_ink_deadline,
+            "settled timeline with InvisibleInk must emit 0 Hz idle wakeups"
+        );
+        assert!(
+            !unfocused_comp_wants && !unfocused_comp_deadline,
+            "unfocused window with Composer focused must emit 0 Hz wakeups"
+        );
+        assert!(
+            !unfocused_search_wants && !unfocused_search_deadline,
+            "unfocused window with Sidebar Search focused must emit 0 Hz wakeups"
+        );
+        assert!(
+            !unfocused_typing_wants && !unfocused_typing_deadline,
+            "unfocused window with active TypingIndicator must emit 0 Hz wakeups"
+        );
+        assert!(
+            !focused_typing_wants && focused_typing_deadline,
+            "focused visible TypingIndicator should schedule paced 30fps timer rather than 120Hz repaint"
+        );
+    }
+
+    #[test]
+    fn prefs_fingerprint_order_independent_and_detects_mutations() {
+        let mut a = UiState::new();
+        let mut b = UiState::new();
+        for id in ["chat-a", "chat-b", "chat-c"] {
+            a.muted_chat_ids.insert(id.to_owned());
+        }
+        for id in ["chat-c", "chat-a", "chat-b"] {
+            b.muted_chat_ids.insert(id.to_owned());
+        }
+        a.drafts.entry("chat-1".to_owned()).or_default().text = "hello".to_owned();
+        a.drafts.entry("chat-2".to_owned()).or_default().text = "world".to_owned();
+        b.drafts.entry("chat-2".to_owned()).or_default().text = "world".to_owned();
+        b.drafts.entry("chat-1".to_owned()).or_default().text = "hello".to_owned();
+        // Empty draft must not affect fingerprint
+        b.drafts.entry("chat-empty".to_owned()).or_default();
+
+        let fp_a = prefs_fingerprint(&a);
+        assert_eq!(fp_a, prefs_fingerprint(&b));
+
+        a.muted_chat_ids.insert("chat-d".to_owned());
+        assert_ne!(fp_a, prefs_fingerprint(&a));
+        a.muted_chat_ids.remove("chat-d");
+        assert_eq!(fp_a, prefs_fingerprint(&a));
+
+        a.drafts.entry("chat-1".to_owned()).or_default().text.push('!');
+        assert_ne!(fp_a, prefs_fingerprint(&a));
+    }
+
+    #[test]
+    fn modal_2fa_focus_survives_window_blur_and_refocus() {
+        let mock = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut app = EnclaveApp::with_backend(Box::new(mock), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        app.state.setup_wizard_open = true;
+        app.sidebar_modals.setup_wizard.step_override =
+            Some(messages_types::SetupStep::TwoFactorCode {
+                email: "me@example.com".to_owned(),
+                error: None,
+            });
+        app.sidebar_modals.setup_wizard.two_fa_code = "48291".to_owned();
+
+        let mut t = 0.016;
+        for _ in 0..4 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let field_pt = app
+            .state
+            .marks
+            .get("setup_wizard_2fa_input")
+            .expect("2FA input mark present")
+            .center();
+
+        // Click into the 2FA code input.
+        t += 0.016;
+        run_frame(
+            &mut app,
+            &mut ctx,
+            (1180.0, 780.0),
+            t,
+            &[Event::PointerMoved(field_pt), Event::PointerDown],
+        );
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::PointerUp]);
+
+        // Alt-tab away to read the 2FA code, then alt-tab back and type the final digit.
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Focus(false)]);
+        for _ in 0..10 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[Event::Focus(true)]);
+        t += 0.016;
+        run_frame(
+            &mut app,
+            &mut ctx,
+            (1180.0, 780.0),
+            t,
+            &[Event::Text("6".to_owned())],
+        );
+
+        assert_eq!(
+            app.sidebar_modals.setup_wizard.two_fa_code, "482916",
+            "modal 2FA TextEdit must retain keyboard focus across OS window blur/refocus"
+        );
     }
 }
 

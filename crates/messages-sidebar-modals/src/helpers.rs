@@ -430,51 +430,10 @@ pub fn paint_chat_avatar(
     }
 }
 
-/// Extract the trailing digits of a phone-like handle for national/E.164 suffix matching.
-fn phone_digits_suffix(uri: &str) -> Option<String> {
-    let raw = uri.strip_prefix("tel:").unwrap_or(uri);
-    if raw.contains('@') {
-        return None;
-    }
-    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() >= 9 {
-        let start = digits.len().saturating_sub(10);
-        Some(digits[start..].to_owned())
-    } else {
-        None
-    }
-}
-
 /// Look up an existing [`ContactEntry`] by raw URI, normalized URI, case-insensitive email,
-/// or unambiguous last-10-digit phone suffix.
+/// or unambiguous last-10-digit phone suffix via [`UiState::find_contact`]'s cached index.
 pub fn find_contact<'a>(state: &'a UiState, uri: &str) -> Option<&'a ContactEntry> {
-    if let Some(c) = state.contacts.get(uri) {
-        return Some(c);
-    }
-    let norm = normalize_handle(uri);
-    if let Some(c) = state.contacts.get(&norm) {
-        return Some(c);
-    }
-    if let Some((_, c)) = state
-        .contacts
-        .iter()
-        .find(|(k, _)| normalize_handle(k).eq_ignore_ascii_case(&norm))
-    {
-        return Some(c);
-    }
-    if let Some(suffix) = phone_digits_suffix(&norm) {
-        let mut matched: Option<&ContactEntry> = None;
-        for (k, c) in &state.contacts {
-            if phone_digits_suffix(k).as_deref() == Some(suffix.as_str()) {
-                if matched.is_some() {
-                    return None; // ambiguous suffix
-                }
-                matched = Some(c);
-            }
-        }
-        return matched;
-    }
-    None
+    state.find_contact(uri)
 }
 
 /// Deterministic color seed (`0..7`) from a handle string.

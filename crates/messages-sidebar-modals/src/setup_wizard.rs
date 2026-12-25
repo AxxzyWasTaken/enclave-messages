@@ -339,6 +339,7 @@ pub fn paint_setup_wizard(
                     .hint("6-digit code")
                     .width(ui.available_width()),
             );
+            state.marks.set("setup_wizard_2fa_input", code_resp.rect);
             let ready = wizard.two_fa_code.len() == 6;
             let enter_ok = ready && code_resp.focused && ui.ctx.input.take_key(Key::Enter);
             ui.space(4.0);

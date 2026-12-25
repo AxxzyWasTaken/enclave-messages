@@ -53,6 +53,29 @@ pub fn filtered_chat_indices(chats: &[ChatSummary], filter: SidebarFilter) -> Ve
     indices
 }
 
+/// Single-pass zero-allocation summary of `chats` returning
+/// `(unread_chat_count, order_and_unread_hash, newest_chat_unix_s)`.
+fn chat_list_summary(chats: &[ChatSummary]) -> (usize, u64, u64) {
+    let mut unread_chats = 0usize;
+    let mut newest_ns = 0u64;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for c in chats {
+        let ts = c.last_message_ns.unwrap_or(0);
+        if ts > newest_ns {
+            newest_ns = ts;
+        }
+        let has_unread = c.unread_count > 0;
+        if has_unread {
+            unread_chats += 1;
+        }
+        h ^= ts.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(has_unread).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ (c.id.len() as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h = h.rotate_left(17).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (unread_chats, h, newest_ns / 1_000_000_000)
+}
+
 /// Persistent UI controller state for the floating Liquid Glass left sidebar.
 #[derive(Clone, Debug, Default)]
 pub struct SidebarState {
@@ -75,9 +98,15 @@ pub struct SidebarState {
     dragging_pin_index: Option<usize>,
     /// Cached widget id of the search `TextEdit` for keyboard focus routing.
     search_field_id: Option<Id>,
-    /// Memoized sidebar search results keyed by `(query, chats, loaded_msgs, contacts)`.
-    cached_search_key: Option<(String, usize, usize, usize)>,
+    /// Whether the sidebar search `TextEdit` currently holds focus.
+    search_focused: bool,
+    /// Memoized sidebar search results keyed by `(query, chats, loaded_msgs, contacts, data_rev)`.
+    cached_search_key: Option<(String, usize, usize, usize, u64)>,
+    cached_search_at_s: f64,
     cached_search_results: SearchResults,
+    /// Memoized sorted conversation indices keyed by `(filter, chats_rev, chats_len, unread_total, summary_hash)`.
+    cached_sorted_key: Option<(SidebarFilter, u64, usize, usize, u64)>,
+    cached_sorted_indices: Vec<usize>,
 }
 
 impl SidebarState {
@@ -91,7 +120,17 @@ impl SidebarState {
         self.requested_settings_tab.take()
     }
 
-    fn resolve_now_unix_s(&self, state: &UiState) -> u64 {
+    /// Return the widget `Id` of the sidebar search input if it currently holds keyboard focus.
+    pub fn focused_input_id(&self) -> Option<Id> {
+        self.search_focused.then_some(self.search_field_id).flatten()
+    }
+
+    /// Clear cached focus flags when the sidebar is hidden (e.g. collapsed compact drawer).
+    pub fn clear_focus_tracking(&mut self) {
+        self.search_focused = false;
+    }
+
+    fn resolve_now_unix_s(&self, newest_chat_unix_s: u64) -> u64 {
         if let Some(ts) = self.now_unix_s {
             return ts;
         }
@@ -99,14 +138,7 @@ impl SidebarState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(1_798_062_120);
-        let newest_chat = state
-            .chats
-            .iter()
-            .filter_map(|c| c.last_message_ns)
-            .max()
-            .map(|ns| ns / 1_000_000_000)
-            .unwrap_or(0);
-        sys_now.max(newest_chat)
+        sys_now.max(newest_chat_unix_s)
     }
 }
 
@@ -135,7 +167,8 @@ pub fn paint_sidebar(
     glass: &GlassPresets,
     rect: Rect,
 ) {
-    let now_unix_s = sidebar.resolve_now_unix_s(state);
+    let (unread_total, chats_order_hash, newest_chat_unix_s) = chat_list_summary(&state.chats);
+    let now_unix_s = sidebar.resolve_now_unix_s(newest_chat_unix_s);
 
     // Invisible 8pt right-edge resize handle (`240..=380 pt`).
     let handle_rect = Rect::from_min_size(
@@ -281,9 +314,11 @@ pub fn paint_sidebar(
                     .width(search_w),
             );
             sidebar.search_field_id = Some(search_resp.id);
+            sidebar.search_focused = search_resp.focused;
             state.marks.set("sidebar_search", search_resp.rect);
             if sidebar.focus_search_req {
                 ui.ctx.set_focus(Some(search_resp.id));
+                sidebar.search_focused = true;
                 sidebar.focus_search_req = false;
             }
 
@@ -299,11 +334,30 @@ pub fn paint_sidebar(
                     state.chats.len(),
                     loaded_msgs,
                     state.contacts.len(),
+                    state.data_revision,
                 );
-                if sidebar.cached_search_key.as_ref() != Some(&search_key) {
+                let query_changed = sidebar
+                    .cached_search_key
+                    .as_ref()
+                    .is_none_or(|k| k.0 != search_key.0);
+                let data_changed = sidebar.cached_search_key.as_ref() != Some(&search_key);
+                let now_s = ui.ctx.time;
+                // Recompute immediately whenever the user edits the query; throttle background
+                // data-driven refreshes to at most once per 0.35s so bursty incoming traffic
+                // never rescans all loaded messages every frame.
+                let throttle_elapsed =
+                    (now_s - sidebar.cached_search_at_s) >= 0.35 || now_s < sidebar.cached_search_at_s;
+                if query_changed || (data_changed && throttle_elapsed) {
                     sidebar.cached_search_results =
                         filter_chats_and_messages(state, &state.search_query, 50);
                     sidebar.cached_search_key = Some(search_key);
+                    sidebar.cached_search_at_s = now_s;
+                } else if data_changed {
+                    // Schedule a single deferred refresh once the 0.35s throttle window expires
+                    // so open search results never remain stale in an idle window.
+                    let rem = (0.35 - (now_s - sidebar.cached_search_at_s)).clamp(0.02, 0.35);
+                    ui.ctx
+                        .request_repaint_after(std::time::Duration::from_secs_f64(rem));
                 }
                 let results = &sidebar.cached_search_results;
                 ScrollArea::new()
@@ -448,7 +502,6 @@ pub fn paint_sidebar(
                     });
             } else {
                 // ---- Normal Mode: Compact All / Unread Tahoe Filter Pill ----
-                let unread_total = unread_chat_count(&state.chats);
                 let filter_w = ui.available_width();
                 let filter_r = ui.allocate(vec2(filter_w, 28.0));
                 let track_bg = ui.surface.fill_color();
@@ -508,8 +561,7 @@ pub fn paint_sidebar(
                 }
 
                 // ---- Pinned 3×3 Grid (shown in All mode) + Virtualized 64pt Conversation List ----
-                let pinned_chats: Vec<(usize, ChatSummary)> = if sidebar.filter == SidebarFilter::All
-                {
+                let pinned_indices: Vec<(usize, usize)> = if sidebar.filter == SidebarFilter::All {
                     state
                         .pinned_chat_ids
                         .iter()
@@ -519,23 +571,24 @@ pub fn paint_sidebar(
                             state
                                 .chats
                                 .iter()
-                                .find(|c| &c.id == pid)
-                                .cloned()
-                                .map(|c| (pin_idx, c))
+                                .position(|c| &c.id == pid)
+                                .map(|chat_idx| (pin_idx, chat_idx))
                         })
                         .collect()
                 } else {
                     Vec::new()
                 };
 
-                if !pinned_chats.is_empty() {
+                let mut deferred_marks: Vec<(String, Rect)> = Vec::new();
+                if !pinned_indices.is_empty() {
                     let avail_w = ui.available_width();
-                    let layout = compute_pinned_grid_layout(pinned_chats.len(), avail_w);
+                    let layout = compute_pinned_grid_layout(pinned_indices.len(), avail_w);
                     let grid_rect = ui.allocate(vec2(avail_w, layout.total_height));
 
                     let mut hovered_drop_slot: Option<usize> = None;
 
-                    for (visual_idx, (pin_idx, chat)) in pinned_chats.iter().enumerate() {
+                    for (visual_idx, &(pin_idx, chat_idx)) in pinned_indices.iter().enumerate() {
+                        let chat = &state.chats[chat_idx];
                         let cell = layout.cell_rect(grid_rect.min, visual_idx);
                         let is_selected = !state.composing_new_chat
                             && state.selected_chat_id.as_deref() == Some(chat.id.as_str());
@@ -546,7 +599,7 @@ pub fn paint_sidebar(
 
                         let tile_id = Id::new(("pinned_tile", &chat.id));
                         let resp = ui.interact(tile_id, cell, Sense::Drag);
-                        state.marks.set(format!("pinned_tile_{}", chat.id), cell);
+                        deferred_marks.push((format!("pinned_tile_{}", chat.id), cell));
 
                         if resp.hovered {
                             ui.ctx.cursor = Cursor::Pointer;
@@ -556,14 +609,14 @@ pub fn paint_sidebar(
                         if resp.held {
                             if let Some(p) = resp.pointer {
                                 if (p - ui.ctx.input.press_origin).length() > 6.0 {
-                                    sidebar.dragging_pin_index = Some(*pin_idx);
+                                    sidebar.dragging_pin_index = Some(pin_idx);
                                 }
                             }
                         }
                         if sidebar.dragging_pin_index.is_some()
                             && ui.ctx.input.pointer.is_some_and(|p| cell.contains(p))
                         {
-                            hovered_drop_slot = Some(*pin_idx);
+                            hovered_drop_slot = Some(pin_idx);
                         }
 
                         // Avatar center at top of tile (extra 5pt top headroom for floating mini-bubble)
@@ -573,8 +626,8 @@ pub fn paint_sidebar(
                             Rect::from_center_size(av_center, Vec2::splat(layout.avatar_size));
 
                         // Hover/drag highlight halo
-                        let is_drop_target = hovered_drop_slot == Some(*pin_idx)
-                            && sidebar.dragging_pin_index.is_some_and(|src| src != *pin_idx);
+                        let is_drop_target = hovered_drop_slot == Some(pin_idx)
+                            && sidebar.dragging_pin_index.is_some_and(|src| src != pin_idx);
                         if is_selected || is_drop_target {
                             ui.painter().stroke(
                                 av_rect.expand(3.0),
@@ -670,7 +723,6 @@ pub fn paint_sidebar(
                         let is_muted = state.is_muted(&chat.id);
                         let has_unread = chat.unread_count > 0;
                         let is_group = chat.is_group;
-                        let first_participant = chat.participants.first().cloned();
                         context_menu(ui.ctx, &resp, 200.0, |ui| {
                             if ui.add(MenuItem::new("Unpin")).clicked {
                                 actions.push(SidebarAction::TogglePin(chat.id.clone()));
@@ -686,9 +738,9 @@ pub fn paint_sidebar(
                                 ui.ctx.set_popup(resp.id.with("ctx"), false);
                             }
                             if !is_group {
-                                if let Some(uri) = first_participant {
+                                if let Some(uri) = chat.participants.first() {
                                     if ui.add(MenuItem::new("Edit Contact…").icon(Icon::User)).clicked {
-                                        actions.push(SidebarAction::OpenContactEditor(uri));
+                                        actions.push(SidebarAction::OpenContactEditor(uri.clone()));
                                         ui.ctx.set_popup(resp.id.with("ctx"), false);
                                     }
                                 }
@@ -725,12 +777,24 @@ pub fn paint_sidebar(
 
                 // ---- Virtualized 64pt Conversation List ----
                 let list_h = (ui.available_height() - 32.0).max(64.0);
-                let sorted_indices = filtered_chat_indices(&state.chats, sidebar.filter);
+                let sort_key = (
+                    sidebar.filter,
+                    state.chats_revision,
+                    state.chats.len(),
+                    unread_total,
+                    chats_order_hash,
+                );
+                if sidebar.cached_sorted_key != Some(sort_key) {
+                    sidebar.cached_sorted_indices =
+                        filtered_chat_indices(&state.chats, sidebar.filter);
+                    sidebar.cached_sorted_key = Some(sort_key);
+                }
+                let sorted_indices: &[usize] = &sidebar.cached_sorted_indices;
 
                 if sidebar.filter == SidebarFilter::Unread && sorted_indices.is_empty() {
                     let empty_w = ui.available_width();
                     let empty_r = ui.allocate(vec2(empty_w, list_h));
-                    state.marks.set("sidebar_unread_empty", empty_r);
+                    deferred_marks.push(("sidebar_unread_empty".to_owned(), empty_r));
                     let center = vec2(
                         empty_r.center().x,
                         (empty_r.min.y + empty_r.height() * 0.36).max(empty_r.min.y + 42.0),
@@ -774,7 +838,7 @@ pub fn paint_sidebar(
                     .fade(10.0, 14.0)
                     .show_rows(ui, row_h, sorted_indices.len(), |ui, range| {
                         for pos in range {
-                            let chat = state.chats[sorted_indices[pos]].clone();
+                            let chat = &state.chats[sorted_indices[pos]];
                             let is_selected = !state.composing_new_chat
                                 && state.selected_chat_id.as_deref() == Some(chat.id.as_str());
                             let is_muted = state.is_muted(&chat.id);
@@ -787,8 +851,8 @@ pub fn paint_sidebar(
                                 state
                                     .drafts
                                     .get(&chat.id)
-                                    .filter(|d| !d.text.trim().is_empty())
-                                    .map(|d| d.text.trim().to_owned())
+                                    .map(|d| d.text.trim())
+                                    .filter(|s| !s.is_empty())
                             } else {
                                 None
                             };
@@ -797,7 +861,7 @@ pub fn paint_sidebar(
                             let row_rect = ui.allocate(vec2(row_w, row_h));
                             let row_id = Id::new(("chat_row", &chat.id));
                             let resp = ui.interact(row_id, row_rect, Sense::Press);
-                            state.marks.set(format!("chat_row_{}", chat.id), row_rect);
+                            deferred_marks.push((format!("chat_row_{}", chat.id), row_rect));
 
                             if resp.hovered {
                                 ui.ctx.cursor = Cursor::Pointer;
@@ -837,7 +901,7 @@ pub fn paint_sidebar(
                                 vec2(row_rect.min.x + 16.0, row_rect.center().y - 22.0),
                                 Vec2::splat(44.0),
                             );
-                            paint_chat_avatar(ui, textures, state, &chat, av_rect, tokens);
+                            paint_chat_avatar(ui, textures, state, chat, av_rect, tokens);
 
                             // Text column bounds
                             let text_x = av_rect.max.x + 10.0;
@@ -934,7 +998,7 @@ pub fn paint_sidebar(
                                     draft_c,
                                 );
                                 let body_l = ui.layout_text(
-                                    &truncate_chars(&draft, 48),
+                                    &truncate_chars(draft, 48),
                                     &TextStyle::new(13.0).wrap((text_w - prefix_l.size.x).max(20.0)),
                                 );
                                 ui.painter().text(
@@ -987,7 +1051,6 @@ pub fn paint_sidebar(
                             }
 
                             // Right-click Context Menu
-                            let first_uri = chat.participants.first().cloned();
                             context_menu(ui.ctx, &resp, 212.0, |ui| {
                                 let pin_lbl = if is_pinned { "Unpin" } else { "Pin" };
                                 if ui.add(MenuItem::new(pin_lbl)).clicked {
@@ -1015,13 +1078,13 @@ pub fn paint_sidebar(
                                     ui.ctx.set_popup(resp.id.with("ctx"), false);
                                 }
                                 if !chat.is_group {
-                                    if let Some(uri) = first_uri {
+                                    if let Some(uri) = chat.participants.first() {
                                         if ui.add(MenuItem::new("Edit Contact…").icon(Icon::User)).clicked {
                                             actions.push(SidebarAction::OpenContactEditor(uri.clone()));
                                             ui.ctx.set_popup(resp.id.with("ctx"), false);
                                         }
                                         if ui.add(MenuItem::new("Copy Handle").icon(Icon::Copy)).clicked {
-                                            actions.push(SidebarAction::CopyHandle(uri));
+                                            actions.push(SidebarAction::CopyHandle(uri.clone()));
                                             ui.ctx.set_popup(resp.id.with("ctx"), false);
                                         }
                                     }
@@ -1045,6 +1108,9 @@ pub fn paint_sidebar(
                         }
                     });
                 ui.spacing = prev_spacing;
+                }
+                for (name, r) in deferred_marks {
+                    state.marks.set(name, r);
                 }
             }
 

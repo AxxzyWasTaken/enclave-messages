@@ -38,7 +38,7 @@ use rust_glass::prelude::{
 };
 
 use crate::composer_edit::ComposerEditState;
-use crate::media_cards::{format_bytes, format_duration_secs, truncate_ellipsis};
+use crate::media_cards::{PathStatusCache, format_bytes, format_duration_secs, truncate_ellipsis};
 use crate::message_row::{effect_display_name, is_screen_effect};
 
 /// Stable widget ID for the floating multiline composer input field.
@@ -155,6 +155,11 @@ pub struct ComposerState {
     voice_encoding: bool,
     voice_encode_tx: Sender<VoiceEncodeResult>,
     voice_encode_rx: Receiver<VoiceEncodeResult>,
+    /// Memoized reply-banner `(author, snippet)` keyed by `(chat_id, reply_to_guid, chat_rev, contacts_rev)`.
+    cached_reply_key: Option<(String, String, u64, u64)>,
+    cached_reply_preview: Option<(String, String)>,
+    /// Bounded TTL cache for staged file byte sizes (eliminates per-frame `fs::metadata` syscalls).
+    staged_path_cache: PathStatusCache,
 }
 
 impl Default for ComposerState {
@@ -185,6 +190,9 @@ impl Default for ComposerState {
             voice_encoding: false,
             voice_encode_tx,
             voice_encode_rx,
+            cached_reply_key: None,
+            cached_reply_preview: None,
+            staged_path_cache: PathStatusCache::default(),
         }
     }
 }
@@ -498,44 +506,65 @@ pub fn paint_composer_capsule(
         }
     }
 
-    // Ensure draft exists and inspect expandable shelves to compute exact target height.
-    let draft_snapshot = state.active_draft_mut().clone();
+    // Ensure draft exists and inspect expandable shelves without cloning `DraftState` every frame.
+    let _ = state.active_draft_mut();
     let voice_phase = composer.voice_phase();
     let in_voice_bar = voice_phase != VoiceRecorderPhase::Idle;
-    let show_mic_btn = !in_voice_bar
-        && draft_snapshot.is_empty()
-        && draft_snapshot.editing_guid.is_none();
-
     let capsule_w = (stage_rect.width() - 28.0).max(260.0);
     let capsule_pad_x = 10.0f32;
     let capsule_pad_y = 9.0f32;
     let inner_w = (capsule_w - capsule_pad_x * 2.0).max(200.0);
-    let input_w = if show_mic_btn {
-        (inner_w - 34.0 - 34.0 - 34.0 - 22.0).max(120.0)
-    } else {
-        (inner_w - 34.0 - 34.0 - 16.0).max(120.0)
+
+    let (
+        draft_is_empty,
+        is_edit,
+        has_reply,
+        has_files,
+        has_subject,
+        has_rich_bar,
+        has_pending_fx,
+        can_send_now,
+        show_mic_btn,
+        input_w,
+        input_h,
+    ) = {
+        let draft = state.active_draft().expect("active draft ensured above");
+        let empty = draft.is_empty();
+        let editing = draft.editing_guid.is_some();
+        let reply = draft.reply_to_guid.is_some();
+        let files = !in_voice_bar && !draft.staged_files.is_empty();
+        let subject = !in_voice_bar && draft.show_subject;
+        let rich = !in_voice_bar && draft.show_rich_toolbar;
+        let pending_fx = !in_voice_bar && draft.pending_effect.is_some();
+        let can_send = !empty || (editing && !draft.text.trim().is_empty());
+        let mic = !in_voice_bar && empty && !editing;
+        let in_w = if mic {
+            (inner_w - 34.0 - 34.0 - 34.0 - 22.0).max(120.0)
+        } else {
+            (inner_w - 34.0 - 34.0 - 16.0).max(120.0)
+        };
+        let in_h = if in_voice_bar {
+            34.0
+        } else {
+            ComposerEditState::measure_box_height(ui, &draft.text, in_w)
+        };
+        (
+            empty, editing, reply, files, subject, rich, pending_fx, can_send, mic, in_w, in_h,
+        )
     };
+    let _ = draft_is_empty;
 
     let has_banner = if in_voice_bar {
-        draft_snapshot.reply_to_guid.is_some()
+        has_reply
     } else {
-        draft_snapshot.reply_to_guid.is_some() || draft_snapshot.editing_guid.is_some()
+        has_reply || is_edit
     };
-    let has_files = !in_voice_bar && !draft_snapshot.staged_files.is_empty();
-    let has_subject = !in_voice_bar && draft_snapshot.show_subject;
-    let has_rich_bar = !in_voice_bar && draft_snapshot.show_rich_toolbar;
-    let has_pending_fx = !in_voice_bar && draft_snapshot.pending_effect.is_some();
 
     let banner_h = if has_banner { 36.0 } else { 0.0 };
     let files_h = if has_files { 64.0 } else { 0.0 };
     let subject_h = if has_subject { 34.0 } else { 0.0 };
     let rich_h = if has_rich_bar { 36.0 } else { 0.0 };
     let fx_badge_h = if has_pending_fx { 28.0 } else { 0.0 };
-    let input_h = if in_voice_bar {
-        34.0
-    } else {
-        ComposerEditState::measure_box_height(ui, &draft_snapshot.text, input_w)
-    };
 
     let target_h =
         capsule_pad_y * 2.0 + banner_h + files_h + subject_h + rich_h + fx_badge_h + input_h;
@@ -565,31 +594,51 @@ pub fn paint_composer_capsule(
     let mut trigger_cancel_voice = false;
     let mut trigger_send_voice = false;
 
-    // Resolve reply banner metadata outside the panel borrow.
-    let reply_preview = draft_snapshot.reply_to_guid.as_deref().map(|guid| {
+    // Resolve reply banner metadata with memoization (avoids O(N) scan per scroll frame and
+    // ignores unrelated background-chat activity).
+    if has_reply {
         let chat_id = state.selected_chat_id.as_deref().unwrap_or("");
-        match state.message_by_guid(chat_id, guid) {
-            Some(m) => {
-                let author = if m.is_from_me {
-                    "You".to_owned()
-                } else {
-                    state.display_name_for(&m.sender)
-                };
-                let cleaned = m.text.as_deref().map(|s| s.replace('\u{FFFC}', ""));
-                let body = cleaned
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Attachment");
-                (author, truncate_ellipsis(body, 54))
-            }
-            None => ("Message".to_owned(), "…".to_owned()),
+        let reply_guid = state
+            .active_draft()
+            .and_then(|d| d.reply_to_guid.as_deref())
+            .unwrap_or("");
+        let chat_rev = state.chat_revision(chat_id);
+        let contacts_rev = state.contacts_revision;
+        let cache_hit = composer.cached_reply_key.as_ref().is_some_and(|(cid, g, crev, krev)| {
+            cid == chat_id && g == reply_guid && *crev == chat_rev && *krev == contacts_rev
+        });
+        if !cache_hit {
+            let preview = match state.message_by_guid(chat_id, reply_guid) {
+                Some(m) => {
+                    let author = if m.is_from_me {
+                        "You".to_owned()
+                    } else {
+                        state.display_name_for(&m.sender)
+                    };
+                    let cleaned = m.text.as_deref().map(|s| s.replace('\u{FFFC}', ""));
+                    let body = cleaned
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Attachment");
+                    (author, truncate_ellipsis(body, 54))
+                }
+                None => ("Message".to_owned(), "…".to_owned()),
+            };
+            composer.cached_reply_key = Some((
+                chat_id.to_owned(),
+                reply_guid.to_owned(),
+                chat_rev,
+                contacts_rev,
+            ));
+            composer.cached_reply_preview = Some(preview);
         }
-    });
+    } else if composer.cached_reply_key.is_some() {
+        composer.cached_reply_key = None;
+        composer.cached_reply_preview = None;
+    }
 
     let request_focus = std::mem::take(&mut composer.focus_requested);
-    let can_send_now = !draft_snapshot.is_empty()
-        || (draft_snapshot.editing_guid.is_some() && !draft_snapshot.text.trim().is_empty());
 
     Panel::new("compose_capsule", capsule_rect)
         .order(Order::Bar)
@@ -606,7 +655,6 @@ pub fn paint_composer_capsule(
             // 1. Reply or Edit Banner strip.
             if has_banner {
                 let brect = Rect::from_min_size(vec2(content.min.x, y), vec2(content.width(), 30.0));
-                let is_edit = draft_snapshot.editing_guid.is_some();
                 let banner_bg = if is_edit {
                     tokens.imessage_blue_solid.alpha(0.16)
                 } else {
@@ -616,7 +664,7 @@ pub fn paint_composer_capsule(
 
                 let (icon, title_str) = if is_edit {
                     (MsgIcon::ComposeSquarePencil, "Editing message".to_owned())
-                } else if let Some((author, snippet)) = &reply_preview {
+                } else if let Some((author, snippet)) = &composer.cached_reply_preview {
                     (
                         MsgIcon::ReplyCurve,
                         format!("Replying to {author}: “{snippet}”"),
@@ -735,7 +783,7 @@ pub fn paint_composer_capsule(
                             &nl,
                             txt_col,
                         );
-                        let sz = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                        let sz = composer.staged_path_cache.file_len(path, ui.ctx.time);
                         let sl = ui.layout_text(&format_bytes(sz), &TextStyle::new(10.5));
                         let sec_col = ui.surface.secondary_color();
                         ui.painter().text(
@@ -813,7 +861,7 @@ pub fn paint_composer_capsule(
 
             // 5. Pending Send-with-Effect badge (if chosen from Effect Picker).
             if has_pending_fx
-                && let Some(fx_name) = draft_snapshot.pending_effect.clone()
+                && let Some(fx_name) = state.active_draft().and_then(|d| d.pending_effect.clone())
             {
                 let label = format!("✨ Send with {fx_name}");
                 let ll = ui.layout_text(&label, &TextStyle::new(11.5).weight(Weight::Semibold));
@@ -1057,7 +1105,7 @@ pub fn paint_composer_capsule(
                 );
                 state.marks.set("composer_input", input_rect);
                 let input_id = Id::new(COMPOSER_INPUT_ID);
-                let hint = if draft_snapshot.editing_guid.is_some() {
+                let hint = if is_edit {
                     "Edit message…"
                 } else {
                     "iMessage"
@@ -1205,7 +1253,7 @@ pub fn paint_composer_capsule(
                     .tertiary_color()
                     .lerp(Color::WHITE, ready_t.clamp(0.0, 1.0));
                 ui.painter().fill(draw_send, Corner::Capsule, send_bg);
-                if draft_snapshot.editing_guid.is_some() {
+                if is_edit {
                     ui.painter()
                         .icon(draw_send.center(), 16.0, Icon::Check, send_fg);
                 } else {

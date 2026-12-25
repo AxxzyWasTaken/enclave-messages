@@ -1,6 +1,7 @@
 //! Full-screen (`Confetti`..`Celebration`) and bubble (`Slam`..`InvisibleInk`) message effects.
 
 use std::f32::consts::{PI, TAU};
+use std::time::Duration;
 
 use messages_types::{MessageEffect, ThemeTokens};
 use rust_glass::prelude::{Color, Corner, Rect, Ui, Vec2, vec2};
@@ -656,8 +657,15 @@ impl ScreenEffectsEngine {
                         .stroke(ring, Corner::Capsule, 1.0, Color::white(0.24));
                 }
 
-                if !reduce_motion {
-                    ui.ctx.request_repaint();
+                // Zero-idle power gate: particles are static at `elapsed_s == 0.0` (and pointer
+                // motion itself drives brushing frames). Only pace a 30fps shimmer timer during an
+                // active replay while visible and focused.
+                if !reduce_motion
+                    && ui.ctx.input.focused
+                    && bubble_rect.intersects(&ui.clip)
+                    && (0.001..3.0).contains(&elapsed_s)
+                {
+                    ui.ctx.request_repaint_after(Duration::from_millis(33));
                 }
             }
             MessageEffect::Slam => {
@@ -697,7 +705,9 @@ impl ScreenEffectsEngine {
                         dust_col,
                     );
                 }
-                ui.ctx.request_repaint();
+                if ui.ctx.input.focused && bubble_rect.intersects(&ui.clip) {
+                    ui.ctx.request_repaint();
+                }
             }
             MessageEffect::Loud => {
                 if reduce_motion || !(0.0..0.85).contains(&elapsed_s) {
@@ -718,7 +728,9 @@ impl ScreenEffectsEngine {
                         tokens.imessage_blue_solid.alpha(alpha),
                     );
                 }
-                ui.ctx.request_repaint();
+                if ui.ctx.input.focused && bubble_rect.intersects(&ui.clip) {
+                    ui.ctx.request_repaint();
+                }
             }
             MessageEffect::Gentle => {
                 if reduce_motion || !(0.0..1.15).contains(&elapsed_s) {
@@ -733,7 +745,9 @@ impl ScreenEffectsEngine {
                     3.0,
                     tokens.imessage_grad_top.alpha(halo_alpha),
                 );
-                ui.ctx.request_repaint();
+                if ui.ctx.input.focused && bubble_rect.intersects(&ui.clip) {
+                    ui.ctx.request_repaint();
+                }
             }
             _ => {}
         }

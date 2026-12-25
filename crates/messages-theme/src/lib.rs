@@ -12,7 +12,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub use bubble::{AvatarPainter, BubblePainter, ViewportGradient};
 pub use effects::ScreenEffectsEngine;
 pub use icons::{FontBootstrap, MsgIcon, paint_icon, paint_tapback_glyph};
-pub use rich_text::RichTextPainter;
+pub use rich_text::{PreparedMessageText, RichTextPainter};
 pub use texture_cache::{
     DEFAULT_CACHE_BUDGET_BYTES, ImageRole, TextureCache, TextureCacheStats, TextureEntry,
     TextureState,
@@ -358,7 +358,41 @@ mod tests {
             }
         }
         ctx.end_frame();
-        assert!(ctx.wants_repaint(), "active typing bubble should request repaint");
+        assert!(
+            !ctx.wants_repaint() && ctx.repaint_deadline().is_some(),
+            "active visible typing bubble should schedule a paced 30fps timer instead of 120Hz repaint"
+        );
+
+        // Off-screen or unfocused typing bubble must emit zero wakeups.
+        ctx.begin_frame(vec2(800.0, 600.0), 2.0, 0.70, &[rust_glass::input::Event::Focus(false)]);
+        ctx.end_frame();
+        ctx.begin_frame(vec2(800.0, 600.0), 2.0, 0.75, &[]);
+        let layer = ctx.layer(Id::new("smoke_blur"), Order::Content);
+        {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("smoke_blur_ui"), stage);
+            ui.clip = stage;
+            painter.paint_typing_bubble(&mut ui, rect(40.0, 320.0, 62.0, 34.0), 0.75, &dark);
+        }
+        ctx.end_frame();
+        assert!(
+            !ctx.wants_repaint() && ctx.repaint_deadline().is_none(),
+            "unfocused typing bubble must stay quiescent"
+        );
+
+        ctx.begin_frame(vec2(800.0, 600.0), 2.0, 0.80, &[rust_glass::input::Event::Focus(true)]);
+        ctx.end_frame();
+        ctx.begin_frame(vec2(800.0, 600.0), 2.0, 0.85, &[]);
+        let layer = ctx.layer(Id::new("smoke_offscreen"), Order::Content);
+        {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("smoke_offscreen_ui"), stage);
+            ui.clip = stage;
+            painter.paint_typing_bubble(&mut ui, rect(40.0, 1200.0, 62.0, 34.0), 0.85, &dark);
+        }
+        ctx.end_frame();
+        assert!(
+            !ctx.wants_repaint() && ctx.repaint_deadline().is_none(),
+            "off-screen typing bubble must stay quiescent"
+        );
 
         // Under reduce_motion, typing bubble must not continuously request repaints.
         ctx.theme.reduce_motion = true;
@@ -369,7 +403,10 @@ mod tests {
             painter.paint_typing_bubble(&mut ui, rect(40.0, 320.0, 62.0, 34.0), 1.0, &dark);
         }
         ctx.end_frame();
-        assert!(!ctx.wants_repaint(), "reduce_motion typing bubble should stay idle");
+        assert!(
+            !ctx.wants_repaint() && ctx.repaint_deadline().is_none(),
+            "reduce_motion typing bubble should stay idle"
+        );
     }
 
     #[test]
