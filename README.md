@@ -109,6 +109,32 @@ cd enclave-messages
 sudo PREFIX=/usr/local ./install.sh
 ```
 
+### Set Up the Local Apple Silicon SEP Signer (`aurora-baa-signer`)
+
+Enclave signs iMessage BAA attestation locally using your Mac's Secure Enclave (`/dev/sep-key`) via the `aurora-baa-signer` system daemon. If the Setup Wizard shows **"No Local SEP Socket"**, install and start `aurora-baa-signer` from [`enclave-imsg`](https://github.com/AxxzyWasTaken/enclave-imsg):
+
+```bash
+# 1. Confirm your Aurora Linux kernel exposes the Secure Enclave device
+ls -l /dev/sep-key
+
+# 2. Build and install aurora-baa-signer + its systemd service
+git clone https://github.com/AxxzyWasTaken/enclave-imsg.git
+cd enclave-imsg
+cargo build --release --features full --bin aurora-baa-signer
+sudo install -m 0755 target/release/aurora-baa-signer /usr/local/bin/aurora-baa-signer
+sudo install -m 0644 systemd/aurora-baa-signer.service /etc/systemd/system/aurora-baa-signer.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now aurora-baa-signer.service
+
+# 3. Ensure your user is in the wheel group (grants access to /run/aurora-baa-signer/sock)
+groups | grep -qw wheel || sudo usermod -aG wheel "$USER"  # log out & back in if newly added
+
+# 4. Verify the socket is live
+ls -l /run/aurora-baa-signer/sock
+```
+
+Once `/run/aurora-baa-signer/sock` is present and readable by your user, relaunch Enclave and Step 1 will automatically detect local SEP hardware.
+
 ### Run
 
 ```bash
