@@ -786,7 +786,30 @@ impl UiState {
                 self.setup_wizard_open = matches!(conn, ConnectionState::NeedsSetup(_));
                 self.connection = conn;
             }
-            BackendEvent::ChatMessagesLoaded { chat_id, messages } => {
+            BackendEvent::ChatMessagesLoaded {
+                chat_id,
+                mut messages,
+            } => {
+                // Preserve any local optimistic Sending/Failed bubbles not yet reflected in the
+                // reloaded backend history (e.g. when a background CloudKit merge lands mid-send).
+                if let Some(existing) = self.messages_by_chat.get(&chat_id) {
+                    let pending_local: Vec<MessageItem> = existing
+                        .iter()
+                        .filter(|m| {
+                            matches!(m.delivery, DeliveryStatus::Sending | DeliveryStatus::Failed)
+                                && !messages
+                                    .iter()
+                                    .any(|loaded| loaded.guid.eq_ignore_ascii_case(&m.guid))
+                        })
+                        .cloned()
+                        .collect();
+                    for item in pending_local {
+                        let ts = item.timestamp_ns.unwrap_or(u64::MAX);
+                        let pos = messages
+                            .partition_point(|m| m.timestamp_ns.unwrap_or(0) <= ts);
+                        messages.insert(pos, item);
+                    }
+                }
                 self.bump_chat_revision(&chat_id);
                 self.msg_index.rebuild_chat(&chat_id, &messages);
                 self.messages_by_chat.insert(chat_id, messages);
@@ -1018,9 +1041,18 @@ impl UiState {
                 fraction,
                 ..
             } => {
-                if !fraction.is_finite() || fraction < 0.0 {
+                if !fraction.is_finite() {
+                    self.downloading_attachments.remove(&attachment_guid);
+                } else if fraction <= crate::protocol::ATTACHMENT_PROGRESS_EVICTED {
+                    // Pending-queue eviction before attempt: allow future auto-download if the
+                    // user scrolls back to this attachment later.
                     self.downloading_attachments.remove(&attachment_guid);
                     self.auto_download_requested.remove(&attachment_guid);
+                } else if fraction < 0.0 {
+                    // Actual download failure (`-1.0`): stop showing progress, but keep the
+                    // `auto_download_requested` suppression marker so visible cards never enter
+                    // an infinite auto-retry + error-toast loop (manual clicks still retry).
+                    self.downloading_attachments.remove(&attachment_guid);
                 } else if fraction >= 1.0 {
                     self.downloading_attachments.remove(&attachment_guid);
                 } else {

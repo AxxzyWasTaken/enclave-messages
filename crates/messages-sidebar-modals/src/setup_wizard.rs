@@ -43,13 +43,19 @@ impl Drop for SetupWizardState {
 }
 
 fn wipe_secret_buf(buf: &mut String) {
-    // SAFETY: zeroing UTF-8 buffer bytes before immediate `.clear()` preserves validity.
+    // SAFETY: zeroing the entire allocated byte capacity before clearing preserves valid UTF-8
+    // (length becomes 0 immediately) and prevents backspaced characters from lingering in spare
+    // heap capacity.
     unsafe {
-        for b in buf.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
+        let vec = buf.as_mut_vec();
+        let cap = vec.capacity();
+        let ptr = vec.as_mut_ptr();
+        for i in 0..cap {
+            std::ptr::write_volatile(ptr.add(i), 0);
         }
+        vec.clear();
     }
-    buf.clear();
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 impl SetupWizardState {
@@ -311,6 +317,10 @@ pub fn paint_setup_wizard(
         }
 
         SetupStep::TwoFactorCode { email, error } => {
+            // Backend already owns `pending_2fa.password` for 2FA retry; wipe the UI copy immediately.
+            if !wizard.password.is_empty() {
+                wipe_secret_buf(&mut wizard.password);
+            }
             ui.subheading("Step 3 · Two-Factor Verification");
             ui.secondary(&format!(
                 "Enter the 6-digit verification code sent to your trusted Apple devices for {email}."
@@ -393,6 +403,9 @@ pub fn paint_setup_wizard(
             candidate_handles,
             error,
         } => {
+            if !wizard.password.is_empty() || !wizard.two_fa_code.is_empty() {
+                wizard.clear_secrets();
+            }
             ui.subheading("Step 4 · Choose Handle & Activate SEP BAA");
             ui.secondary(
                 "Select the iMessage handle to register with PQ3 ML-KEM prekeys and native SEP hardware attestation.",

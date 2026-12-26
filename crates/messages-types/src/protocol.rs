@@ -275,6 +275,14 @@ pub enum SetupStep {
     Complete,
 }
 
+/// Sentinel [`BackendEvent::AttachmentProgress`] fraction indicating a pending download was
+/// evicted from a bounded overflow queue before ever being attempted (clears both progress
+/// and `auto_download_requested` so scrolling back later can retry cleanly).
+///
+/// Distinct from `-1.0` (actual download failure), which clears progress without clearing
+/// `auto_download_requested` so visible cards cannot enter an infinite auto-retry/toast loop.
+pub const ATTACHMENT_PROGRESS_EVICTED: f32 = -2.0;
+
 /// Events emitted by the backend worker to update [`crate::UiState`].
 #[derive(Clone, Debug)]
 pub enum BackendEvent {

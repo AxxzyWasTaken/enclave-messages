@@ -27,7 +27,7 @@ fn make_message_item(chat_id: &str, idx: usize, ts_ns: u64) -> MessageItem {
     MessageItem {
         guid: format!("MSG-{chat_id}-{idx:06}"),
         chat_id: chat_id.to_owned(),
-        sender: if idx % 2 == 0 {
+        sender: if idx.is_multiple_of(2) {
             chat_id.to_owned()
         } else {
             "mailto:me@example.com".to_owned()
@@ -42,7 +42,7 @@ fn make_message_item(chat_id: &str, idx: usize, ts_ns: u64) -> MessageItem {
         effect: None,
         is_audio_message: false,
         audio_peaks: None,
-        attachments: if idx % 25 == 0 {
+        attachments: if idx.is_multiple_of(25) {
             vec![StoredAttachment {
                 guid: format!("ATT-{idx:06}"),
                 filename: Some(format!("photo_{idx}.jpg")),

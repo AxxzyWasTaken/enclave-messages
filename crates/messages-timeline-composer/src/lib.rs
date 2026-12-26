@@ -23,7 +23,7 @@ pub use composer::{
 pub use composer_edit::{ComposerEditOutput, ComposerEditState, selection_rects};
 pub use media_cards::{
     AudioPlaybackState, PathStatusCache, format_bytes, format_duration_secs, is_audio_attachment,
-    is_image_attachment, parse_ffprobe_duration,
+    is_image_attachment, parse_ffprobe_duration, video_thumbnail_path,
 };
 pub use message_row::{effect_display_name, is_screen_effect};
 pub use messages_theme::{BubblePainter, RichTextPainter, ScreenEffectsEngine, TextureCache};

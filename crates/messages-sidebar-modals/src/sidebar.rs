@@ -1247,6 +1247,7 @@ pub fn paint_sidebar(
                 if from < state.pinned_chat_ids.len() && to < state.pinned_chat_ids.len() {
                     let item = state.pinned_chat_ids.remove(from);
                     state.pinned_chat_ids.insert(to, item);
+                    state.chats_revision = state.chats_revision.wrapping_add(1);
                 }
             }
         }
@@ -1272,6 +1273,10 @@ pub fn paint_sidebar(
                 state.pinned_chat_ids.retain(|id| id != &chat_id);
                 state.muted_chat_ids.remove(&chat_id);
                 state.messages_by_chat.remove(&chat_id);
+                state.active_typers.remove(&chat_id);
+                state.chat_revisions.remove(&chat_id);
+                state.chats_revision = state.chats_revision.wrapping_add(1);
+                state.data_revision = state.data_revision.wrapping_add(1);
                 if state.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
                     state.selected_chat_id = state.chats.first().map(|c| c.id.clone());
                 }

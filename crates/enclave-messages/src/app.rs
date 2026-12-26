@@ -316,6 +316,8 @@ impl EnclaveApp {
                     self.timeline.path_cache.invalidate_all();
                     self.sidebar_modals.group_info.invalidate_path_cache();
                     self.textures.invalidate_failed_path(local_path);
+                    let thumb_path = messages_timeline_composer::video_thumbnail_path(local_path);
+                    self.textures.invalidate_failed_path(&thumb_path);
                 }
                 _ => {}
             }
@@ -2167,6 +2169,180 @@ mod tests {
         assert_eq!(typing_rebuilds, 0);
         assert_eq!(append_rebuilds, 0);
         assert_eq!(receipt_rebuilds, 0);
+    }
+
+    #[test]
+    fn cross_crate_attachment_failure_eviction_and_video_thumb_recovery() {
+        use messages_theme::{ImageRole, TextureState};
+        use messages_types::{
+            ATTACHMENT_PROGRESS_EVICTED, DeliveryStatus, MessageItem, StoredAttachment,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingBackend {
+            events: Arc<Mutex<VecDeque<BackendEvent>>>,
+            cmds: Arc<Mutex<Vec<BackendCommand>>>,
+        }
+        impl BackendHandle for RecordingBackend {
+            fn send(&self, cmd: BackendCommand) {
+                self.cmds.lock().unwrap().push(cmd);
+            }
+            fn try_recv(&self) -> Option<BackendEvent> {
+                self.events.lock().unwrap().pop_front()
+            }
+            fn request_chat_history(&self, _chat_id: &str) {}
+        }
+
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let push_event = |ev: BackendEvent| events.lock().unwrap().push_back(ev);
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let rec = RecordingBackend {
+            events: Arc::clone(&events),
+            cmds: Arc::clone(&cmds),
+        };
+        let mut app = EnclaveApp::with_backend(Box::new(rec), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        let chat_id = "mailto:seam-test@example.com".to_owned();
+        app.state.chats.push(messages_types::ChatSummary {
+            id: chat_id.clone(),
+            display_title: "Seam Test".to_owned(),
+            participants: vec![chat_id.clone()],
+            is_group: false,
+            group_id: None,
+            group_version: 0,
+            group_photo_path: None,
+            last_message_ns: Some(1_798_062_100_000_000_000),
+            last_preview: "Photo".to_owned(),
+            unread_count: 0,
+            encryption: messages_types::EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+        app.state.selected_chat_id = Some(chat_id.clone());
+        app.state.messages_by_chat.insert(
+            chat_id.clone(),
+            vec![MessageItem {
+                guid: "MSG-SEAM-PHOTO".to_owned(),
+                chat_id: chat_id.clone(),
+                sender: chat_id.clone(),
+                is_from_me: false,
+                text: None,
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(1_798_062_100_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: vec![StoredAttachment {
+                    guid: "ATT-SEAM-FAIL".to_owned(),
+                    filename: Some("photo.jpg".to_owned()),
+                    mime_type: Some("image/jpeg".to_owned()),
+                    mmcs_url: Some("cloudkit:attachmentManateeZone:rec-fail".to_owned()),
+                    ..Default::default()
+                }],
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            }],
+        );
+
+        let count_downloads = || {
+            cmds.lock()
+                .unwrap()
+                .iter()
+                .filter(|c| matches!(c, BackendCommand::DownloadAttachment { .. }))
+                .count()
+        };
+
+        // Frame 1: visible photo auto-requests download exactly once.
+        let mut t = 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert_eq!(count_downloads(), 1);
+        assert!(app.state.auto_download_requested.contains("ATT-SEAM-FAIL"));
+
+        // Actual download failure (`-1.0`) clears progress WITHOUT causing an infinite auto-retry loop.
+        push_event(BackendEvent::AttachmentProgress {
+            msg_guid: "MSG-SEAM-PHOTO".to_owned(),
+            attachment_guid: "ATT-SEAM-FAIL".to_owned(),
+            fraction: 0.25,
+        });
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert_eq!(
+            app.state.downloading_attachments.get("ATT-SEAM-FAIL"),
+            Some(&0.25)
+        );
+
+        push_event(BackendEvent::AttachmentProgress {
+            msg_guid: "MSG-SEAM-PHOTO".to_owned(),
+            attachment_guid: "ATT-SEAM-FAIL".to_owned(),
+            fraction: -1.0,
+        });
+        for _ in 0..3 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        assert!(!app.state.downloading_attachments.contains_key("ATT-SEAM-FAIL"));
+        assert_eq!(
+            count_downloads(),
+            1,
+            "failed download (-1.0) must NOT re-trigger an infinite auto-download loop"
+        );
+
+        // Queue eviction (`ATTACHMENT_PROGRESS_EVICTED = -2.0`) clears `auto_download_requested`
+        // so returning to the attachment later re-requests it cleanly.
+        push_event(BackendEvent::AttachmentProgress {
+            msg_guid: "MSG-SEAM-PHOTO".to_owned(),
+            attachment_guid: "ATT-SEAM-FAIL".to_owned(),
+            fraction: ATTACHMENT_PROGRESS_EVICTED,
+        });
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        assert_eq!(
+            count_downloads(),
+            2,
+            "queue eviction (-2.0) must allow auto-download to re-request when visible"
+        );
+
+        // AttachmentReady for a video path must also invalidate any failed decode entry for its
+        // companion `<video>.thumb.png` poster so VideoThumbReady recovers immediately.
+        let video_path = std::env::temp_dir().join("enclave-seam-video-nonexistent.mov");
+        let thumb_path = messages_timeline_composer::video_thumbnail_path(&video_path);
+        let _ = std::fs::remove_file(&video_path);
+        let _ = std::fs::remove_file(&thumb_path);
+        let _ = app
+            .textures
+            .get_or_request(&mut ctx, &thumb_path, ImageRole::TimelineThumb);
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while app.textures.stats().pending_jobs > 0 && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(2));
+            app.textures.pump_uploads(&mut ctx);
+        }
+        assert_eq!(
+            app.textures
+                .get_or_request(&mut ctx, &thumb_path, ImageRole::TimelineThumb),
+            TextureState::Failed
+        );
+
+        push_event(BackendEvent::AttachmentReady {
+            msg_guid: "MSG-SEAM-PHOTO".to_owned(),
+            attachment_guid: "ATT-SEAM-FAIL".to_owned(),
+            local_path: video_path,
+        });
+        app.drain_backend_events(&mut ctx);
+        assert_eq!(
+            app.textures
+                .get_or_request(&mut ctx, &thumb_path, ImageRole::TimelineThumb),
+            TextureState::Pending,
+            "AttachmentReady on video_path must clear TextureCache failure state for <video>.thumb.png"
+        );
     }
 }
 

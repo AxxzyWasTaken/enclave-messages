@@ -25,8 +25,9 @@ pub use mock::{
     MOCK_SAM_CHAT, MOCK_SELF_HANDLE, MockBackend,
 };
 pub use protocol::{
-    BackendCommand, BackendEvent, BackendHandle, ConnectionState, EscrowDeviceSummary,
-    OutgoingAttachment, ReachabilityState, ReceiptKind, SendMessageReq, SetupStep,
+    ATTACHMENT_PROGRESS_EVICTED, BackendCommand, BackendEvent, BackendHandle, ConnectionState,
+    EscrowDeviceSummary, OutgoingAttachment, ReachabilityState, ReceiptKind, SendMessageReq,
+    SetupStep,
 };
 pub use state::{
     ActiveReaction, ChatSummary, ClusterPos, ContactEntry, DeliveryStatus, DoctorReport,
@@ -356,13 +357,25 @@ mod tests {
         });
         assert_eq!(state.downloading_attachments.get("ATT-VID-1"), Some(&0.35));
 
-        // Failure sentinel clears progress cleanly.
+        // Failure sentinel (-1.0) clears progress without clearing auto_download_requested
+        // (preventing visible cards from entering an infinite retry/toast loop).
         state.apply_backend_event(BackendEvent::AttachmentProgress {
             msg_guid: "MSG-VID-1".to_owned(),
             attachment_guid: "ATT-VID-1".to_owned(),
             fraction: -1.0,
         });
         assert!(!state.downloading_attachments.contains_key("ATT-VID-1"));
+        assert!(state.auto_download_requested.contains("ATT-VID-1"));
+
+        // Queue eviction sentinel (-2.0) clears both progress and auto_download_requested.
+        state.apply_backend_event(BackendEvent::AttachmentProgress {
+            msg_guid: "MSG-VID-1".to_owned(),
+            attachment_guid: "ATT-VID-1".to_owned(),
+            fraction: ATTACHMENT_PROGRESS_EVICTED,
+        });
+        assert!(!state.downloading_attachments.contains_key("ATT-VID-1"));
+        assert!(!state.auto_download_requested.contains("ATT-VID-1"));
+        state.auto_download_requested.insert("ATT-VID-1".to_owned());
 
         // Re-start and finish via AttachmentReady.
         state.apply_backend_event(BackendEvent::AttachmentProgress {
@@ -903,5 +916,21 @@ mod tests {
             fraction: f32::INFINITY,
         });
         assert!(!state.downloading_attachments.contains_key("ATT-100"));
+        // 8. ChatMessagesLoaded preserves local optimistic Sending/Failed bubbles across CloudKit reloads.
+        let mut failed_local = mk_msg("LOCAL-FAILED-1", 4_000, "retry me", None);
+        failed_local.delivery = DeliveryStatus::Failed;
+        state
+            .messages_by_chat
+            .get_mut(chat_id)
+            .unwrap()
+            .push(failed_local);
+        state.apply_backend_event(BackendEvent::ChatMessagesLoaded {
+            chat_id: chat_id.to_owned(),
+            messages: vec![mk_msg("MSG-100", 1_000, "reloaded", None)],
+        });
+        assert!(
+            state.message_by_guid(chat_id, "LOCAL-FAILED-1").is_some(),
+            "ChatMessagesLoaded must preserve local Failed/Sending optimistic bubbles"
+        );
     }
 }

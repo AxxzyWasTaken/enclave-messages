@@ -862,7 +862,7 @@ mod tests {
             let mut ui = Ui::new(&mut ctx, layer, Id::new("paste_ui"), box_rect);
             edit.show(&mut ui, id, box_rect, &mut text, "iMessage", false, true, &tok)
         };
-        let _ = ctx.end_frame();
+        ctx.end_frame();
         assert!(out_paste.changed);
         assert_eq!(text, "line one\nline two\nline three");
 
@@ -882,7 +882,7 @@ mod tests {
             let mut ui = Ui::new(&mut ctx, layer, Id::new("paste_ui"), box_rect);
             edit.show(&mut ui, id, box_rect, &mut text, "iMessage", false, false, &tok)
         };
-        let _ = ctx.end_frame();
+        ctx.end_frame();
         assert!(out_enter.submitted);
         assert_eq!(text, "line one\nline two\nline three");
     }

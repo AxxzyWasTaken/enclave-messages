@@ -399,6 +399,15 @@ pub fn paint_settings_modal(
     if let Some(uri) = delete_contact_uri {
         state.contacts.remove(&uri);
         state.contacts_revision = state.contacts_revision.wrapping_add(1);
+        let new_title = state.display_name_for(&uri);
+        if let Some(chat) = state
+            .chats
+            .iter_mut()
+            .find(|c| !c.is_group && c.participants.iter().any(|p| p == &uri))
+        {
+            chat.display_title = new_title;
+        }
+        state.chats_revision = state.chats_revision.wrapping_add(1);
         state.data_revision = state.data_revision.wrapping_add(1);
         backend.send(BackendCommand::DeleteContact { uri });
     }

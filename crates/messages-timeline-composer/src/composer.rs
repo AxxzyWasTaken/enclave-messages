@@ -1920,6 +1920,9 @@ fn dispatch_composer_submit(
         .entry(chat_id.clone())
         .or_default()
         .push(optimistic_msg);
+    let rev = state.chat_revisions.entry(chat_id.clone()).or_insert(0);
+    *rev = rev.wrapping_add(1);
+    state.data_revision = state.data_revision.wrapping_add(1);
 
     // Trigger immediate local full-screen effect preview when sending with a Screen Effect.
     if let Some(fx) = &effect
@@ -2189,6 +2192,9 @@ fn dispatch_voice_message_send(
         .entry(chat_id.clone())
         .or_default()
         .push(optimistic_msg);
+    let rev = state.chat_revisions.entry(chat_id.clone()).or_insert(0);
+    *rev = rev.wrapping_add(1);
+    state.data_revision = state.data_revision.wrapping_add(1);
 
     backend.send(BackendCommand::SendVoiceMessage {
         client_temp_guid,

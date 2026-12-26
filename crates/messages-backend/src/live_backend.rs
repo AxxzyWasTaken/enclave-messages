@@ -549,6 +549,7 @@ struct BackendWorker {
     apple_import_running: bool,
     sync_live_touched_guids: Vec<String>,
     sync_read_chats: Vec<String>,
+    recent_requested_chats: VecDeque<String>,
 
     window_focused: bool,
     user_typing: bool,
@@ -677,6 +678,7 @@ impl BackendWorker {
             apple_import_running: false,
             sync_live_touched_guids: Vec::new(),
             sync_read_chats: Vec::new(),
+            recent_requested_chats: VecDeque::new(),
             window_focused: true,
             user_typing: false,
             last_cmd_at: Instant::now() - Duration::from_secs(10),
@@ -1537,7 +1539,7 @@ impl BackendWorker {
     fn merge_synced_cloud_store(&mut self, mut synced_store: LocalStore, touched_chat_ids: &[String]) {
         // Re-apply any live APNs messages/mutations, peer caches, IDS service certs/bags,
         // group metadata, and read states recorded in `self.store` while the background sync ran.
-        let live_guids: Vec<String> = self.sync_live_touched_guids.drain(..).collect();
+        let live_guids = std::mem::take(&mut self.sync_live_touched_guids);
         for guid in live_guids {
             if let Some(live_msg) = self.store.get_message(&guid).cloned() {
                 merge_live_message_into_synced(&mut synced_store, live_msg);
@@ -1571,7 +1573,7 @@ impl BackendWorker {
                 synced_store.cache_peer_targets(targets, now_s);
             }
         }
-        let live_reads: Vec<String> = self.sync_read_chats.drain(..).collect();
+        let live_reads = std::mem::take(&mut self.sync_read_chats);
         for cid in live_reads {
             synced_store.mark_chat_read(&cid);
         }
@@ -1591,11 +1593,18 @@ impl BackendWorker {
             self.deleted_chat_ids.remove(chat_id);
         }
         let all_chats = self.project_all_chats();
-        let top_chats: Vec<String> = all_chats.iter().take(8).map(|c| c.id.clone()).collect();
+        let mut refresh_chats: Vec<String> = all_chats.iter().take(8).map(|c| c.id.clone()).collect();
+        for recent_cid in &self.recent_requested_chats {
+            if !refresh_chats.iter().any(|c| c == recent_cid)
+                && all_chats.iter().any(|c| c.id == *recent_cid)
+            {
+                refresh_chats.push(recent_cid.clone());
+            }
+        }
         for chat in all_chats {
             self.emit_no_wake(BackendEvent::GroupMetadataUpdated { chat });
         }
-        for chat_id in &top_chats {
+        for chat_id in &refresh_chats {
             let messages = self.project_chat_messages(chat_id);
             self.emit_no_wake(BackendEvent::ChatMessagesLoaded {
                 chat_id: chat_id.clone(),
@@ -1603,7 +1612,7 @@ impl BackendWorker {
             });
         }
         self.wake_ui();
-        if let Some(first_chat) = top_chats.first() {
+        if let Some(first_chat) = refresh_chats.first() {
             self.prefetch_recent_cloud_images(first_chat, 4);
         }
     }
@@ -1682,6 +1691,11 @@ impl BackendWorker {
         }
         match msg {
             WorkerMsg::RequestChatHistory(chat_id) => {
+                self.recent_requested_chats.retain(|c| c != &chat_id);
+                self.recent_requested_chats.push_back(chat_id.clone());
+                while self.recent_requested_chats.len() > 16 {
+                    self.recent_requested_chats.pop_front();
+                }
                 let messages = self.project_chat_messages(&chat_id);
                 self.emit(BackendEvent::ChatMessagesLoaded {
                     chat_id: chat_id.clone(),
@@ -1698,6 +1712,8 @@ impl BackendWorker {
     fn handle_command(&mut self, cmd: BackendCommand) {
         match cmd {
             BackendCommand::Shutdown => {
+                self.pending_2fa.clear();
+                self.pending_pcs_auth.clear();
                 self.flush_store_now();
                 self.shutdown = true;
             }
@@ -4100,7 +4116,7 @@ impl BackendWorker {
                             self.emit(BackendEvent::AttachmentProgress {
                                 msg_guid: evicted.msg_guid,
                                 attachment_guid: evicted.attachment_guid,
-                                fraction: -1.0,
+                                fraction: messages_types::ATTACHMENT_PROGRESS_EVICTED,
                             });
                         }
                     }
@@ -4173,7 +4189,7 @@ impl BackendWorker {
                         self.emit(BackendEvent::AttachmentProgress {
                             msg_guid: evicted_msg,
                             attachment_guid: evicted_att,
-                            fraction: -1.0,
+                            fraction: messages_types::ATTACHMENT_PROGRESS_EVICTED,
                         });
                     }
                 }
@@ -4224,7 +4240,6 @@ impl BackendWorker {
                     is_warning: true,
                     message: format!("Attachment download failed: {err}"),
                 });
-                self.drain_pending_mmcs_downloads();
                 return;
             }
         };
@@ -4303,7 +4318,6 @@ impl BackendWorker {
                 is_warning: true,
                 message: format!("Failed to start attachment download thread: {err}"),
             });
-            self.drain_pending_mmcs_downloads();
         }
     }
 
@@ -9077,9 +9091,9 @@ impl Sha256 {
             0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
         ];
         let mut w = [0u32; 64];
-        for i in 0..16 {
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
             let j = i * 4;
-            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+            *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -10486,7 +10500,7 @@ mod tests {
                     Some(200),
                     Some("Tetra"),
                     Some("mailto:peer@example.com"),
-                    Some(&vec![0xCC; 32]),
+                    Some(&[0xCC; 32]),
                 )
                 .is_none(),
             "evicted GUID must no longer trigger retry"
@@ -11267,14 +11281,59 @@ mod tests {
             } = ev
                 && msg_guid == "MSG-EVICT-000"
                 && attachment_guid == "photo_000.jpg"
-                && fraction < 0.0
+                && fraction <= messages_types::ATTACHMENT_PROGRESS_EVICTED
             {
                 saw_evicted_progress = true;
             }
         }
         assert!(
             saw_evicted_progress,
-            "evicted pending MMCS download must emit negative AttachmentProgress so UI clears auto_download_requested"
+            "evicted pending MMCS download must emit ATTACHMENT_PROGRESS_EVICTED so UI clears auto_download_requested"
+        );
+
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_synced_cloud_store_refreshes_open_chat_outside_top_8() {
+        let dir = temp_dir("merge-open-chat");
+        ensure_dir_0700(&dir).unwrap();
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+
+        // Request history for chat #12 (which will sort outside the top 8).
+        let old_chat = "mailto:chat-12@example.com".to_owned();
+        worker.handle_worker_msg(WorkerMsg::RequestChatHistory(old_chat.clone()));
+        while event_rx.try_recv().is_ok() {}
+
+        let mut synced = LocalStore::open(&dir).unwrap();
+        for i in 0..15u64 {
+            let cid = format!("mailto:chat-{i:02}@example.com");
+            synced.upsert_message(StoredMessage {
+                guid: format!("MSG-SYNC-{i:02}"),
+                chat_id: cid.clone(),
+                sender: cid,
+                text: Some(format!("synced body {i}")),
+                timestamp_ns: Some(1_798_000_000_000_000_000 + (20 - i) * 1_000_000_000),
+                ..Default::default()
+            });
+        }
+        worker.merge_synced_cloud_store(synced, &[]);
+
+        let mut refreshed_old_chat = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let BackendEvent::ChatMessagesLoaded { chat_id, messages } = ev
+                && chat_id == old_chat
+                && messages.iter().any(|m| m.guid == "MSG-SYNC-12")
+            {
+                refreshed_old_chat = true;
+            }
+        }
+        assert!(
+            refreshed_old_chat,
+            "merge_synced_cloud_store must refresh the currently requested chat even when outside the top 8"
         );
 
         worker.shutdown_media_worker();

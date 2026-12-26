@@ -1412,5 +1412,29 @@ mod tests {
         ctx.end_frame();
         assert!(wizard.password.is_empty());
         assert!(wizard.two_fa_code.is_empty());
+
+        // Advancing from AppleIdCredentials -> TwoFactorCode wipes password immediately while keeping 2FA input.
+        wizard.password = "step2-password".to_owned();
+        wizard.two_fa_code = "123".to_owned();
+        wizard.step_override = Some(SetupStep::TwoFactorCode {
+            email: "user@icloud.com".to_owned(),
+            error: None,
+        });
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.048, &[]);
+        paint_setup_wizard(&mut ctx, &mut wizard, &mut state, &backend, &tok, &gl, viewport);
+        ctx.end_frame();
+        assert!(wizard.password.is_empty());
+        assert_eq!(wizard.two_fa_code, "123");
+
+        // Advancing to SelectHandleAndRegister wipes 2FA code as well.
+        wizard.step_override = Some(SetupStep::SelectHandleAndRegister {
+            candidate_handles: vec!["mailto:user@icloud.com".to_owned()],
+            error: None,
+        });
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.064, &[]);
+        paint_setup_wizard(&mut ctx, &mut wizard, &mut state, &backend, &tok, &gl, viewport);
+        ctx.end_frame();
+        assert!(wizard.password.is_empty());
+        assert!(wizard.two_fa_code.is_empty());
     }
 }

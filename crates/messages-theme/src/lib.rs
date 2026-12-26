@@ -215,8 +215,8 @@ mod tests {
         assert_eq!(out_rgba.len(), (px * px * 4) as usize);
         assert_eq!(in_rgba.len(), (px * px * 4) as usize);
 
-        let out_covered = out_rgba.chunks_exact(4).filter(|p| p[3] > 64).count();
-        let in_covered = in_rgba.chunks_exact(4).filter(|p| p[3] > 64).count();
+        let out_covered = out_rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 64).count();
+        let in_covered = in_rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 64).count();
         assert!(out_covered > 120, "outgoing tail coverage too small: {out_covered}");
         assert!(in_covered > 120, "incoming tail coverage too small: {in_covered}");
         // Mirror symmetry should keep coverage essentially identical.
@@ -226,7 +226,9 @@ mod tests {
         );
         // Top row should be clear (no vertical clipping on the upper edge).
         let top_row_alpha: u32 = out_rgba[..(px as usize * 4)]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| p[3] as u32)
             .sum();
         assert_eq!(top_row_alpha, 0, "tail clipped against top texture edge");

@@ -1191,6 +1191,8 @@ impl TimelineState {
             return;
         }
 
+        let prev_msg_fp = self.last_msg_fingerprint;
+        let prev_is_group = self.last_is_group;
         self.last_msg_fingerprint = msg_fp;
         self.last_typers_fingerprint = typers_fp;
         self.last_divider_day = now_day;
@@ -1215,13 +1217,15 @@ impl TimelineState {
             || typers_changed
             || width_changed
             || guid_order_changed;
+        let needs_index_reset =
+            structural_change || is_group != prev_is_group || msg_fp != prev_msg_fp;
 
         self.rows = new_rows;
         self.rebuild_msg_row_indices();
         self.refresh_last_outgoing_guid();
         self.last_is_group = is_group;
 
-        if structural_change {
+        if needs_index_reset {
             if width_changed {
                 self.fling_anchor_bias = 0.0;
             }
@@ -4422,6 +4426,89 @@ mod tests {
             dividers,
             vec!["Yesterday", "Today"],
             "midnight rollover must refresh stale 'Today' divider to 'Yesterday'"
+        );
+    }
+
+    #[test]
+    fn unsend_and_large_batch_metadata_updates_refresh_height_index_and_counters() {
+        let base_ns = 1_798_000_000_000_000_000u64;
+        let chat_id = "mailto:unsend-batch@example.com".to_owned();
+        let mut msgs: Vec<MessageItem> = (0..100)
+            .map(|i| {
+                let mut m = test_msg(
+                    &format!("UB-{i:03}"),
+                    i % 2 == 0,
+                    base_ns + (i as u64) * 5_000_000_000,
+                    &format!("message body {i}"),
+                );
+                m.chat_id = chat_id.clone();
+                m
+            })
+            .collect();
+        msgs[20].edits.push(messages_types::StoredEdit {
+            part_index: 0,
+            text: "edited text".to_owned(),
+            timestamp_ns: Some(base_ns + 1_000),
+        });
+        msgs[30].attachments.push(messages_types::StoredAttachment {
+            guid: "ATT-UNSEND-PHOTO".to_owned(),
+            filename: Some("pic.jpg".to_owned()),
+            mime_type: Some("image/jpeg".to_owned()),
+            local_path: Some("/tmp/pic.jpg".to_owned()),
+            ..Default::default()
+        });
+
+        let mut state = UiState::new();
+        state.messages_by_chat.insert(chat_id.clone(), msgs);
+        state.selected_chat_id = Some(chat_id.clone());
+
+        let mut tl = TimelineState::new();
+        tl.sync_rows(&state, 640.0, None);
+        let last_row = tl.rows().len() - 1;
+        let photo_row = tl.index.index_of_guid("UB-030").unwrap();
+        let photo_h_before = tl.index.row_height(photo_row);
+        assert_eq!(tl.index.edited_before(last_row), 1);
+        assert_eq!(tl.index.photos_before(last_row), 1);
+        assert!(photo_h_before > 180.0, "photo row should start tall");
+
+        // Unsend the edited message and photo message in-place (same row count & GUID order).
+        {
+            let list = state.messages_by_chat.get_mut(&chat_id).unwrap();
+            list[20].unsent = true;
+            list[30].unsent = true;
+        }
+        *state.chat_revisions.entry(chat_id.clone()).or_insert(0) += 1;
+        tl.sync_rows(&state, 640.0, None);
+        assert_eq!(
+            tl.index.edited_before(last_row),
+            0,
+            "unsending an edited message must refresh HeightIndex::edited_prefix"
+        );
+        let photo_h_after = tl.index.row_height(photo_row);
+        assert!(
+            photo_h_after < 60.0,
+            "unsending a photo message must collapse its HeightIndex height (got {photo_h_after})"
+        );
+
+        // Batch-edit 70 messages at once (exceeds the 64-message incremental cap, hitting full rebuild).
+        {
+            let list = state.messages_by_chat.get_mut(&chat_id).unwrap();
+            for item in list.iter_mut().take(70) {
+                if !item.unsent {
+                    item.edits.push(messages_types::StoredEdit {
+                        part_index: 0,
+                        text: "batch synced edit".to_owned(),
+                        timestamp_ns: Some(base_ns + 2_000),
+                    });
+                }
+            }
+        }
+        *state.chat_revisions.entry(chat_id.clone()).or_insert(0) += 1;
+        tl.sync_rows(&state, 640.0, None);
+        assert_eq!(
+            tl.index.edited_before(last_row),
+            68,
+            "full rebuild after >64 batch metadata updates must refresh HeightIndex::edited_prefix"
         );
     }
 }

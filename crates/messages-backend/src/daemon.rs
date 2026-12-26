@@ -307,24 +307,13 @@ fn notify_daemon_resume(state_dir: &Path) {
 fn notify_daemon_resume(_state_dir: &Path) {}
 
 /// Shared coordination state between the daemon main loop and `daemon-ctl` listener thread.
+#[derive(Default)]
 struct DaemonShared {
     pause_requested: bool,
     is_paused: bool,
     connected: bool,
     msgs_received: u64,
     shutdown: bool,
-}
-
-impl Default for DaemonShared {
-    fn default() -> Self {
-        Self {
-            pause_requested: false,
-            is_paused: false,
-            connected: false,
-            msgs_received: 0,
-            shutdown: false,
-        }
-    }
 }
 
 #[cfg(unix)]

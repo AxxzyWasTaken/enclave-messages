@@ -579,7 +579,13 @@ impl LocalVideoMediaHandle {
         event_tx: Sender<BackendEvent>,
         waker: Option<Waker>,
     ) -> Result<Self, String> {
-        let mut camera = CameraCapture::new(CameraCaptureConfig::default())
+        // Disable CPU-side preview mirroring here because `facetime_ui.rs` mirrors the
+        // local self-view PiP on the GPU via `mirrored_uv(...)` (matching MockBackend).
+        let cam_cfg = CameraCaptureConfig {
+            mirror_preview: false,
+            ..CameraCaptureConfig::default()
+        };
+        let mut camera = CameraCapture::new(cam_cfg)
             .map_err(|e| format!("camera init failed: {e}"))?;
         let preview_rx = camera
             .take_preview_receiver()
@@ -1931,6 +1937,14 @@ impl FaceTimeBridge {
             log::debug!("Received QuickRelay allocation with no active FaceTime call; ignoring");
             return Vec::new();
         };
+
+        if call.session.is_some() {
+            log::debug!(
+                "Ignoring duplicate QuickRelay allocation for already-started FaceTime call={}",
+                guid_prefix(&call.info.call_uuid)
+            );
+            return Vec::new();
+        }
 
         // Match correlating request UUID if we recorded one.
         if let (Some(expected), Some(actual)) = (

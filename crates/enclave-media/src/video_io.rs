@@ -108,7 +108,7 @@ impl<T> Clone for LatestFrameSender<T> {
 impl<T> LatestFrameSender<T> {
     /// Returns `true` if the receiver has been dropped.
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// Publishes `frame`, evicting any unread older frame so the receiver
@@ -122,7 +122,7 @@ impl<T> LatestFrameSender<T> {
     /// Publishes `frame` and also returns any evicted stale frame so producers
     /// can recycle large pixel buffers without repeated multi-MB allocations.
     pub(crate) fn send_latest_replacing(&self, mut frame: T) -> (bool, Option<T>) {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::SeqCst) {
             return (false, None);
         }
         let mut evicted = None;
@@ -130,7 +130,7 @@ impl<T> LatestFrameSender<T> {
             match self.tx.try_send(frame) {
                 Ok(()) => {
                     // Guard against concurrent receiver drop stranding a large frame in the slot.
-                    if self.closed.load(Ordering::Acquire) {
+                    if self.closed.load(Ordering::SeqCst) {
                         let _ = self.drain_rx.try_recv();
                         return (false, evicted);
                     }
@@ -142,7 +142,7 @@ impl<T> LatestFrameSender<T> {
                     if let Ok(old) = self.drain_rx.try_recv() {
                         self.dropped_frames.fetch_add(1, Ordering::Relaxed);
                         evicted = Some(old);
-                    } else if self.closed.load(Ordering::Acquire) {
+                    } else if self.closed.load(Ordering::SeqCst) {
                         return (false, evicted);
                     }
                 }
@@ -187,7 +187,7 @@ impl<T> LatestFrameReceiver<T> {
 
 impl<T> Drop for LatestFrameReceiver<T> {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::SeqCst);
         // Free any unread frame immediately instead of keeping it alive until the sender drops.
         while self.rx.try_recv().is_ok() {}
     }

@@ -1633,7 +1633,7 @@ fn paint_links_and_docs_tab(
     // ---- Section 1: Shared Links ----
     ui.styled_text(
         &format!("SHARED LINKS ({})", links.len()),
-        hdr_style.clone(),
+        hdr_style,
         hdr_color,
     );
     if links.is_empty() {
