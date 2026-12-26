@@ -364,12 +364,16 @@ mod tests {
         });
         assert!(!state.downloading_attachments.contains_key("ATT-VID-1"));
 
-        // Re-start and finish via AttachmentReady.
+        // A repaint uses insert() to decide whether to enqueue another download.
+        assert!(!state.auto_download_requested.insert("ATT-VID-1".to_owned()));
+
+        // A manual retry can still start and finish via AttachmentReady.
         state.apply_backend_event(BackendEvent::AttachmentProgress {
             msg_guid: "MSG-VID-1".to_owned(),
             attachment_guid: "ATT-VID-1".to_owned(),
             fraction: 0.5,
         });
+        assert_eq!(state.downloading_attachments.get("ATT-VID-1"), Some(&0.5));
         state.apply_backend_event(BackendEvent::AttachmentReady {
             msg_guid: "MSG-VID-1".to_owned(),
             attachment_guid: "ATT-VID-1".to_owned(),

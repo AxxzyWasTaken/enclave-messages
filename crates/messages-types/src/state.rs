@@ -754,14 +754,12 @@ impl UiState {
                 fraction,
                 ..
             } => {
-                if fraction < 0.0 {
-                    self.downloading_attachments.remove(&attachment_guid);
-                    self.auto_download_requested.remove(&attachment_guid);
-                } else if fraction >= 1.0 {
-                    self.downloading_attachments.remove(&attachment_guid);
+                if (0.0..1.0).contains(&fraction) {
+                    self.downloading_attachments.insert(attachment_guid, fraction);
                 } else {
-                    self.downloading_attachments
-                        .insert(attachment_guid, fraction);
+                    // A failed auto-download must not requeue on every paint.
+                    // Clicks retry directly; AttachmentReady clears the marker.
+                    self.downloading_attachments.remove(&attachment_guid);
                 }
             }
             BackendEvent::AttachmentReady {
