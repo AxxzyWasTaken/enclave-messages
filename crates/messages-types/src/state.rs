@@ -204,6 +204,121 @@ struct ContactLookupIndex {
     phone_suffix: HashMap<([u8; 10], usize), Option<String>>,
 }
 
+/// Per-chat O(1) GUID -> Vec index map validated cheaply against `(len, first_guid, last_guid)`
+/// so direct test/composer mutations to `UiState::messages_by_chat` never read stale positions.
+#[derive(Clone, Debug, Default)]
+struct ChatMessageIndex {
+    len: usize,
+    first_guid: Option<String>,
+    last_guid: Option<String>,
+    by_core_guid: HashMap<String, usize>,
+}
+
+impl ChatMessageIndex {
+    fn from_list(list: &[MessageItem]) -> Self {
+        let mut by_core_guid = HashMap::with_capacity(list.len());
+        for (idx, msg) in list.iter().enumerate() {
+            by_core_guid.insert(core_guid_upper(&msg.guid), idx);
+        }
+        Self {
+            len: list.len(),
+            first_guid: list.first().map(|m| m.guid.clone()),
+            last_guid: list.last().map(|m| m.guid.clone()),
+            by_core_guid,
+        }
+    }
+
+    fn is_fresh(&self, list: &[MessageItem]) -> bool {
+        self.len == list.len()
+            && self.first_guid.as_deref() == list.first().map(|m| m.guid.as_str())
+            && self.last_guid.as_deref() == list.last().map(|m| m.guid.as_str())
+    }
+
+    /// Detect the common optimistic-send case where a single message was pushed directly
+    /// onto `messages_by_chat` outside `apply_backend_event`, allowing O(1) incremental catch-up.
+    fn is_single_append(&self, list: &[MessageItem]) -> bool {
+        if list.len() != self.len.saturating_add(1) {
+            return false;
+        }
+        if self.len == 0 {
+            return true;
+        }
+        self.first_guid.as_deref() == list.first().map(|m| m.guid.as_str())
+            && self.last_guid.as_deref() == list.get(self.len - 1).map(|m| m.guid.as_str())
+    }
+
+    fn record_push(&mut self, guid: &str, new_pos: usize) {
+        if self.len == 0 {
+            self.first_guid = Some(guid.to_owned());
+        }
+        self.last_guid = Some(guid.to_owned());
+        self.len = new_pos + 1;
+        self.by_core_guid.insert(core_guid_upper(guid), new_pos);
+    }
+}
+
+/// Cached O(1) per-chat and cross-chat GUID lookup index over `UiState::messages_by_chat`.
+#[derive(Clone, Debug, Default)]
+struct MessageLookupIndex {
+    per_chat: HashMap<String, ChatMessageIndex>,
+    global_chat_hint: HashMap<String, String>,
+}
+
+impl MessageLookupIndex {
+    fn clear(&mut self) {
+        self.per_chat.clear();
+        self.global_chat_hint.clear();
+    }
+
+    fn rebuild_chat(&mut self, chat_id: &str, list: &[MessageItem]) {
+        let idx = ChatMessageIndex::from_list(list);
+        for key in idx.by_core_guid.keys() {
+            self.global_chat_hint
+                .insert(key.clone(), chat_id.to_owned());
+        }
+        self.per_chat.insert(chat_id.to_owned(), idx);
+    }
+
+    fn sync_chat(&mut self, chat_id: &str, list: &[MessageItem]) {
+        if let Some(existing) = self.per_chat.get_mut(chat_id) {
+            if existing.is_fresh(list) {
+                return;
+            }
+            if existing.is_single_append(list)
+                && let Some(last) = list.last()
+            {
+                let pos = list.len() - 1;
+                let key = core_guid_upper(&last.guid);
+                existing.record_push(&last.guid, pos);
+                self.global_chat_hint.insert(key, chat_id.to_owned());
+                return;
+            }
+        }
+        self.rebuild_chat(chat_id, list);
+    }
+}
+
+fn core_guid_upper(raw: &str) -> String {
+    extract_core_guid(raw).to_ascii_uppercase()
+}
+
+fn cmp_chat_order(a: &ChatSummary, b: &ChatSummary) -> std::cmp::Ordering {
+    b.last_message_ns
+        .cmp(&a.last_message_ns)
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+fn reposition_chat_sorted(chats: &mut [ChatSummary], mut idx: usize) {
+    while idx > 0 && cmp_chat_order(&chats[idx], &chats[idx - 1]).is_lt() {
+        chats.swap(idx, idx - 1);
+        idx -= 1;
+    }
+    while idx + 1 < chats.len() && cmp_chat_order(&chats[idx + 1], &chats[idx]).is_lt() {
+        chats.swap(idx, idx + 1);
+        idx += 1;
+    }
+}
+
 /// Extract trailing 9..=10 ASCII digits of a phone-like handle without heap allocation.
 fn phone_suffix10(raw_uri: &str) -> Option<([u8; 10], usize)> {
     let raw = raw_uri.strip_prefix("tel:").unwrap_or(raw_uri);
@@ -305,6 +420,7 @@ pub struct UiState {
     /// Monotonic revision bumped whenever `contacts` mutate.
     pub contacts_revision: u64,
     contact_index: ContactLookupIndex,
+    msg_index: MessageLookupIndex,
 }
 
 impl Default for UiState {
@@ -373,6 +489,7 @@ impl Default for UiState {
             chats_revision: 0,
             contacts_revision: 0,
             contact_index: ContactLookupIndex::default(),
+            msg_index: MessageLookupIndex::default(),
         }
     }
 }
@@ -569,13 +686,36 @@ impl UiState {
     }
 
     /// Look up a message by GUID within a chat (normalizing Apple reply prefixes like `r:0:0:39:<UUID>`).
-    /// Searches in reverse chronological order since replies and live mutations overwhelmingly
-    /// reference recent messages.
+    /// Uses an O(1) per-chat index when fresh (with automatic fallback if `messages_by_chat`
+    /// was mutated directly outside [`Self::apply_backend_event`]).
     pub fn message_by_guid(&self, chat_id: &str, guid: &str) -> Option<&MessageItem> {
+        let list = self.messages_by_chat.get(chat_id)?;
         let target = extract_core_guid(guid);
-        self.messages_by_chat
-            .get(chat_id)?
-            .iter()
+        if let Some(idx) = self.msg_index.per_chat.get(chat_id) {
+            if idx.is_fresh(list) {
+                let key = target.to_ascii_uppercase();
+                let pos = *idx.by_core_guid.get(&key)?;
+                let item = list.get(pos)?;
+                if extract_core_guid(&item.guid).eq_ignore_ascii_case(target) {
+                    return Some(item);
+                }
+            } else if idx.is_single_append(list) {
+                if let Some(last) = list.last()
+                    && extract_core_guid(&last.guid).eq_ignore_ascii_case(target)
+                {
+                    return Some(last);
+                }
+                let key = target.to_ascii_uppercase();
+                if let Some(&pos) = idx.by_core_guid.get(&key)
+                    && let Some(item) = list.get(pos)
+                    && extract_core_guid(&item.guid).eq_ignore_ascii_case(target)
+                {
+                    return Some(item);
+                }
+                return None;
+            }
+        }
+        list.iter()
             .rev()
             .find(|m| extract_core_guid(&m.guid).eq_ignore_ascii_case(target))
     }
@@ -630,11 +770,13 @@ impl UiState {
                 self.data_revision = self.data_revision.wrapping_add(1);
                 self.global_snapshot_revision = self.global_snapshot_revision.wrapping_add(1);
                 self.chat_revisions.clear();
+                self.msg_index.clear();
                 self.rebuild_contact_index();
                 if let Some((chat_id, msgs)) = active_chat_messages {
                     if self.selected_chat_id.is_none() {
                         self.selected_chat_id = Some(chat_id.clone());
                     }
+                    self.msg_index.rebuild_chat(&chat_id, &msgs);
                     self.messages_by_chat.insert(chat_id, msgs);
                 } else if self.selected_chat_id.is_none() {
                     self.selected_chat_id = self.chats.first().map(|c| c.id.clone());
@@ -646,6 +788,7 @@ impl UiState {
             }
             BackendEvent::ChatMessagesLoaded { chat_id, messages } => {
                 self.bump_chat_revision(&chat_id);
+                self.msg_index.rebuild_chat(&chat_id, &messages);
                 self.messages_by_chat.insert(chat_id, messages);
                 self.data_revision = self.data_revision.wrapping_add(1);
             }
@@ -656,46 +799,96 @@ impl UiState {
             } => {
                 let preview = preview_for_message(&message);
                 let ts = message.timestamp_ns;
+                let msg_core_key = core_guid_upper(&message.guid);
                 let list = self.messages_by_chat.entry(chat_id.clone()).or_default();
-                if let Some(existing) = list
-                    .iter_mut()
-                    .rev()
-                    .find(|m| m.guid.eq_ignore_ascii_case(&message.guid))
-                {
-                    *existing = message;
+                self.msg_index.sync_chat(&chat_id, list);
+
+                let existing_pos = self
+                    .msg_index
+                    .per_chat
+                    .get(&chat_id)
+                    .and_then(|idx| idx.by_core_guid.get(&msg_core_key).copied())
+                    .filter(|&pos| {
+                        list.get(pos)
+                            .is_some_and(|m| m.guid.eq_ignore_ascii_case(&message.guid))
+                    })
+                    .or_else(|| {
+                        // Fallback only if a distinct raw GUID shares the same core key.
+                        if self
+                            .msg_index
+                            .per_chat
+                            .get(&chat_id)
+                            .is_some_and(|idx| idx.by_core_guid.contains_key(&msg_core_key))
+                        {
+                            list.iter()
+                                .rposition(|m| m.guid.eq_ignore_ascii_case(&message.guid))
+                        } else {
+                            None
+                        }
+                    });
+
+                let updated_idx = if let Some(pos) = existing_pos {
+                    let old_guid_changed = list[pos].guid != message.guid;
+                    list[pos] = message;
+                    if old_guid_changed
+                        && let Some(idx) = self.msg_index.per_chat.get_mut(&chat_id)
+                    {
+                        if pos == 0 {
+                            idx.first_guid = Some(list[0].guid.clone());
+                        }
+                        if pos + 1 == list.len() {
+                            idx.last_guid = Some(list[pos].guid.clone());
+                        }
+                    }
+                    pos
                 } else {
                     let append_fast = match (ts, list.last().and_then(|m| m.timestamp_ns)) {
                         (Some(new_t), Some(last_t)) => new_t >= last_t,
                         _ => true,
                     };
                     if append_fast {
+                        let new_pos = list.len();
+                        let new_guid = message.guid.clone();
                         list.push(message);
+                        if let Some(idx) = self.msg_index.per_chat.get_mut(&chat_id) {
+                            idx.record_push(&new_guid, new_pos);
+                        }
+                        self.msg_index
+                            .global_chat_hint
+                            .insert(msg_core_key, chat_id.clone());
+                        new_pos
                     } else {
                         let new_t = ts.unwrap_or(0);
                         let pos = list.partition_point(|m| m.timestamp_ns.unwrap_or(0) <= new_t);
                         list.insert(pos, message);
+                        self.msg_index.rebuild_chat(&chat_id, list);
+                        pos
                     }
-                }
-                let mut resort_chats = false;
-                if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
-                    chat.last_preview = preview;
-                    if let Some(t) = ts {
-                        if chat.last_message_ns.is_none_or(|prev| t >= prev) {
-                            chat.last_message_ns = Some(t);
-                            resort_chats = true;
-                        }
+                };
+                let is_last_in_list = updated_idx + 1 == list.len();
+
+                if let Some(chat_idx) = self.chats.iter().position(|c| c.id == chat_id) {
+                    let prev_ts = self.chats[chat_idx].last_message_ns;
+                    let is_latest_by_ts = match (ts, prev_ts) {
+                        (Some(t), Some(prev)) => t >= prev,
+                        (Some(_), None) => true,
+                        (None, None) => is_last_in_list,
+                        (None, Some(_)) => false,
+                    };
+                    if is_latest_by_ts {
+                        self.chats[chat_idx].last_preview = preview;
                     }
                     if is_new_incoming && self.selected_chat_id.as_deref() != Some(chat_id.as_str())
                     {
-                        chat.unread_count = chat.unread_count.saturating_add(1);
+                        self.chats[chat_idx].unread_count =
+                            self.chats[chat_idx].unread_count.saturating_add(1);
                     }
-                }
-                if resort_chats {
-                    self.chats.sort_by(|a, b| {
-                        b.last_message_ns
-                            .cmp(&a.last_message_ns)
-                            .then_with(|| a.id.cmp(&b.id))
-                    });
+                    if let Some(t) = ts
+                        && prev_ts.is_none_or(|prev| t > prev)
+                    {
+                        self.chats[chat_idx].last_message_ns = Some(t);
+                        reposition_chat_sorted(&mut self.chats, chat_idx);
+                    }
                 }
                 self.bump_chat_revision(&chat_id);
                 self.chats_revision = self.chats_revision.wrapping_add(1);
@@ -707,17 +900,68 @@ impl UiState {
                 wire_guid,
             } => {
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
+                    self.msg_index.sync_chat(&chat_id, list);
+                    let temp_key = core_guid_upper(&client_temp_guid);
+                    let wire_key = core_guid_upper(&wire_guid);
                     let wire_already_present = !client_temp_guid.eq_ignore_ascii_case(&wire_guid)
-                        && list.iter().rev().any(|m| m.guid.eq_ignore_ascii_case(&wire_guid));
+                        && self
+                            .msg_index
+                            .per_chat
+                            .get(&chat_id)
+                            .and_then(|idx| idx.by_core_guid.get(&wire_key).copied())
+                            .is_some_and(|pos| {
+                                list.get(pos)
+                                    .is_some_and(|m| m.guid.eq_ignore_ascii_case(&wire_guid))
+                            });
                     if wire_already_present {
                         list.retain(|m| !m.guid.eq_ignore_ascii_case(&client_temp_guid));
-                    } else if let Some(msg) = list.iter_mut().rev().find(|m| {
-                        m.guid.eq_ignore_ascii_case(&client_temp_guid)
-                            || m.guid.eq_ignore_ascii_case(&wire_guid)
-                    }) {
-                        msg.guid = wire_guid;
-                        if msg.delivery == DeliveryStatus::Sending {
-                            msg.delivery = DeliveryStatus::Sent;
+                        self.msg_index.rebuild_chat(&chat_id, list);
+                    } else {
+                        let found_pos = self
+                            .msg_index
+                            .per_chat
+                            .get(&chat_id)
+                            .and_then(|idx| {
+                                idx.by_core_guid
+                                    .get(&temp_key)
+                                    .or_else(|| idx.by_core_guid.get(&wire_key))
+                                    .copied()
+                            })
+                            .filter(|&pos| {
+                                list.get(pos).is_some_and(|m| {
+                                    m.guid.eq_ignore_ascii_case(&client_temp_guid)
+                                        || m.guid.eq_ignore_ascii_case(&wire_guid)
+                                })
+                            })
+                            .or_else(|| {
+                                list.iter().rposition(|m| {
+                                    m.guid.eq_ignore_ascii_case(&client_temp_guid)
+                                        || m.guid.eq_ignore_ascii_case(&wire_guid)
+                                })
+                            });
+                        if let Some(pos) = found_pos {
+                            list[pos].guid = wire_guid.clone();
+                            if list[pos].delivery == DeliveryStatus::Sending {
+                                list[pos].delivery = DeliveryStatus::Sent;
+                            }
+                            if let Some(idx) = self.msg_index.per_chat.get_mut(&chat_id) {
+                                if temp_key != wire_key {
+                                    idx.by_core_guid.remove(&temp_key);
+                                }
+                                idx.by_core_guid.insert(wire_key.clone(), pos);
+                                if pos == 0 {
+                                    idx.first_guid = Some(wire_guid.clone());
+                                }
+                                if pos + 1 == list.len() {
+                                    idx.last_guid = Some(wire_guid);
+                                }
+                            }
+                            if temp_key != wire_key {
+                                self.msg_index.global_chat_hint.remove(&temp_key);
+                            }
+                            self.msg_index
+                                .global_chat_hint
+                                .insert(wire_key, chat_id.clone());
                         }
                     }
                     self.bump_chat_revision(&chat_id);
@@ -730,8 +974,23 @@ impl UiState {
                 error: _,
             } => {
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
-                    if let Some(msg) = list.iter_mut().rev().find(|m| m.guid == guid) {
-                        msg.delivery = DeliveryStatus::Failed;
+                    self.msg_index.sync_chat(&chat_id, list);
+                    let key = core_guid_upper(&guid);
+                    let found_pos = self
+                        .msg_index
+                        .per_chat
+                        .get(&chat_id)
+                        .and_then(|idx| idx.by_core_guid.get(&key).copied())
+                        .filter(|&pos| {
+                            list.get(pos)
+                                .is_some_and(|m| m.guid.eq_ignore_ascii_case(&guid))
+                        })
+                        .or_else(|| {
+                            list.iter()
+                                .rposition(|m| m.guid.eq_ignore_ascii_case(&guid))
+                        });
+                    if let Some(pos) = found_pos {
+                        list[pos].delivery = DeliveryStatus::Failed;
                     }
                     self.bump_chat_revision(&chat_id);
                     self.data_revision = self.data_revision.wrapping_add(1);
@@ -743,10 +1002,15 @@ impl UiState {
                 is_typing,
                 expires_at_unix_ms,
             } => {
-                let entry = self.active_typers.entry(chat_id).or_default();
-                entry.retain(|(s, _)| s != &sender);
                 if is_typing {
+                    let entry = self.active_typers.entry(chat_id).or_default();
+                    entry.retain(|(s, _)| s != &sender);
                     entry.push((sender, expires_at_unix_ms));
+                } else if let Some(entry) = self.active_typers.get_mut(&chat_id) {
+                    entry.retain(|(s, _)| s != &sender);
+                    if entry.is_empty() {
+                        self.active_typers.remove(&chat_id);
+                    }
                 }
             }
             BackendEvent::AttachmentProgress {
@@ -754,7 +1018,7 @@ impl UiState {
                 fraction,
                 ..
             } => {
-                if fraction < 0.0 {
+                if !fraction.is_finite() || fraction < 0.0 {
                     self.downloading_attachments.remove(&attachment_guid);
                     self.auto_download_requested.remove(&attachment_guid);
                 } else if fraction >= 1.0 {
@@ -773,21 +1037,81 @@ impl UiState {
                 self.auto_download_requested.remove(&attachment_guid);
                 let path_str = local_path.to_string_lossy().into_owned();
                 let target_msg = extract_core_guid(&msg_guid);
+                let target_key = target_msg.to_ascii_uppercase();
                 let mut touched_chats: Vec<String> = Vec::new();
+                let mut checked_hint: Option<String> = None;
+
+                // Fast O(1) path via global message -> chat hint + per-chat index.
+                if let Some(hint_cid) = self.msg_index.global_chat_hint.get(&target_key).cloned() {
+                    if let Some(list) = self.messages_by_chat.get_mut(&hint_cid) {
+                        self.msg_index.sync_chat(&hint_cid, list);
+                        if let Some(pos) = self
+                            .msg_index
+                            .per_chat
+                            .get(&hint_cid)
+                            .and_then(|idx| idx.by_core_guid.get(&target_key).copied())
+                            && let Some(msg) = list.get_mut(pos)
+                            && extract_core_guid(&msg.guid).eq_ignore_ascii_case(target_msg)
+                        {
+                            if let Some(att) = msg
+                                .attachments
+                                .iter_mut()
+                                .find(|a| a.guid == attachment_guid)
+                            {
+                                att.local_path = Some(path_str.clone());
+                                touched_chats.push(hint_cid.clone());
+                            }
+                            checked_hint = Some(hint_cid);
+                        }
+                    } else {
+                        self.msg_index.global_chat_hint.remove(&target_key);
+                    }
+                }
+
+                // Only scan chats that were directly mutated outside apply_backend_event
+                // (or all chats if the hint missed).
                 for (cid, list) in self.messages_by_chat.iter_mut() {
-                    if let Some(msg) = list
-                        .iter_mut()
-                        .rev()
-                        .find(|m| extract_core_guid(&m.guid).eq_ignore_ascii_case(target_msg))
-                    {
-                        if let Some(att) = msg
-                            .attachments
-                            .iter_mut()
-                            .find(|a| a.guid == attachment_guid)
+                    if checked_hint.as_deref() == Some(cid.as_str()) {
+                        continue;
+                    }
+                    let index_fresh = self
+                        .msg_index
+                        .per_chat
+                        .get(cid)
+                        .is_some_and(|idx| idx.is_fresh(list));
+                    if index_fresh && checked_hint.is_some() {
+                        continue;
+                    }
+                    if index_fresh {
+                        let Some(pos) = self
+                            .msg_index
+                            .per_chat
+                            .get(cid)
+                            .and_then(|idx| idx.by_core_guid.get(&target_key).copied())
+                        else {
+                            continue;
+                        };
+                        if let Some(msg) = list.get_mut(pos)
+                            && extract_core_guid(&msg.guid).eq_ignore_ascii_case(target_msg)
+                            && let Some(att) = msg
+                                .attachments
+                                .iter_mut()
+                                .find(|a| a.guid == attachment_guid)
                         {
                             att.local_path = Some(path_str.clone());
                             touched_chats.push(cid.clone());
                         }
+                    } else if let Some(msg) = list
+                        .iter_mut()
+                        .rev()
+                        .find(|m| extract_core_guid(&m.guid).eq_ignore_ascii_case(target_msg))
+                        && let Some(att) = msg
+                            .attachments
+                            .iter_mut()
+                            .find(|a| a.guid == attachment_guid)
+                    {
+                        att.local_path = Some(path_str.clone());
+                        touched_chats.push(cid.clone());
                     }
                 }
                 for cid in touched_chats {
@@ -811,16 +1135,18 @@ impl UiState {
             }
             BackendEvent::GroupMetadataUpdated { chat } => {
                 let chat_id = chat.id.clone();
-                if let Some(existing) = self.chats.iter_mut().find(|c| c.id == chat.id) {
-                    *existing = chat;
+                if let Some(idx) = self.chats.iter().position(|c| c.id == chat.id) {
+                    let ts_changed = self.chats[idx].last_message_ns != chat.last_message_ns;
+                    self.chats[idx] = chat;
+                    if ts_changed {
+                        reposition_chat_sorted(&mut self.chats, idx);
+                    }
                 } else {
-                    self.chats.insert(0, chat);
+                    let pos = self
+                        .chats
+                        .partition_point(|existing| cmp_chat_order(existing, &chat).is_le());
+                    self.chats.insert(pos, chat);
                 }
-                self.chats.sort_by(|a, b| {
-                    b.last_message_ns
-                        .cmp(&a.last_message_ns)
-                        .then_with(|| a.id.cmp(&b.id))
-                });
                 if self.selected_chat_id.is_none() && !self.composing_new_chat {
                     self.selected_chat_id = Some(chat_id.clone());
                 }
@@ -1051,14 +1377,18 @@ pub fn preview_for_message(msg: &MessageItem) -> String {
         }
     }
     if let Some(text) = msg.text.as_deref() {
-        let cleaned = text.replace('\u{FFFC}', "");
-        let trimmed = cleaned.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
+        if text.contains('\u{FFFC}') {
+            let cleaned = text.replace('\u{FFFC}', "");
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        } else {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
         }
-    }
-    if msg.is_audio_message {
-        return "Audio Message".to_owned();
     }
     if let Some(att) = msg.attachments.first() {
         let mime = att.mime_type.as_deref().unwrap_or("");

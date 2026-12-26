@@ -143,7 +143,7 @@ impl MockBackend {
     pub fn alice_photo_path(&self) -> PathBuf {
         self.inner
             .lock()
-            .expect("mock lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .alice_photo_path
             .clone()
     }
@@ -152,7 +152,7 @@ impl MockBackend {
     pub fn group_photo_path(&self) -> PathBuf {
         self.inner
             .lock()
-            .expect("mock lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .group_photo_path
             .clone()
     }
@@ -161,7 +161,7 @@ impl MockBackend {
     pub fn played_receipts_sent(&self) -> Vec<(String, String)> {
         self.inner
             .lock()
-            .expect("mock lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .played_receipts_sent
             .clone()
     }
@@ -173,7 +173,7 @@ impl MockBackend {
         peer_handle: &str,
         kind: FaceTimeCallKind,
     ) -> String {
-        let mut inner = self.inner.lock().expect("mock lock poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.next_seq += 1;
         let call_uuid = format!("MOCK-FT-IN-{:06}", inner.next_seq);
         let norm_peer = normalize_handle(peer_handle);
@@ -204,7 +204,7 @@ impl MockBackend {
 
     /// Push a fresh pair of synthetic RGBA8 video frames if a mock FaceTime video call is active.
     pub fn emit_mock_video_frames(&self) -> bool {
-        let mut inner = self.inner.lock().expect("mock lock poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(call) = inner.active_facetime_call.clone() else {
             return false;
         };
@@ -245,7 +245,7 @@ impl Default for MockBackend {
 
 impl BackendHandle for MockBackend {
     fn send(&self, cmd: BackendCommand) {
-        let mut inner = self.inner.lock().expect("mock lock poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match cmd {
             BackendCommand::SetActivityHint { .. } | BackendCommand::Shutdown => {}
 
@@ -1199,7 +1199,7 @@ impl BackendHandle for MockBackend {
     }
 
     fn request_chat_history(&self, chat_id: &str) {
-        let inner = self.inner.lock().expect("mock lock poisoned");
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let messages = inner.messages.get(chat_id).cloned().unwrap_or_default();
         self.emit(BackendEvent::ChatMessagesLoaded {
             chat_id: chat_id.to_owned(),
@@ -2253,7 +2253,8 @@ pub fn write_demo_png(
             let fx = x as f32 / width.max(1) as f32;
             let (r, g, b) = if !trace_variant {
                 // Northern lights sunset & crystalline glass ribbon
-                let wave = ((fx * 6.28318 * 1.4 + fy * 2.5).sin() * 0.5 + 0.5).powf(1.6);
+                let wave =
+                    ((fx * std::f32::consts::TAU * 1.4 + fy * 2.5).sin() * 0.5 + 0.5).powf(1.6);
                 let glow = (1.0 - ((fx - 0.65).powi(2) + (fy - 0.35).powi(2)).sqrt() * 1.6)
                     .clamp(0.0, 1.0);
                 let r = (24.0 + 185.0 * glow + 75.0 * fy * (1.0 - fx) + 45.0 * wave).clamp(0.0, 255.0);

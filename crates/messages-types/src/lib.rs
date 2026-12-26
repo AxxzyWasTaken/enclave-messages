@@ -730,4 +730,178 @@ mod tests {
             Some("Direct")
         );
     }
+
+    #[test]
+    fn ui_state_message_index_older_edit_preview_typing_cleanup_and_nan_progress() {
+        let mut state = UiState::new();
+        let chat_id = "mailto:alice@example.com";
+        let mk_msg = |guid: &str, ts: u64, text: &str, att: Option<&str>| MessageItem {
+            guid: guid.to_owned(),
+            chat_id: chat_id.to_owned(),
+            sender: chat_id.to_owned(),
+            is_from_me: false,
+            text: Some(text.to_owned()),
+            subject: None,
+            rich_runs: Vec::new(),
+            timestamp_ns: Some(ts),
+            verified_pq3: true,
+            reply_to_guid: None,
+            effect: None,
+            is_audio_message: false,
+            audio_peaks: None,
+            attachments: att
+                .map(|a| {
+                    vec![StoredAttachment {
+                        guid: a.to_owned(),
+                        filename: Some("pic.jpg".to_owned()),
+                        mime_type: Some("image/jpeg".to_owned()),
+                        ..Default::default()
+                    }]
+                })
+                .unwrap_or_default(),
+            balloon: None,
+            link_preview_image_path: None,
+            active_reactions: Vec::new(),
+            edits: Vec::new(),
+            unsent: false,
+            delivery: DeliveryStatus::Delivered,
+            read_by: Vec::new(),
+        };
+
+        state.apply_backend_event(BackendEvent::InitialSnapshot {
+            self_handle: Some("mailto:me@example.com".to_owned()),
+            chats: vec![ChatSummary {
+                id: chat_id.to_owned(),
+                display_title: "Alice".to_owned(),
+                participants: vec![chat_id.to_owned()],
+                is_group: false,
+                group_id: None,
+                group_version: 0,
+                group_photo_path: None,
+                last_message_ns: Some(200),
+                last_preview: "Newest message".to_owned(),
+                unread_count: 0,
+                encryption: EncryptionTier::Pq3Tetra,
+                peer_devices: Vec::new(),
+            }],
+            active_chat_messages: Some((
+                chat_id.to_owned(),
+                vec![
+                    mk_msg("MSG-100", 100, "Older message", Some("ATT-100")),
+                    mk_msg("MSG-200", 200, "Newest message", None),
+                ],
+            )),
+            contacts: std::collections::HashMap::new(),
+            connection: ConnectionState::Connecting,
+            doctor: DoctorReport::default(),
+        });
+
+        // 1. O(1) lookup works for direct and Apple-prefixed GUIDs.
+        assert_eq!(
+            state
+                .message_by_guid(chat_id, "r:0:0:12:msg-100")
+                .and_then(|m| m.text.as_deref()),
+            Some("Older message")
+        );
+
+        // 2. Editing an older message must NOT overwrite chat.last_preview!
+        state.apply_backend_event(BackendEvent::MessageUpserted {
+            chat_id: chat_id.to_owned(),
+            message: mk_msg("MSG-100", 100, "Older message (edited)", Some("ATT-100")),
+            is_new_incoming: false,
+        });
+        assert_eq!(state.chats[0].last_preview, "Newest message");
+        assert_eq!(
+            state
+                .message_by_guid(chat_id, "MSG-100")
+                .and_then(|m| m.text.as_deref()),
+            Some("Older message (edited)")
+        );
+
+        // 3. Direct optimistic append (as done by composer.rs) stays O(1)-searchable and confirms cleanly.
+        state
+            .messages_by_chat
+            .get_mut(chat_id)
+            .unwrap()
+            .push(mk_msg("TEMP-OPT-1", 300, "Optimistic", None));
+        assert_eq!(
+            state
+                .message_by_guid(chat_id, "TEMP-OPT-1")
+                .and_then(|m| m.text.as_deref()),
+            Some("Optimistic")
+        );
+        state.apply_backend_event(BackendEvent::MessageSendConfirmed {
+            chat_id: chat_id.to_owned(),
+            client_temp_guid: "TEMP-OPT-1".to_owned(),
+            wire_guid: "WIRE-300".to_owned(),
+        });
+        assert!(state.message_by_guid(chat_id, "TEMP-OPT-1").is_none());
+        assert_eq!(
+            state
+                .message_by_guid(chat_id, "WIRE-300")
+                .and_then(|m| m.text.as_deref()),
+            Some("Optimistic")
+        );
+
+        // 4. Case-insensitive MessageSendFailed marks the message Failed.
+        state.apply_backend_event(BackendEvent::MessageSendFailed {
+            chat_id: chat_id.to_owned(),
+            guid: "wire-300".to_owned(),
+            error: "network error".to_owned(),
+        });
+        assert_eq!(
+            state.message_by_guid(chat_id, "WIRE-300").map(|m| m.delivery),
+            Some(DeliveryStatus::Failed)
+        );
+
+        // 5. AttachmentReady updates the indexed message via global_chat_hint.
+        state.apply_backend_event(BackendEvent::AttachmentReady {
+            msg_guid: "MSG-100".to_owned(),
+            attachment_guid: "ATT-100".to_owned(),
+            local_path: std::path::PathBuf::from("/tmp/pic.jpg"),
+        });
+        assert_eq!(
+            state
+                .message_by_guid(chat_id, "MSG-100")
+                .and_then(|m| m.attachments.first())
+                .and_then(|a| a.local_path.as_deref()),
+            Some("/tmp/pic.jpg")
+        );
+
+        // 6. PeerTyping removes empty chat key when typer stops typing (zero idle repaint polling).
+        state.apply_backend_event(BackendEvent::PeerTyping {
+            chat_id: chat_id.to_owned(),
+            sender: chat_id.to_owned(),
+            is_typing: true,
+            expires_at_unix_ms: u64::MAX,
+        });
+        assert!(state.active_typers.contains_key(chat_id));
+        state.apply_backend_event(BackendEvent::PeerTyping {
+            chat_id: chat_id.to_owned(),
+            sender: chat_id.to_owned(),
+            is_typing: false,
+            expires_at_unix_ms: u64::MAX,
+        });
+        assert!(!state.active_typers.contains_key(chat_id));
+
+        // 7. AttachmentProgress handles NaN/Inf safely without storing NaN into state.
+        state.apply_backend_event(BackendEvent::AttachmentProgress {
+            msg_guid: "MSG-100".to_owned(),
+            attachment_guid: "ATT-100".to_owned(),
+            fraction: 0.5,
+        });
+        assert_eq!(state.downloading_attachments.get("ATT-100"), Some(&0.5));
+        state.apply_backend_event(BackendEvent::AttachmentProgress {
+            msg_guid: "MSG-100".to_owned(),
+            attachment_guid: "ATT-100".to_owned(),
+            fraction: f32::NAN,
+        });
+        assert!(!state.downloading_attachments.contains_key("ATT-100"));
+        state.apply_backend_event(BackendEvent::AttachmentProgress {
+            msg_guid: "MSG-100".to_owned(),
+            attachment_guid: "ATT-100".to_owned(),
+            fraction: f32::INFINITY,
+        });
+        assert!(!state.downloading_attachments.contains_key("ATT-100"));
+    }
 }

@@ -2,14 +2,38 @@
 //! (`xclip` / `xsel`), serialized and deadline-bounded so the UI thread never blocks or races.
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum UTF-8 clipboard text size accepted on paste (`4 MiB`).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Hard deadline for reading from external clipboard helpers so a stalled owner cannot hang the UI.
 pub const CLIPBOARD_PASTE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Hard deadline for reaping external clipboard copy helpers so a hung display server never stalls the worker.
+const CLIPBOARD_COPY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_child_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(rem.min(Duration::from_millis(2)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
 
 /// Normalize pasted text line endings (`\r\n` and `\r` -> `\n`) and strip stray
 /// non-whitespace control characters while preserving `\n` and `\t`.
@@ -44,14 +68,16 @@ pub fn run_copy_command(program: &str, args: &[&str], text: &str) -> bool {
     else {
         return false;
     };
+    let deadline = Instant::now() + CLIPBOARD_COPY_TIMEOUT;
     if let Some(mut stdin) = child.stdin.take() {
         if stdin.write_all(text.as_bytes()).is_err() {
             let _ = child.kill();
             let _ = child.wait();
             return false;
         }
+        drop(stdin);
     }
-    child.wait().is_ok_and(|s| s.success())
+    wait_child_until(&mut child, deadline).is_some_and(|s| s.success())
 }
 
 /// Read bounded stdout bytes from `cmd` with a hard `timeout` deadline, killing and reaping
@@ -61,6 +87,7 @@ pub fn read_bounded_stdout_with_timeout(
     max_bytes: usize,
     timeout: Duration,
 ) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -74,14 +101,15 @@ pub fn read_bounded_stdout_with_timeout(
         .spawn(move || {
             let mut buf = Vec::new();
             let ok = stdout
-                .take((max_bytes + 1) as u64)
+                .take((max_bytes.saturating_add(1)) as u64)
                 .read_to_end(&mut buf)
                 .is_ok();
             let _ = tx.send((ok, buf));
         });
-    match rx.recv_timeout(timeout) {
+    let wait_rem = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(wait_rem) {
         Ok((true, buf)) if !buf.is_empty() && buf.len() <= max_bytes => {
-            let status = child.wait().ok()?;
+            let status = wait_child_until(&mut child, deadline)?;
             status.success().then_some(buf)
         }
         _ => {
@@ -240,6 +268,15 @@ mod tests {
             read_bounded_stdout_with_timeout(&mut slow, 1024, Duration::from_millis(80));
         assert_eq!(timed_out, None);
         assert!(start.elapsed() < Duration::from_secs(2));
+
+        // Verify a child that outputs bytes, closes stdout early, then hangs is ALSO killed at deadline.
+        let mut hang_after_close = Command::new("sh");
+        hang_after_close.args(["-c", "printf hello; exec 1>&-; sleep 5"]);
+        let start2 = std::time::Instant::now();
+        let timed_out2 =
+            read_bounded_stdout_with_timeout(&mut hang_after_close, 1024, Duration::from_millis(80));
+        assert_eq!(timed_out2, None);
+        assert!(start2.elapsed() < Duration::from_secs(2));
 
         let _ = std::fs::remove_file(&tmp);
     }
