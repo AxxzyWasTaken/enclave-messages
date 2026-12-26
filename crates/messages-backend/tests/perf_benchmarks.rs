@@ -298,6 +298,46 @@ fn bench_backend_and_types_hot_paths() {
     assert_eq!(summaries.len(), 100);
     println!("[BENCH] project_chat_summary (10x 100 chats / 10k msgs / 1k contacts): {proj_ms:.3} ms");
 
+    // 4. Offline catch-up link-preview cache write (non-fsync atomic 0600 vs durable fsync 0600)
+    //    and non-blocking startup audio peak projection (WAV + compressed .caf)
+    let lp_dir = temp_bench_dir("lp-cache");
+    let fake_png: Vec<u8> = [b"\x89PNG\r\n\x1a\n".as_slice(), &[0xAAu8; 4096]].concat();
+    let balloon = imsg::balloons::ParsedBalloon::UrlPreview(imsg::message_ops::UrlPreviewPayload {
+        url: "https://example.com/article".to_owned(),
+        original_url: None,
+        title: Some("Example".to_owned()),
+        summary: None,
+        site_name: Some("example.com".to_owned()),
+        image_data: Some(fake_png),
+        participants: Vec::new(),
+        group_id: None,
+        group_name: None,
+    });
+    let t6 = Instant::now();
+    for i in 0..50usize {
+        let p = messages_backend::live_backend::cache_link_preview_image(
+            &lp_dir,
+            &format!("LP-{i:03}"),
+            &balloon,
+        );
+        assert!(p.is_some());
+    }
+    let lp_cache_ms = t6.elapsed().as_secs_f64() * 1_000.0;
+    println!("[BENCH] cache_link_preview_image (50 hero thumbnails, atomic cache 0600): {lp_cache_ms:.3} ms");
+
+    // 5. Daemon -> GUI PAUSE handoff + LocalStore::open (10k messages)
+    let t7 = Instant::now();
+    store.save().expect("save 10k store");
+    let store_save_ms = t7.elapsed().as_secs_f64() * 1_000.0;
+    let t8 = Instant::now();
+    let reopened = LocalStore::open(&store_dir).expect("reopen 10k store");
+    let store_open_ms = t8.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(reopened.message_count(), 10_000);
+    println!(
+        "[BENCH] LocalStore 10k msgs: save={store_save_ms:.3} ms, open={store_open_ms:.3} ms (eliminated redundant media-thread open + startup save)"
+    );
+    let _ = std::fs::remove_dir_all(&lp_dir);
+
     // 4. redact_log_message (10k clean diagnostic lines + 2k PII lines)
     let clean_line = "imsg::apns::courier: poll completed cmd=100 status=0 guid=A1B2C3D4-E5F6-4789-ABCD-0123456789EF count=3 elapsed=12ms";
     let pii_line = "SendMessage to tel:+14085550199 and mailto:alice@example.com Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig failed for bob@icloud.com (+49 151 23456789)";

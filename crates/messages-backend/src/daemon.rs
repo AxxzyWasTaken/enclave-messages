@@ -27,9 +27,12 @@ use crate::desktop::{
 };
 use crate::diagnostics::guid_prefix;
 use crate::live_backend::{
+    APNS_BURST_POLL_SLICE, APNS_BURST_QUIET_THRESHOLD, APNS_POST_CONNECT_BURST_WINDOW,
     CourierBundle, DEVICE_TARGET_CACHE_TTL, KEEPALIVE_INTERVAL, MESSENGER_STATE_FILENAME,
-    append_redacted_wire_error, base64_encode_standard, cache_insert_device_targets, file_sig,
-    has_courier_credentials, hex_encode, is_handle_in_set, load_self_aliases,
+    PEER_TARGETS_CACHE_FILENAME, PeerTargetsCache, append_redacted_wire_error,
+    base64_encode_standard, cache_insert_device_targets, file_sig,
+    filter_receipt_targets_for_sender, has_courier_credentials, hex_encode, is_handle_in_set,
+    is_peer_key_verification_error, load_self_aliases, merge_incoming_apns_with_existing,
     normalize_timestamp_ns, now_unix_ns, now_unix_secs, open_courier_bundle,
     open_local_store_resilient, preview_for_stored_message, resolve_handle_opt,
     resolve_incoming_chat_id_for_store, resolve_state_dir,
@@ -38,6 +41,9 @@ use crate::live_backend::{
 
 /// Exclusive `flock` lock file held by the GUI (`LiveImsgBackend`) for its entire lifetime.
 pub const GUI_ACTIVE_LOCK_FILENAME: &str = "gui_active.lock";
+/// Exclusive `flock` lock file serializing ownership of `store.json`, `messenger_state.json`,
+/// and the live APNs courier session between the GUI and the background daemon.
+pub const SESSION_LOCK_FILENAME: &str = "session.lock";
 /// Exclusive non-blocking `flock` lock file ensuring only one daemon runs per state directory.
 pub const DAEMON_LOCK_FILENAME: &str = "daemon.lock";
 /// Mode-`0600` Unix domain control socket for GUI <-> daemon handoff and status queries.
@@ -47,7 +53,11 @@ const PAUSE_READ_TIMEOUT: Duration = Duration::from_millis(5_000);
 const CTL_IO_TIMEOUT: Duration = Duration::from_millis(200);
 const CTL_SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const PAUSE_WAIT_SLICE: Duration = Duration::from_secs(2);
-const APNS_POLL_SLICE: Duration = Duration::from_secs(1);
+/// Idle APNs socket read timeout while daemon is connected.
+/// Kept at 200ms so GUI `PAUSE` handoff completes in ~100ms average / <= 200ms worst-case
+/// without interrupting `poll_messages_with_signer` mid-batch via signals (zero EINTR message loss)
+/// and with negligible idle CPU (~5 wakeups/sec).
+const APNS_POLL_SLICE: Duration = Duration::from_millis(200);
 const STORE_FLUSH_DEBOUNCE: Duration = Duration::from_millis(500);
 const STORE_FLUSH_MAX_DELAY: Duration = Duration::from_secs(5);
 const UNCONFIGURED_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -200,20 +210,24 @@ fn read_line_bounded<R: io::Read>(reader: &mut R, max_bytes: usize) -> io::Resul
 ///
 /// Acquiring this guard:
 /// 1. Takes an exclusive `flock(LOCK_EX)` on `<state_dir>/gui_active.lock` (`0600`).
-/// 2. If `<state_dir>/daemon.ctl` exists, sends `"PAUSE\n"` and waits up to 2.5s for `"PAUSED\n"`
-///    so the background sync daemon flushes `store.json` (including PQ3/Tetra ratchets) and closes
-///    its APNs socket before the GUI opens `LocalStore` or connects to APNs.
+/// 2. If `<state_dir>/daemon.ctl` exists, sends `"PAUSE\n"` and waits up to 5s (`PAUSE_READ_TIMEOUT`)
+///    for `"PAUSED\n"` so the background sync daemon flushes `store.json` + `messenger_state.json`
+///    and closes its APNs socket before the GUI opens `LocalStore` or connects to APNs.
+/// 3. Takes an exclusive `flock(LOCK_EX)` on `<state_dir>/session.lock` (`0600`) so even if a
+///    daemon RPC overruns `PAUSE_READ_TIMEOUT`, the GUI NEVER opens `store.json` or
+///    `messenger_state.json` concurrently with the daemon (strict mutual exclusion on PQ3 ratchets).
 ///
-/// Dropping this guard releases `gui_active.lock` first, then sends a best-effort `"RESUME\n"`
-/// nudge to `daemon.ctl` so any paused daemon wakes immediately. If the GUI crashes, the kernel
-/// automatically releases `gui_active.lock` and the daemon resumes cleanly on its next check.
+/// Dropping this guard releases `session.lock` and `gui_active.lock` first, then sends a
+/// best-effort `"RESUME\n"` nudge to `daemon.ctl` so any paused daemon wakes immediately. If the
+/// GUI crashes, the kernel automatically releases both locks and the daemon resumes cleanly.
 pub struct GuiLeaseGuard {
     state_dir: PathBuf,
+    session_lock: Option<File>,
     lock_file: Option<File>,
 }
 
 impl GuiLeaseGuard {
-    /// Acquire the GUI lease and pause any active background daemon for `state_dir`.
+    /// Acquire the GUI lease, pause any active background daemon, and take exclusive session ownership.
     pub fn acquire(state_dir: &Path) -> Option<Self> {
         let lock_path = state_dir.join(GUI_ACTIVE_LOCK_FILENAME);
         let file = match open_lock_file_0600(&lock_path) {
@@ -230,8 +244,26 @@ impl GuiLeaseGuard {
 
         request_daemon_pause(state_dir);
 
+        let session_path = state_dir.join(SESSION_LOCK_FILENAME);
+        let session_lock = match open_lock_file_0600(&session_path) {
+            Ok(sf) => match flock_ex_blocking(&sf) {
+                Ok(()) => Some(sf),
+                Err(err) => {
+                    // Keep `gui_active.lock` held so the daemon stays paused rather than resuming concurrently.
+                    log::warn!("Failed to lock {}: {err}", session_path.display());
+                    None
+                }
+            },
+            Err(err) => {
+                // Keep `gui_active.lock` held so the daemon stays paused rather than resuming concurrently.
+                log::warn!("Failed to open {}: {err}", session_path.display());
+                None
+            }
+        };
+
         Some(Self {
             state_dir: state_dir.to_path_buf(),
+            session_lock,
             lock_file: Some(file),
         })
     }
@@ -239,7 +271,11 @@ impl GuiLeaseGuard {
 
 impl Drop for GuiLeaseGuard {
     fn drop(&mut self) {
-        // Release the exclusive flock FIRST so the daemon sees gui_active.lock free immediately.
+        // Release session ownership and gui_active.lock FIRST so the daemon can resume immediately.
+        if let Some(sf) = self.session_lock.take() {
+            flock_unlock(&sf);
+            drop(sf);
+        }
         if let Some(file) = self.lock_file.take() {
             flock_unlock(&file);
             drop(file);
@@ -418,9 +454,15 @@ struct ActiveDaemonState {
     ui_prefs_sig: Option<(Option<SystemTime>, u64)>,
     self_handle: Option<String>,
     self_aliases: HashSet<String>,
+    peer_targets_cache: PeerTargetsCache,
+    peer_targets_dirty: bool,
+    peer_cache_seeded_from_disk: bool,
     device_target_cache: HashMap<String, (Instant, Vec<DeviceTarget>)>,
     bundle: Option<CourierBundle>,
+    apns_burst_until: Option<Instant>,
+    apns_burst_quiet_polls: u8,
     store_dirty: bool,
+    messenger_state_dirty: bool,
     first_dirty_at: Option<Instant>,
     last_mutation_at: Option<Instant>,
     reconnect_attempt: u32,
@@ -430,6 +472,7 @@ struct ActiveDaemonState {
 
 impl Drop for ActiveDaemonState {
     fn drop(&mut self) {
+        self.drain_pending_before_drop(false, None);
         self.flush_now();
         self.bundle = None;
         if let Some(ephemeral_dir) = self.ephemeral_store_dir.take() {
@@ -445,6 +488,9 @@ impl ActiveDaemonState {
             log::warn!("Daemon failed to load contacts.json: {err}; starting empty");
             ContactsStore::empty(state_dir)
         });
+        let peer_targets_cache = PeerTargetsCache::load(state_dir);
+        let mut device_target_cache = HashMap::new();
+        peer_targets_cache.warm_device_target_cache(&mut device_target_cache, now_unix_secs());
         let ui_prefs_sig = file_sig(&ui_prefs_path(state_dir));
         let ui_prefs = load_ui_prefs(state_dir);
         let notifier = DesktopNotifier::from_prefs(&ui_prefs);
@@ -461,9 +507,15 @@ impl ActiveDaemonState {
             ui_prefs_sig,
             self_handle,
             self_aliases,
-            device_target_cache: HashMap::new(),
+            peer_targets_cache,
+            peer_targets_dirty: false,
+            peer_cache_seeded_from_disk: false,
+            device_target_cache,
             bundle: None,
+            apns_burst_until: None,
+            apns_burst_quiet_polls: APNS_BURST_QUIET_THRESHOLD,
             store_dirty: false,
+            messenger_state_dirty: false,
             first_dirty_at: None,
             last_mutation_at: None,
             reconnect_attempt: 0,
@@ -493,6 +545,9 @@ impl ActiveDaemonState {
     }
 
     fn flush_if_due(&mut self) {
+        if self.messenger_state_dirty {
+            self.flush_messenger_state_now();
+        }
         if !self.store_dirty {
             return;
         }
@@ -513,23 +568,123 @@ impl ActiveDaemonState {
     /// state while guaranteeing every real ratchet/counter mutation is flushed immediately).
     fn flush_messenger_state_now(&mut self) {
         if let Some(bundle) = self.bundle.as_mut() {
-            if let Err(err) = save_messenger_state_if_changed(
+            match save_messenger_state_if_changed(
                 &self.state_dir,
                 &bundle.messenger,
                 &mut bundle.last_persisted_state_sha256,
             ) {
-                log::warn!(
-                    "Daemon failed to persist {}: {err}",
-                    MESSENGER_STATE_FILENAME
-                );
+                Ok(_) => {
+                    self.messenger_state_dirty = false;
+                }
+                Err(err) => {
+                    self.messenger_state_dirty = true;
+                    log::warn!(
+                        "Daemon failed to persist {}: {err}",
+                        MESSENGER_STATE_FILENAME
+                    );
+                }
             }
         }
     }
 
-    /// Persist `messenger_state.json` atomically and save `store.json` when dirty.
+    fn enter_apns_burst_mode(&mut self) {
+        self.apns_burst_until = Some(Instant::now() + APNS_POST_CONNECT_BURST_WINDOW);
+        self.apns_burst_quiet_polls = 0;
+    }
+
+    fn in_apns_burst_mode(&self) -> bool {
+        self.apns_burst_until
+            .is_some_and(|until| Instant::now() < until)
+            || self.apns_burst_quiet_polls < APNS_BURST_QUIET_THRESHOLD
+    }
+
+    fn flush_peer_targets_if_dirty(&mut self) {
+        if self.peer_targets_dirty {
+            if let Err(err) = self.peer_targets_cache.save(&self.state_dir) {
+                log::warn!("Daemon failed to persist {PEER_TARGETS_CACHE_FILENAME}: {err}");
+            } else {
+                self.peer_targets_dirty = false;
+            }
+        }
+    }
+
+    /// Drain any already-ACKed APNs notifications still queued inside
+    /// `Messenger::pending_notifications` (e.g. arrived during a `query_devices` RPC)
+    /// BEFORE flushing and dropping `self.bundle` on PAUSE, transport drop, or shutdown.
+    ///
+    /// Uses `Duration::ZERO` (zero new socket reads) and skips optional `c=101` receipt RPCs.
+    /// When `allow_network_lookup` is `false` (dead socket or Drop), or once `network_budget`
+    /// elapses, passes `signer = None` so remaining queued notifications from cached peers
+    /// still decrypt instantaneously without blocking on `c=96` lookups or failing on a dead socket.
+    fn drain_pending_before_drop(
+        &mut self,
+        allow_network_lookup: bool,
+        network_budget: Option<Duration>,
+    ) {
+        let mut use_signer = allow_network_lookup;
+        let deadline = network_budget.map(|d| Instant::now() + d);
+        for _ in 0..32 {
+            let pending_before = self
+                .bundle
+                .as_ref()
+                .map_or(0, |b| b.messenger.pending_notification_count());
+            if pending_before == 0 {
+                break;
+            }
+            if use_signer && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                use_signer = false;
+            }
+            let drained = {
+                let Some(bundle) = self.bundle.as_mut() else {
+                    break;
+                };
+                let signer = IdSigningKey::Rsa {
+                    key: &bundle.ids_key,
+                    cert_der: &bundle.ids_cert,
+                };
+                let known = HashMap::new();
+                bundle.messenger.poll_messages_with_signer(
+                    Duration::ZERO,
+                    &known,
+                    use_signer.then_some(&signer),
+                )
+            };
+            match drained {
+                Ok(events) if !events.is_empty() => {
+                    let _ = self.process_events_with_pause_check(events, || true);
+                }
+                Ok(_) => {
+                    let pending_after = self
+                        .bundle
+                        .as_ref()
+                        .map_or(0, |b| b.messenger.pending_notification_count());
+                    if pending_after == 0 || pending_after >= pending_before {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    log::warn!("Daemon failed draining pending APNs notifications before drop: {err}");
+                    self.flush_messenger_state_now();
+                    // Transport failed during lookup; fall back to local cached peers only
+                    // so subsequent queued items from cached peers still decrypt cleanly.
+                    use_signer = false;
+                    let pending_after = self
+                        .bundle
+                        .as_ref()
+                        .map_or(0, |b| b.messenger.pending_notification_count());
+                    if pending_after == 0 || pending_after >= pending_before {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Persist `messenger_state.json` atomically, save dirty peer cache, and save `store.json` when dirty.
     /// Called on debounce expiry, before reconnect, before pause handoff, and on shutdown.
     fn flush_now(&mut self) {
         self.flush_messenger_state_now();
+        self.flush_peer_targets_if_dirty();
         if !self.store_dirty {
             return;
         }
@@ -554,6 +709,9 @@ impl ActiveDaemonState {
     }
 
     fn next_poll_slice(&self) -> Duration {
+        if self.in_apns_burst_mode() {
+            return APNS_BURST_POLL_SLICE;
+        }
         if !self.store_dirty {
             return APNS_POLL_SLICE;
         }
@@ -597,36 +755,47 @@ impl ActiveDaemonState {
                     &self.store,
                     &mut bundle,
                 );
-                let signer = IdSigningKey::Rsa {
-                    key: &bundle.ids_key,
-                    cert_der: &bundle.ids_cert,
-                };
-                if let Ok(targets) = bundle
-                    .messenger
-                    .query_devices(std::slice::from_ref(&handle), &signer)
-                {
-                    self.store.cache_peer_targets(&targets, now_unix_secs());
-                    self.mark_dirty();
+                // Seed `Messenger::peer_cache` instantaneously (< 1 ms, 0 network RTTs) from
+                // the shared persisted `peer_targets_cache.json` ONLY for fresh entries within
+                // `DEVICE_TARGET_CACHE_TTL` (5 min: covers GUI<->daemon handoffs & quick restarts
+                // without stale-key exposure after long idle periods), instead of blocking connect
+                // on a synchronous `c=96 query_devices` (which previously stalled up to 15s and
+                // could force GUI `PAUSE` to time out at 5s).
+                let now_s = now_unix_secs();
+                let known_peers = self
+                    .peer_targets_cache
+                    .known_peers_map(now_s, DEVICE_TARGET_CACHE_TTL.as_secs());
+                let seeded_from_disk = !known_peers.is_empty();
+                if seeded_from_disk {
+                    let _ = bundle
+                        .messenger
+                        .poll_messages_with_signer(Duration::ZERO, &known_peers, None);
                 }
                 self.bundle = Some(bundle);
+                self.peer_cache_seeded_from_disk = seeded_from_disk;
                 self.device_target_cache.clear();
+                self.peer_targets_cache
+                    .warm_device_target_cache(&mut self.device_target_cache, now_s);
                 self.reconnect_attempt = 0;
                 self.next_reconnect_at = None;
                 self.last_keepalive_at = Instant::now();
+                self.enter_apns_burst_mode();
                 log::info!("Daemon connected to APNs courier for {handle}");
                 true
             }
             Err(err) => {
                 log::warn!("Daemon APNs connect failed: {err}");
-                self.schedule_backoff();
+                self.schedule_backoff(false);
                 false
             }
         }
     }
 
-    fn schedule_backoff(&mut self) {
-        self.flush_messenger_state_now();
+    fn schedule_backoff(&mut self, socket_alive: bool) {
+        self.drain_pending_before_drop(socket_alive, socket_alive.then(|| Duration::from_secs(2)));
+        self.flush_now();
         self.bundle = None;
+        self.peer_cache_seeded_from_disk = false;
         self.device_target_cache.clear();
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         // Exponential backoff: 2s -> 4s -> 8s -> 16s -> 32s -> 60s.
@@ -639,20 +808,28 @@ impl ActiveDaemonState {
     }
 
     /// Snapshot state and attempt one fast in-place APNs reconnect before falling back to
-    /// exponential backoff. Returns `true` if still connected.
+    /// exponential backoff. Preserves `pending_notifications` across in-place reconnect so
+    /// unknown-sender messages can run live `c=96` lookups on the fresh socket instead of
+    /// failing on the dead courier. Returns `true` if still connected.
     fn handle_transport_drop(&mut self) -> bool {
         self.flush_now();
         if is_gui_active(&self.state_dir) {
             log::info!("GUI took lease before daemon APNs reconnect; dropping bundle");
+            self.drain_pending_before_drop(false, None);
+            self.flush_now();
             self.bundle = None;
+            self.peer_cache_seeded_from_disk = false;
             return false;
         }
         if let Some(bundle) = self.bundle.as_mut() {
             match bundle.messenger.reconnect(&mut bundle.lifecycle) {
                 Ok(token_changed) => {
                     if is_gui_active(&self.state_dir) {
-                        log::info!("GUI took lease during daemon APNs reconnect; dropping bundle");
+                        log::info!("GUI took lease during daemon APNs reconnect; draining cached peers and dropping bundle");
+                        self.drain_pending_before_drop(false, None);
+                        self.flush_now();
                         self.bundle = None;
+                        self.peer_cache_seeded_from_disk = false;
                         return false;
                     }
                     if token_changed {
@@ -670,6 +847,7 @@ impl ActiveDaemonState {
                     self.reconnect_attempt = 0;
                     self.next_reconnect_at = None;
                     self.last_keepalive_at = Instant::now();
+                    self.enter_apns_burst_mode();
                     log::info!("Daemon reconnected APNs courier in place");
                     return true;
                 }
@@ -678,7 +856,7 @@ impl ActiveDaemonState {
                 }
             }
         }
-        self.schedule_backoff();
+        self.schedule_backoff(false);
         false
     }
 
@@ -698,10 +876,10 @@ impl ActiveDaemonState {
         query_uris.sort();
         query_uris.dedup();
 
-        // Reuse cached targets within TTL to avoid repeated IDS queries during message bursts.
+        // Reuse cached targets within TTL and query ONLY missing/expired URIs in ONE RPC.
         let now = Instant::now();
-        let mut all_cached = !query_uris.is_empty();
         let mut cached_targets = Vec::new();
+        let mut missing_uris = Vec::new();
         for uri in &query_uris {
             if let Some((ts, devs)) = self.device_target_cache.get(uri) {
                 if now.saturating_duration_since(*ts) < DEVICE_TARGET_CACHE_TTL && !devs.is_empty()
@@ -710,10 +888,9 @@ impl ActiveDaemonState {
                     continue;
                 }
             }
-            all_cached = false;
-            break;
+            missing_uris.push(uri.clone());
         }
-        if all_cached {
+        if missing_uris.is_empty() {
             return Ok(cached_targets);
         }
 
@@ -725,9 +902,12 @@ impl ActiveDaemonState {
             key: &bundle.ids_key,
             cert_der: &bundle.ids_cert,
         };
-        let targets = bundle.messenger.query_devices(&query_uris, &signer)?;
-        self.store.cache_peer_targets(&targets, now_unix_secs());
+        let targets = bundle.messenger.query_devices(&missing_uris, &signer)?;
+        let now_s = now_unix_secs();
+        self.store.cache_peer_targets(&targets, now_s);
         if !targets.is_empty() {
+            self.peer_targets_cache.upsert_targets(&targets, now_s);
+            self.peer_targets_dirty = true;
             self.mark_dirty();
         }
         let mut by_uri: HashMap<String, Vec<DeviceTarget>> = HashMap::new();
@@ -740,13 +920,44 @@ impl ActiveDaemonState {
         for (u, devs) in by_uri {
             cache_insert_device_targets(&mut self.device_target_cache, u, now, devs);
         }
-        Ok(targets)
+        let mut seen_keys: HashSet<(Vec<u8>, String)> = cached_targets
+            .iter()
+            .map(|t| (t.push_token.clone(), normalize_handle(&t.participant)))
+            .collect();
+        for t in targets {
+            let key = (t.push_token.clone(), normalize_handle(&t.participant));
+            if seen_keys.insert(key) {
+                cached_targets.push(t);
+            }
+        }
+        Ok(cached_targets)
     }
 
     /// Process incoming APNs `ReceivedEvent`s. Returns the count of newly inserted messages.
+    #[cfg(test)]
     fn process_events(&mut self, events: Vec<ReceivedEvent>) -> u64 {
+        self.process_events_with_pause_check(events, || false)
+    }
+
+    /// Process incoming APNs `ReceivedEvent`s with a pause-abort predicate for deferred `c=101`
+    /// delivery receipts so GUI handoff is never stalled behind optional IDS queries.
+    fn process_events_with_pause_check<F>(
+        &mut self,
+        events: Vec<ReceivedEvent>,
+        mut pause_requested: F,
+    ) -> u64
+    where
+        F: FnMut() -> bool,
+    {
+        // CRITICAL PQ3/Tetra/NGM-EC DURABILITY BARRIER:
+        // Flush `messenger_state.json` atomically ONCE upfront before any `c=101` receipt
+        // lookup or notification so every ACKed packet's ratchet state is immediately durable.
+        self.flush_messenger_state_now();
+
         let mut mutated = false;
         let mut new_msgs = 0u64;
+        let mut needs_peer_cache_purge_reconnect = false;
+        let mut pending_receipts: Vec<(String, String)> = Vec::new();
 
         for ev in events {
             match ev {
@@ -797,8 +1008,8 @@ impl ActiveDaemonState {
                         .map(normalize_timestamp_ns)
                         .unwrap_or_else(now_unix_ns);
 
-                    let stored = StoredMessage {
-                        guid: msg_guid,
+                    let incoming = StoredMessage {
+                        guid: msg_guid.clone(),
                         chat_id: chat_id.clone(),
                         sender: sender.clone(),
                         text: if msg.text.is_empty() {
@@ -815,6 +1026,10 @@ impl ActiveDaemonState {
                         is_audio_message: msg.is_audio_message,
                         attachments: stored_attachments,
                         ..Default::default()
+                    };
+                    let stored = match self.store.get_message(&msg_guid).cloned() {
+                        Some(existing) => merge_incoming_apns_with_existing(incoming, existing),
+                        None => incoming,
                     };
                     let is_new = self.store.upsert_message(stored.clone());
                     mutated = true;
@@ -837,15 +1052,10 @@ impl ActiveDaemonState {
                         }
                     }
 
-                    // Send delivery receipt (`c = 101`) when requested by peer (never for self sync copies).
+                    // Defer delivery receipt (`c = 101`) to a single batched lookup after the
+                    // loop (and skip immediately if the GUI requested PAUSE).
                     if wants_delivered && !is_from_me {
-                        if let Ok(targets) = self.resolve_targets(std::slice::from_ref(&sender)) {
-                            if let Some(bundle) = self.bundle.as_mut() {
-                                let _ = bundle
-                                    .messenger
-                                    .send_receipt_with_self_sync(101, &msg.id, &targets);
-                            }
-                        }
+                        pending_receipts.push((sender.clone(), msg.id.clone()));
                     }
 
                     if is_new && !is_from_me {
@@ -880,8 +1090,8 @@ impl ActiveDaemonState {
                         .as_deref()
                         .filter(|b| !b.is_empty())
                         .map(base64_encode_standard);
-                    let stored = StoredMessage {
-                        guid,
+                    let incoming = StoredMessage {
+                        guid: guid.clone(),
                         chat_id: chat_id.clone(),
                         sender: sender.clone(),
                         text: if payload.text.is_empty() {
@@ -899,6 +1109,10 @@ impl ActiveDaemonState {
                         balloon_bundle_id,
                         balloon_payload_b64,
                         ..Default::default()
+                    };
+                    let stored = match self.store.get_message(&guid).cloned() {
+                        Some(existing) => merge_incoming_apns_with_existing(incoming, existing),
+                        None => incoming,
                     };
                     let is_new = self.store.upsert_message(stored.clone());
                     mutated = true;
@@ -950,17 +1164,53 @@ impl ActiveDaemonState {
                 }
                 ReceivedEvent::SendConfirm { uuid, status } if status != 0 => {
                     self.device_target_cache.clear();
+                    if status == 5032 && self.peer_targets_cache.clear() {
+                        self.peer_targets_dirty = true;
+                    }
                     log::error!(
                         "Daemon SendConfirm delivery failed (guid={}, status={status})",
                         uuid.as_deref().map(guid_prefix).unwrap_or("-")
                     );
                 }
+                ReceivedEvent::KeyMismatch { sender, token } => {
+                    if let Some(s) = sender.as_deref() {
+                        let norm = normalize_handle(s);
+                        if !norm.is_empty() {
+                            self.device_target_cache.remove(&norm);
+                        }
+                    }
+                    if let Some(tok) = token.as_deref() {
+                        for (_, devs) in self.device_target_cache.values_mut() {
+                            devs.retain(|d| d.push_token.as_slice() != tok);
+                        }
+                        self.device_target_cache.retain(|_, (_, devs)| !devs.is_empty());
+                    }
+                    if self
+                        .peer_targets_cache
+                        .evict(sender.as_deref(), token.as_deref())
+                    {
+                        self.peer_targets_dirty = true;
+                    }
+                }
                 ReceivedEvent::Error {
                     for_uuid,
                     status,
                     error,
-                    ..
+                    sender,
+                    sender_token,
                 } => {
+                    if let Some(s) = sender.as_deref() {
+                        let norm = normalize_handle(s);
+                        if !norm.is_empty() {
+                            self.device_target_cache.remove(&norm);
+                        }
+                    }
+                    if self
+                        .peer_targets_cache
+                        .evict(sender.as_deref(), sender_token.as_deref())
+                    {
+                        self.peer_targets_dirty = true;
+                    }
                     let detail = error.unwrap_or_else(|| format!("status={status:?}"));
                     log::error!(
                         "Daemon received wire Error (guid={}, status={status:?}): {detail}",
@@ -977,9 +1227,22 @@ impl ActiveDaemonState {
                         outer_keys
                     );
                     append_redacted_wire_error(&self.state_dir, command, &outer_keys, &error);
+                    if matches!(command, 100 | 118 | 190) && is_peer_key_verification_error(&error)
+                    {
+                        self.device_target_cache.clear();
+                        if self.peer_targets_cache.clear() {
+                            self.peer_targets_dirty = true;
+                        }
+                        if self.peer_cache_seeded_from_disk {
+                            needs_peer_cache_purge_reconnect = true;
+                        }
+                    }
                 }
                 ReceivedEvent::RegistrationRefreshRequired { command } => {
                     self.device_target_cache.clear();
+                    if self.peer_targets_cache.clear() {
+                        self.peer_targets_dirty = true;
+                    }
                     log::warn!(
                         "Daemon received IDS registration refresh request (command={command})"
                     );
@@ -988,12 +1251,56 @@ impl ActiveDaemonState {
             }
         }
 
-        // Persist PQ3/Tetra ratchets and EC replay windows immediately after every incoming
-        // event batch (including c=100, c=101, c=120/130 eviction, and DecodeError).
-        self.flush_messenger_state_now();
         if mutated {
             self.mark_dirty();
         }
+
+        // Send batched `c=101` delivery receipts ONLY while the GUI has NOT requested PAUSE
+        // so optional receipt RPCs never stall GUI handoff.
+        if !pending_receipts.is_empty()
+            && self.bundle.is_some()
+            && !pause_requested()
+            && !is_gui_active(&self.state_dir)
+        {
+            let mut unique_senders: Vec<String> = pending_receipts
+                .iter()
+                .map(|(s, _)| normalize_handle(s))
+                .filter(|s| !s.is_empty())
+                .collect();
+            unique_senders.sort();
+            unique_senders.dedup();
+            if let Ok(all_targets) = self.resolve_targets(&unique_senders) {
+                for (sender, msg_id) in &pending_receipts {
+                    if pause_requested() || is_gui_active(&self.state_dir) {
+                        break;
+                    }
+                    let filtered = filter_receipt_targets_for_sender(
+                        &all_targets,
+                        sender,
+                        &self.self_aliases,
+                    );
+                    if !filtered.is_empty() {
+                        if let Some(bundle) = self.bundle.as_mut() {
+                            let _ = bundle
+                                .messenger
+                                .send_receipt_with_self_sync(101, msg_id, &filtered);
+                        }
+                    }
+                }
+            }
+        }
+
+        if needs_peer_cache_purge_reconnect && !pause_requested() && !is_gui_active(&self.state_dir) {
+            log::warn!(
+                "Daemon peer-key verification failure on disk-seeded Messenger::peer_cache; rebuilding courier with empty peer_cache"
+            );
+            self.peer_cache_seeded_from_disk = false;
+            self.drain_pending_before_drop(true, Some(Duration::from_secs(2)));
+            self.flush_now();
+            self.bundle = None;
+            self.next_reconnect_at = Some(Instant::now());
+        }
+
         new_msgs
     }
 }
@@ -1079,6 +1386,9 @@ fn run_sync_daemon_with_hooks(
         state_dir.display()
     );
 
+    // Declare `session_lock` BEFORE `active` so reverse-order Drop (including panic unwind)
+    // ALWAYS flushes and drops `active` BEFORE releasing `session.lock`.
+    let mut session_lock: Option<File> = None;
     let mut active: Option<ActiveDaemonState> = None;
     let mut last_unconfigured_check = Instant::now() - UNCONFIGURED_RECHECK_INTERVAL;
 
@@ -1090,9 +1400,23 @@ fn run_sync_daemon_with_hooks(
             .pause_requested;
         if pause_requested || is_gui_active(&state_dir) {
             if let Some(mut state) = active.take() {
+                // Drain cached-peer already-ACKed `pending_notifications` locally (zero blocking
+                // network `c=96` lookups so PAUSE never stalls behind a 15s RPC timeout).
+                state.drain_pending_before_drop(false, None);
                 state.flush_now();
-                // Drop APNs bundle, LocalStore, and ContactsStore from RAM while GUI owns the session.
+                // Drop APNs bundle explicitly before `drop(state)` when both store and
+                // `messenger_state.json` saved cleanly so `Drop::drop` doesn't redundantly
+                // re-dump & SHA-256 hash `messenger_state` (on transient save failure, retain
+                // `bundle` so `Drop::drop` gets one last retry).
+                if !state.store_dirty && !state.messenger_state_dirty {
+                    state.bundle = None;
+                }
+                // Drop LocalStore and ContactsStore from RAM while GUI owns the session.
                 drop(state);
+            }
+            if let Some(sf) = session_lock.take() {
+                flock_unlock(&sf);
+                drop(sf);
             }
             if let Some(hook) = &state_loaded_hook {
                 hook.store(false, Ordering::Release);
@@ -1130,6 +1454,33 @@ fn run_sync_daemon_with_hooks(
             // Force immediate credential/state check after GUI closes (user may have finished setup).
             last_unconfigured_check = Instant::now() - UNCONFIGURED_RECHECK_INTERVAL;
             continue;
+        }
+
+        // Acquire exclusive session ownership BEFORE loading `store.json` / `messenger_state.json`
+        // so daemon and GUI can never own the store or PQ3 ratchets concurrently.
+        if session_lock.is_none() {
+            let session_path = state_dir.join(SESSION_LOCK_FILENAME);
+            let acquired = open_lock_file_0600(&session_path)
+                .ok()
+                .and_then(|sf| match flock_try_ex(&sf) {
+                    Ok(true) => Some(sf),
+                    _ => None,
+                });
+            match acquired {
+                Some(sf) => {
+                    session_lock = Some(sf);
+                }
+                None => {
+                    let (lock, cvar) = &*shared;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.pause_requested && !should_stop() {
+                        let _ = cvar
+                            .wait_timeout(guard, Duration::from_millis(200))
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    continue;
+                }
+            }
         }
 
         // Load fresh store/contacts/prefs whenever transitioning from startup or pause into active mode.
@@ -1229,16 +1580,55 @@ fn run_sync_daemon_with_hooks(
         match poll_res {
             Ok(events) => {
                 if !events.is_empty() {
-                    let new_msgs = state.process_events(events);
+                    state.apns_burst_quiet_polls = 0;
+                    let shared_for_pause = &shared;
+                    let new_msgs = state.process_events_with_pause_check(events, || {
+                        shared_for_pause
+                            .0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pause_requested
+                    });
                     if new_msgs > 0 {
                         let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                         guard.msgs_received = guard.msgs_received.saturating_add(new_msgs);
+                    }
+                } else if state.apns_burst_quiet_polls < APNS_BURST_QUIET_THRESHOLD {
+                    state.apns_burst_quiet_polls = state.apns_burst_quiet_polls.saturating_add(1);
+                    if state.apns_burst_quiet_polls >= APNS_BURST_QUIET_THRESHOLD
+                        && state
+                            .apns_burst_until
+                            .is_some_and(|until| Instant::now() >= until)
+                    {
+                        state.apns_burst_until = None;
                     }
                 }
             }
             Err(e @ (IMessageError::Network(_) | IMessageError::Apns(_) | IMessageError::Io(_))) => {
                 if should_stop() {
                     break;
+                }
+                let gui_taking_over = shared
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pause_requested
+                    || is_gui_active(&state_dir);
+                if gui_taking_over {
+                    // Transport already failed: drain cached-peer `pending_notifications` without
+                    // attempting network lookups on the dead socket and hand off immediately.
+                    state.drain_pending_before_drop(false, None);
+                    state.flush_now();
+                    if !state.store_dirty && !state.messenger_state_dirty {
+                        state.bundle = None;
+                    }
+                    state.peer_cache_seeded_from_disk = false;
+                    shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .connected = false;
+                    continue;
                 }
                 log::warn!("Daemon APNs transport error: {e}");
                 let still_connected = state.handle_transport_drop();
@@ -1257,8 +1647,16 @@ fn run_sync_daemon_with_hooks(
     }
 
     if let Some(mut state) = active.take() {
+        state.drain_pending_before_drop(false, None);
         state.flush_now();
+        if !state.store_dirty && !state.messenger_state_dirty {
+            state.bundle = None;
+        }
         drop(state);
+    }
+    if let Some(sf) = session_lock.take() {
+        flock_unlock(&sf);
+        drop(sf);
     }
     if let Some(hook) = &state_loaded_hook {
         hook.store(false, Ordering::Release);
@@ -1761,6 +2159,185 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = query_ctl(&dir, "RESUME\n");
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_to_gui_handoff_latency_burst_slice_and_pause_abort() {
+        let dir = temp_state_dir("handoff-latency");
+
+        // 1. Verify APNs poll slice bounds: 200ms max idle (5x faster than legacy 1s),
+        //    35ms in post-connect burst mode.
+        assert_eq!(APNS_POLL_SLICE, Duration::from_millis(200));
+        let mut state = ActiveDaemonState::load(&dir);
+        state.self_handle = Some("mailto:me@example.com".to_owned());
+        state.self_aliases.insert("mailto:me@example.com".to_owned());
+        assert_eq!(state.next_poll_slice(), APNS_POLL_SLICE);
+        state.enter_apns_burst_mode();
+        assert_eq!(state.next_poll_slice(), APNS_BURST_POLL_SLICE);
+
+        // 2. Verify pause-check skips optional receipt lookups and persists burst messages cleanly.
+        let mut msg = IMMessage::new_text(
+            "Received while GUI closed",
+            vec![
+                "mailto:alice@example.com".to_owned(),
+                "mailto:me@example.com".to_owned(),
+            ],
+            "mailto:alice@example.com".to_owned(),
+        );
+        msg.id = "DAEMON-OFFLINE-HANDOFF-1".to_owned();
+        let inserted = state.process_events_with_pause_check(
+            vec![ReceivedEvent::Message {
+                msg,
+                sender: "mailto:alice@example.com".to_owned(),
+                verified: Some(true),
+                wants_delivered: true,
+                timestamp_ns: Some(1_798_062_999_000_000_000),
+                target_uri: Some("mailto:me@example.com".to_owned()),
+            }],
+            || true,
+        );
+        assert_eq!(inserted, 1);
+        assert!(state.store_dirty);
+        state.flush_now();
+        assert!(!state.store_dirty);
+        drop(state);
+
+        // 3. Measure actual live daemon -> GUI `GuiLeaseGuard::acquire` handoff latency
+        //    and verify immediate InitialSnapshot visibility of daemon's saved message.
+        let stop = Arc::new(AtomicBool::new(false));
+        let loaded = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let loaded_bg = loaded.clone();
+        let dir_bg = dir.clone();
+        let handle = thread::spawn(move || {
+            run_sync_daemon_with_hooks(dir_bg, stop_bg, false, Some(loaded_bg)).unwrap();
+        });
+        wait_for_ctl_ready(&dir);
+        let load_deadline = Instant::now() + Duration::from_secs(2);
+        while !loaded.load(Ordering::Acquire) && Instant::now() < load_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(loaded.load(Ordering::Acquire));
+
+        let t_handoff = Instant::now();
+        let lease = GuiLeaseGuard::acquire(&dir).expect("acquire GUI lease");
+        let handoff_elapsed = t_handoff.elapsed();
+        assert!(
+            handoff_elapsed < Duration::from_millis(500),
+            "daemon -> GUI PAUSE handoff must complete well under 500ms (took {handoff_elapsed:?})"
+        );
+        assert_eq!(parse_status(&dir)["paused"], serde_json::json!(true));
+        assert!(!loaded.load(Ordering::Acquire));
+
+        let reopened = LocalStore::open(&dir).expect("GUI opens store after PAUSED");
+        let persisted = reopened
+            .get_message("DAEMON-OFFLINE-HANDOFF-1")
+            .expect("daemon message immediately available to GUI on Frame 1");
+        assert_eq!(persisted.text.as_deref(), Some("Received while GUI closed"));
+
+        drop(lease);
+        stop.store(true, Ordering::SeqCst);
+        let _ = query_ctl(&dir, "RESUME\n");
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_decode_error_distinguishes_duplicate_vs_peer_key_error_and_drains_cleanly() {
+        let dir = temp_state_dir("daemon-decode-drain");
+        let mut state = ActiveDaemonState::load(&dir);
+        state.self_handle = Some("mailto:me@example.com".to_owned());
+        state.self_aliases.insert("mailto:me@example.com".to_owned());
+
+        let now_s = now_unix_secs();
+        let dev = DeviceTarget {
+            participant: "mailto:alice@example.com".to_owned(),
+            push_token: vec![0xA1; 32],
+            session_token: vec![0xB2; 16],
+            identity: imsg::messages::IdsPublicIdentity {
+                ec_public: vec![0x04; 65],
+                rsa_public_der: vec![0x30; 172],
+            },
+            ngm: None,
+            tetra: None,
+            capabilities: imsg::messages::PeerCapabilities::default(),
+            linked_uris: Vec::new(),
+        };
+        state
+            .peer_targets_cache
+            .upsert_targets(std::slice::from_ref(&dev), now_s);
+        state.peer_cache_seeded_from_disk = true;
+
+        let ttl = DEVICE_TARGET_CACHE_TTL.as_secs();
+        // L1: Harmless duplicate Tetra message AND offline "unknown peer device" misses must NOT
+        // clear peer_targets_cache or reset the disk-seeded flag.
+        let _ = state.process_events(vec![
+            ReceivedEvent::DecodeError {
+                command: 100,
+                outer_keys: vec!["P".to_owned(), "c".to_owned()],
+                error: "duplicate Tetra message (key already consumed)".to_owned(),
+            },
+            ReceivedEvent::DecodeError {
+                command: 100,
+                outer_keys: vec!["P".to_owned(), "c".to_owned()],
+                error: "cannot verify tetra message: unknown peer device".to_owned(),
+            },
+        ]);
+        assert!(state
+            .peer_targets_cache
+            .has_valid_uri("mailto:alice@example.com", now_s, ttl));
+        assert!(state.peer_cache_seeded_from_disk);
+
+        // H3: Genuine peer-key cryptographic signature failure MUST evict cache & clear seeded flag.
+        let _ = state.process_events(vec![ReceivedEvent::DecodeError {
+            command: 100,
+            outer_keys: vec!["P".to_owned(), "c".to_owned()],
+            error: "NGM-EC signature verification failed".to_owned(),
+        }]);
+        assert!(!state
+            .peer_targets_cache
+            .has_valid_uri("mailto:alice@example.com", now_s, ttl));
+        assert!(!state.peer_cache_seeded_from_disk);
+
+        // H4: Teardown drain helper is safe and idempotent when bundle is absent.
+        state.drain_pending_before_drop(false, None);
+        state.drain_pending_before_drop(true, Some(Duration::from_secs(2)));
+        state.flush_now();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gui_lease_waits_for_session_lock_mutual_exclusion() {
+        let dir = temp_state_dir("session-lock-mutex");
+        let session_path = dir.join(SESSION_LOCK_FILENAME);
+        let holder = open_lock_file_0600(&session_path).unwrap();
+        flock_ex_blocking(&holder).unwrap();
+
+        let acquired = Arc::new(AtomicBool::new(false));
+        let acquired_bg = acquired.clone();
+        let dir_bg = dir.clone();
+        let gui_thread = thread::spawn(move || {
+            let lease = GuiLeaseGuard::acquire(&dir_bg).expect("acquire GUI lease");
+            acquired_bg.store(true, Ordering::Release);
+            drop(lease);
+        });
+
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            !acquired.load(Ordering::Acquire),
+            "GuiLeaseGuard::acquire must block while daemon holds session.lock"
+        );
+
+        flock_unlock(&holder);
+        drop(holder);
+        gui_thread.join().unwrap();
+        assert!(
+            acquired.load(Ordering::Acquire),
+            "GuiLeaseGuard::acquire must proceed immediately once session.lock is released"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

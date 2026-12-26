@@ -1279,6 +1279,11 @@ pub fn paint_sidebar(
                 state.data_revision = state.data_revision.wrapping_add(1);
                 if state.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
                     state.selected_chat_id = state.chats.first().map(|c| c.id.clone());
+                    if let Some(ref next_id) = state.selected_chat_id
+                        && !state.messages_by_chat.contains_key(next_id)
+                    {
+                        backend.request_chat_history(next_id);
+                    }
                 }
             }
             sidebar.pending_delete_chat = None;

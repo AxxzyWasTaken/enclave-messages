@@ -69,6 +69,18 @@ pub(crate) fn sync_parent_dir(_path: &Path) {}
 /// Atomically write `bytes` to `path` using an `O_EXCL` mode-`0600` temp file,
 /// `sync_all`, atomic rename, and parent-directory `fsync`.
 pub(crate) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_0600_inner(path, bytes, true)
+}
+
+/// Atomically write a regenerable cache file (such as a link-preview thumbnail) to `path`
+/// using an `O_EXCL` mode-`0600` temp file and atomic rename without synchronous NVMe `fsync`
+/// barriers. NEVER use this for durable state (`store.json`, `messenger_state.json`, keys,
+/// tokens, or preferences); use [`write_atomic_0600`] for those.
+pub(crate) fn write_atomic_cache_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_0600_inner(path, bytes, false)
+}
+
+fn write_atomic_0600_inner(path: &Path, bytes: &[u8], durable_fsync: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             ensure_dir_0700(parent)?;
@@ -114,10 +126,14 @@ pub(crate) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let write_res: io::Result<()> = (|| {
         use std::io::Write as _;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if durable_fsync {
+            file.sync_all()?;
+        }
         drop(file);
         std::fs::rename(&tmp, path)?;
-        sync_parent_dir(path);
+        if durable_fsync {
+            sync_parent_dir(path);
+        }
         Ok(())
     })();
 
