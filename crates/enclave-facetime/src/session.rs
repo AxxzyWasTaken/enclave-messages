@@ -636,11 +636,21 @@ enum TransportBackend {
 }
 
 impl TransportBackend {
-    fn send_avc(&self, msg: &QrMessage) -> Result<()> {
+    fn send_avc_parts(&self, header: &QrMessageHeader, payload: &[u8]) -> Result<()> {
         match self {
-            Self::Live(link) => link.send_avc_datagram(msg, false),
+            Self::Live(link) => link.send_avc_parts(header, payload, false),
             Self::Loopback { tx } => tx
-                .send(msg.clone())
+                .send(QrMessage::new(header.clone(), payload.to_vec()))
+                .map_err(|_| FaceTimeError::Session("loopback peer disconnected".into())),
+            Self::Offline => Ok(()),
+        }
+    }
+
+    fn send_avc_owned(&self, header: &QrMessageHeader, payload: Vec<u8>) -> Result<()> {
+        match self {
+            Self::Live(link) => link.send_avc_parts(header, &payload, false),
+            Self::Loopback { tx } => tx
+                .send(QrMessage::new(header.clone(), payload))
                 .map_err(|_| FaceTimeError::Session("loopback peer disconnected".into())),
             Self::Offline => Ok(()),
         }
@@ -686,6 +696,10 @@ struct SessionRuntimeState {
     vccc_seq: u32,
     stats: SessionStats,
     generation_counter: u32,
+    /// Reusable packet-building scratch buffer (eliminates per-packet heap allocations on TX).
+    rtp_scratch: Vec<u8>,
+    /// Reusable SRTP encrypt/decrypt scratch buffer (eliminates per-packet heap allocations on TX/RX).
+    srtp_scratch: Vec<u8>,
 }
 
 impl SessionRuntimeState {
@@ -741,6 +755,8 @@ impl SessionRuntimeState {
             vccc_seq: 1,
             stats,
             generation_counter: 1,
+            rtp_scratch: Vec::with_capacity(1500),
+            srtp_scratch: Vec::with_capacity(1500),
         })
     }
 
@@ -798,6 +814,7 @@ impl SessionRuntimeState {
     }
 
     /// Install or update a peer's media keys.
+    #[allow(clippy::too_many_arguments)]
     fn install_peer(
         &mut self,
         participant_id: i64,
@@ -954,14 +971,11 @@ impl SessionRuntimeState {
                     continue;
                 }
             };
-            let qr = QrMessage::new(
-                QrMessageHeader {
-                    participant_id: Some(self.config.local_participant_id as u64),
-                    ..Default::default()
-                },
-                encrypted,
-            );
-            match transport.send_avc(&qr) {
+            let qr_header = QrMessageHeader {
+                participant_id: Some(self.config.local_participant_id as u64),
+                ..Default::default()
+            };
+            match transport.send_avc_owned(&qr_header, encrypted) {
                 Ok(()) => self.stats.control_messages_sent += 1,
                 Err(e) => {
                     first_error.get_or_insert(e);
@@ -972,29 +986,24 @@ impl SessionRuntimeState {
     }
 
     fn handle_inbound_avc(&mut self, qr_msg: QrMessage, event_tx: &EventSink) {
-        let packets = match qr_msg.unpack_packets() {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = event_tx.send(MediaEvent::Error(format!(
-                    "failed to unpack QRMessage packets: {e}"
-                )));
+        let sender_hint = qr_msg.header.participant_id;
+        if let Err(e) = qr_msg.for_each_packet(|pkt| {
+            if pkt.is_empty() {
                 return;
             }
-        };
-
-        for pkt in packets {
-            if pkt.is_empty() {
-                continue;
-            }
-            if is_sframe_control_packet(&pkt) {
-                self.handle_inbound_sframe(qr_msg.header.participant_id, &pkt, event_tx);
+            if is_sframe_control_packet(pkt) {
+                self.handle_inbound_sframe(sender_hint, pkt, event_tx);
             } else if (pkt[0] >> 6) == 2 {
                 // RFC 5761 demux: these second bytes are RTCP packet types, never our RTP ones.
                 if pkt.get(1).is_some_and(|pt| (192..=223).contains(pt)) {
-                    continue;
+                    return;
                 }
-                self.handle_inbound_srtp(&pkt, event_tx);
+                self.handle_inbound_srtp(pkt, event_tx);
             }
+        }) {
+            let _ = event_tx.send(MediaEvent::Error(format!(
+                "failed to unpack QRMessage packets: {e}"
+            )));
         }
     }
 
@@ -1004,37 +1013,37 @@ impl SessionRuntimeState {
         packet: &[u8],
         event_tx: &EventSink,
     ) {
-        let candidate_ids: Vec<i64> = if let Some(pid) = sender_hint {
-            let id = self.resolve_participant(pid) as i64;
-            if self.peers.contains_key(&id) {
-                vec![id]
-            } else {
-                self.peers.keys().copied().collect()
-            }
+        let hinted_id = sender_hint.map(|pid| self.resolve_participant(pid) as i64);
+        let matched = if let Some(id) = hinted_id
+            && let Some(peer) = self.peers.get_mut(&id)
+        {
+            peer.sframe_rx
+                .decrypt_vccc_message(packet)
+                .ok()
+                .map(|vccc| (id, vccc))
         } else {
-            self.peers.keys().copied().collect()
+            self.peers.iter_mut().find_map(|(&pid, peer)| {
+                peer.sframe_rx
+                    .decrypt_vccc_message(packet)
+                    .ok()
+                    .map(|vccc| (pid, vccc))
+            })
         };
 
-        for pid in candidate_ids {
-            if let Some(peer) = self.peers.get_mut(&pid) {
-                if let Ok(vccc) = peer.sframe_rx.decrypt_vccc_message(packet) {
-                    self.stats.control_messages_received += 1;
-                    if let Some(vccc_message_wrapper::Message::GenerateKeyFrame(ref kf)) =
-                        vccc.message
-                    {
-                        let _ = event_tx.send(MediaEvent::KeyFrameRequested {
-                            participant_id: pid,
-                            ssrc: kf.ssrc,
-                            stream_id: kf.stream_id,
-                        });
-                    }
-                    let _ = event_tx.send(MediaEvent::ControlMessage {
-                        participant_id: pid,
-                        message: vccc,
-                    });
-                    return;
-                }
+        if let Some((pid, vccc)) = matched {
+            self.stats.control_messages_received += 1;
+            if let Some(vccc_message_wrapper::Message::GenerateKeyFrame(ref kf)) = vccc.message {
+                let _ = event_tx.send(MediaEvent::KeyFrameRequested {
+                    participant_id: pid,
+                    ssrc: kf.ssrc,
+                    stream_id: kf.stream_id,
+                });
             }
+            let _ = event_tx.send(MediaEvent::ControlMessage {
+                participant_id: pid,
+                message: vccc,
+            });
+            return;
         }
 
         let _ = event_tx.send(MediaEvent::Error(
@@ -1059,8 +1068,11 @@ impl SessionRuntimeState {
         };
 
         if header.ssrc == peer.audio_ssrc {
-            match peer.audio_srtp_rx.decrypt_rtp(packet) {
-                Ok(plain_rtp) => match peer.audio_rx.process_rtp(&plain_rtp) {
+            match peer
+                .audio_srtp_rx
+                .decrypt_rtp_parsed_into(packet, &header, &mut self.srtp_scratch)
+            {
+                Ok(()) => match peer.audio_rx.process_rtp_parsed(&self.srtp_scratch, &header) {
                     Ok(decoded) => {
                         self.stats.audio_packets_received += 1;
                         for frame in decoded.frames {
@@ -1088,8 +1100,11 @@ impl SessionRuntimeState {
                 }
             }
         } else if header.ssrc == peer.video_ssrc {
-            match peer.video_srtp_rx.decrypt_rtp(packet) {
-                Ok(plain_rtp) => match peer.video_rx.process_rtp(&plain_rtp) {
+            match peer
+                .video_srtp_rx
+                .decrypt_rtp_parsed_into(packet, &header, &mut self.srtp_scratch)
+            {
+                Ok(()) => match peer.video_rx.process_rtp_parsed(&self.srtp_scratch, &header) {
                     Ok(Some(frame)) => {
                         self.stats.video_packets_received += 1;
                         let rotation = frame
@@ -1128,6 +1143,11 @@ impl SessionRuntimeState {
                     )));
                 }
             }
+        }
+
+        if self.srtp_scratch.capacity() > 16 * 1024 {
+            self.srtp_scratch.clear();
+            self.srtp_scratch.shrink_to(2048);
         }
     }
 }
@@ -1390,19 +1410,19 @@ async fn run_session_loop(
     } else if let Some(mut relay_cfg) = state.config.relay.clone() {
         // Attach encrypted AVCBlob as initial AllocBind material if none provided.
         let mut avc_bytes = Vec::with_capacity(local_avc_data.encoded_len());
-        if local_avc_data.encode(&mut avc_bytes).is_ok() {
-            if let Ok(env) = encrypt_avc_blob(&state.local_skm, &state.config.session_id, 1, &avc_bytes)
-            {
-                relay_cfg.initial_materials.push(IdsqrProtoMaterial {
-                    receiver_participant_id: 0,
-                    sender_participant_id: state.config.local_participant_id as u64,
-                    material_infos: vec![IdsqrProtoMaterialInfo {
-                        material_id: state.local_skm.ski.to_vec(),
-                        material_type: MaterialType::Avcblob as i32,
-                        material_content: env.to_bytes(),
-                    }],
-                });
-            }
+        if local_avc_data.encode(&mut avc_bytes).is_ok()
+            && let Ok(env) =
+                encrypt_avc_blob(&state.local_skm, &state.config.session_id, 1, &avc_bytes)
+        {
+            relay_cfg.initial_materials.push(IdsqrProtoMaterial {
+                receiver_participant_id: 0,
+                sender_participant_id: state.config.local_participant_id as u64,
+                material_infos: vec![IdsqrProtoMaterialInfo {
+                    material_id: state.local_skm.ski.to_vec(),
+                    material_type: MaterialType::Avcblob as i32,
+                    material_content: env.to_bytes(),
+                }],
+            });
         }
 
         // Keep serving commands while connecting so a hangup takes effect immediately.
@@ -1470,33 +1490,55 @@ async fn run_session_loop(
                         if state.audio_muted {
                             continue;
                         }
-                        match state.audio_tx.build_packet(payload_type, timestamp, &data, control_data.as_ref()) {
-                            Ok(rtp) => {
+                        match state.audio_tx.build_packet_into(
+                            payload_type,
+                            timestamp,
+                            &data,
+                            control_data.as_ref(),
+                            &mut state.rtp_scratch,
+                        ) {
+                            Ok(header) => {
                                 let mki = state.local_mkm.short_mki();
-                                match state.audio_srtp_tx.encrypt_rtp(&rtp, mki) {
-                                    Ok(srtp) => {
-                                        let qr = QrMessage::new(
-                                            QrMessageHeader {
-                                                participant_id: Some(state.config.local_participant_id as u64),
-                                                primary_stream_id: Some(2001),
-                                                ..Default::default()
-                                            },
-                                            srtp,
-                                        );
-                                        if let Err(e) = transport.send_avc(&qr) {
+                                match state.audio_srtp_tx.encrypt_rtp_parsed_into(
+                                    &state.rtp_scratch,
+                                    &header,
+                                    mki,
+                                    &mut state.srtp_scratch,
+                                ) {
+                                    Ok(()) => {
+                                        let qr_header = QrMessageHeader {
+                                            participant_id: Some(state.config.local_participant_id as u64),
+                                            primary_stream_id: Some(2001),
+                                            ..Default::default()
+                                        };
+                                        if let Err(e) =
+                                            transport.send_avc_parts(&qr_header, &state.srtp_scratch)
+                                        {
                                             let _ = event_tx.send(MediaEvent::Error(e.to_string()));
                                         } else {
                                             state.stats.audio_packets_sent += 1;
                                         }
                                     }
                                     Err(e) => {
-                                        let _ = event_tx.send(MediaEvent::Error(format!("audio SRTP encrypt failed: {e}")));
+                                        let _ = event_tx.send(MediaEvent::Error(format!(
+                                            "audio SRTP encrypt failed: {e}"
+                                        )));
                                     }
                                 }
                             }
                             Err(e) => {
-                                let _ = event_tx.send(MediaEvent::Error(format!("audio RTP build failed: {e}")));
+                                let _ = event_tx.send(MediaEvent::Error(format!(
+                                    "audio RTP build failed: {e}"
+                                )));
                             }
+                        }
+                        if state.rtp_scratch.capacity() > 16 * 1024 {
+                            state.rtp_scratch.clear();
+                            state.rtp_scratch.shrink_to(2048);
+                        }
+                        if state.srtp_scratch.capacity() > 16 * 1024 {
+                            state.srtp_scratch.clear();
+                            state.srtp_scratch.shrink_to(2048);
                         }
                     }
                     MediaCommand::SendVideoFrame {
@@ -1512,7 +1554,17 @@ async fn run_session_loop(
                         if !state.video_enabled {
                             continue;
                         }
-                        match state.video_tx.build_frame_packets(
+                        let mki = state.local_mkm.short_mki();
+                        let qr_header = QrMessageHeader {
+                            participant_id: Some(state.config.local_participant_id as u64),
+                            primary_stream_id: Some(1001),
+                            ..Default::default()
+                        };
+                        let mut per_pkt_failed = false;
+                        let video_srtp_tx = &mut state.video_srtp_tx;
+                        let srtp_scratch = &mut state.srtp_scratch;
+                        let stats = &mut state.stats;
+                        let res = state.video_tx.for_each_frame_packet(
                             codec,
                             timestamp,
                             is_keyframe,
@@ -1521,36 +1573,43 @@ async fn run_session_loop(
                             av_footer.as_ref(),
                             rotation,
                             camera_status,
-                        ) {
-                            Ok(rtp_packets) => {
-                                let mki = state.local_mkm.short_mki();
-                                for rtp in rtp_packets {
-                                    match state.video_srtp_tx.encrypt_rtp(&rtp, mki) {
-                                        Ok(srtp) => {
-                                            let qr = QrMessage::new(
-                                                QrMessageHeader {
-                                                    participant_id: Some(state.config.local_participant_id as u64),
-                                                    primary_stream_id: Some(1001),
-                                                    ..Default::default()
-                                                },
-                                                srtp,
-                                            );
-                                            if let Err(e) = transport.send_avc(&qr) {
-                                                let _ = event_tx.send(MediaEvent::Error(e.to_string()));
-                                                break;
-                                            }
-                                            state.stats.video_packets_sent += 1;
-                                        }
-                                        Err(e) => {
-                                            let _ = event_tx.send(MediaEvent::Error(format!("video SRTP encrypt failed: {e}")));
-                                            break;
-                                        }
-                                    }
+                            &mut state.rtp_scratch,
+                            |rtp, header| {
+                                if let Err(e) = video_srtp_tx.encrypt_rtp_parsed_into(
+                                    rtp,
+                                    header,
+                                    mki,
+                                    srtp_scratch,
+                                ) {
+                                    let _ = event_tx.send(MediaEvent::Error(format!(
+                                        "video SRTP encrypt failed: {e}"
+                                    )));
+                                    per_pkt_failed = true;
+                                    return Err(e);
                                 }
-                            }
-                            Err(e) => {
-                                let _ = event_tx.send(MediaEvent::Error(format!("video RTP packetize failed: {e}")));
-                            }
+                                if let Err(e) = transport.send_avc_parts(&qr_header, srtp_scratch) {
+                                    let _ = event_tx.send(MediaEvent::Error(e.to_string()));
+                                    per_pkt_failed = true;
+                                    return Err(e);
+                                }
+                                stats.video_packets_sent += 1;
+                                Ok(())
+                            },
+                        );
+                        if let Err(e) = res
+                            && !per_pkt_failed
+                        {
+                            let _ = event_tx.send(MediaEvent::Error(format!(
+                                "video RTP packetize failed: {e}"
+                            )));
+                        }
+                        if state.rtp_scratch.capacity() > 16 * 1024 {
+                            state.rtp_scratch.clear();
+                            state.rtp_scratch.shrink_to(2048);
+                        }
+                        if state.srtp_scratch.capacity() > 16 * 1024 {
+                            state.srtp_scratch.clear();
+                            state.srtp_scratch.shrink_to(2048);
                         }
                     }
                     MediaCommand::SetAudioMuted(muted) => {
@@ -1611,14 +1670,11 @@ async fn run_session_loop(
                         if let Some(peer) = state.peers.get_mut(&peer_participant_id) {
                             match peer.sframe_tx.encrypt_vccc_message(&msg) {
                                 Ok(encrypted) => {
-                                    let qr = QrMessage::new(
-                                        QrMessageHeader {
-                                            participant_id: Some(state.config.local_participant_id as u64),
-                                            ..Default::default()
-                                        },
-                                        encrypted,
-                                    );
-                                    if let Err(e) = transport.send_avc(&qr) {
+                                    let qr_header = QrMessageHeader {
+                                        participant_id: Some(state.config.local_participant_id as u64),
+                                        ..Default::default()
+                                    };
+                                    if let Err(e) = transport.send_avc_owned(&qr_header, encrypted) {
                                         let _ = event_tx.send(MediaEvent::Error(e.to_string()));
                                     } else {
                                         state.stats.control_messages_sent += 1;

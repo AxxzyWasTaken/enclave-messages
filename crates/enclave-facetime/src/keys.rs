@@ -2,8 +2,8 @@
 //! AVCBlob encryption, and QuickRelay KDFs.
 
 use aes_gcm::{
-    Aes256Gcm, Nonce,
-    aead::{Aead, KeyInit, Payload},
+    Aes256Gcm, Nonce, Tag,
+    aead::{Aead, AeadInPlace, KeyInit, Payload},
 };
 use aes_kw::KekAes256;
 use hkdf::Hkdf;
@@ -504,10 +504,11 @@ fn derive_gft_wrap_key(
     ephemeral_pub_65: &[u8],
 ) -> Result<[u8; 32]> {
     // HKDF-SHA256(salt = None, ikm = shared, info = "GFT-MKM-Wrapping" || B_pub[1..65] || eph_pub[1..65], 32)
-    let mut info = Vec::with_capacity(GFT_MKM_WRAPPING_LABEL.len() + 64 + 64);
-    info.extend_from_slice(GFT_MKM_WRAPPING_LABEL);
-    info.extend_from_slice(&recipient_pub_65[1..65]);
-    info.extend_from_slice(&ephemeral_pub_65[1..65]);
+    // GFT_MKM_WRAPPING_LABEL is 16 bytes -> total 144 bytes on stack (0 heap allocations).
+    let mut info = [0u8; 16 + 64 + 64];
+    info[0..16].copy_from_slice(GFT_MKM_WRAPPING_LABEL);
+    info[16..80].copy_from_slice(&recipient_pub_65[1..65]);
+    info[80..144].copy_from_slice(&ephemeral_pub_65[1..65]);
 
     let hk = Hkdf::<Sha256>::new(None, shared_secret);
     let mut wrap_key = [0u8; 32];
@@ -536,14 +537,22 @@ pub fn derive_avc_blob_key(
     sks: &[u8; 16],
     session_id: &[u8],
 ) -> Result<[u8; 32]> {
-    let mut info = Vec::with_capacity(session_id.len() + AVC_DATABLOB_CONTEXT.len());
-    info.extend_from_slice(session_id);
-    info.extend_from_slice(AVC_DATABLOB_CONTEXT);
-
     let hk = Hkdf::<Sha256>::new(Some(sks), skm);
     let mut key = [0u8; 32];
-    hk.expand(&info, &mut key)
-        .map_err(|e| FaceTimeError::Crypto(format!("AVCBlob HKDF failed: {e}")))?;
+    let info_len = session_id.len() + AVC_DATABLOB_CONTEXT.len();
+    if info_len <= 96 {
+        let mut info = [0u8; 96];
+        info[..session_id.len()].copy_from_slice(session_id);
+        info[session_id.len()..info_len].copy_from_slice(AVC_DATABLOB_CONTEXT);
+        hk.expand(&info[..info_len], &mut key)
+            .map_err(|e| FaceTimeError::Crypto(format!("AVCBlob HKDF failed: {e}")))?;
+    } else {
+        let mut info = Vec::with_capacity(info_len);
+        info.extend_from_slice(session_id);
+        info.extend_from_slice(AVC_DATABLOB_CONTEXT);
+        hk.expand(&info, &mut key)
+            .map_err(|e| FaceTimeError::Crypto(format!("AVCBlob HKDF failed: {e}")))?;
+    }
     Ok(key)
 }
 
@@ -828,21 +837,14 @@ pub fn encrypt_hbh_with_key(
 ) -> Result<PsidsLinkHbhEncryptedPayload> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| FaceTimeError::Crypto(format!("HBH AES-256-GCM init failed: {e}")))?;
-    let mut sealed = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
+    let mut ciphertext = plaintext.to_vec();
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), aad, &mut ciphertext)
         .map_err(|e| FaceTimeError::Crypto(format!("HBH AES-256-GCM encrypt failed: {e}")))?;
-    let tag_start = sealed.len().saturating_sub(16);
-    let auth_tag = sealed.split_off(tag_start);
     Ok(PsidsLinkHbhEncryptedPayload {
         iv: nonce.to_vec(),
-        ciphertext: sealed,
-        auth_tag,
+        ciphertext,
+        auth_tag: tag.to_vec(),
     })
 }
 
@@ -867,17 +869,14 @@ pub fn decrypt_hbh_with_key(
 
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| FaceTimeError::Crypto(format!("HBH AES-256-GCM init failed: {e}")))?;
-    let mut combined = Vec::with_capacity(payload.ciphertext.len() + 16);
-    combined.extend_from_slice(&payload.ciphertext);
-    combined.extend_from_slice(&payload.auth_tag);
-
+    let mut plaintext = payload.ciphertext.clone();
     cipher
-        .decrypt(
+        .decrypt_in_place_detached(
             Nonce::from_slice(&payload.iv),
-            Payload {
-                msg: &combined,
-                aad,
-            },
+            aad,
+            &mut plaintext,
+            Tag::from_slice(&payload.auth_tag),
         )
-        .map_err(|_| FaceTimeError::AuthenticationFailed)
+        .map_err(|_| FaceTimeError::AuthenticationFailed)?;
+    Ok(plaintext)
 }

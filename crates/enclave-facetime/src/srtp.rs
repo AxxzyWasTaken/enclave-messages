@@ -10,8 +10,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use aes::Aes128;
-use ctr::cipher::{KeyIvInit, StreamCipher};
+use aes::Aes128Enc;
+use ctr::cipher::{InnerIvInit, KeyInit, StreamCipher, StreamCipherCoreWrapper};
+use ctr::{CtrCore, flavors};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -19,7 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{FaceTimeError, Result};
 
-type Aes128Ctr = ctr::Ctr128BE<Aes128>;
+type Aes128CtrRef<'a> = StreamCipherCoreWrapper<CtrCore<&'a Aes128Enc, flavors::Ctr128BE>>;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Length of Apple's explicit RTP Rollover Counter trailer (`[roc2, roc1, roc0, 0x20]`).
@@ -207,6 +208,35 @@ pub fn parse_rtp_header(packet: &[u8]) -> Result<RtpHeaderInfo> {
     })
 }
 
+/// Write RFC 3550 RTP header (including optional 32-bit-padded extension) into `out`.
+pub(crate) fn write_rtp_header_into(
+    out: &mut Vec<u8>,
+    payload_type: u8,
+    marker: bool,
+    sequence_number: u16,
+    timestamp: u32,
+    ssrc: u32,
+    extension: Option<(u16, &[u8])>,
+) -> usize {
+    let start = out.len();
+    let has_ext = extension.is_some();
+    out.push(0x80 | if has_ext { 0x10 } else { 0x00 });
+    out.push((payload_type & 0x7f) | if marker { 0x80 } else { 0x00 });
+    out.extend_from_slice(&sequence_number.to_be_bytes());
+    out.extend_from_slice(&timestamp.to_be_bytes());
+    out.extend_from_slice(&ssrc.to_be_bytes());
+
+    if let Some((profile, ext_data)) = extension {
+        let ext_padded_len = (ext_data.len() + 3) & !3;
+        out.extend_from_slice(&profile.to_be_bytes());
+        let words = (ext_padded_len / 4) as u16;
+        out.extend_from_slice(&words.to_be_bytes());
+        out.extend_from_slice(ext_data);
+        out.resize(out.len() + (ext_padded_len - ext_data.len()), 0);
+    }
+    out.len() - start
+}
+
 /// Build an RFC 3550 RTP packet with optional header extension payload (padded to 32-bit words).
 pub fn build_rtp_packet(
     payload_type: u8,
@@ -224,22 +254,33 @@ pub fn build_rtp_packet(
         + payload.len();
 
     let mut out = Vec::with_capacity(total_len);
-    out.push(0x80 | if has_ext { 0x10 } else { 0x00 });
-    out.push((payload_type & 0x7f) | if marker { 0x80 } else { 0x00 });
-    out.extend_from_slice(&sequence_number.to_be_bytes());
-    out.extend_from_slice(&timestamp.to_be_bytes());
-    out.extend_from_slice(&ssrc.to_be_bytes());
-
-    if let Some((profile, ext_data)) = extension {
-        out.extend_from_slice(&profile.to_be_bytes());
-        let words = (ext_padded_len / 4) as u16;
-        out.extend_from_slice(&words.to_be_bytes());
-        out.extend_from_slice(ext_data);
-        out.resize(out.len() + (ext_padded_len - ext_data.len()), 0);
-    }
-
+    write_rtp_header_into(
+        &mut out,
+        payload_type,
+        marker,
+        sequence_number,
+        timestamp,
+        ssrc,
+        extension,
+    );
     out.extend_from_slice(payload);
     out
+}
+
+fn aes_cm_kdf_with_cipher(
+    label: u8,
+    master_aes: &Aes128Enc,
+    master_salt: &[u8; 14],
+    out: &mut [u8],
+) {
+    // key_id = (label << 48) | 0; x = key_id XOR master_salt (112 bits right-aligned -> byte 7).
+    let mut iv = [0u8; 16];
+    iv[..14].copy_from_slice(master_salt);
+    iv[7] ^= label;
+
+    out.fill(0);
+    let mut cipher = Aes128CtrRef::from_core(CtrCore::inner_iv_init(master_aes, (&iv).into()));
+    cipher.apply_keystream(out);
 }
 
 /// RFC 3711 §4.3.1 AES-128-CM key derivation function (with `key_derivation_rate = 0`).
@@ -249,14 +290,9 @@ pub fn aes_cm_kdf(
     master_salt: &[u8; 14],
     out_len: usize,
 ) -> Vec<u8> {
-    // key_id = (label << 48) | 0; x = key_id XOR master_salt (112 bits right-aligned -> byte 7).
-    let mut iv = [0u8; 16];
-    iv[..14].copy_from_slice(master_salt);
-    iv[7] ^= label;
-
+    let master_aes = Aes128Enc::new(master_key.into());
     let mut out = vec![0u8; out_len];
-    let mut cipher = Aes128Ctr::new(master_key.into(), (&iv).into());
-    cipher.apply_keystream(&mut out);
+    aes_cm_kdf_with_cipher(label, &master_aes, master_salt, &mut out);
     out
 }
 
@@ -264,16 +300,58 @@ pub fn aes_cm_kdf(
 ///
 /// Can be safely shared across contexts or swapped into an [`SrtpContext`] during key rotation
 /// without resetting per-SSRC ROC or replay state.
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SrtpCipher {
-    #[zeroize(skip)]
     profile: AppleSrtpProfile,
     srtp_enc_key: [u8; 16],
     srtp_salt: [u8; 14],
-    srtp_auth_key: Vec<u8>,
+    srtp_auth_key: [u8; 32],
     srtcp_enc_key: [u8; 16],
     srtcp_salt: [u8; 14],
-    srtcp_auth_key: Vec<u8>,
+    srtcp_auth_key: [u8; 32],
+    /// Pre-expanded AES-128 encryption round keys (skips key schedule on every packet).
+    srtp_aes: Aes128Enc,
+    srtcp_aes: Aes128Enc,
+    /// Pre-keyed HMAC-SHA256 templates (skips 2x SHA-256 ipad/opad compressions per packet).
+    srtp_hmac: Option<HmacSha256>,
+    srtcp_hmac: Option<HmacSha256>,
+}
+
+impl Zeroize for SrtpCipher {
+    fn zeroize(&mut self) {
+        self.srtp_enc_key.zeroize();
+        self.srtp_salt.zeroize();
+        self.srtp_auth_key.zeroize();
+        self.srtcp_enc_key.zeroize();
+        self.srtcp_salt.zeroize();
+        self.srtcp_auth_key.zeroize();
+        let zero_aes = Aes128Enc::new(&Default::default());
+        self.srtp_aes = zero_aes.clone();
+        self.srtcp_aes = zero_aes;
+        let zero_hmac = <HmacSha256 as Mac>::new_from_slice(&[0u8; 32])
+            .expect("HMAC accepts 32-byte zero key");
+        if let Some(mac) = &mut self.srtp_hmac {
+            *mac = zero_hmac.clone();
+        }
+        if let Some(mac) = &mut self.srtcp_hmac {
+            *mac = zero_hmac;
+        }
+        std::hint::black_box((
+            &self.srtp_aes,
+            &self.srtcp_aes,
+            &self.srtp_hmac,
+            &self.srtcp_hmac,
+        ));
+        self.srtp_hmac = None;
+        self.srtcp_hmac = None;
+    }
+}
+
+impl ZeroizeOnDrop for SrtpCipher {}
+
+impl Drop for SrtpCipher {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl std::fmt::Debug for SrtpCipher {
@@ -292,24 +370,32 @@ impl SrtpCipher {
         master_salt: &[u8; 14],
     ) -> Self {
         let auth_len = profile.auth_key_len();
-
-        let srtp_enc_vec = aes_cm_kdf(0x00, master_key, master_salt, 16);
-        let srtp_auth_key = aes_cm_kdf(0x01, master_key, master_salt, auth_len);
-        let srtp_salt_vec = aes_cm_kdf(0x02, master_key, master_salt, 14);
-
-        let srtcp_enc_vec = aes_cm_kdf(0x03, master_key, master_salt, 16);
-        let srtcp_auth_key = aes_cm_kdf(0x04, master_key, master_salt, auth_len);
-        let srtcp_salt_vec = aes_cm_kdf(0x05, master_key, master_salt, 14);
+        let master_aes = Aes128Enc::new(master_key.into());
 
         let mut srtp_enc_key = [0u8; 16];
-        srtp_enc_key.copy_from_slice(&srtp_enc_vec);
+        let mut srtp_auth_key = [0u8; 32];
         let mut srtp_salt = [0u8; 14];
-        srtp_salt.copy_from_slice(&srtp_salt_vec);
+        aes_cm_kdf_with_cipher(0x00, &master_aes, master_salt, &mut srtp_enc_key);
+        aes_cm_kdf_with_cipher(0x01, &master_aes, master_salt, &mut srtp_auth_key[..auth_len]);
+        aes_cm_kdf_with_cipher(0x02, &master_aes, master_salt, &mut srtp_salt);
 
         let mut srtcp_enc_key = [0u8; 16];
-        srtcp_enc_key.copy_from_slice(&srtcp_enc_vec);
+        let mut srtcp_auth_key = [0u8; 32];
         let mut srtcp_salt = [0u8; 14];
-        srtcp_salt.copy_from_slice(&srtcp_salt_vec);
+        aes_cm_kdf_with_cipher(0x03, &master_aes, master_salt, &mut srtcp_enc_key);
+        aes_cm_kdf_with_cipher(0x04, &master_aes, master_salt, &mut srtcp_auth_key[..auth_len]);
+        aes_cm_kdf_with_cipher(0x05, &master_aes, master_salt, &mut srtcp_salt);
+
+        let srtp_aes = Aes128Enc::new((&srtp_enc_key).into());
+        let srtcp_aes = Aes128Enc::new((&srtcp_enc_key).into());
+        let srtp_hmac = (profile.rtp_auth_tag_len() > 0).then(|| {
+            <HmacSha256 as Mac>::new_from_slice(&srtp_auth_key[..auth_len])
+                .expect("HMAC accepts derived SRTP auth key")
+        });
+        let srtcp_hmac = (profile.rtcp_auth_tag_len() > 0).then(|| {
+            <HmacSha256 as Mac>::new_from_slice(&srtcp_auth_key[..auth_len])
+                .expect("HMAC accepts derived SRTCP auth key")
+        });
 
         Self {
             profile,
@@ -319,6 +405,10 @@ impl SrtpCipher {
             srtcp_enc_key,
             srtcp_salt,
             srtcp_auth_key,
+            srtp_aes,
+            srtcp_aes,
+            srtp_hmac,
+            srtcp_hmac,
         }
     }
 
@@ -366,14 +456,15 @@ impl SrtpCipher {
         Some(((trailer[0] as u32) << 16) | ((trailer[1] as u32) << 8) | (trailer[2] as u32))
     }
 
-    /// Encrypt a plaintext RTP packet with explicit `roc` and 2-byte `mki`.
-    pub fn encrypt_rtp(
+    /// Encrypt a plaintext RTP packet into a caller-provided reusable buffer.
+    pub(crate) fn encrypt_rtp_into(
         &self,
         plaintext_rtp: &[u8],
         header: &RtpHeaderInfo,
         roc: u32,
         mki: [u8; APPLE_MKI_LEN],
-    ) -> Result<Vec<u8>> {
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         if plaintext_rtp.len() < header.header_len {
             return Err(FaceTimeError::PacketTooShort {
                 expected: header.header_len,
@@ -383,17 +474,19 @@ impl SrtpCipher {
 
         let auth_len = self.profile.rtp_auth_tag_len();
         let trailer_len = self.profile.roc_trailer_len(header.sequence_number);
-        let mut out =
-            Vec::with_capacity(plaintext_rtp.len() + APPLE_MKI_LEN + trailer_len + auth_len);
+        let total_len = plaintext_rtp.len() + APPLE_MKI_LEN + trailer_len + auth_len;
+        out.clear();
+        out.reserve(total_len);
         out.extend_from_slice(plaintext_rtp);
 
         let iv = build_srtp_iv(&self.srtp_salt, header.ssrc, roc, header.sequence_number);
-        let mut cipher = Aes128Ctr::new((&self.srtp_enc_key).into(), (&iv).into());
+        let mut cipher =
+            Aes128CtrRef::from_core(CtrCore::inner_iv_init(&self.srtp_aes, (&iv).into()));
         cipher.apply_keystream(&mut out[header.header_len..]);
 
         // Compute HMAC-SHA256 over [header || encrypted_payload || roc_be] before appending MKI/trailer.
         let auth_tag = if auth_len > 0 {
-            Some(self.compute_srtp_tag(&out, roc))
+            Some(self.compute_srtp_tag(out, roc))
         } else {
             None
         };
@@ -406,16 +499,33 @@ impl SrtpCipher {
             out.extend_from_slice(&tag[..auth_len]);
         }
 
+        Ok(())
+    }
+
+    /// Encrypt a plaintext RTP packet with explicit `roc` and 2-byte `mki`.
+    pub fn encrypt_rtp(
+        &self,
+        plaintext_rtp: &[u8],
+        header: &RtpHeaderInfo,
+        roc: u32,
+        mki: [u8; APPLE_MKI_LEN],
+    ) -> Result<Vec<u8>> {
+        let auth_len = self.profile.rtp_auth_tag_len();
+        let trailer_len = self.profile.roc_trailer_len(header.sequence_number);
+        let mut out =
+            Vec::with_capacity(plaintext_rtp.len() + APPLE_MKI_LEN + trailer_len + auth_len);
+        self.encrypt_rtp_into(plaintext_rtp, header, roc, mki, &mut out)?;
         Ok(out)
     }
 
-    /// Decrypt an encrypted SRTP packet with a known `roc` (verifying HMAC-SHA256 first).
-    pub fn decrypt_rtp(
+    /// Validate packet length and verify the SRTP authentication tag without decrypting or allocating.
+    /// Returns the byte offset where the MKI begins (`authenticated_portion` length).
+    pub(crate) fn verify_rtp_and_bounds(
         &self,
         encrypted_rtp: &[u8],
         header: &RtpHeaderInfo,
         roc: u32,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<usize> {
         let auth_len = self.profile.rtp_auth_tag_len();
         let trailer_len = self.profile.roc_trailer_len(header.sequence_number);
         let min_len = header.header_len + APPLE_MKI_LEN + trailer_len + auth_len;
@@ -427,21 +537,44 @@ impl SrtpCipher {
         }
 
         let mki_offset = encrypted_rtp.len() - (auth_len + trailer_len + APPLE_MKI_LEN);
-        let auth_offset = encrypted_rtp.len() - auth_len;
-
-        let authenticated_portion = &encrypted_rtp[..mki_offset];
         if auth_len > 0 {
+            let auth_offset = encrypted_rtp.len() - auth_len;
             let actual_tag = &encrypted_rtp[auth_offset..];
-            let expected = self.compute_srtp_tag(authenticated_portion, roc);
+            let expected = self.compute_srtp_tag(&encrypted_rtp[..mki_offset], roc);
             if actual_tag.ct_eq(&expected[..auth_len]).unwrap_u8() != 1 {
                 return Err(FaceTimeError::AuthenticationFailed);
             }
         }
+        Ok(mki_offset)
+    }
 
-        let mut out = authenticated_portion.to_vec();
+    /// Decrypt an already-authenticated SRTP slice (`&encrypted_rtp[..mki_offset]`) into `out`.
+    pub(crate) fn decrypt_rtp_verified_into(
+        &self,
+        authenticated_portion: &[u8],
+        header: &RtpHeaderInfo,
+        roc: u32,
+        out: &mut Vec<u8>,
+    ) {
+        out.clear();
+        out.reserve(authenticated_portion.len());
+        out.extend_from_slice(authenticated_portion);
         let iv = build_srtp_iv(&self.srtp_salt, header.ssrc, roc, header.sequence_number);
-        let mut cipher = Aes128Ctr::new((&self.srtp_enc_key).into(), (&iv).into());
+        let mut cipher =
+            Aes128CtrRef::from_core(CtrCore::inner_iv_init(&self.srtp_aes, (&iv).into()));
         cipher.apply_keystream(&mut out[header.header_len..]);
+    }
+
+    /// Decrypt an encrypted SRTP packet with a known `roc` (verifying HMAC-SHA256 first).
+    pub fn decrypt_rtp(
+        &self,
+        encrypted_rtp: &[u8],
+        header: &RtpHeaderInfo,
+        roc: u32,
+    ) -> Result<Vec<u8>> {
+        let mki_offset = self.verify_rtp_and_bounds(encrypted_rtp, header, roc)?;
+        let mut out = Vec::with_capacity(mki_offset);
+        self.decrypt_rtp_verified_into(&encrypted_rtp[..mki_offset], header, roc, &mut out);
         Ok(out)
     }
 
@@ -474,7 +607,8 @@ impl SrtpCipher {
         out.extend_from_slice(plaintext_rtcp);
 
         let iv = build_srtcp_iv(&self.srtcp_salt, ssrc, masked_index);
-        let mut cipher = Aes128Ctr::new((&self.srtcp_enc_key).into(), (&iv).into());
+        let mut cipher =
+            Aes128CtrRef::from_core(CtrCore::inner_iv_init(&self.srtcp_aes, (&iv).into()));
         cipher.apply_keystream(&mut out[RTCP_UNENCRYPTED_PREFIX_LEN..]);
 
         let e_and_index = masked_index | 0x8000_0000;
@@ -494,8 +628,8 @@ impl SrtpCipher {
         Ok(out)
     }
 
-    /// Decrypt an encrypted SRTCP packet, verifying its 10B HMAC-SHA256 tag if enabled.
-    pub fn decrypt_rtcp(&self, encrypted_rtcp: &[u8]) -> Result<(Vec<u8>, u32)> {
+    /// Verify an encrypted SRTCP packet's bounds and auth tag, returning `(index_offset, is_encrypted, srtcp_index)`.
+    pub(crate) fn verify_rtcp_and_bounds(&self, encrypted_rtcp: &[u8]) -> Result<(usize, bool, u32)> {
         let auth_len = self.profile.rtcp_auth_tag_len();
         let min_len = RTCP_UNENCRYPTED_PREFIX_LEN + SRTCP_INDEX_LEN + APPLE_MKI_LEN + auth_len;
         if encrypted_rtcp.len() < min_len {
@@ -509,10 +643,9 @@ impl SrtpCipher {
         let mki_offset = auth_offset - APPLE_MKI_LEN;
         let index_offset = mki_offset - SRTCP_INDEX_LEN;
 
-        let authenticated_portion = &encrypted_rtcp[..mki_offset];
         if auth_len > 0 {
             let actual_tag = &encrypted_rtcp[auth_offset..];
-            let expected = self.compute_srtcp_tag(authenticated_portion);
+            let expected = self.compute_srtcp_tag(&encrypted_rtcp[..mki_offset]);
             if actual_tag.ct_eq(&expected[..auth_len]).unwrap_u8() != 1 {
                 return Err(FaceTimeError::AuthenticationFailed);
             }
@@ -526,29 +659,54 @@ impl SrtpCipher {
         ]);
         let is_encrypted = (e_and_index & 0x8000_0000) != 0;
         let srtcp_index = e_and_index & 0x7fff_ffff;
+        Ok((index_offset, is_encrypted, srtcp_index))
+    }
 
+    fn decrypt_rtcp_verified(
+        &self,
+        encrypted_rtcp: &[u8],
+        index_offset: usize,
+        is_encrypted: bool,
+        srtcp_index: u32,
+    ) -> Vec<u8> {
         let mut out = encrypted_rtcp[..index_offset].to_vec();
         if is_encrypted {
             let ssrc = u32::from_be_bytes([out[4], out[5], out[6], out[7]]);
             let iv = build_srtcp_iv(&self.srtcp_salt, ssrc, srtcp_index);
-            let mut cipher = Aes128Ctr::new((&self.srtcp_enc_key).into(), (&iv).into());
+            let mut cipher =
+                Aes128CtrRef::from_core(CtrCore::inner_iv_init(&self.srtcp_aes, (&iv).into()));
             cipher.apply_keystream(&mut out[RTCP_UNENCRYPTED_PREFIX_LEN..]);
         }
+        out
+    }
 
+    /// Decrypt an encrypted SRTCP packet, verifying its 10B HMAC-SHA256 tag if enabled.
+    pub fn decrypt_rtcp(&self, encrypted_rtcp: &[u8]) -> Result<(Vec<u8>, u32)> {
+        let (index_offset, is_encrypted, srtcp_index) =
+            self.verify_rtcp_and_bounds(encrypted_rtcp)?;
+        let out = self.decrypt_rtcp_verified(encrypted_rtcp, index_offset, is_encrypted, srtcp_index);
         Ok((out, srtcp_index))
     }
 
+    #[inline]
     fn compute_srtp_tag(&self, auth_portion: &[u8], roc: u32) -> [u8; 32] {
-        let mut mac = HmacSha256::new_from_slice(&self.srtp_auth_key)
-            .expect("HMAC accepts derived SRTP auth key");
+        let mut mac = self
+            .srtp_hmac
+            .as_ref()
+            .expect("SRTP HMAC initialized for authenticated profile")
+            .clone();
         mac.update(auth_portion);
         mac.update(&roc.to_be_bytes());
         mac.finalize().into_bytes().into()
     }
 
+    #[inline]
     fn compute_srtcp_tag(&self, auth_portion: &[u8]) -> [u8; 32] {
-        let mut mac = HmacSha256::new_from_slice(&self.srtcp_auth_key)
-            .expect("HMAC accepts derived SRTCP auth key");
+        let mut mac = self
+            .srtcp_hmac
+            .as_ref()
+            .expect("SRTCP HMAC initialized for authenticated profile")
+            .clone();
         mac.update(auth_portion);
         mac.finalize().into_bytes().into()
     }
@@ -691,6 +849,10 @@ const fn packet_index(roc: u32, seq: u16) -> u64 {
 /// 1:1 -> Group upgrade is retired.
 const UPGRADE_GRACE_PACKETS: u16 = 512;
 
+/// Upper bound on distinct SSRCs tracked by a single `SrtpContext` (prevents unbounded memory
+/// growth under spoofed-SSRC floods in unauthenticated Group mode).
+const MAX_TRACKED_SSRCS: usize = 1024;
+
 /// Stateful one-way SRTP/SRTCP context supporting ROC tracking, explicit Apple ROC trailer
 /// resynchronization, optional replay protection, and key rotation across 2-byte MKIs.
 #[derive(Debug)]
@@ -757,102 +919,106 @@ impl SrtpContext {
         self.ssrc_states.get(&ssrc).map(|s| s.roc)
     }
 
-    /// Encrypt a plaintext RTP packet using the active cipher and the supplied 2-byte `mki`.
-    pub fn encrypt_rtp(&mut self, plaintext_rtp: &[u8], mki: [u8; APPLE_MKI_LEN]) -> Result<Vec<u8>> {
-        let header = parse_rtp_header(plaintext_rtp)?;
+    /// Encrypt a plaintext RTP packet into `out` using a pre-parsed header and active cipher.
+    pub(crate) fn encrypt_rtp_parsed_into(
+        &mut self,
+        plaintext_rtp: &[u8],
+        header: &RtpHeaderInfo,
+        mki: [u8; APPLE_MKI_LEN],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if !self.ssrc_states.contains_key(&header.ssrc)
+            && self.ssrc_states.len() >= MAX_TRACKED_SSRCS
+        {
+            return Err(FaceTimeError::Crypto(
+                "SRTP SSRC tracking table limit exceeded".into(),
+            ));
+        }
         let state = self.ssrc_states.entry(header.ssrc).or_default();
         let roc = state
             .estimate_roc(header.sequence_number)
             .ok_or_else(|| FaceTimeError::Crypto("SRTP packet index overflow".into()))?;
 
-        let encrypted = self.cipher.encrypt_rtp(plaintext_rtp, &header, roc, mki)?;
+        self.cipher
+            .encrypt_rtp_into(plaintext_rtp, header, roc, mki, out)?;
         state.advance(header.sequence_number, roc);
-        Ok(encrypted)
+        Ok(())
     }
 
-    /// Cipher registered for `mki`, ignoring entries left over from another call mode's profile
-    /// (their trailer layout differs, so they cannot apply to a packet framed for this one).
-    fn registered_cipher(&self, mki: [u8; APPLE_MKI_LEN]) -> Option<Arc<SrtpCipher>> {
-        self.mki_ciphers
-            .get(&mki)
-            .filter(|c| c.profile() == self.cipher.profile())
-            .cloned()
+    /// Encrypt a plaintext RTP packet using the active cipher and the supplied 2-byte `mki`.
+    pub fn encrypt_rtp(&mut self, plaintext_rtp: &[u8], mki: [u8; APPLE_MKI_LEN]) -> Result<Vec<u8>> {
+        let header = parse_rtp_header(plaintext_rtp)?;
+        let auth_len = self.cipher.profile().rtp_auth_tag_len();
+        let trailer_len = self.cipher.profile().roc_trailer_len(header.sequence_number);
+        let mut out =
+            Vec::with_capacity(plaintext_rtp.len() + APPLE_MKI_LEN + trailer_len + auth_len);
+        self.encrypt_rtp_parsed_into(plaintext_rtp, &header, mki, &mut out)?;
+        Ok(out)
     }
 
-    /// Decrypt an encrypted SRTP packet, resolving MKI cipher overrides and explicit ROC trailers.
-    pub fn decrypt_rtp(&mut self, encrypted_rtp: &[u8]) -> Result<Vec<u8>> {
-        let header = parse_rtp_header(encrypted_rtp)?;
-
-        if let Some(legacy) = self.upgrade_cipher.as_ref().map(|(c, _)| Arc::clone(c)) {
-            match self.decrypt_rtp_with(&legacy, encrypted_rtp, &header) {
-                // The HMAC proves this is a late 1:1 packet, whether fresh or replayed.
-                res @ (Ok(_) | Err(FaceTimeError::ReplayDetected(_))) => return res,
-                Err(_) => {}
+    /// Decrypt an encrypted SRTP packet into `out` using a pre-parsed header.
+    pub(crate) fn decrypt_rtp_parsed_into(
+        &mut self,
+        encrypted_rtp: &[u8],
+        header: &RtpHeaderInfo,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if let Some((legacy, _)) = &self.upgrade_cipher {
+            // The HMAC proves this is a late 1:1 packet, whether fresh or replayed.
+            if let res @ (Ok(()) | Err(FaceTimeError::ReplayDetected(_))) = decrypt_rtp_with_state(
+                legacy,
+                &mut self.ssrc_states,
+                self.replay_protection,
+                encrypted_rtp,
+                header,
+                out,
+            ) {
+                return res;
             }
         }
 
+        let active_profile = self.cipher.profile();
         let registered = self
             .cipher
             .extract_rtp_mki(encrypted_rtp, header.sequence_number)
-            .and_then(|mki| self.registered_cipher(mki));
-        let cipher = match registered {
+            .and_then(|mki| registered_cipher_ref(&self.mki_ciphers, active_profile, mki));
+        let cipher: &SrtpCipher = match registered {
             Some(cipher) => cipher,
             // Without an auth tag nothing else would catch a packet protected by a key we do not
             // hold yet: it would be delivered as garbage. Reject unknown MKIs instead.
-            None if self.cipher.profile().rtp_auth_tag_len() == 0
+            None if active_profile.rtp_auth_tag_len() == 0
                 && !self.mki_ciphers.is_empty() =>
             {
                 return Err(FaceTimeError::Crypto(
                     "SRTP packet uses an unknown MKI".into(),
                 ));
             }
-            None => Arc::clone(&self.cipher),
+            None => self.cipher.as_ref(),
         };
 
-        let decrypted = self.decrypt_rtp_with(&cipher, encrypted_rtp, &header)?;
+        decrypt_rtp_with_state(
+            cipher,
+            &mut self.ssrc_states,
+            self.replay_protection,
+            encrypted_rtp,
+            header,
+            out,
+        )?;
         if let Some((_, grace)) = &mut self.upgrade_cipher {
             *grace -= 1;
             if *grace == 0 {
                 self.upgrade_cipher = None;
             }
         }
-        Ok(decrypted)
+        Ok(())
     }
 
-    fn decrypt_rtp_with(
-        &mut self,
-        cipher: &SrtpCipher,
-        encrypted_rtp: &[u8],
-        header: &RtpHeaderInfo,
-    ) -> Result<Vec<u8>> {
-        let seq = header.sequence_number;
-        let roc = match cipher.extract_rtp_roc(encrypted_rtp, seq) {
-            Some(explicit) => explicit,
-            None => match self.ssrc_states.get(&header.ssrc) {
-                Some(state) => state
-                    .estimate_roc(seq)
-                    .ok_or_else(|| FaceTimeError::Crypto("SRTP packet index overflow".into()))?,
-                None => 0,
-            },
-        };
-
-        let decrypted = cipher.decrypt_rtp(encrypted_rtp, header, roc)?;
-
-        // Touch per-SSRC state strictly AFTER authentication succeeds, so forged packets can
-        // neither desync the ROC nor grow the SSRC table.
-        let state = self.ssrc_states.entry(header.ssrc).or_default();
-        if self.replay_protection {
-            // An explicit ROC trailer gets no exemption: a replayed old trailer packet is
-            // authentic, and accepting it would roll the ROC and replay window backwards.
-            let index = packet_index(roc, seq);
-            if !state.replay.check(index) {
-                return Err(FaceTimeError::ReplayDetected(index));
-            }
-            state.replay.accept(index);
-        }
-        state.advance(seq, roc);
-
-        Ok(decrypted)
+    /// Decrypt an encrypted SRTP packet, resolving MKI cipher overrides and explicit ROC trailers.
+    pub fn decrypt_rtp(&mut self, encrypted_rtp: &[u8]) -> Result<Vec<u8>> {
+        let header = parse_rtp_header(encrypted_rtp)?;
+        let mut out = Vec::new();
+        self.decrypt_rtp_parsed_into(encrypted_rtp, &header, &mut out)?;
+        Ok(out)
     }
 
     /// Encrypt an outbound RTCP packet, auto-incrementing the per-SSRC SRTCP index.
@@ -873,6 +1039,11 @@ impl SrtpContext {
             plaintext_rtcp[6],
             plaintext_rtcp[7],
         ]);
+        if !self.ssrc_states.contains_key(&ssrc) && self.ssrc_states.len() >= MAX_TRACKED_SSRCS {
+            return Err(FaceTimeError::Crypto(
+                "SRTP SSRC tracking table limit exceeded".into(),
+            ));
+        }
         let state = self.ssrc_states.entry(ssrc).or_default();
         state.srtcp_index = state.srtcp_index.wrapping_add(1) & 0x7fff_ffff;
         let idx = state.srtcp_index;
@@ -896,19 +1067,93 @@ impl SrtpContext {
 
         // Honour the MKI so SRTCP survives key rotation exactly like SRTP. Some peers leave the
         // SRTCP MKI zeroed, so an unknown value falls back to the active cipher.
-        let cipher = self
+        let active_profile = self.cipher.profile();
+        let cipher: &SrtpCipher = self
             .cipher
             .extract_rtcp_mki(encrypted_rtcp)
-            .and_then(|mki| self.registered_cipher(mki))
-            .unwrap_or_else(|| Arc::clone(&self.cipher));
-        let (decrypted, srtcp_index) = cipher.decrypt_rtcp(encrypted_rtcp)?;
-        let state = self.ssrc_states.entry(ssrc).or_default();
-        if self.replay_protection && !state.srtcp_replay.check(srtcp_index as u64) {
+            .and_then(|mki| registered_cipher_ref(&self.mki_ciphers, active_profile, mki))
+            .unwrap_or_else(|| self.cipher.as_ref());
+
+        // Verify bounds and HMAC strictly before replay check or AES decryption.
+        let (index_offset, is_encrypted, srtcp_index) =
+            cipher.verify_rtcp_and_bounds(encrypted_rtcp)?;
+        if self.replay_protection
+            && let Some(state) = self.ssrc_states.get(&ssrc)
+            && !state.srtcp_replay.check(srtcp_index as u64)
+        {
             return Err(FaceTimeError::ReplayDetected(srtcp_index as u64));
         }
+        if !self.ssrc_states.contains_key(&ssrc) && self.ssrc_states.len() >= MAX_TRACKED_SSRCS {
+            return Err(FaceTimeError::Crypto(
+                "SRTP SSRC tracking table limit exceeded".into(),
+            ));
+        }
+
+        let decrypted =
+            cipher.decrypt_rtcp_verified(encrypted_rtcp, index_offset, is_encrypted, srtcp_index);
+        let state = self.ssrc_states.entry(ssrc).or_default();
         if self.replay_protection {
             state.srtcp_replay.accept(srtcp_index as u64);
         }
         Ok(decrypted)
     }
+}
+
+/// Borrow the cipher registered for `mki`, ignoring entries left over from another call mode's
+/// profile (their trailer layout differs, so they cannot apply to a packet framed for this one).
+fn registered_cipher_ref(
+    mki_ciphers: &HashMap<[u8; APPLE_MKI_LEN], Arc<SrtpCipher>>,
+    active_profile: AppleSrtpProfile,
+    mki: [u8; APPLE_MKI_LEN],
+) -> Option<&SrtpCipher> {
+    mki_ciphers
+        .get(&mki)
+        .filter(|c| c.profile() == active_profile)
+        .map(Arc::as_ref)
+}
+
+fn decrypt_rtp_with_state(
+    cipher: &SrtpCipher,
+    ssrc_states: &mut HashMap<u32, SsrcState>,
+    replay_protection: bool,
+    encrypted_rtp: &[u8],
+    header: &RtpHeaderInfo,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let seq = header.sequence_number;
+    let roc = match cipher.extract_rtp_roc(encrypted_rtp, seq) {
+        Some(explicit) => explicit,
+        None => match ssrc_states.get(&header.ssrc) {
+            Some(state) => state
+                .estimate_roc(seq)
+                .ok_or_else(|| FaceTimeError::Crypto("SRTP packet index overflow".into()))?,
+            None => 0,
+        },
+    };
+
+    // Authenticate strictly BEFORE replay check, AES decryption, or SSRC table mutation so
+    // forged packets can neither leak replay state nor poison ROC / grow the SSRC table.
+    let mki_offset = cipher.verify_rtp_and_bounds(encrypted_rtp, header, roc)?;
+
+    let index = packet_index(roc, seq);
+    if replay_protection
+        && let Some(state) = ssrc_states.get(&header.ssrc)
+        && !state.replay.check(index)
+    {
+        return Err(FaceTimeError::ReplayDetected(index));
+    }
+    if !ssrc_states.contains_key(&header.ssrc) && ssrc_states.len() >= MAX_TRACKED_SSRCS {
+        return Err(FaceTimeError::Crypto(
+            "SRTP SSRC tracking table limit exceeded".into(),
+        ));
+    }
+
+    cipher.decrypt_rtp_verified_into(&encrypted_rtp[..mki_offset], header, roc, out);
+
+    let state = ssrc_states.entry(header.ssrc).or_default();
+    if replay_protection {
+        state.replay.accept(index);
+    }
+    state.advance(seq, roc);
+    Ok(())
 }

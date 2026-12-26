@@ -8,7 +8,9 @@
 use std::collections::VecDeque;
 
 use crate::error::{FaceTimeError, Result};
-use crate::srtp::{build_rtp_packet, parse_rtp_header};
+use crate::srtp::{
+    RTP_FIXED_HEADER_LEN, RtpHeaderInfo, parse_rtp_header, write_rtp_header_into,
+};
 
 /// Comfort Noise RTP payload type.
 pub const PT_CN: u8 = 13;
@@ -65,6 +67,99 @@ impl RedPacketizer {
         }
     }
 
+    /// Encode `primary_data` alongside buffered prior frames directly onto the end of `out`.
+    ///
+    /// When `length_prefix` is `true`, prefixes `primary_data` with its 1-byte `AudioParser`
+    /// length directly without an intermediate allocation.
+    pub(crate) fn packetize_into(
+        &mut self,
+        primary_pt: u8,
+        primary_ts: u32,
+        primary_data: &[u8],
+        length_prefix: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if primary_pt > 0x7f {
+            return Err(FaceTimeError::InvalidArgument(format!(
+                "RTP payload type {primary_pt} exceeds 7 bits"
+            )));
+        }
+        if length_prefix && (primary_data.is_empty() || primary_data.len() > u8::MAX as usize) {
+            return Err(FaceTimeError::InvalidArgument(format!(
+                "audio sub-frame length must be in 1..=255, got {}",
+                primary_data.len()
+            )));
+        }
+
+        // Fast stack path for up to 8 redundant blocks (Apple uses 1-2).
+        let mut stack_usable = [(0u8, 0u16, 0usize); 8];
+        let mut stack_len = 0usize;
+        let mut heap_usable: Vec<(u8, u16, usize)> = Vec::new();
+        let mut red_body_size = 0usize;
+
+        for (idx, (pt, ts, bytes)) in self.history.iter().enumerate() {
+            let offset = primary_ts.wrapping_sub(*ts);
+            if offset <= 0x3fff && bytes.len() <= 0x03ff {
+                red_body_size += bytes.len();
+                if heap_usable.is_empty() && stack_len < stack_usable.len() {
+                    stack_usable[stack_len] = (*pt, offset as u16, idx);
+                    stack_len += 1;
+                } else {
+                    if heap_usable.is_empty() {
+                        heap_usable.extend_from_slice(&stack_usable[..stack_len]);
+                    }
+                    heap_usable.push((*pt, offset as u16, idx));
+                }
+            }
+        }
+
+        let usable: &[(u8, u16, usize)] = if heap_usable.is_empty() {
+            &stack_usable[..stack_len]
+        } else {
+            &heap_usable
+        };
+
+        let primary_wire_len = primary_data.len() + usize::from(length_prefix);
+        let header_size = usable.len() * 4 + 1;
+        out.reserve(header_size + red_body_size + primary_wire_len);
+
+        for &(pt, ts_offset, idx) in usable {
+            let len = self.history[idx].2.len() as u16;
+            // F=1 | block PT (7) | timestamp offset (14) | block length (10)
+            out.push(0x80 | (pt & 0x7f));
+            out.push(((ts_offset >> 6) & 0xff) as u8);
+            out.push((((ts_offset & 0x3f) << 2) | ((len >> 8) & 0x03)) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        // F=0 | primary PT (7)
+        out.push(primary_pt & 0x7f);
+
+        for &(_, _, idx) in usable {
+            out.extend_from_slice(&self.history[idx].2);
+        }
+        if length_prefix {
+            out.push(primary_data.len() as u8);
+        }
+        out.extend_from_slice(primary_data);
+
+        if self.max_redundant > 0 {
+            let mut slot = if self.history.len() == self.max_redundant {
+                let mut recycled = self.history.pop_front().map(|(_, _, b)| b).unwrap_or_default();
+                recycled.clear();
+                recycled
+            } else {
+                Vec::with_capacity(primary_wire_len)
+            };
+            if length_prefix {
+                slot.push(primary_data.len() as u8);
+            }
+            slot.extend_from_slice(primary_data);
+            self.history.push_back((primary_pt, primary_ts, slot));
+        }
+
+        Ok(())
+    }
+
     /// Encode `primary_data` alongside buffered prior frames into an RFC 2198 RED payload.
     ///
     /// Any historical frame whose timestamp offset exceeds 14 bits (`16383`) or length exceeds
@@ -75,58 +170,27 @@ impl RedPacketizer {
         primary_ts: u32,
         primary_data: &[u8],
     ) -> Result<Vec<u8>> {
-        if primary_pt > 0x7f {
-            return Err(FaceTimeError::InvalidArgument(format!(
-                "RTP payload type {primary_pt} exceeds 7 bits"
-            )));
-        }
-
-        let mut usable_redundant: Vec<(u8, u16, &[u8])> = Vec::new();
-        for (pt, ts, bytes) in &self.history {
-            let offset = primary_ts.wrapping_sub(*ts);
-            if offset <= 0x3fff && bytes.len() <= 0x03ff {
-                usable_redundant.push((*pt, offset as u16, bytes.as_slice()));
-            }
-        }
-
-        let header_size = usable_redundant.len() * 4 + 1;
-        let red_body_size: usize = usable_redundant.iter().map(|(_, _, b)| b.len()).sum();
-        let mut out = Vec::with_capacity(header_size + red_body_size + primary_data.len());
-
-        for &(pt, ts_offset, bytes) in &usable_redundant {
-            let len = bytes.len() as u16;
-            // F=1 | block PT (7) | timestamp offset (14) | block length (10)
-            out.push(0x80 | (pt & 0x7f));
-            out.push(((ts_offset >> 6) & 0xff) as u8);
-            out.push((((ts_offset & 0x3f) << 2) | ((len >> 8) & 0x03)) as u8);
-            out.push((len & 0xff) as u8);
-        }
-        // F=0 | primary PT (7)
-        out.push(primary_pt & 0x7f);
-
-        for (_, _, bytes) in &usable_redundant {
-            out.extend_from_slice(bytes);
-        }
-        out.extend_from_slice(primary_data);
-
-        if self.max_redundant > 0 {
-            if self.history.len() == self.max_redundant {
-                self.history.pop_front();
-            }
-            self.history
-                .push_back((primary_pt, primary_ts, primary_data.to_vec()));
-        }
-
+        let mut out = Vec::new();
+        self.packetize_into(primary_pt, primary_ts, primary_data, false, &mut out)?;
         Ok(out)
     }
 
     pub fn clear_history(&mut self) {
         self.history.clear();
     }
+
+    pub(crate) fn estimated_overhead_bytes(&self) -> usize {
+        1 + self.history.iter().map(|(_, _, b)| 4 + b.len()).sum::<usize>()
+    }
 }
 
-/// Stateless RFC 2198 RED depacketizer parsing all redundant and primary blocks in order.
-pub fn depacketize_red(base_timestamp: u32, payload: &[u8]) -> Result<Vec<RedAudioBlock>> {
+/// Zero-copy RFC 2198 RED parser: validates all headers and block bounds before invoking `f`
+/// with `(payload_type, timestamp, is_primary, block_slice)`.
+fn for_each_red_block<'a>(
+    base_timestamp: u32,
+    payload: &'a [u8],
+    mut f: impl FnMut(u8, u32, bool, &'a [u8]) -> Result<()>,
+) -> Result<()> {
     if payload.is_empty() {
         return Err(FaceTimeError::PacketTooShort {
             expected: 1,
@@ -135,8 +199,11 @@ pub fn depacketize_red(base_timestamp: u32, payload: &[u8]) -> Result<Vec<RedAud
     }
 
     // (payload_type, timestamp_offset, optional_length_for_redundant_blocks)
-    let mut headers: Vec<(u8, u32, Option<usize>)> = Vec::new();
+    let mut stack_headers = [(0u8, 0u32, None::<usize>); 8];
+    let mut stack_len = 0usize;
+    let mut heap_headers: Vec<(u8, u32, Option<usize>)> = Vec::new();
     let mut offset = 0usize;
+    let mut red_total_len = 0usize;
 
     loop {
         if offset >= payload.len() {
@@ -148,8 +215,8 @@ pub fn depacketize_red(base_timestamp: u32, payload: &[u8]) -> Result<Vec<RedAud
         let pt = b0 & 0x7f;
         let has_more = (b0 & 0x80) != 0;
 
-        if has_more {
-            if offset + 4 > payload.len() {
+        let entry = if has_more {
+            if payload.len() - offset < 4 {
                 return Err(FaceTimeError::PacketTooShort {
                     expected: offset + 4,
                     actual: payload.len(),
@@ -160,45 +227,86 @@ pub fn depacketize_red(base_timestamp: u32, payload: &[u8]) -> Result<Vec<RedAud
             let b3 = payload[offset + 3] as u32;
             let ts_offset = (b1 << 6) | ((b2 >> 2) & 0x3f);
             let block_len = (((b2 & 0x03) << 8) | b3) as usize;
-            headers.push((pt, ts_offset, Some(block_len)));
             offset += 4;
+            red_total_len = red_total_len.saturating_add(block_len);
+            (pt, ts_offset, Some(block_len))
         } else {
-            headers.push((pt, 0, None));
             offset += 1;
+            (pt, 0, None)
+        };
+
+        if heap_headers.is_empty() && stack_len < stack_headers.len() {
+            stack_headers[stack_len] = entry;
+            stack_len += 1;
+        } else {
+            if heap_headers.is_empty() {
+                heap_headers.extend_from_slice(&stack_headers[..stack_len]);
+            }
+            heap_headers.push(entry);
+        }
+
+        if !has_more {
             break;
         }
     }
 
-    let mut blocks = Vec::with_capacity(headers.len());
-    for (pt, ts_offset, maybe_len) in headers {
-        match maybe_len {
-            Some(len) => {
-                if offset + len > payload.len() {
+    // Validate full payload length before yielding any blocks so malformed packets stay atomic.
+    if payload.len() - offset < red_total_len {
+        let mut cursor = offset;
+        let hdrs: &[(u8, u32, Option<usize>)] = if heap_headers.is_empty() {
+            &stack_headers[..stack_len]
+        } else {
+            &heap_headers
+        };
+        for &(_, _, maybe_len) in hdrs {
+            if let Some(len) = maybe_len {
+                if payload.len() - cursor < len {
                     return Err(FaceTimeError::PacketTooShort {
-                        expected: offset + len,
+                        expected: cursor + len,
                         actual: payload.len(),
                     });
                 }
-                blocks.push(RedAudioBlock {
-                    payload_type: pt,
-                    timestamp: base_timestamp.wrapping_sub(ts_offset),
-                    is_primary: false,
-                    data: payload[offset..offset + len].to_vec(),
-                });
-                offset += len;
-            }
-            None => {
-                blocks.push(RedAudioBlock {
-                    payload_type: pt,
-                    timestamp: base_timestamp,
-                    is_primary: true,
-                    data: payload[offset..].to_vec(),
-                });
-                offset = payload.len();
+                cursor += len;
             }
         }
     }
 
+    let hdrs: &[(u8, u32, Option<usize>)] = if heap_headers.is_empty() {
+        &stack_headers[..stack_len]
+    } else {
+        &heap_headers
+    };
+
+    for &(pt, ts_offset, maybe_len) in hdrs {
+        match maybe_len {
+            Some(len) => {
+                let slice = &payload[offset..offset + len];
+                offset += len;
+                f(pt, base_timestamp.wrapping_sub(ts_offset), false, slice)?;
+            }
+            None => {
+                let slice = &payload[offset..];
+                offset = payload.len();
+                f(pt, base_timestamp, true, slice)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Stateless RFC 2198 RED depacketizer parsing all redundant and primary blocks in order.
+pub fn depacketize_red(base_timestamp: u32, payload: &[u8]) -> Result<Vec<RedAudioBlock>> {
+    let mut blocks = Vec::new();
+    for_each_red_block(base_timestamp, payload, |pt, ts, is_primary, slice| {
+        blocks.push(RedAudioBlock {
+            payload_type: pt,
+            timestamp: ts,
+            is_primary,
+            data: slice.to_vec(),
+        });
+        Ok(())
+    })?;
     Ok(blocks)
 }
 
@@ -224,6 +332,26 @@ impl RedDepacketizer {
         }
     }
 
+    /// Zero-copy deduplicating RED depacketizer: checks `(pt, ts)` before allocating any block data.
+    pub(crate) fn for_each_unique<'a>(
+        &mut self,
+        base_timestamp: u32,
+        payload: &'a [u8],
+        mut f: impl FnMut(u8, u32, bool, &'a [u8]) -> Result<()>,
+    ) -> Result<()> {
+        for_each_red_block(base_timestamp, payload, |pt, ts, is_primary, slice| {
+            let key = (pt, ts);
+            if !self.seen.contains(&key) {
+                f(pt, ts, is_primary, slice)?;
+                if self.seen.len() == self.seen_capacity {
+                    self.seen.pop_front();
+                }
+                self.seen.push_back(key);
+            }
+            Ok(())
+        })
+    }
+
     /// Depacketize an incoming RED (`PT 20`) payload and return only previously unseen blocks
     /// (oldest recovered redundant blocks first, primary block last).
     pub fn depacketize_unique(
@@ -231,18 +359,16 @@ impl RedDepacketizer {
         base_timestamp: u32,
         payload: &[u8],
     ) -> Result<Vec<RedAudioBlock>> {
-        let blocks = depacketize_red(base_timestamp, payload)?;
-        let mut unique = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            let key = (block.payload_type, block.timestamp);
-            if !self.seen.contains(&key) {
-                if self.seen.len() == self.seen_capacity {
-                    self.seen.pop_front();
-                }
-                self.seen.push_back(key);
-                unique.push(block);
-            }
-        }
+        let mut unique = Vec::new();
+        self.for_each_unique(base_timestamp, payload, |pt, ts, is_primary, slice| {
+            unique.push(RedAudioBlock {
+                payload_type: pt,
+                timestamp: ts,
+                is_primary,
+                data: slice.to_vec(),
+            });
+            Ok(())
+        })?;
         Ok(unique)
     }
 
@@ -284,12 +410,11 @@ impl AudioParser {
         Ok(out)
     }
 
-    /// Parse 1-byte length-prefixed audio sub-frames (`[len: u8, frame_bytes[0..len]]*`).
-    pub fn parse_subframes(payload: &[u8]) -> Result<Vec<Vec<u8>>> {
-        if payload.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut frames = Vec::new();
+    /// Zero-copy iterator over 1-byte length-prefixed sub-frames (`[len: u8, bytes[0..len]]*`).
+    pub(crate) fn for_each_subframe<'a>(
+        payload: &'a [u8],
+        mut f: impl FnMut(&'a [u8]),
+    ) -> Result<()> {
         let mut offset = 0usize;
         while offset < payload.len() {
             let len = payload[offset] as usize;
@@ -299,15 +424,25 @@ impl AudioParser {
                     "zero-length sub-frame in AudioParser payload".into(),
                 ));
             }
-            if offset + len > payload.len() {
+            if payload.len() - offset < len {
                 return Err(FaceTimeError::PacketTooShort {
                     expected: offset + len,
                     actual: payload.len(),
                 });
             }
-            frames.push(payload[offset..offset + len].to_vec());
+            f(&payload[offset..offset + len]);
             offset += len;
         }
+        Ok(())
+    }
+
+    /// Parse 1-byte length-prefixed audio sub-frames (`[len: u8, frame_bytes[0..len]]*`).
+    pub fn parse_subframes(payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+        if payload.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut frames = Vec::new();
+        Self::for_each_subframe(payload, |sub| frames.push(sub.to_vec()))?;
         Ok(frames)
     }
 }
@@ -380,13 +515,18 @@ impl FtAudioControlData {
         })
     }
 
+    /// Wrap inside an RFC 5285 one-byte RTP header extension element on the stack (11 bytes).
+    pub(crate) fn encode_rtp_extension_stack(&self) -> [u8; 1 + Self::WIRE_LEN] {
+        let body = self.encode();
+        let mut ext = [0u8; 1 + Self::WIRE_LEN];
+        ext[0] = (FT_AUDIO_CONTROL_EXT_ID << 4) | ((Self::WIRE_LEN - 1) as u8);
+        ext[1..].copy_from_slice(&body);
+        ext
+    }
+
     /// Wrap inside an RFC 5285 one-byte RTP header extension element (`[id<<4 | (len-1), body...]`).
     pub fn encode_rtp_extension_bytes(&self) -> Vec<u8> {
-        let body = self.encode();
-        let mut ext = Vec::with_capacity(1 + body.len());
-        ext.push((FT_AUDIO_CONTROL_EXT_ID << 4) | ((body.len() - 1) as u8));
-        ext.extend_from_slice(&body);
-        ext
+        self.encode_rtp_extension_stack().to_vec()
     }
 
     /// Extract `FTAudioControlData` from an RFC 5285 one-byte RTP header extension payload.
@@ -404,7 +544,7 @@ impl FtAudioControlData {
             }
             let len = ((hdr & 0x0f) as usize) + 1;
             offset += 1;
-            if offset + len > ext_bytes.len() {
+            if ext_bytes.len() - offset < len {
                 return Err(FaceTimeError::PacketTooShort {
                     expected: offset + len,
                     actual: ext_bytes.len(),
@@ -463,6 +603,86 @@ impl AudioRtpSender {
         self.ssrc
     }
 
+    /// Build an outbound audio RTP packet directly into `out` and return its parsed header info,
+    /// avoiding intermediate framing and RTP-header allocations.
+    pub(crate) fn build_packet_into(
+        &mut self,
+        payload_type: u8,
+        timestamp: u32,
+        frame: &[u8],
+        control_data: Option<&FtAudioControlData>,
+        out: &mut Vec<u8>,
+    ) -> Result<RtpHeaderInfo> {
+        // Comfort noise is a bare SID payload; `AudioRtpReceiver` never expects a prefix on it.
+        let use_prefix = self.use_length_prefix && payload_type != PT_CN;
+        if use_prefix && (frame.is_empty() || frame.len() > u8::MAX as usize) {
+            return Err(FaceTimeError::InvalidArgument(format!(
+                "audio sub-frame length must be in 1..=255, got {}",
+                frame.len()
+            )));
+        }
+        if self.use_red && payload_type > 0x7f {
+            return Err(FaceTimeError::InvalidArgument(format!(
+                "RTP payload type {payload_type} exceeds 7 bits"
+            )));
+        }
+
+        let wire_pt = if self.use_red { PT_RED } else { payload_type };
+        let ext_stack = control_data.map(FtAudioControlData::encode_rtp_extension_stack);
+        let ext_ref = ext_stack
+            .as_ref()
+            .map(|b| (FT_AUDIO_CONTROL_EXT_PROFILE, b.as_slice()));
+
+        let seq = self.next_seq;
+        out.clear();
+        let ext_bytes_total = if ext_ref.is_some() { 16 } else { 0 };
+        let red_extra = if self.use_red {
+            self.red.estimated_overhead_bytes()
+        } else {
+            0
+        };
+        out.reserve(
+            RTP_FIXED_HEADER_LEN + ext_bytes_total + red_extra + frame.len() + usize::from(use_prefix),
+        );
+
+        let header_len = write_rtp_header_into(
+            out,
+            wire_pt,
+            false,
+            seq,
+            timestamp,
+            self.ssrc,
+            ext_ref,
+        );
+
+        if self.use_red {
+            self.red
+                .packetize_into(payload_type, timestamp, frame, use_prefix, out)?;
+        } else {
+            if use_prefix {
+                out.push(frame.len() as u8);
+            }
+            out.extend_from_slice(frame);
+        }
+
+        self.next_seq = self.next_seq.wrapping_add(1);
+
+        Ok(RtpHeaderInfo {
+            version: 2,
+            padding: false,
+            extension: ext_ref.is_some(),
+            csrc_count: 0,
+            marker: false,
+            payload_type: wire_pt & 0x7f,
+            sequence_number: seq,
+            timestamp,
+            ssrc: self.ssrc,
+            header_len,
+            extension_profile: ext_ref.map(|(p, _)| p),
+            extension_range: ext_ref.map(|_| (RTP_FIXED_HEADER_LEN + 4)..header_len),
+        })
+    }
+
     /// Build an outbound audio RTP packet (unencrypted plaintext RTP ready for SRTP).
     pub fn build_packet(
         &mut self,
@@ -471,36 +691,9 @@ impl AudioRtpSender {
         frame: &[u8],
         control_data: Option<&FtAudioControlData>,
     ) -> Result<Vec<u8>> {
-        // Comfort noise is a bare SID payload; `AudioRtpReceiver` never expects a prefix on it.
-        let framed = if self.use_length_prefix && payload_type != PT_CN {
-            AudioParser::encode_subframes(&[frame])?
-        } else {
-            frame.to_vec()
-        };
-
-        let (wire_pt, wire_payload) = if self.use_red {
-            (PT_RED, self.red.packetize(payload_type, timestamp, &framed)?)
-        } else {
-            (payload_type, framed)
-        };
-
-        let ext_bytes = control_data.map(FtAudioControlData::encode_rtp_extension_bytes);
-        let ext_ref = ext_bytes
-            .as_deref()
-            .map(|b| (FT_AUDIO_CONTROL_EXT_PROFILE, b));
-
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-
-        Ok(build_rtp_packet(
-            wire_pt,
-            false,
-            seq,
-            timestamp,
-            self.ssrc,
-            ext_ref,
-            &wire_payload,
-        ))
+        let mut out = Vec::new();
+        let _ = self.build_packet_into(payload_type, timestamp, frame, control_data, &mut out)?;
+        Ok(out)
     }
 }
 
@@ -523,6 +716,21 @@ impl AudioRtpReceiver {
     /// Parse a decrypted RTP audio packet into one or more codec frames.
     pub fn process_rtp(&mut self, rtp_packet: &[u8]) -> Result<DecodedAudioPacket> {
         let header = parse_rtp_header(rtp_packet)?;
+        self.process_rtp_parsed(rtp_packet, &header)
+    }
+
+    /// Parse a decrypted RTP audio packet using a pre-parsed header.
+    pub(crate) fn process_rtp_parsed(
+        &mut self,
+        rtp_packet: &[u8],
+        header: &RtpHeaderInfo,
+    ) -> Result<DecodedAudioPacket> {
+        if rtp_packet.len() < header.header_len {
+            return Err(FaceTimeError::PacketTooShort {
+                expected: header.header_len,
+                actual: rtp_packet.len(),
+            });
+        }
         let mut payload = &rtp_packet[header.header_len..];
         if header.padding {
             let pad_len = *payload.last().ok_or_else(|| {
@@ -545,21 +753,27 @@ impl AudioRtpReceiver {
             _ => None,
         };
 
-        let mut frames = Vec::new();
+        let expect_length_prefix = self.expect_length_prefix;
+        let mut frames = Vec::with_capacity(2);
         if header.payload_type == PT_RED {
-            let blocks = self.red.depacketize_unique(header.timestamp, payload)?;
-            for block in blocks {
-                self.push_block_frames(
-                    block.payload_type,
-                    block.timestamp,
-                    !block.is_primary,
-                    &block.data,
-                    &mut frames,
-                )?;
-            }
+            self.red.for_each_unique(
+                header.timestamp,
+                payload,
+                |pt, ts, is_primary, block_slice| {
+                    push_block_frames(
+                        expect_length_prefix,
+                        pt,
+                        ts,
+                        !is_primary,
+                        block_slice,
+                        &mut frames,
+                    )
+                },
+            )?;
         } else {
             self.red.mark_seen(header.payload_type, header.timestamp);
-            self.push_block_frames(
+            push_block_frames(
+                expect_length_prefix,
                 header.payload_type,
                 header.timestamp,
                 false,
@@ -575,33 +789,34 @@ impl AudioRtpReceiver {
             frames,
         })
     }
+}
 
-    fn push_block_frames(
-        &self,
-        payload_type: u8,
-        timestamp: u32,
-        recovered_from_red: bool,
-        block_bytes: &[u8],
-        out: &mut Vec<DecodedAudioFrame>,
-    ) -> Result<()> {
-        if self.expect_length_prefix && payload_type != PT_CN {
-            let subframes = AudioParser::parse_subframes(block_bytes)?;
-            for (i, sub) in subframes.into_iter().enumerate() {
-                out.push(DecodedAudioFrame {
-                    payload_type,
-                    timestamp: timestamp.wrapping_add(SAMPLES_PER_FRAME.wrapping_mul(i as u32)),
-                    recovered_from_red,
-                    data: sub,
-                });
-            }
-        } else {
+fn push_block_frames(
+    expect_length_prefix: bool,
+    payload_type: u8,
+    timestamp: u32,
+    recovered_from_red: bool,
+    block_bytes: &[u8],
+    out: &mut Vec<DecodedAudioFrame>,
+) -> Result<()> {
+    if expect_length_prefix && payload_type != PT_CN {
+        let mut i = 0u32;
+        AudioParser::for_each_subframe(block_bytes, |sub| {
             out.push(DecodedAudioFrame {
                 payload_type,
-                timestamp,
+                timestamp: timestamp.wrapping_add(SAMPLES_PER_FRAME.wrapping_mul(i)),
                 recovered_from_red,
-                data: block_bytes.to_vec(),
+                data: sub.to_vec(),
             });
-        }
-        Ok(())
+            i = i.wrapping_add(1);
+        })?;
+    } else {
+        out.push(DecodedAudioFrame {
+            payload_type,
+            timestamp,
+            recovered_from_red,
+            data: block_bytes.to_vec(),
+        });
     }
+    Ok(())
 }

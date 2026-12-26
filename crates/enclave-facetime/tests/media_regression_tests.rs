@@ -185,7 +185,6 @@ fn stun_ignores_attributes_after_message_integrity() {
 fn indication_stream_recovers_after_an_undecodable_frame() {
     let msg = IdsqrProtoH3Message {
         inner: Some(Inner::ErrorIndication(IdsqrProtoErrorIndication::default())),
-        ..Default::default()
     };
     let good = encode_indication_frame(&msg).unwrap();
     let mut bad = good[..2].to_vec();
@@ -571,4 +570,344 @@ fn session_shutdown_is_prompt_while_the_relay_never_answers() {
         events.try_iter().last(),
         Some(MediaEvent::Disconnected { .. })
     ));
+}
+
+#[test]
+fn stacked_qr_message_rejects_truncated_tail_atomically() {
+    use enclave_facetime::qr_message::{QrMessage, QrMessageHeader};
+
+    let hdr = QrMessageHeader {
+        stacked: true,
+        ..Default::default()
+    };
+    // First sub-packet is valid ([0, 3, 1, 2, 3]), second declares 10 bytes but only has 2.
+    let truncated = QrMessage::new(hdr.clone(), vec![0, 3, 1, 2, 3, 0, 10, 0xaa, 0xbb]);
+    assert!(matches!(
+        truncated.unpack_packets(),
+        Err(FaceTimeError::PacketTooShort { .. })
+    ));
+
+    // Trailing single byte (truncated length prefix) must also fail cleanly.
+    let odd_tail = QrMessage::new(hdr, vec![0, 2, 0x11, 0x22, 0x00]);
+    assert!(matches!(
+        odd_tail.unpack_packets(),
+        Err(FaceTimeError::MalformedPacket(_))
+    ));
+}
+
+#[test]
+fn srtp_group_mode_bounds_ssrc_tracking_table() {
+    let c = cipher(AppleSrtpProfile::Aes128CmMkiNoAuth, 9);
+    let mut rx = SrtpContext::with_cipher(Arc::clone(&c), true);
+    rx.register_mki_cipher(MKI, Arc::clone(&c));
+
+    for ssrc in 1..=1024u32 {
+        let plain = build_rtp_packet(PT_AAC_ELD_24KHZ, false, 1, 480, ssrc, None, b"ok");
+        let hdr = parse_rtp_header(&plain).unwrap();
+        let wire = c.encrypt_rtp(&plain, &hdr, 0, MKI).unwrap();
+        rx.decrypt_rtp(&wire).unwrap();
+    }
+
+    // The 1025th distinct SSRC must be rejected cleanly instead of growing unboundedly.
+    let plain = build_rtp_packet(PT_AAC_ELD_24KHZ, false, 1, 480, 1025, None, b"overflow");
+    let hdr = parse_rtp_header(&plain).unwrap();
+    let wire = c.encrypt_rtp(&plain, &hdr, 0, MKI).unwrap();
+    assert!(rx.decrypt_rtp(&wire).is_err());
+}
+
+#[test]
+fn sframe_authenticates_before_replay_check() {
+    use enclave_facetime::sframe::SFrameContext;
+
+    let mkm = [0x33u8; 32];
+    let mks = [0x44u8; 16];
+    let mut tx = SFrameContext::from_mkm(&mkm, &mks, &UUID_A, &UUID_B, false).unwrap();
+    let mut rx = SFrameContext::from_mkm(&mkm, &mks, &UUID_A, &UUID_B, true).unwrap();
+
+    let valid = tx.encrypt(b"hello", &[]).unwrap();
+    let (_, pt) = rx.decrypt(&valid, &[]).unwrap();
+    assert_eq!(pt, b"hello");
+
+    // Genuine replay returns ReplayDetected.
+    assert!(matches!(
+        rx.decrypt(&valid, &[]),
+        Err(FaceTimeError::ReplayDetected(_))
+    ));
+
+    // Forged tag on the same replayed counter must fail authentication FIRST, never leak replay state.
+    let mut forged = valid.clone();
+    *forged.last_mut().unwrap() ^= 0xff;
+    assert!(matches!(
+        rx.decrypt(&forged, &[]),
+        Err(FaceTimeError::AuthenticationFailed)
+    ));
+}
+
+#[test]
+fn video_fua_and_hevc_fu_reject_oversized_reassembly_without_oom() {
+    use enclave_facetime::rtp_video::{H264RtpDepacketizer, HevcRtpDepacketizer};
+
+    // H.264 FU-A: start fragment + continuations exceeding 4 MiB cap.
+    let mut h264 = H264RtpDepacketizer::default();
+    let mut start = vec![0x60 | 28, 0x80 | 5];
+    start.resize(65_536, 0xaa);
+    assert!(h264.depacketize(&start).unwrap().is_empty());
+    let mut cont = vec![0x60 | 28, 0x05];
+    cont.resize(65_536, 0xbb);
+    let mut hit_err = false;
+    for _ in 0..80 {
+        if h264.depacketize(&cont).is_err() {
+            hit_err = true;
+            break;
+        }
+    }
+    assert!(hit_err, "H.264 FU-A must reject >4 MiB reassembly");
+    // Must recover cleanly for subsequent valid single NALs.
+    assert_eq!(h264.depacketize(&[0x41, 1, 2]).unwrap(), [0, 0, 0, 1, 0x41, 1, 2]);
+
+    // HEVC FU: start fragment + continuations exceeding 4 MiB cap.
+    let mut hevc = HevcRtpDepacketizer::default();
+    let mut h_start = vec![(49 << 1), 0x01, 0x80 | 19];
+    h_start.resize(65_536, 0xcc);
+    assert!(hevc.depacketize(&h_start).unwrap().is_empty());
+    let mut h_cont = vec![(49 << 1), 0x01, 19];
+    h_cont.resize(65_536, 0xdd);
+    let mut h_hit_err = false;
+    for _ in 0..80 {
+        if hevc.depacketize(&h_cont).is_err() {
+            h_hit_err = true;
+            break;
+        }
+    }
+    assert!(h_hit_err, "HEVC FU must reject >4 MiB reassembly");
+    assert_eq!(
+        hevc.depacketize(&[0x02, 0x01, 9, 8]).unwrap(),
+        [0, 0, 0, 1, 0x02, 0x01, 9, 8]
+    );
+}
+
+#[test]
+fn video_unprefixed_image_description_roundtrips_for_h264_and_hevc() {
+    use enclave_facetime::rtp_video::{
+        AvFeatureFooter, avfeature_tags, split_annex_b_nals,
+    };
+
+    let h264_desc = AppleImageDescription::new_h264(
+        1280,
+        720,
+        vec![vec![0x67, 0x42, 0xe0, 0x1f, 0xda, 0x05]],
+        vec![vec![0x68, 0xce, 0x3c, 0x80]],
+    )
+    .unwrap();
+    let raw_h264_desc = h264_desc.encode();
+    // Raw ImageDescription contains internal `00 00 00 01` (data_ref_index = 1); split_annex_b_nals
+    // must keep it intact as one slice.
+    assert_eq!(split_annex_b_nals(&raw_h264_desc), vec![raw_h264_desc.as_slice()]);
+
+    let hevc_desc = AppleImageDescription::new_hevc(
+        1280,
+        720,
+        vec![vec![0x40, 0x01, 0x0c, 0x01]],
+        vec![vec![0x42, 0x01, 0x01, 0x01]],
+        vec![vec![0x44, 0x01, 0xc1, 0x73]],
+    );
+    let raw_hevc_desc = hevc_desc.encode();
+    assert_eq!(split_annex_b_nals(&raw_hevc_desc), vec![raw_hevc_desc.as_slice()]);
+
+    let footer = AvFeatureFooter::new()
+        .with_entry(avfeature_tags::RVRA1, [0x00, 0x00, 0x01, 0x7f])
+        .with_entry(avfeature_tags::VRAE, b"studio");
+
+    for (codec, desc, idr) in [
+        (VideoCodec::H264, h264_desc, annex_b(VideoCodec::H264, 0x5a, 2400)),
+        (VideoCodec::Hevc, hevc_desc, annex_b(VideoCodec::Hevc, 0x6b, 2400)),
+    ] {
+        let mut tx = VideoRtpSender::new(SSRC, 1120);
+        let mut rx = VideoRtpReceiver::new();
+        let pkts = tx
+            .build_frame_packets(
+                codec,
+                800,
+                true,
+                &idr,
+                Some(&desc),
+                Some(&footer),
+                VideoRotation::Deg90,
+                CameraStatus::Front,
+            )
+            .unwrap();
+        let got = feed(&mut rx, &pkts);
+        assert_eq!(got.len(), 1, "{codec:?}");
+        assert!(got[0].is_keyframe);
+        assert_eq!(got[0].image_description.as_ref(), Some(&desc));
+        assert_eq!(got[0].av_features.as_ref(), Some(&footer));
+        let mut expected_annex_b = desc.to_annex_b_parameter_sets();
+        expected_annex_b.extend_from_slice(&idr);
+        assert_eq!(got[0].annex_b, expected_annex_b);
+    }
+
+    // Compound fragmented unit: `[ImageDescription][00 00 00 01][IDR]` sent over FU-A (H.264)
+    // and FU (HEVC) must recover BOTH parameter sets AND the trailing IDR slice.
+    let compound_h264 = {
+        let mut v = raw_h264_desc.clone();
+        v.extend_from_slice(&annex_b(VideoCodec::H264, 0x3e, 32));
+        v
+    };
+    let f_nri = compound_h264[0] & 0xe0;
+    let nal_type = compound_h264[0] & 0x1f;
+    let split = 40usize;
+    let mut fua_1 = vec![f_nri | 28, 0x80 | nal_type];
+    fua_1.extend_from_slice(&compound_h264[1..split]);
+    let mut fua_2 = vec![f_nri | 28, 0x40 | nal_type];
+    fua_2.extend_from_slice(&compound_h264[split..]);
+    let mut rx_h264 = VideoRtpReceiver::new();
+    let p1 = build_rtp_packet(PT_H264, false, 1, 800, SSRC, None, &fua_1);
+    let p2 = build_rtp_packet(PT_H264, true, 2, 800, SSRC, None, &fua_2);
+    assert!(rx_h264.process_rtp(&p1).unwrap().is_none());
+    let f_h264 = rx_h264.process_rtp(&p2).unwrap().unwrap();
+    assert!(f_h264.is_keyframe);
+    assert!(f_h264.image_description.is_some());
+    assert!(f_h264.annex_b.ends_with(&annex_b(VideoCodec::H264, 0x3e, 32)));
+
+    let compound_hevc = {
+        let mut v = raw_hevc_desc.clone();
+        v.extend_from_slice(&annex_b(VideoCodec::Hevc, 0x4f, 32));
+        v
+    };
+    let orig_hdr = u16::from_be_bytes([compound_hevc[0], compound_hevc[1]]);
+    let orig_type = ((orig_hdr >> 9) & 0x3f) as u8;
+    let fu_hdr_be = ((orig_hdr & 0x81ff) | (49u16 << 9)).to_be_bytes();
+    let mut fu_1 = vec![fu_hdr_be[0], fu_hdr_be[1], 0x80 | orig_type];
+    fu_1.extend_from_slice(&compound_hevc[2..split]);
+    let mut fu_2 = vec![fu_hdr_be[0], fu_hdr_be[1], 0x40 | orig_type];
+    fu_2.extend_from_slice(&compound_hevc[split..]);
+    let mut rx_hevc = VideoRtpReceiver::new();
+    let q1 = build_rtp_packet(PT_HEVC, false, 1, 800, SSRC, None, &fu_1);
+    let q2 = build_rtp_packet(PT_HEVC, true, 2, 800, SSRC, None, &fu_2);
+    assert!(rx_hevc.process_rtp(&q1).unwrap().is_none());
+    let f_hevc = rx_hevc.process_rtp(&q2).unwrap().unwrap();
+    assert!(f_hevc.is_keyframe);
+    assert!(f_hevc.image_description.is_some());
+    assert!(f_hevc.annex_b.ends_with(&annex_b(VideoCodec::Hevc, 0x4f, 32)));
+}
+
+#[test]
+fn audio_malformed_red_and_subframes_never_panic_or_poison_dedup() {
+    use enclave_facetime::rtp_audio::PT_RED;
+
+    let mut rx = AudioRtpReceiver::new(true);
+
+    // Truncated RED headers and oversized block lengths must fail without panicking.
+    for bad_red in [
+        vec![],
+        vec![0x80 | PT_AAC_ELD_24KHZ, 0x00],
+        vec![0x80 | PT_AAC_ELD_24KHZ, 0x00, 0x00, 0x20, PT_AAC_ELD_24KHZ, 1, 2],
+    ] {
+        let pkt = build_rtp_packet(PT_RED, false, 1, 480, SSRC, None, &bad_red);
+        assert!(rx.process_rtp(&pkt).is_err());
+    }
+
+    // A RED block with malformed length-prefixed sub-frame (len=0) must fail AND not mark its
+    // timestamp as seen, so a valid copy at the same timestamp still decodes.
+    let bad_sub = vec![PT_AAC_ELD_24KHZ, 0x00];
+    let bad_pkt = build_rtp_packet(PT_RED, false, 2, 960, SSRC, None, &bad_sub);
+    assert!(rx.process_rtp(&bad_pkt).is_err());
+
+    let good_sub = vec![PT_AAC_ELD_24KHZ, 0x03, 0x11, 0x22, 0x33];
+    let good_pkt = build_rtp_packet(PT_RED, false, 3, 960, SSRC, None, &good_sub);
+    let dec = rx.process_rtp(&good_pkt).unwrap();
+    assert_eq!(dec.frames.len(), 1);
+    assert_eq!(dec.frames[0].data, [0x11, 0x22, 0x33]);
+}
+
+#[test]
+fn session_loopback_end_to_end_audio_video_control_and_clean_teardown() {
+    use enclave_facetime::rtp_video::{AvFeatureFooter, avfeature_tags};
+
+    let desc = AppleImageDescription::new_h264(
+        640,
+        480,
+        vec![vec![0x67, 0x42, 0xe0, 0x1f, 0x01]],
+        vec![vec![0x68, 0xce, 0x3c, 0x80]],
+    )
+    .unwrap();
+    let footer = AvFeatureFooter::new().with_entry(avfeature_tags::VRAE, b"clean");
+
+    for _round in 0..3 {
+        let mut cfg_a = FaceTimeSessionConfig::new("g", b"s".to_vec(), UUID_A, 1);
+        cfg_a.audio_only = false;
+        let mut cfg_b = FaceTimeSessionConfig::new("g", b"s".to_vec(), UUID_B, 2);
+        cfg_b.audio_only = false;
+
+        let (a, b) = FaceTimeMediaSession::start_loopback_pair(cfg_a, cfg_b).unwrap();
+        a.send(install_from(2, UUID_B, &b)).unwrap();
+        b.send(install_from(1, UUID_A, &a)).unwrap();
+        sync(&a);
+        sync(&b);
+
+        // 1. Audio over zero-copy session path
+        a.send(audio(480, b"audio-zc")).unwrap();
+        expect_audio(&b, b"audio-zc");
+
+        // 2. Video IDR with ImageDescription + AvFeatureFooter over zero-copy session path
+        let idr = annex_b(VideoCodec::H264, 0x7c, 4096);
+        a.send(MediaCommand::SendVideoFrame {
+            codec: VideoCodec::H264,
+            timestamp: 800,
+            is_keyframe: true,
+            annex_b: idr.clone(),
+            image_description: Some(desc.clone()),
+            av_footer: Some(footer.clone()),
+            rotation: VideoRotation::Deg90,
+            camera_status: CameraStatus::Front,
+        })
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_video = false;
+        while Instant::now() < deadline {
+            match b.event_receiver().recv_timeout(Duration::from_secs(1)).unwrap() {
+                MediaEvent::VideoFrame {
+                    is_keyframe,
+                    image_description,
+                    av_features,
+                    rotation,
+                    annex_b: received_annex_b,
+                    ..
+                } => {
+                    assert!(is_keyframe);
+                    assert_eq!(image_description.as_ref(), Some(&desc));
+                    assert_eq!(av_features.as_ref(), Some(&footer));
+                    assert_eq!(rotation, VideoRotation::Deg90);
+                    let mut expected = desc.to_annex_b_parameter_sets();
+                    expected.extend_from_slice(&idr);
+                    assert_eq!(received_annex_b, expected);
+                    got_video = true;
+                    break;
+                }
+                MediaEvent::Error(e) => panic!("unexpected video error: {e}"),
+                _ => {}
+            }
+        }
+        assert!(got_video, "must receive reassembled video frame");
+
+        // 3. Control message over SFrame zero-alloc hint path
+        a.send(MediaCommand::SetAudioMuted(true)).unwrap();
+        let mut got_ctrl = false;
+        while Instant::now() < deadline {
+            match b.event_receiver().recv_timeout(Duration::from_secs(1)).unwrap() {
+                MediaEvent::ControlMessage { participant_id, .. } => {
+                    assert_eq!(participant_id, 1);
+                    got_ctrl = true;
+                    break;
+                }
+                MediaEvent::Error(e) => panic!("unexpected control error: {e}"),
+                _ => {}
+            }
+        }
+        assert!(got_ctrl, "must receive SFrame control message");
+
+        a.shutdown();
+        b.shutdown();
+    }
 }

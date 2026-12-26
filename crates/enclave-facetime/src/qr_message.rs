@@ -103,27 +103,42 @@ impl QrMessageHeader {
             + if self.sequence.is_some() { 2 } else { 0 }
     }
 
-    /// Encode header into `out`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.flags_word().to_be_bytes());
+    /// Encode header into a fixed stack buffer (`([u8; 19], len)`), avoiding heap allocation.
+    pub(crate) fn encode_stack(&self) -> ([u8; 19], usize) {
+        let mut buf = [0u8; 19];
+        buf[0..2].copy_from_slice(&self.flags_word().to_be_bytes());
+        let mut offset = 2usize;
         if let Some(pid) = self.participant_id {
-            out.extend_from_slice(&pid.to_be_bytes());
+            buf[offset..offset + 8].copy_from_slice(&pid.to_be_bytes());
+            offset += 8;
         }
         if let Some(sid) = self.primary_stream_id {
-            out.extend_from_slice(&sid.to_be_bytes());
+            buf[offset..offset + 2].copy_from_slice(&sid.to_be_bytes());
+            offset += 2;
         }
         if let Some(sid2) = self.secondary_stream_id {
-            out.extend_from_slice(&sid2.to_be_bytes());
+            buf[offset..offset + 2].copy_from_slice(&sid2.to_be_bytes());
+            offset += 2;
         }
         if let Some(lid) = self.link_id {
-            out.extend_from_slice(&lid.to_be_bytes());
+            buf[offset..offset + 2].copy_from_slice(&lid.to_be_bytes());
+            offset += 2;
         }
         if let Some(prio) = self.priority {
-            out.push(prio);
+            buf[offset] = prio;
+            offset += 1;
         }
         if let Some(seq) = self.sequence {
-            out.extend_from_slice(&seq.to_be_bytes());
+            buf[offset..offset + 2].copy_from_slice(&seq.to_be_bytes());
+            offset += 2;
         }
+        (buf, offset)
+    }
+
+    /// Encode header into `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let (buf, len) = self.encode_stack();
+        out.extend_from_slice(&buf[..len]);
     }
 
     /// Decode header from the start of `bytes`, returning `(header, consumed_bytes)`.
@@ -257,7 +272,9 @@ impl QrMessage {
                     pkt.len()
                 )));
             }
-            total += 2 + pkt.len();
+            total = total
+                .checked_add(2 + pkt.len())
+                .ok_or_else(|| FaceTimeError::InvalidArgument("stacked payload overflow".into()))?;
         }
         let mut payload = Vec::with_capacity(total);
         for pkt in packets {
@@ -267,13 +284,15 @@ impl QrMessage {
         Ok(Self { header, payload })
     }
 
-    /// Extract individual packets (splits stacked `[u16_be len][bytes]` frames when `header.stacked`,
-    /// or returns `[payload]` for single-packet datagrams).
-    pub fn unpack_packets(&self) -> Result<Vec<Vec<u8>>> {
+    /// Iterate individual sub-packet slices without allocating or cloning payload bytes.
+    ///
+    /// Validates all stacked frame boundaries before invoking `f` so malformed stacked
+    /// datagrams stay atomic and never trigger partial side effects.
+    pub(crate) fn for_each_packet(&self, mut f: impl FnMut(&[u8])) -> Result<()> {
         if !self.header.stacked {
-            return Ok(vec![self.payload.clone()]);
+            f(&self.payload);
+            return Ok(());
         }
-        let mut out = Vec::new();
         let mut offset = 0usize;
         while offset < self.payload.len() {
             if self.payload.len() - offset < 2 {
@@ -289,9 +308,26 @@ impl QrMessage {
                     actual: self.payload.len(),
                 });
             }
-            out.push(self.payload[offset..offset + len].to_vec());
             offset += len;
         }
+        let mut offset = 0usize;
+        while offset < self.payload.len() {
+            let len = u16::from_be_bytes([self.payload[offset], self.payload[offset + 1]]) as usize;
+            offset += 2;
+            f(&self.payload[offset..offset + len]);
+            offset += len;
+        }
+        Ok(())
+    }
+
+    /// Extract individual packets (splits stacked `[u16_be len][bytes]` frames when `header.stacked`,
+    /// or returns `[payload]` for single-packet datagrams).
+    pub fn unpack_packets(&self) -> Result<Vec<Vec<u8>>> {
+        if !self.header.stacked {
+            return Ok(vec![self.payload.clone()]);
+        }
+        let mut out = Vec::new();
+        self.for_each_packet(|pkt| out.push(pkt.to_vec()))?;
         Ok(out)
     }
 
@@ -300,10 +336,9 @@ impl QrMessage {
     pub fn encrypt_hbh(&self, keys: &QuickRelayKeys, nonce: [u8; 12]) -> Result<Self> {
         let mut enc_header = self.header.clone();
         enc_header.hbh_encrypted = true;
-        let mut aad = Vec::with_capacity(enc_header.encoded_len());
-        enc_header.encode_into(&mut aad);
+        let (aad_buf, aad_len) = enc_header.encode_stack();
 
-        let hbh_proto = keys.encrypt_hbh_outbound(nonce, &self.payload, &aad)?;
+        let hbh_proto = keys.encrypt_hbh_outbound(nonce, &self.payload, &aad_buf[..aad_len])?;
         let mut encoded = Vec::with_capacity(hbh_proto.encoded_len());
         hbh_proto.encode(&mut encoded)?;
         Ok(Self {
@@ -317,11 +352,10 @@ impl QrMessage {
         if !self.header.hbh_encrypted {
             return Ok(self.clone());
         }
-        let mut aad = Vec::with_capacity(self.header.encoded_len());
-        self.header.encode_into(&mut aad);
+        let (aad_buf, aad_len) = self.header.encode_stack();
 
         let hbh_proto = PsidsLinkHbhEncryptedPayload::decode(self.payload.as_slice())?;
-        let plaintext = keys.decrypt_hbh_inbound(&hbh_proto, &aad)?;
+        let plaintext = keys.decrypt_hbh_inbound(&hbh_proto, &aad_buf[..aad_len])?;
 
         let mut clear_header = self.header.clone();
         clear_header.hbh_encrypted = false;
@@ -383,18 +417,17 @@ impl IndicationStreamDecoder {
         self.buf.extend_from_slice(chunk);
         let mut messages = Vec::new();
         let mut first_error = None;
+        let mut cursor = 0usize;
 
-        loop {
-            if self.buf.len() < 4 {
-                break;
-            }
-            let payload_len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+        while self.buf.len() - cursor >= 4 {
+            let payload_len =
+                u16::from_be_bytes([self.buf[cursor + 2], self.buf[cursor + 3]]) as usize;
             let frame_len = 4 + payload_len;
-            if self.buf.len() < frame_len {
+            if self.buf.len() - cursor < frame_len {
                 break;
             }
-            let decoded = IdsqrProtoH3Message::decode(&self.buf[4..frame_len]);
-            self.buf.drain(..frame_len);
+            let decoded = IdsqrProtoH3Message::decode(&self.buf[cursor + 4..cursor + frame_len]);
+            cursor += frame_len;
             match decoded {
                 Ok(msg) => messages.push(msg),
                 Err(e) => {
@@ -402,6 +435,15 @@ impl IndicationStreamDecoder {
                     first_error.get_or_insert(e);
                 }
             }
+        }
+
+        if cursor == self.buf.len() {
+            self.buf.clear();
+            if self.buf.capacity() > 128 * 1024 {
+                self.buf.shrink_to(16 * 1024);
+            }
+        } else if cursor > 0 {
+            self.buf.drain(..cursor);
         }
 
         match first_error {

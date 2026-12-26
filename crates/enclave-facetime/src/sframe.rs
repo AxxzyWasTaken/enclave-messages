@@ -1,8 +1,9 @@
 //! `VCControlChannelV2` SFrame encryption and decryption (`draft-omara-sframe-00`
 //! AES-128-CTR + 10-byte HMAC-SHA256, default `byte[0] == 0x40` header).
 
-use aes::Aes128;
-use ctr::cipher::{KeyIvInit, StreamCipher};
+use aes::Aes128Enc;
+use ctr::cipher::{InnerIvInit, KeyInit, StreamCipher, StreamCipherCoreWrapper};
+use ctr::{CtrCore, flavors};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use prost::Message;
@@ -13,7 +14,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::error::{FaceTimeError, Result};
 use crate::proto::avc::VcccMessageWrapper;
 
-type Aes128Ctr = ctr::Ctr128BE<Aes128>;
+type Aes128CtrRef<'a> = StreamCipherCoreWrapper<CtrCore<&'a Aes128Enc, flavors::Ctr128BE>>;
 type HmacSha256 = Hmac<Sha256>;
 
 /// HKDF info prefix for `VCControlChannelV2` base key derivation from MKM/MKS.
@@ -120,29 +121,36 @@ pub struct SFrameHeader {
 }
 
 impl SFrameHeader {
-    /// Encode a standard `VCControlChannelV2` header (`byte[0] == 0x40` for `kid = 0`, 4-byte CTR).
-    pub fn encode_vccc(key_id: u64, counter: u32) -> Result<Vec<u8>> {
+    /// Encode a standard `VCControlChannelV2` header into a fixed stack buffer (`([u8; 12], len)`).
+    fn encode_vccc_stack(key_id: u64, counter: u32) -> Result<([u8; 12], usize)> {
+        let mut out = [0u8; 12];
         if key_id <= 7 {
-            let mut out = Vec::with_capacity(5);
             // S=0, LEN=4 (0b100 << 4 = 0x40), X=0, KID=key_id
-            out.push(VCCC_SFRAME_HEADER_BYTE | (key_id as u8));
-            out.extend_from_slice(&counter.to_be_bytes());
-            Ok(out)
+            out[0] = VCCC_SFRAME_HEADER_BYTE | (key_id as u8);
+            out[1..5].copy_from_slice(&counter.to_be_bytes());
+            Ok((out, 5))
         } else {
-            let kid_bytes = encode_minimal_be(key_id);
-            let klen = kid_bytes.len();
+            let bytes = key_id.to_be_bytes();
+            let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+            let kid_slice = &bytes[first_nz..];
+            let klen = kid_slice.len();
             if klen > 7 {
                 return Err(FaceTimeError::InvalidArgument(
                     "SFrame key_id exceeds 7 bytes".into(),
                 ));
             }
-            let mut out = Vec::with_capacity(1 + klen + 4);
             // S=0, LEN=4 (0x40), X=1 (0x08), KLEN=klen
-            out.push(VCCC_SFRAME_HEADER_BYTE | 0x08 | (klen as u8));
-            out.extend_from_slice(&kid_bytes);
-            out.extend_from_slice(&counter.to_be_bytes());
-            Ok(out)
+            out[0] = VCCC_SFRAME_HEADER_BYTE | 0x08 | (klen as u8);
+            out[1..1 + klen].copy_from_slice(kid_slice);
+            out[1 + klen..5 + klen].copy_from_slice(&counter.to_be_bytes());
+            Ok((out, 5 + klen))
         }
+    }
+
+    /// Encode a standard `VCControlChannelV2` header (`byte[0] == 0x40` for `kid = 0`, 4-byte CTR).
+    pub fn encode_vccc(key_id: u64, counter: u32) -> Result<Vec<u8>> {
+        let (buf, len) = Self::encode_vccc_stack(key_id, counter)?;
+        Ok(buf[..len].to_vec())
     }
 
     /// Decode a `draft-omara-sframe-00` header from the front of a packet.
@@ -203,12 +211,6 @@ impl SFrameHeader {
     }
 }
 
-fn encode_minimal_be(value: u64) -> Vec<u8> {
-    let bytes = value.to_be_bytes();
-    let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(7);
-    bytes[first_nz..].to_vec()
-}
-
 fn decode_be_u64(bytes: &[u8]) -> u64 {
     let mut acc = 0u64;
     for &b in bytes {
@@ -227,9 +229,10 @@ fn build_sframe_iv(salt_key: &[u8; 16], counter: u64) -> [u8; 16] {
 }
 
 /// Stateful `VCControlChannelV2` SFrame encryptor/decryptor with replay protection.
-#[derive(Debug)]
 pub struct SFrameContext {
     keys: SFrameKeys,
+    aes: Aes128Enc,
+    hmac_template: HmacSha256,
     key_id: u64,
     tx_counter: u32,
     rx_initialized: bool,
@@ -238,11 +241,38 @@ pub struct SFrameContext {
     replay_protection: bool,
 }
 
+impl std::fmt::Debug for SFrameContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SFrameContext")
+            .field("key_id", &self.key_id)
+            .field("tx_counter", &self.tx_counter)
+            .field("replay_protection", &self.replay_protection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SFrameContext {
+    fn drop(&mut self) {
+        // Overwrite expanded AES round keys and precomputed HMAC key state before drop,
+        // and fence against dead-store elimination.
+        self.aes = Aes128Enc::new(&Default::default());
+        self.hmac_template = <HmacSha256 as Mac>::new_from_slice(&[0u8; 32])
+            .expect("HMAC accepts 32-byte zero key");
+        std::hint::black_box(&self.aes);
+        std::hint::black_box(&self.hmac_template);
+    }
+}
+
 impl SFrameContext {
     /// Create a new SFrame context with derived [`SFrameKeys`] and key ID (usually `0` -> `0x40`).
     pub fn new(keys: SFrameKeys, key_id: u64, replay_protection: bool) -> Self {
+        let aes = Aes128Enc::new((&keys.encryption_key).into());
+        let hmac_template = <HmacSha256 as Mac>::new_from_slice(&keys.authentication_key)
+            .expect("HMAC accepts 32-byte SFrame auth key");
         Self {
             keys,
+            aes,
+            hmac_template,
             key_id,
             tx_counter: 0,
             rx_initialized: false,
@@ -293,18 +323,18 @@ impl SFrameContext {
         plaintext: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>> {
-        let header = SFrameHeader::encode_vccc(self.key_id, counter)?;
+        let (hdr_buf, hdr_len) = SFrameHeader::encode_vccc_stack(self.key_id, counter)?;
+        let header = &hdr_buf[..hdr_len];
         let iv = build_sframe_iv(&self.keys.salt_key, counter as u64);
 
-        let mut ciphertext = plaintext.to_vec();
-        let mut cipher = Aes128Ctr::new((&self.keys.encryption_key).into(), (&iv).into());
-        cipher.apply_keystream(&mut ciphertext);
+        let mut frame = Vec::with_capacity(hdr_len + plaintext.len() + SFRAME_AUTH_TAG_LEN);
+        frame.extend_from_slice(header);
+        frame.extend_from_slice(plaintext);
 
-        let tag = compute_sframe_tag(&self.keys.authentication_key, &header, aad, &ciphertext);
+        let mut cipher = Aes128CtrRef::from_core(CtrCore::inner_iv_init(&self.aes, (&iv).into()));
+        cipher.apply_keystream(&mut frame[hdr_len..]);
 
-        let mut frame = Vec::with_capacity(header.len() + ciphertext.len() + SFRAME_AUTH_TAG_LEN);
-        frame.extend_from_slice(&header);
-        frame.extend_from_slice(&ciphertext);
+        let tag = self.compute_tag(header, aad, &frame[hdr_len..]);
         frame.extend_from_slice(&tag);
         Ok(frame)
     }
@@ -331,24 +361,24 @@ impl SFrameContext {
             )));
         }
 
-        if self.replay_protection && !self.check_replay(header.counter) {
-            return Err(FaceTimeError::ReplayDetected(header.counter));
-        }
-
         let tag_offset = frame.len() - SFRAME_AUTH_TAG_LEN;
         let header_bytes = &frame[..header.header_len];
         let ciphertext = &frame[header.header_len..tag_offset];
         let actual_tag = &frame[tag_offset..];
 
-        let expected_tag =
-            compute_sframe_tag(&self.keys.authentication_key, header_bytes, aad, ciphertext);
+        // Authenticate strictly before checking replay so forged packets never leak replay state.
+        let expected_tag = self.compute_tag(header_bytes, aad, ciphertext);
         if actual_tag.ct_eq(&expected_tag).unwrap_u8() != 1 {
             return Err(FaceTimeError::AuthenticationFailed);
         }
 
+        if self.replay_protection && !self.check_replay(header.counter) {
+            return Err(FaceTimeError::ReplayDetected(header.counter));
+        }
+
         let iv = build_sframe_iv(&self.keys.salt_key, header.counter);
         let mut plaintext = ciphertext.to_vec();
-        let mut cipher = Aes128Ctr::new((&self.keys.encryption_key).into(), (&iv).into());
+        let mut cipher = Aes128CtrRef::from_core(CtrCore::inner_iv_init(&self.aes, (&iv).into()));
         cipher.apply_keystream(&mut plaintext);
 
         if self.replay_protection {
@@ -356,6 +386,22 @@ impl SFrameContext {
         }
 
         Ok((header, plaintext))
+    }
+
+    fn compute_tag(
+        &self,
+        header_bytes: &[u8],
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> [u8; SFRAME_AUTH_TAG_LEN] {
+        let mut mac = self.hmac_template.clone();
+        mac.update(header_bytes);
+        mac.update(aad);
+        mac.update(ciphertext);
+        let full = mac.finalize().into_bytes();
+        let mut tag = [0u8; SFRAME_AUTH_TAG_LEN];
+        tag.copy_from_slice(&full[..SFRAME_AUTH_TAG_LEN]);
+        tag
     }
 
     /// Encode and SFrame-encrypt a `VcccMessageWrapper` control protobuf.
@@ -407,21 +453,4 @@ impl SFrameContext {
             }
         }
     }
-}
-
-fn compute_sframe_tag(
-    auth_key: &[u8; 32],
-    header_bytes: &[u8],
-    aad: &[u8],
-    ciphertext: &[u8],
-) -> [u8; SFRAME_AUTH_TAG_LEN] {
-    let mut mac =
-        HmacSha256::new_from_slice(auth_key).expect("HMAC accepts 32-byte SFrame auth key");
-    mac.update(header_bytes);
-    mac.update(aad);
-    mac.update(ciphertext);
-    let full = mac.finalize().into_bytes();
-    let mut tag = [0u8; SFRAME_AUTH_TAG_LEN];
-    tag.copy_from_slice(&full[..SFRAME_AUTH_TAG_LEN]);
-    tag
 }

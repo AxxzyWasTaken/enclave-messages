@@ -33,7 +33,7 @@ use crate::proto::qr::{
     IdsqrProtoUnAllocBindRequest, IdsqrProtoUnAllocBindResponse, QPodType,
     idsqr_proto_h3_message::Inner,
 };
-use crate::qr_message::{IndicationStreamDecoder, QrMessage};
+use crate::qr_message::{IndicationStreamDecoder, QrMessage, QrMessageHeader};
 
 /// FaceTime Group / U+1 service ID sent in `PUT /QR/AllocBind`.
 pub const QR_FACETIME_SERVICE_ID: u32 = 4096;
@@ -62,6 +62,9 @@ const QR_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 /// Capacity of the event queue. Datagrams and warnings are dropped when the consumer falls this
 /// far behind; control events apply backpressure instead.
 const QR_EVENT_QUEUE_LEN: usize = 1024;
+
+/// Maximum buffered HTTP/3 control-plane response body (4 MiB).
+const MAX_H3_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Difference in seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_DELTA: u64 = 2_208_988_800;
@@ -370,6 +373,10 @@ impl Drop for LinkGuard {
 pub struct QuickRelayLink {
     relay_addr: SocketAddr,
     keys: Arc<QuickRelayKeys>,
+    /// Cached `(raw_qri as u64, obfuscated_wire_id)` for the local participant so outbound media
+    /// packets skip per-packet HMAC-SHA256 recomputation.
+    local_participant_raw: u64,
+    local_participant_wire: u64,
     guard: LinkGuard,
     endpoint: quinn::Endpoint,
     avc_pod: quinn::Pod,
@@ -637,18 +644,27 @@ impl QuickRelayLink {
                         _ = rx_stop.changed() => break,
                         chunk = stream.recv_data() => match chunk {
                             Ok(Some(mut data)) => {
-                                let bytes = data.copy_to_bytes(data.remaining());
-                                match decoder.push_chunk(&bytes) {
-                                    Ok(indications) => {
-                                        for ind in indications {
-                                            // Indications carry keying material: wait rather than drop.
-                                            let _ = tx.send(QuickRelayEvent::Indication(ind)).await;
+                                while data.has_remaining() {
+                                    let slice = data.chunk();
+                                    let res = decoder.push_chunk(slice);
+                                    let n = slice.len();
+                                    data.advance(n);
+                                    match res {
+                                        Ok(indications) => {
+                                            for ind in indications {
+                                                // Indications carry keying material: wait rather than drop,
+                                                // while still exiting promptly on shutdown.
+                                                tokio::select! {
+                                                    _ = rx_stop.changed() => return,
+                                                    _ = tx.send(QuickRelayEvent::Indication(ind)) => {}
+                                                }
+                                            }
                                         }
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.try_send(QuickRelayEvent::TransportError(
-                                            format!("indication decode error: {e}")
-                                        ));
+                                        Err(e) => {
+                                            let _ = tx.try_send(QuickRelayEvent::TransportError(
+                                                format!("indication decode error: {e}")
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -675,6 +691,8 @@ impl QuickRelayLink {
             let mut rx_stop = shutdown_rx;
             guard.tasks.push(tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(interval_dur.max(Duration::from_secs(1)));
+                // Never burst keepalives after system sleep/wake or slow RTT.
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await; // skip immediate tick right after AllocBind
                 loop {
                     tokio::select! {
@@ -711,9 +729,14 @@ impl QuickRelayLink {
             }));
         }
 
+        let local_participant_raw = config.participant_id as u64;
+        let local_participant_wire = wire_participant_id(&keys, local_participant_raw);
+
         Ok(Self {
             relay_addr: config.relay_addr,
             keys,
+            local_participant_raw,
+            local_participant_wire,
             guard,
             endpoint,
             avc_pod,
@@ -844,23 +867,59 @@ impl QuickRelayLink {
         }
     }
 
-    /// Send a `QrMessage` over the `AVC` media QPod (optionally encrypting Hop-by-Hop).
-    pub fn send_avc_datagram(&self, msg: &QrMessage, encrypt_hbh: bool) -> Result<()> {
-        let mut msg = msg.clone();
-        msg.header.participant_id = msg
-            .header
+    #[inline]
+    fn map_wire_participant_id(&self, raw: u64) -> u64 {
+        if raw == 0 {
+            0
+        } else if raw == self.local_participant_raw {
+            self.local_participant_wire
+        } else {
+            self.keys.map_participant_id(raw as i64)
+        }
+    }
+
+    /// Encode and send a header + payload directly over the `AVC` media QPod without cloning the
+    /// payload into an intermediate `QrMessage`.
+    pub(crate) fn send_avc_parts(
+        &self,
+        header: &QrMessageHeader,
+        payload: &[u8],
+        encrypt_hbh: bool,
+    ) -> Result<()> {
+        let mut wire_header = header.clone();
+        wire_header.participant_id = wire_header
             .participant_id
-            .map(|id| wire_participant_id(&self.keys, id));
+            .map(|id| self.map_wire_participant_id(id));
+
         let wire = if encrypt_hbh {
+            wire_header.hbh_encrypted = true;
+            let (aad_buf, aad_len) = wire_header.encode_stack();
             let mut nonce = [0u8; 12];
             OsRng.fill_bytes(&mut nonce);
-            msg.encrypt_hbh(&self.keys, nonce)?.encode()
+            let hbh_proto = self
+                .keys
+                .encrypt_hbh_outbound(nonce, payload, &aad_buf[..aad_len])?;
+            let proto_len = hbh_proto.encoded_len();
+            let mut out = Vec::with_capacity(aad_len + proto_len);
+            out.extend_from_slice(&aad_buf[..aad_len]);
+            hbh_proto.encode(&mut out)?;
+            out
         } else {
-            msg.encode()
+            let (hdr_buf, hdr_len) = wire_header.encode_stack();
+            let mut out = Vec::with_capacity(hdr_len + payload.len());
+            out.extend_from_slice(&hdr_buf[..hdr_len]);
+            out.extend_from_slice(payload);
+            out
         };
+
         self.avc_pod
             .send_datagram(Bytes::from(wire))
             .map_err(|e| FaceTimeError::QuickRelay(format!("AVC QPod send failed: {e}")))
+    }
+
+    /// Send a `QrMessage` over the `AVC` media QPod (optionally encrypting Hop-by-Hop).
+    pub fn send_avc_datagram(&self, msg: &QrMessage, encrypt_hbh: bool) -> Result<()> {
+        self.send_avc_parts(&msg.header, &msg.payload, encrypt_hbh)
     }
 
     /// Send a raw link/ICE signaling datagram over the `IDS` QPod.
@@ -977,7 +1036,17 @@ async fn exchange_h3_proto(
         .await
         .map_err(|e| FaceTimeError::QuickRelay(format!("H3 {path} body read failed: {e}")))?
     {
-        resp_buf.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        while chunk.has_remaining() {
+            let slice = chunk.chunk();
+            if resp_buf.len().saturating_add(slice.len()) > MAX_H3_RESPONSE_BYTES {
+                return Err(FaceTimeError::QuickRelay(format!(
+                    "H3 {path} response exceeded {MAX_H3_RESPONSE_BYTES} bytes"
+                )));
+            }
+            resp_buf.extend_from_slice(slice);
+            let n = slice.len();
+            chunk.advance(n);
+        }
     }
 
     Ok(IdsqrProtoH3Message::decode(resp_buf.as_slice())?)

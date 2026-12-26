@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 
 use crate::error::{FaceTimeError, Result};
-use crate::srtp::{build_rtp_packet, parse_rtp_header};
+use crate::srtp::{
+    RTP_FIXED_HEADER_LEN, RtpHeaderInfo, parse_rtp_header, write_rtp_header_into,
+};
 
 /// Apple `came` stream group 1 video RTP clock rate (24 kHz, NOT 90 kHz).
 pub const VIDEO_RTP_CLOCK_RATE: u32 = 24_000;
@@ -51,6 +53,9 @@ const H264_STAP_A_TYPE: u8 = 24;
 const H264_FU_A_TYPE: u8 = 28;
 const HEVC_AP_TYPE: u8 = 48;
 const HEVC_FU_TYPE: u8 = 49;
+
+/// Upper bound on a single reassembled FU-A / FU NAL unit (4 MiB) to prevent OOM on malformed streams.
+const MAX_FU_NAL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Supported FaceTime video codecs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,14 +138,22 @@ impl CameraStatus {
 pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     let mut nals = Vec::new();
 
-    // Find first start code
-    let first_sc = find_next_start_code(data, 0);
-    let Some((_, mut body_start)) = first_sc else {
-        return if data.is_empty() {
-            Vec::new()
-        } else {
-            vec![data]
-        };
+    // If `data` begins directly with an unprefixed Apple ImageDescription pseudo-NAL, start at 0
+    // so internal `0x00 0x00 0x00 0x01` fields (`data_ref_index = 1`) are not mistaken for the
+    // first Annex-B start code.
+    let mut body_start = if data.starts_with(&APPLE_IMAGE_DESCRIPTION_MAGIC) {
+        0
+    } else {
+        match find_next_start_code(data, 0) {
+            Some((_, next_body)) => next_body,
+            None => {
+                return if data.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![data]
+                };
+            }
+        }
     };
 
     while body_start < data.len() {
@@ -184,12 +197,15 @@ pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
 }
 
 fn find_next_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let len = data.len();
     let mut i = from;
-    while i + 2 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
+    while i + 3 <= len {
+        let rel = data[i..len - 2].iter().position(|&b| b == 0)?;
+        i += rel;
+        if data[i + 1] == 0 {
             if data[i + 2] == 1 {
                 return Some((i, i + 3));
-            } else if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+            } else if i + 4 <= len && data[i + 2] == 0 && data[i + 3] == 1 {
                 return Some((i, i + 4));
             }
         }
@@ -211,6 +227,283 @@ pub fn is_apple_image_description(nal: &[u8]) -> bool {
 // H.264 (PT 123) Packetizer & Depacketizer (RFC 6184 + Apple ImageDescription)
 // ============================================================================
 
+/// Emit a single raw NAL, falling back to `split_annex_b_nals` when an Apple `ImageDescription`
+/// carries trailing concatenated NALs (e.g. `[ImageDescription][00 00 00 01][IDR]` inside one
+/// fragmented or aggregated RTP unit).
+#[inline]
+fn emit_nal_or_split_image_desc(
+    nal: &[u8],
+    emit_nal: &mut impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    if is_apple_image_description(nal) {
+        if nal.starts_with(&APPLE_IMAGE_DESCRIPTION_MAGIC) && nal.len() >= 8 {
+            let box_size = u32::from_be_bytes([nal[4], nal[5], nal[6], nal[7]]) as usize;
+            if box_size >= 8 && 4usize.saturating_add(box_size) == nal.len() {
+                return emit_nal(nal);
+            }
+        }
+        for sub in split_annex_b_nals(nal) {
+            emit_nal(sub)?;
+        }
+        return Ok(());
+    }
+    emit_nal(nal)
+}
+
+/// Zero-copy packetization plan entry referencing slices of input NAL units.
+enum VideoPacketPlan<'a> {
+    Single(&'a [u8]),
+    H264StapA {
+        nri: u8,
+        range: std::ops::Range<usize>,
+        payload_len: usize,
+    },
+    H264FuA {
+        indicator: u8,
+        fu_hdr: u8,
+        frag: &'a [u8],
+    },
+    HevcAp {
+        ap_hdr: u16,
+        range: std::ops::Range<usize>,
+        payload_len: usize,
+    },
+    HevcFu {
+        fu_payload_hdr: u16,
+        fu_hdr: u8,
+        frag: &'a [u8],
+    },
+}
+
+impl<'a> VideoPacketPlan<'a> {
+    #[inline]
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Single(nal) => nal.len(),
+            Self::H264StapA { payload_len, .. } | Self::HevcAp { payload_len, .. } => *payload_len,
+            Self::H264FuA { frag, .. } => 2 + frag.len(),
+            Self::HevcFu { frag, .. } => 3 + frag.len(),
+        }
+    }
+
+    fn write_payload(&self, agg_nals: &[&'a [u8]], out: &mut Vec<u8>) {
+        match self {
+            Self::Single(nal) => out.extend_from_slice(nal),
+            Self::H264StapA { nri, range, .. } => {
+                out.push(*nri | H264_STAP_A_TYPE);
+                for n in &agg_nals[range.clone()] {
+                    out.extend_from_slice(&(n.len() as u16).to_be_bytes());
+                    out.extend_from_slice(n);
+                }
+            }
+            Self::H264FuA {
+                indicator,
+                fu_hdr,
+                frag,
+            } => {
+                out.push(*indicator);
+                out.push(*fu_hdr);
+                out.extend_from_slice(frag);
+            }
+            Self::HevcAp { ap_hdr, range, .. } => {
+                out.extend_from_slice(&ap_hdr.to_be_bytes());
+                for n in &agg_nals[range.clone()] {
+                    out.extend_from_slice(&(n.len() as u16).to_be_bytes());
+                    out.extend_from_slice(n);
+                }
+            }
+            Self::HevcFu {
+                fu_payload_hdr,
+                fu_hdr,
+                frag,
+            } => {
+                out.extend_from_slice(&fu_payload_hdr.to_be_bytes());
+                out.push(*fu_hdr);
+                out.extend_from_slice(frag);
+            }
+        }
+    }
+}
+
+fn plan_h264_packets<'a>(
+    nals: &[&'a [u8]],
+    mtu: usize,
+    agg_nals: &mut Vec<&'a [u8]>,
+    plans: &mut Vec<VideoPacketPlan<'a>>,
+) -> Result<()> {
+    if mtu < 4 {
+        return Err(FaceTimeError::InvalidArgument(
+            "H.264 RTP MTU must be >= 4".into(),
+        ));
+    }
+    let mut stap_start = agg_nals.len();
+    let mut stap_size = 1usize; // STAP-A indicator byte
+
+    let flush_stap =
+        |agg: &mut Vec<&'a [u8]>, start: &mut usize, size: &mut usize, out: &mut Vec<VideoPacketPlan<'a>>| {
+            let count = agg.len() - *start;
+            if count == 0 {
+                return;
+            }
+            if count == 1 {
+                let nal = agg.pop().unwrap();
+                out.push(VideoPacketPlan::Single(nal));
+            } else {
+                // Use highest NRI among aggregated standard NALs; default to 0x78 (F=0, NRI=3, type=24).
+                let mut nri = 0x60u8;
+                for n in &agg[*start..] {
+                    if !is_apple_image_description(n) {
+                        nri = nri.max(n[0] & 0x60);
+                    }
+                }
+                out.push(VideoPacketPlan::H264StapA {
+                    nri,
+                    range: *start..agg.len(),
+                    payload_len: *size,
+                });
+            }
+            *start = agg.len();
+            *size = 1;
+        };
+
+    for &nal in nals {
+        if nal.is_empty() {
+            continue;
+        }
+        if nal.len() <= mtu {
+            let entry_size = 2 + nal.len();
+            if agg_nals.len() > stap_start
+                && stap_size + entry_size <= mtu
+                && nal.len() <= u16::MAX as usize
+            {
+                agg_nals.push(nal);
+                stap_size += entry_size;
+            } else {
+                flush_stap(agg_nals, &mut stap_start, &mut stap_size, plans);
+                if entry_size < mtu && nal.len() <= u16::MAX as usize {
+                    agg_nals.push(nal);
+                    stap_size = 1 + entry_size;
+                } else {
+                    plans.push(VideoPacketPlan::Single(nal));
+                }
+            }
+        } else {
+            flush_stap(agg_nals, &mut stap_start, &mut stap_size, plans);
+            // FU-A fragmentation: [F|NRI|28, S|E|0|Type, frag...]
+            let f_nri = nal[0] & 0xe0;
+            let nal_type = nal[0] & 0x1f;
+            let indicator = f_nri | H264_FU_A_TYPE;
+            let max_frag = mtu - 2;
+            let body = &nal[1..];
+            let mut offset = 0usize;
+            while offset < body.len() {
+                let end = (offset + max_frag).min(body.len());
+                let is_start = offset == 0;
+                let is_end = end == body.len();
+                let fu_hdr = ((is_start as u8) << 7) | ((is_end as u8) << 6) | nal_type;
+                plans.push(VideoPacketPlan::H264FuA {
+                    indicator,
+                    fu_hdr,
+                    frag: &body[offset..end],
+                });
+                offset = end;
+            }
+        }
+    }
+    flush_stap(agg_nals, &mut stap_start, &mut stap_size, plans);
+    Ok(())
+}
+
+fn plan_hevc_packets<'a>(
+    nals: &[&'a [u8]],
+    mtu: usize,
+    agg_nals: &mut Vec<&'a [u8]>,
+    plans: &mut Vec<VideoPacketPlan<'a>>,
+) -> Result<()> {
+    if mtu < 5 {
+        return Err(FaceTimeError::InvalidArgument(
+            "HEVC RTP MTU must be >= 5".into(),
+        ));
+    }
+    let mut ap_start = agg_nals.len();
+    let mut ap_size = 2usize; // 2-byte AP header
+
+    let flush_ap =
+        |agg: &mut Vec<&'a [u8]>, start: &mut usize, size: &mut usize, out: &mut Vec<VideoPacketPlan<'a>>| {
+            let count = agg.len() - *start;
+            if count == 0 {
+                return;
+            }
+            if count == 1 {
+                let nal = agg.pop().unwrap();
+                out.push(VideoPacketPlan::Single(nal));
+            } else {
+                // RFC 7798 §4.4.2: LayerId and TID are the lowest among the aggregated NALs.
+                let slice = &agg[*start..];
+                let hdr = |n: &&[u8]| u16::from_be_bytes([n[0], n[1]]);
+                let layer = slice.iter().map(|n| hdr(n) & 0x01f8).min().unwrap_or(0);
+                let tid = slice.iter().map(|n| hdr(n) & 0x0007).min().unwrap_or(1);
+                let ap_hdr = ((HEVC_AP_TYPE as u16) << 9) | layer | tid;
+                out.push(VideoPacketPlan::HevcAp {
+                    ap_hdr,
+                    range: *start..agg.len(),
+                    payload_len: *size,
+                });
+            }
+            *start = agg.len();
+            *size = 2;
+        };
+
+    for &nal in nals {
+        if nal.len() < 2 {
+            continue;
+        }
+        let is_img_desc = is_apple_image_description(nal);
+        if nal.len() <= mtu {
+            let entry_size = 2 + nal.len();
+            if !is_img_desc
+                && agg_nals.len() > ap_start
+                && ap_size + entry_size <= mtu
+                && nal.len() <= u16::MAX as usize
+            {
+                agg_nals.push(nal);
+                ap_size += entry_size;
+            } else {
+                flush_ap(agg_nals, &mut ap_start, &mut ap_size, plans);
+                if !is_img_desc && 2 + entry_size <= mtu && nal.len() <= u16::MAX as usize {
+                    agg_nals.push(nal);
+                    ap_size = 2 + entry_size;
+                } else {
+                    plans.push(VideoPacketPlan::Single(nal));
+                }
+            }
+        } else {
+            flush_ap(agg_nals, &mut ap_start, &mut ap_size, plans);
+            // RFC 7798 FU (type 49): preserves F bit, LayerId, and TID!
+            let orig_hdr = u16::from_be_bytes([nal[0], nal[1]]);
+            let orig_type = ((orig_hdr >> 9) & 0x3f) as u8;
+            let fu_payload_hdr = (orig_hdr & 0x81ff) | ((HEVC_FU_TYPE as u16) << 9);
+            let max_frag = mtu - 3;
+            let body = &nal[2..];
+            let mut offset = 0usize;
+            while offset < body.len() {
+                let end = (offset + max_frag).min(body.len());
+                let is_start = offset == 0;
+                let is_end = end == body.len();
+                let fu_hdr = ((is_start as u8) << 7) | ((is_end as u8) << 6) | (orig_type & 0x3f);
+                plans.push(VideoPacketPlan::HevcFu {
+                    fu_payload_hdr,
+                    fu_hdr,
+                    frag: &body[offset..end],
+                });
+                offset = end;
+            }
+        }
+    }
+    flush_ap(agg_nals, &mut ap_start, &mut ap_size, plans);
+    Ok(())
+}
+
 /// H.264 RTP packetizer (`PT 123`, Single NAL / STAP-A / FU-A).
 #[derive(Debug, Default)]
 pub struct H264RtpPacketizer;
@@ -218,85 +511,16 @@ pub struct H264RtpPacketizer;
 impl H264RtpPacketizer {
     /// Packetize Annex-B NAL units into one or more RTP payloads constrained by `mtu`.
     pub fn packetize(annex_b: &[u8], mtu: usize) -> Result<Vec<Vec<u8>>> {
-        if mtu < 4 {
-            return Err(FaceTimeError::InvalidArgument(
-                "H.264 RTP MTU must be >= 4".into(),
-            ));
-        }
         let nals = split_annex_b_nals(annex_b);
-        let mut packets = Vec::new();
-        let mut stap_buf: Vec<&[u8]> = Vec::new();
-        let mut stap_size = 1usize; // STAP-A indicator byte
-
-        let flush_stap = |buf: &mut Vec<&[u8]>, size: &mut usize, out: &mut Vec<Vec<u8>>| {
-            if buf.is_empty() {
-                return;
-            }
-            if buf.len() == 1 {
-                out.push(buf[0].to_vec());
-            } else {
-                // Use highest NRI among aggregated standard NALs; default to 0x78 (F=0, NRI=3, type=24).
-                let mut nri = 0x60u8;
-                for n in buf.iter() {
-                    if !is_apple_image_description(n) {
-                        nri = nri.max(n[0] & 0x60);
-                    }
-                }
-                let mut pkt = Vec::with_capacity(*size);
-                pkt.push(nri | H264_STAP_A_TYPE);
-                for n in buf.iter() {
-                    pkt.extend_from_slice(&(n.len() as u16).to_be_bytes());
-                    pkt.extend_from_slice(n);
-                }
-                out.push(pkt);
-            }
-            buf.clear();
-            *size = 1;
-        };
-
-        for nal in nals {
-            if nal.is_empty() {
-                continue;
-            }
-            if nal.len() <= mtu {
-                let entry_size = 2 + nal.len();
-                if !stap_buf.is_empty() && stap_size + entry_size <= mtu && nal.len() <= u16::MAX as usize {
-                    stap_buf.push(nal);
-                    stap_size += entry_size;
-                } else {
-                    flush_stap(&mut stap_buf, &mut stap_size, &mut packets);
-                    if 1 + entry_size <= mtu && nal.len() <= u16::MAX as usize {
-                        stap_buf.push(nal);
-                        stap_size = 1 + entry_size;
-                    } else {
-                        packets.push(nal.to_vec());
-                    }
-                }
-            } else {
-                flush_stap(&mut stap_buf, &mut stap_size, &mut packets);
-                // FU-A fragmentation: [F|NRI|28, S|E|0|Type, frag...]
-                let f_nri = nal[0] & 0xe0;
-                let nal_type = nal[0] & 0x1f;
-                let indicator = f_nri | H264_FU_A_TYPE;
-                let max_frag = mtu - 2;
-                let body = &nal[1..];
-                let mut offset = 0usize;
-                while offset < body.len() {
-                    let end = (offset + max_frag).min(body.len());
-                    let is_start = offset == 0;
-                    let is_end = end == body.len();
-                    let fu_hdr =
-                        ((is_start as u8) << 7) | ((is_end as u8) << 6) | nal_type;
-                    let mut pkt = Vec::with_capacity(2 + (end - offset));
-                    pkt.push(indicator);
-                    pkt.push(fu_hdr);
-                    pkt.extend_from_slice(&body[offset..end]);
-                    packets.push(pkt);
-                    offset = end;
-                }
-            }
+        let mut agg = Vec::new();
+        let mut plans = Vec::with_capacity(nals.len());
+        plan_h264_packets(&nals, mtu, &mut agg, &mut plans)?;
+        let mut packets = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            let mut pkt = Vec::with_capacity(plan.payload_len());
+            plan.write_payload(&agg, &mut pkt);
+            packets.push(pkt);
         }
-        flush_stap(&mut stap_buf, &mut stap_size, &mut packets);
         Ok(packets)
     }
 }
@@ -304,6 +528,7 @@ impl H264RtpPacketizer {
 /// H.264 RTP depacketizer (`PT 123`) outputting Annex-B NAL units.
 #[derive(Debug, Default)]
 pub struct H264RtpDepacketizer {
+    /// Reassembly buffer pre-seeded with `[0, 0, 0, 1, nal_hdr]` so completion returns zero-copy.
     fua_buffer: Option<Vec<u8>>,
 }
 
@@ -341,10 +566,10 @@ impl H264RtpDepacketizer {
                 Ok(out)
             }
             H264_STAP_A_TYPE => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(payload.len() + 8);
                 let mut offset = 1usize;
                 while offset < payload.len() {
-                    if offset + 2 > payload.len() {
+                    if payload.len() - offset < 2 {
                         return Err(FaceTimeError::PacketTooShort {
                             expected: offset + 2,
                             actual: payload.len(),
@@ -352,7 +577,7 @@ impl H264RtpDepacketizer {
                     }
                     let len = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
                     offset += 2;
-                    if offset + len > payload.len() {
+                    if payload.len() - offset < len {
                         return Err(FaceTimeError::PacketTooShort {
                             expected: offset + len,
                             actual: payload.len(),
@@ -374,27 +599,118 @@ impl H264RtpDepacketizer {
                 let b1 = payload[1];
                 let start = (b1 & 0x80) != 0;
                 let end = (b1 & 0x40) != 0;
+                let frag = &payload[2..];
                 if start {
                     // Discard any incomplete stale fragment on a fresh FU-A start.
-                    self.fua_buffer = Some(Vec::new());
+                    let mut buf = Vec::with_capacity(5 + frag.len().max(1024));
+                    buf.extend_from_slice(&ANNEXB_START_CODE);
+                    buf.push((b0 & 0xe0) | (b1 & 0x1f));
+                    self.fua_buffer = Some(buf);
                 }
                 // Without its start fragment the NAL is unrecoverable: never emit a partial one.
                 let Some(buf) = &mut self.fua_buffer else {
                     return Ok(Vec::new());
                 };
-                buf.extend_from_slice(&payload[2..]);
+                if buf.len().saturating_add(frag.len()) > MAX_FU_NAL_BYTES + 5 {
+                    self.fua_buffer = None;
+                    return Err(FaceTimeError::MalformedPacket(
+                        "H.264 FU-A NAL exceeds maximum reassembly size".into(),
+                    ));
+                }
+                buf.extend_from_slice(frag);
 
                 if end {
-                    let reconstructed_hdr = (b0 & 0xe0) | (b1 & 0x1f);
-                    let body = self.fua_buffer.take().unwrap_or_default();
-                    let mut out = Vec::with_capacity(5 + body.len());
-                    out.extend_from_slice(&ANNEXB_START_CODE);
-                    out.push(reconstructed_hdr);
-                    out.extend_from_slice(&body);
+                    let mut out = self.fua_buffer.take().unwrap_or_default();
+                    out[4] = (b0 & 0xe0) | (b1 & 0x1f);
                     Ok(out)
                 } else {
                     Ok(Vec::new())
                 }
+            }
+            other => Err(FaceTimeError::MalformedPacket(format!(
+                "unsupported H.264 RTP NAL unit type {other}"
+            ))),
+        }
+    }
+
+    /// Zero-copy raw-NAL depacketizer used by [`PendingFrame::assemble`] to avoid per-packet
+    /// Annex-B prefix allocation and redundant start-code rescanning.
+    fn depacketize_nals(
+        &mut self,
+        payload: &[u8],
+        mut emit_nal: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if payload.is_empty() {
+            return Err(FaceTimeError::PacketTooShort {
+                expected: 1,
+                actual: 0,
+            });
+        }
+        if is_apple_image_description(payload) {
+            return emit_nal_or_split_image_desc(payload, &mut emit_nal);
+        }
+        let b0 = payload[0];
+        let nalu_type = b0 & 0x1f;
+        match nalu_type {
+            1..=23 => emit_nal(payload),
+            H264_STAP_A_TYPE => {
+                let mut offset = 1usize;
+                while offset < payload.len() {
+                    if payload.len() - offset < 2 {
+                        return Err(FaceTimeError::PacketTooShort {
+                            expected: offset + 2,
+                            actual: payload.len(),
+                        });
+                    }
+                    let len = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
+                    offset += 2;
+                    if payload.len() - offset < len {
+                        return Err(FaceTimeError::PacketTooShort {
+                            expected: offset + len,
+                            actual: payload.len(),
+                        });
+                    }
+                    if len > 0 {
+                        emit_nal_or_split_image_desc(&payload[offset..offset + len], &mut emit_nal)?;
+                    }
+                    offset += len;
+                }
+                Ok(())
+            }
+            H264_FU_A_TYPE => {
+                if payload.len() < 2 {
+                    return Err(FaceTimeError::PacketTooShort {
+                        expected: 2,
+                        actual: payload.len(),
+                    });
+                }
+                let b1 = payload[1];
+                let start = (b1 & 0x80) != 0;
+                let end = (b1 & 0x40) != 0;
+                let frag = &payload[2..];
+                if start {
+                    let mut buf = self.fua_buffer.take().unwrap_or_default();
+                    buf.clear();
+                    buf.reserve(1 + frag.len().max(1024));
+                    buf.push((b0 & 0xe0) | (b1 & 0x1f));
+                    self.fua_buffer = Some(buf);
+                }
+                let Some(buf) = &mut self.fua_buffer else {
+                    return Ok(());
+                };
+                if buf.len().saturating_add(frag.len()) > MAX_FU_NAL_BYTES + 1 {
+                    self.fua_buffer = None;
+                    return Err(FaceTimeError::MalformedPacket(
+                        "H.264 FU-A NAL exceeds maximum reassembly size".into(),
+                    ));
+                }
+                buf.extend_from_slice(frag);
+                if end {
+                    let mut nal = self.fua_buffer.take().unwrap_or_default();
+                    nal[0] = (b0 & 0xe0) | (b1 & 0x1f);
+                    emit_nal_or_split_image_desc(&nal, &mut emit_nal)?;
+                }
+                Ok(())
             }
             other => Err(FaceTimeError::MalformedPacket(format!(
                 "unsupported H.264 RTP NAL unit type {other}"
@@ -414,88 +730,16 @@ pub struct HevcRtpPacketizer;
 impl HevcRtpPacketizer {
     /// Packetize Annex-B HEVC NAL units into RTP payloads constrained by `mtu`.
     pub fn packetize(annex_b: &[u8], mtu: usize) -> Result<Vec<Vec<u8>>> {
-        if mtu < 5 {
-            return Err(FaceTimeError::InvalidArgument(
-                "HEVC RTP MTU must be >= 5".into(),
-            ));
-        }
         let nals = split_annex_b_nals(annex_b);
-        let mut packets = Vec::new();
-        let mut ap_buf: Vec<&[u8]> = Vec::new();
-        let mut ap_size = 2usize; // 2-byte AP header
-
-        let flush_ap = |buf: &mut Vec<&[u8]>, size: &mut usize, out: &mut Vec<Vec<u8>>| {
-            if buf.is_empty() {
-                return;
-            }
-            if buf.len() == 1 {
-                out.push(buf[0].to_vec());
-            } else {
-                // RFC 7798 §4.4.2: LayerId and TID are the lowest among the aggregated NALs.
-                let hdr = |n: &&[u8]| u16::from_be_bytes([n[0], n[1]]);
-                let layer = buf.iter().map(|n| hdr(n) & 0x01f8).min().unwrap_or(0);
-                let tid = buf.iter().map(|n| hdr(n) & 0x0007).min().unwrap_or(1);
-                let ap_hdr = ((HEVC_AP_TYPE as u16) << 9) | layer | tid;
-                let mut pkt = Vec::with_capacity(*size);
-                pkt.extend_from_slice(&ap_hdr.to_be_bytes());
-                for n in buf.iter() {
-                    pkt.extend_from_slice(&(n.len() as u16).to_be_bytes());
-                    pkt.extend_from_slice(n);
-                }
-                out.push(pkt);
-            }
-            buf.clear();
-            *size = 2;
-        };
-
-        for nal in nals {
-            if nal.len() < 2 {
-                continue;
-            }
-            let is_img_desc = is_apple_image_description(nal);
-            if nal.len() <= mtu {
-                let entry_size = 2 + nal.len();
-                if !is_img_desc
-                    && !ap_buf.is_empty()
-                    && ap_size + entry_size <= mtu
-                    && nal.len() <= u16::MAX as usize
-                {
-                    ap_buf.push(nal);
-                    ap_size += entry_size;
-                } else {
-                    flush_ap(&mut ap_buf, &mut ap_size, &mut packets);
-                    if !is_img_desc && 2 + entry_size <= mtu && nal.len() <= u16::MAX as usize {
-                        ap_buf.push(nal);
-                        ap_size = 2 + entry_size;
-                    } else {
-                        packets.push(nal.to_vec());
-                    }
-                }
-            } else {
-                flush_ap(&mut ap_buf, &mut ap_size, &mut packets);
-                // RFC 7798 FU (type 49): preserves F bit, LayerId, and TID!
-                let orig_hdr = u16::from_be_bytes([nal[0], nal[1]]);
-                let orig_type = ((orig_hdr >> 9) & 0x3f) as u8;
-                let fu_payload_hdr = (orig_hdr & 0x81ff) | ((HEVC_FU_TYPE as u16) << 9);
-                let max_frag = mtu - 3;
-                let body = &nal[2..];
-                let mut offset = 0usize;
-                while offset < body.len() {
-                    let end = (offset + max_frag).min(body.len());
-                    let is_start = offset == 0;
-                    let is_end = end == body.len();
-                    let fu_hdr =
-                        ((is_start as u8) << 7) | ((is_end as u8) << 6) | (orig_type & 0x3f);
-                    let mut pkt = Vec::with_capacity(3 + (end - offset));
-                    pkt.extend_from_slice(&fu_payload_hdr.to_be_bytes());
-                    pkt.push(fu_hdr);
-                    pkt.extend_from_slice(&body[offset..end]);
-                    packets.push(pkt);
-                    offset = end;
-                }
-            }
+        let mut agg = Vec::new();
+        let mut plans = Vec::with_capacity(nals.len());
+        plan_hevc_packets(&nals, mtu, &mut agg, &mut plans)?;
+        let mut packets = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            let mut pkt = Vec::with_capacity(plan.payload_len());
+            plan.write_payload(&agg, &mut pkt);
+            packets.push(pkt);
         }
-        flush_ap(&mut ap_buf, &mut ap_size, &mut packets);
         Ok(packets)
     }
 }
@@ -503,6 +747,7 @@ impl HevcRtpPacketizer {
 /// HEVC / H.265 RTP depacketizer (`PT 100`) outputting Annex-B NAL units.
 #[derive(Debug, Default)]
 pub struct HevcRtpDepacketizer {
+    /// Reassembly buffer pre-seeded with `[0, 0, 0, 1, b0, b1]` so completion returns zero-copy.
     fu_buffer: Option<Vec<u8>>,
 }
 
@@ -542,10 +787,10 @@ impl HevcRtpDepacketizer {
 
         match nal_type {
             HEVC_AP_TYPE => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(payload.len() + 8);
                 let mut offset = 2usize;
                 while offset < payload.len() {
-                    if offset + 2 > payload.len() {
+                    if payload.len() - offset < 2 {
                         return Err(FaceTimeError::PacketTooShort {
                             expected: offset + 2,
                             actual: payload.len(),
@@ -553,7 +798,7 @@ impl HevcRtpDepacketizer {
                     }
                     let len = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
                     offset += 2;
-                    if offset + len > payload.len() {
+                    if payload.len() - offset < len {
                         return Err(FaceTimeError::PacketTooShort {
                             expected: offset + len,
                             actual: payload.len(),
@@ -584,24 +829,32 @@ impl HevcRtpDepacketizer {
                     ));
                 }
 
+                let frag = &payload[3..];
+                let b0 = (payload[0] & 0x81) | (orig_type << 1);
+                let b1 = payload[1];
                 if start {
-                    self.fu_buffer = Some(Vec::new());
+                    let mut buf = Vec::with_capacity(6 + frag.len().max(1024));
+                    buf.extend_from_slice(&ANNEXB_START_CODE);
+                    buf.push(b0);
+                    buf.push(b1);
+                    self.fu_buffer = Some(buf);
                 }
                 // Without its start fragment the NAL is unrecoverable: never emit a partial one.
                 let Some(buf) = &mut self.fu_buffer else {
                     return Ok(Vec::new());
                 };
-                buf.extend_from_slice(&payload[3..]);
+                if buf.len().saturating_add(frag.len()) > MAX_FU_NAL_BYTES + 6 {
+                    self.fu_buffer = None;
+                    return Err(FaceTimeError::MalformedPacket(
+                        "HEVC FU NAL exceeds maximum reassembly size".into(),
+                    ));
+                }
+                buf.extend_from_slice(frag);
 
                 if end {
-                    let b0 = (payload[0] & 0x81) | (orig_type << 1);
-                    let b1 = payload[1];
-                    let body = self.fu_buffer.take().unwrap_or_default();
-                    let mut out = Vec::with_capacity(6 + body.len());
-                    out.extend_from_slice(&ANNEXB_START_CODE);
-                    out.push(b0);
-                    out.push(b1);
-                    out.extend_from_slice(&body);
+                    let mut out = self.fu_buffer.take().unwrap_or_default();
+                    out[4] = b0;
+                    out[5] = b1;
                     if f_bit && !is_apple_image_description(&out) {
                         return Err(FaceTimeError::MalformedPacket(
                             "reconstructed HEVC NAL with F=1 is not an Apple ImageDescription".into(),
@@ -618,6 +871,106 @@ impl HevcRtpDepacketizer {
                 out.extend_from_slice(payload);
                 Ok(out)
             }
+        }
+    }
+
+    /// Zero-copy raw-NAL depacketizer used by [`PendingFrame::assemble`].
+    fn depacketize_nals(
+        &mut self,
+        payload: &[u8],
+        mut emit_nal: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if payload.len() < 2 {
+            return Err(FaceTimeError::PacketTooShort {
+                expected: 2,
+                actual: payload.len(),
+            });
+        }
+        if is_apple_image_description(payload) {
+            return emit_nal_or_split_image_desc(payload, &mut emit_nal);
+        }
+        let hdr = u16::from_be_bytes([payload[0], payload[1]]);
+        let f_bit = (hdr & 0x8000) != 0;
+        let nal_type = ((hdr >> 9) & 0x3f) as u8;
+        if f_bit && nal_type != HEVC_FU_TYPE {
+            return Err(FaceTimeError::MalformedPacket(
+                "HEVC forbidden zero bit set on non-FU packet".into(),
+            ));
+        }
+        match nal_type {
+            HEVC_AP_TYPE => {
+                let mut offset = 2usize;
+                while offset < payload.len() {
+                    if payload.len() - offset < 2 {
+                        return Err(FaceTimeError::PacketTooShort {
+                            expected: offset + 2,
+                            actual: payload.len(),
+                        });
+                    }
+                    let len = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
+                    offset += 2;
+                    if payload.len() - offset < len {
+                        return Err(FaceTimeError::PacketTooShort {
+                            expected: offset + len,
+                            actual: payload.len(),
+                        });
+                    }
+                    if len > 0 {
+                        emit_nal_or_split_image_desc(&payload[offset..offset + len], &mut emit_nal)?;
+                    }
+                    offset += len;
+                }
+                Ok(())
+            }
+            HEVC_FU_TYPE => {
+                if payload.len() < 3 {
+                    return Err(FaceTimeError::PacketTooShort {
+                        expected: 3,
+                        actual: payload.len(),
+                    });
+                }
+                let fu_hdr = payload[2];
+                let start = (fu_hdr & 0x80) != 0;
+                let end = (fu_hdr & 0x40) != 0;
+                let orig_type = fu_hdr & 0x3f;
+                if f_bit && orig_type != 9 {
+                    return Err(FaceTimeError::MalformedPacket(
+                        "HEVC FU forbidden bit set for non-ImageDescription payload".into(),
+                    ));
+                }
+                let frag = &payload[3..];
+                let b0 = (payload[0] & 0x81) | (orig_type << 1);
+                let b1 = payload[1];
+                if start {
+                    let mut buf = Vec::with_capacity(2 + frag.len().max(1024));
+                    buf.push(b0);
+                    buf.push(b1);
+                    self.fu_buffer = Some(buf);
+                }
+                let Some(buf) = &mut self.fu_buffer else {
+                    return Ok(());
+                };
+                if buf.len().saturating_add(frag.len()) > MAX_FU_NAL_BYTES + 2 {
+                    self.fu_buffer = None;
+                    return Err(FaceTimeError::MalformedPacket(
+                        "HEVC FU NAL exceeds maximum reassembly size".into(),
+                    ));
+                }
+                buf.extend_from_slice(frag);
+                if end {
+                    let mut nal = self.fu_buffer.take().unwrap_or_default();
+                    nal[0] = b0;
+                    nal[1] = b1;
+                    if f_bit && !is_apple_image_description(&nal) {
+                        return Err(FaceTimeError::MalformedPacket(
+                            "reconstructed HEVC NAL with F=1 is not an Apple ImageDescription".into(),
+                        ));
+                    }
+                    emit_nal_or_split_image_desc(&nal, &mut emit_nal)?;
+                }
+                Ok(())
+            }
+            _ => emit_nal(payload),
         }
     }
 }
@@ -838,7 +1191,7 @@ impl AppleImageDescription {
             let next_offset = if box_size == 0 {
                 entry_end
             } else {
-                if box_size < 8 || offset + box_size > entry_end {
+                if box_size < 8 || entry_end - offset < box_size {
                     return Err(FaceTimeError::MalformedPacket(
                         "invalid child atom size inside ImageDescription".into(),
                     ));
@@ -871,10 +1224,8 @@ impl AppleImageDescription {
         )))
     }
 
-    /// Emit Annex-B prefixed parameter sets (SPS+PPS for H.264, VPS+SPS+PPS for HEVC)
-    /// suitable for feeding directly to a Linux VA-API / FFmpeg decoder before a keyframe.
-    pub fn to_annex_b_parameter_sets(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+    /// Append Annex-B prefixed parameter sets directly into `out`.
+    pub(crate) fn append_annex_b_parameter_sets(&self, out: &mut Vec<u8>) {
         match &self.config {
             VideoDecoderConfig::Avc { sps, pps, .. } => {
                 for n in sps.iter().chain(pps.iter()) {
@@ -889,6 +1240,13 @@ impl AppleImageDescription {
                 }
             }
         }
+    }
+
+    /// Emit Annex-B prefixed parameter sets (SPS+PPS for H.264, VPS+SPS+PPS for HEVC)
+    /// suitable for feeding directly to a Linux VA-API / FFmpeg decoder before a keyframe.
+    pub fn to_annex_b_parameter_sets(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.append_annex_b_parameter_sets(&mut out);
         out
     }
 }
@@ -901,13 +1259,14 @@ fn encode_avcc(
     sps: &[Vec<u8>],
     pps: &[Vec<u8>],
 ) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(1); // configurationVersion
-    out.push(profile_idc);
-    out.push(profile_compat);
-    out.push(level_idc);
-    out.push(0xfc | (length_size_minus_one & 0x03));
-    out.push(0xe0 | ((sps.len() as u8) & 0x1f));
+    let mut out = vec![
+        1, // configurationVersion
+        profile_idc,
+        profile_compat,
+        level_idc,
+        0xfc | (length_size_minus_one & 0x03),
+        0xe0 | ((sps.len() as u8) & 0x1f),
+    ];
     for n in sps {
         out.extend_from_slice(&(n.len() as u16).to_be_bytes());
         out.extend_from_slice(n);
@@ -942,7 +1301,7 @@ fn parse_avcc(data: &[u8]) -> Result<VideoDecoderConfig> {
     let mut offset = 6usize;
     let mut sps = Vec::with_capacity(num_sps);
     for _ in 0..num_sps {
-        if offset + 2 > data.len() {
+        if data.len() - offset < 2 {
             return Err(FaceTimeError::PacketTooShort {
                 expected: offset + 2,
                 actual: data.len(),
@@ -950,7 +1309,7 @@ fn parse_avcc(data: &[u8]) -> Result<VideoDecoderConfig> {
         }
         let len = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
         offset += 2;
-        if offset + len > data.len() {
+        if data.len() - offset < len {
             return Err(FaceTimeError::PacketTooShort {
                 expected: offset + len,
                 actual: data.len(),
@@ -970,7 +1329,7 @@ fn parse_avcc(data: &[u8]) -> Result<VideoDecoderConfig> {
     offset += 1;
     let mut pps = Vec::with_capacity(num_pps);
     for _ in 0..num_pps {
-        if offset + 2 > data.len() {
+        if data.len() - offset < 2 {
             return Err(FaceTimeError::PacketTooShort {
                 expected: offset + 2,
                 actual: data.len(),
@@ -978,7 +1337,7 @@ fn parse_avcc(data: &[u8]) -> Result<VideoDecoderConfig> {
         }
         let len = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
         offset += 2;
-        if offset + len > data.len() {
+        if data.len() - offset < len {
             return Err(FaceTimeError::PacketTooShort {
                 expected: offset + len,
                 actual: data.len(),
@@ -1067,7 +1426,7 @@ fn parse_hvcc(data: &[u8]) -> Result<VideoDecoderConfig> {
     let mut pps = Vec::new();
 
     for _ in 0..num_arrays {
-        if offset + 3 > data.len() {
+        if data.len() - offset < 3 {
             return Err(FaceTimeError::PacketTooShort {
                 expected: offset + 3,
                 actual: data.len(),
@@ -1077,7 +1436,7 @@ fn parse_hvcc(data: &[u8]) -> Result<VideoDecoderConfig> {
         let num_nalus = u16::from_be_bytes([data[offset + 1], data[offset + 2]]) as usize;
         offset += 3;
         for _ in 0..num_nalus {
-            if offset + 2 > data.len() {
+            if data.len() - offset < 2 {
                 return Err(FaceTimeError::PacketTooShort {
                     expected: offset + 2,
                     actual: data.len(),
@@ -1085,7 +1444,7 @@ fn parse_hvcc(data: &[u8]) -> Result<VideoDecoderConfig> {
             }
             let len = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
             offset += 2;
-            if offset + len > data.len() {
+            if data.len() - offset < len {
                 return Err(FaceTimeError::PacketTooShort {
                     expected: offset + len,
                     actual: data.len(),
@@ -1318,55 +1677,60 @@ pub fn append_avfeature_footer(nal: &[u8], footer: &AvFeatureFooter) -> Result<V
     Ok(out)
 }
 
-/// Strip an escaped Apple `AvFeatureFooter` from a VCL NAL unit if present.
-///
-/// Returns `(clean_nal, Some(footer))` if a valid escaped footer was found and removed,
-/// or `(nal.to_vec(), None)` untouched if the NAL carries no AVFeature trailer.
-pub fn strip_avfeature_footer(nal: &[u8]) -> (Vec<u8>, Option<AvFeatureFooter>) {
+/// Zero-copy AVFeature footer stripper returning `(clean_nal_slice, Option<AvFeatureFooter>)`.
+pub(crate) fn strip_avfeature_footer_slice(nal: &[u8]) -> (&[u8], Option<AvFeatureFooter>) {
     // End magic `FTVA` has no 0x00 bytes, so it is never modified by EPB insertion.
     if nal.len() < 11 || nal[nal.len() - 4..] != AVFT_END_MAGIC {
-        return (nal.to_vec(), None);
+        return (nal, None);
     }
 
     // Collect the 2 unescaped length bytes immediately preceding `FTVA`, skipping any EPB `0x03`.
     let len_bytes_end = nal.len() - 4;
     let Some(declared_len) = read_tail_u16_unescaped(nal, len_bytes_end) else {
-        return (nal.to_vec(), None);
+        return (nal, None);
     };
     let declared_len = declared_len as usize;
-    if declared_len < 11 {
-        return (nal.to_vec(), None);
+    // Escaping only inserts bytes, so a valid footer's unescaped length never exceeds `nal.len()`.
+    if declared_len < 11 || declared_len > nal.len() {
+        return (nal, None);
     }
 
     // Walk backwards from the end of `nal`, unescaping EPB `0x03` bytes (i.e. `0x03` preceded by
-    // two `0x00` bytes in the encoded stream) until we collect `declared_len` unescaped bytes.
+    // an exact run of two `0x00` bytes in the encoded stream) until we collect `declared_len` bytes.
     let mut rev_unescaped = Vec::with_capacity(declared_len);
     let mut idx = nal.len();
     while rev_unescaped.len() < declared_len && idx > 0 {
         idx -= 1;
         let b = nal[idx];
-        if b == 0x03 && idx >= 2 && nal[idx - 1] == 0x00 && nal[idx - 2] == 0x00 {
-            // Check whether this `0x03` is genuinely an EPB (count preceding consecutive zeros
-            // in the escaped stream; an EPB only appears after an exact run of 2 zeros!).
-            let prev_zeros = nal[..idx].iter().rev().take_while(|&&z| z == 0x00).count();
-            if prev_zeros == 2 {
-                continue;
-            }
+        if b == 0x03
+            && idx >= 2
+            && nal[idx - 1] == 0x00
+            && nal[idx - 2] == 0x00
+            && (idx == 2 || nal[idx - 3] != 0x00)
+        {
+            continue;
         }
         rev_unescaped.push(b);
     }
 
     if rev_unescaped.len() != declared_len {
-        return (nal.to_vec(), None);
+        return (nal, None);
     }
     rev_unescaped.reverse();
 
-    // If an EPB `0x03` was inserted right at the boundary before `AVFT` (not possible for 'A'=0x41,
-    // but guard defensively), check decode first.
     match AvFeatureFooter::decode_unescaped(&rev_unescaped) {
-        Ok(footer) => (nal[..idx].to_vec(), Some(footer)),
-        Err(_) => (nal.to_vec(), None),
+        Ok(footer) => (&nal[..idx], Some(footer)),
+        Err(_) => (nal, None),
     }
+}
+
+/// Strip an escaped Apple `AvFeatureFooter` from a VCL NAL unit if present.
+///
+/// Returns `(clean_nal, Some(footer))` if a valid escaped footer was found and removed,
+/// or `(nal.to_vec(), None)` untouched if the NAL carries no AVFeature trailer.
+pub fn strip_avfeature_footer(nal: &[u8]) -> (Vec<u8>, Option<AvFeatureFooter>) {
+    let (clean, footer) = strip_avfeature_footer_slice(nal);
+    (clean.to_vec(), footer)
 }
 
 fn read_tail_u16_unescaped(nal: &[u8], end_exclusive: usize) -> Option<u16> {
@@ -1376,11 +1740,13 @@ fn read_tail_u16_unescaped(nal: &[u8], end_exclusive: usize) -> Option<u16> {
     while collected < 2 && idx > 0 {
         idx -= 1;
         let b = nal[idx];
-        if b == 0x03 && idx >= 2 && nal[idx - 1] == 0x00 && nal[idx - 2] == 0x00 {
-            let prev_zeros = nal[..idx].iter().rev().take_while(|&&z| z == 0x00).count();
-            if prev_zeros == 2 {
-                continue;
-            }
+        if b == 0x03
+            && idx >= 2
+            && nal[idx - 1] == 0x00
+            && nal[idx - 2] == 0x00
+            && (idx == 2 || nal[idx - 3] != 0x00)
+        {
+            continue;
         }
         bytes[1 - collected] = b;
         collected += 1;
@@ -1422,8 +1788,8 @@ impl FtVideoControlData {
     pub const BASE_WIRE_LEN: usize = 5;
     pub const WITH_FEC_WIRE_LEN: usize = 10;
 
-    /// Encode raw `FTVideoControlData` bytes (5 bytes without FEC, 10 bytes with FEC).
-    pub fn encode(&self) -> Vec<u8> {
+    /// Encode raw `FTVideoControlData` bytes into a stack buffer (`([u8; 10], len)`).
+    fn encode_stack(&self) -> ([u8; Self::WITH_FEC_WIRE_LEN], usize) {
         let mut b0 = ((self.camera_status as u8) & 0x03) | (((self.rotation as u8) & 0x03) << 2);
         if self.is_keyframe {
             b0 |= 0x10;
@@ -1431,22 +1797,26 @@ impl FtVideoControlData {
         if self.fec_header.is_some() {
             b0 |= 0x20;
         }
-        let mut out = Vec::with_capacity(if self.fec_header.is_some() {
-            Self::WITH_FEC_WIRE_LEN
-        } else {
-            Self::BASE_WIRE_LEN
-        });
-        out.push(b0);
-        out.push(self.ltr_flags);
-        out.push(self.packets_per_frame);
-        out.extend_from_slice(&self.frame_sequence_number.to_be_bytes());
+        let mut out = [0u8; Self::WITH_FEC_WIRE_LEN];
+        out[0] = b0;
+        out[1] = self.ltr_flags;
+        out[2] = self.packets_per_frame;
+        out[3..5].copy_from_slice(&self.frame_sequence_number.to_be_bytes());
         if let Some(fec) = self.fec_header {
-            out.extend_from_slice(&fec.base_seq.to_be_bytes());
-            out.push(fec.source_count);
-            out.push(fec.parity_count);
-            out.push(fec.index);
+            out[5..7].copy_from_slice(&fec.base_seq.to_be_bytes());
+            out[7] = fec.source_count;
+            out[8] = fec.parity_count;
+            out[9] = fec.index;
+            (out, Self::WITH_FEC_WIRE_LEN)
+        } else {
+            (out, Self::BASE_WIRE_LEN)
         }
-        out
+    }
+
+    /// Encode raw `FTVideoControlData` bytes (5 bytes without FEC, 10 bytes with FEC).
+    pub fn encode(&self) -> Vec<u8> {
+        let (buf, len) = self.encode_stack();
+        buf[..len].to_vec()
     }
 
     /// Decode raw `FTVideoControlData` bytes.
@@ -1487,13 +1857,19 @@ impl FtVideoControlData {
         })
     }
 
+    /// Wrap inside an RFC 5285 one-byte RTP header extension element on the stack (`([u8; 11], len)`).
+    pub(crate) fn encode_rtp_extension_stack(&self) -> ([u8; 1 + Self::WITH_FEC_WIRE_LEN], usize) {
+        let (body, body_len) = self.encode_stack();
+        let mut ext = [0u8; 1 + Self::WITH_FEC_WIRE_LEN];
+        ext[0] = (FT_VIDEO_CONTROL_EXT_ID << 4) | ((body_len - 1) as u8);
+        ext[1..1 + body_len].copy_from_slice(&body[..body_len]);
+        (ext, 1 + body_len)
+    }
+
     /// Wrap inside an RFC 5285 one-byte RTP header extension element.
     pub fn encode_rtp_extension_bytes(&self) -> Vec<u8> {
-        let body = self.encode();
-        let mut ext = Vec::with_capacity(1 + body.len());
-        ext.push((FT_VIDEO_CONTROL_EXT_ID << 4) | ((body.len() - 1) as u8));
-        ext.extend_from_slice(&body);
-        ext
+        let (ext, len) = self.encode_rtp_extension_stack();
+        ext[..len].to_vec()
     }
 
     /// Extract `FTVideoControlData` from an RFC 5285 one-byte RTP header extension payload.
@@ -1511,7 +1887,7 @@ impl FtVideoControlData {
             }
             let len = ((hdr & 0x0f) as usize) + 1;
             offset += 1;
-            if offset + len > ext_bytes.len() {
+            if ext_bytes.len() - offset < len {
                 return Err(FaceTimeError::PacketTooShort {
                     expected: offset + len,
                     actual: ext_bytes.len(),
@@ -1572,7 +1948,27 @@ pub const fn gf16_div(a: u8, b: u8) -> u8 {
     gf16_mul(a, gf16_inv(b))
 }
 
+const fn build_gf16_mul_byte_table() -> [[u8; 256]; 16] {
+    let mut table = [[0u8; 256]; 16];
+    let mut coeff = 0usize;
+    while coeff < 16 {
+        let mut byte = 0usize;
+        while byte < 256 {
+            let hi = gf16_mul((byte >> 4) as u8, coeff as u8);
+            let lo = gf16_mul((byte & 0x0f) as u8, coeff as u8);
+            table[coeff][byte] = (hi << 4) | lo;
+            byte += 1;
+        }
+        coeff += 1;
+    }
+    table
+}
+
+/// Precomputed 4 KiB L1-resident table multiplying both 4-bit nibbles of a byte in $GF(16)$.
+static GF16_MUL_BYTE_TABLE: [[u8; 256]; 16] = build_gf16_mul_byte_table();
+
 /// Multiply both 4-bit nibbles of every byte in `src` by `coeff` in $GF(16)$ and XOR into `dst`.
+#[inline]
 fn gf16_mul_acc_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
     let coeff = coeff & 0x0f;
     if coeff == 0 {
@@ -1584,14 +1980,9 @@ fn gf16_mul_acc_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
         }
         return;
     }
-    let mut mul_lut = [0u8; 16];
-    for x in 0..16u8 {
-        mul_lut[x as usize] = gf16_mul(x, coeff);
-    }
+    let lut = &GF16_MUL_BYTE_TABLE[coeff as usize];
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        let hi = mul_lut[(s >> 4) as usize];
-        let lo = mul_lut[(s & 0x0f) as usize];
-        *d ^= (hi << 4) | lo;
+        *d ^= lut[s as usize];
     }
 }
 
@@ -1656,20 +2047,16 @@ impl Gf16RsFec {
         }
         let padded_len = 2 + max_len;
 
-        let mut padded_sources = Vec::with_capacity(self.source_count);
-        for pkt in source_packets {
-            let mut buf = vec![0u8; padded_len];
-            buf[0..2].copy_from_slice(&(pkt.len() as u16).to_be_bytes());
-            buf[2..2 + pkt.len()].copy_from_slice(pkt);
-            padded_sources.push(buf);
-        }
-
+        // Accumulate each source packet's 2-byte length header and payload bytes directly into
+        // parity buffers without allocating temporary zero-padded source copies.
         let mut parities = Vec::with_capacity(self.parity_count);
         for p in 0..self.parity_count {
             let mut parity = vec![0u8; padded_len];
-            for (s, src) in padded_sources.iter().enumerate() {
+            for (s, pkt) in source_packets.iter().enumerate() {
                 let coeff = cauchy_parity_coeff(self.source_count, p, s);
-                gf16_mul_acc_slice(&mut parity, src, coeff);
+                let len_hdr = (pkt.len() as u16).to_be_bytes();
+                gf16_mul_acc_slice(&mut parity[0..2], &len_hdr, coeff);
+                gf16_mul_acc_slice(&mut parity[2..2 + pkt.len()], pkt, coeff);
             }
             parities.push(parity);
         }
@@ -1685,7 +2072,8 @@ impl Gf16RsFec {
         let total = k + self.parity_count;
 
         // Deduplicate shards by index and select the first `k` valid shards.
-        let mut selected: Vec<(usize, &[u8])> = Vec::with_capacity(k);
+        let mut selected = [(0usize, &[][..]); 15];
+        let mut selected_len = 0usize;
         let mut seen = [false; 16];
         for &(idx, bytes) in received {
             if idx >= total {
@@ -1693,25 +2081,31 @@ impl Gf16RsFec {
                     "FEC shard index {idx} out of range 0..{total}"
                 )));
             }
+            if idx < k && bytes.len() > u16::MAX as usize {
+                return Err(FaceTimeError::Fec(
+                    "FEC source shard exceeds u16::MAX bytes".into(),
+                ));
+            }
             if !seen[idx] {
                 seen[idx] = true;
-                selected.push((idx, bytes));
-                if selected.len() == k {
+                selected[selected_len] = (idx, bytes);
+                selected_len += 1;
+                if selected_len == k {
                     break;
                 }
             }
         }
-        if selected.len() < k {
+        if selected_len < k {
             return Err(FaceTimeError::Fec(format!(
-                "insufficient shards for recovery: have {}, need {k}",
-                selected.len()
+                "insufficient shards for recovery: have {selected_len}, need {k}"
             )));
         }
+        let selected = &selected[..k];
 
         // Fast path: all `k` source packets received directly.
         if (0..k).all(|i| seen[i]) {
             let mut out = vec![Vec::new(); k];
-            for &(idx, bytes) in &selected {
+            for &(idx, bytes) in selected {
                 if idx < k {
                     out[idx] = bytes.to_vec();
                 }
@@ -1721,7 +2115,7 @@ impl Gf16RsFec {
 
         // Determine padded symbol length from parity shards (which carry the exact `2 + max_len`).
         let mut padded_len = 0usize;
-        for &(idx, bytes) in &selected {
+        for &(idx, bytes) in selected {
             let shard_padded = if idx < k { 2 + bytes.len() } else { bytes.len() };
             padded_len = padded_len.max(shard_padded);
         }
@@ -1729,8 +2123,8 @@ impl Gf16RsFec {
             return Err(FaceTimeError::Fec("empty FEC shard".into()));
         }
 
-        // Build the k x k submatrix `mat` and RHS byte rows `rhs`.
-        let mut mat = vec![vec![0u8; k]; k];
+        // Build the k x k submatrix `mat` on stack (k <= 14) and RHS byte rows `rhs`.
+        let mut mat = [[0u8; 15]; 15];
         let mut rhs = Vec::with_capacity(k);
         for (row_i, &(idx, bytes)) in selected.iter().enumerate() {
             if idx < k {
@@ -1741,8 +2135,8 @@ impl Gf16RsFec {
                 rhs.push(buf);
             } else {
                 let p = idx - k;
-                for c in 0..k {
-                    mat[row_i][c] = cauchy_parity_coeff(k, p, c);
+                for (c, cell) in mat[row_i].iter_mut().enumerate().take(k) {
+                    *cell = cauchy_parity_coeff(k, p, c);
                 }
                 if bytes.len() != padded_len {
                     return Err(FaceTimeError::Fec(format!(
@@ -1779,8 +2173,9 @@ impl Gf16RsFec {
                 }
                 let factor = mat[r][col];
                 if factor != 0 {
-                    for c in col..k {
-                        mat[r][c] ^= gf16_mul(factor, mat[col][c]);
+                    let pivot_vals = mat[col];
+                    for (dst, &src) in mat[r][col..k].iter_mut().zip(&pivot_vals[col..k]) {
+                        *dst ^= gf16_mul(factor, src);
                     }
                     let (src_row, dst_row) = if r < col {
                         let (left, right) = rhs.split_at_mut(col);
@@ -1794,9 +2189,8 @@ impl Gf16RsFec {
             }
         }
 
-        // Unframe exact original lengths from each recovered source symbol.
-        let mut recovered = Vec::with_capacity(k);
-        for row in rhs {
+        // Unframe exact original lengths IN-PLACE to avoid reallocating all `k` recovered buffers.
+        for row in &mut rhs {
             let orig_len = u16::from_be_bytes([row[0], row[1]]) as usize;
             if 2 + orig_len > row.len() {
                 return Err(FaceTimeError::Fec(format!(
@@ -1804,25 +2198,22 @@ impl Gf16RsFec {
                     row.len() - 2
                 )));
             }
-            recovered.push(row[2..2 + orig_len].to_vec());
+            row.copy_within(2..2 + orig_len, 0);
+            row.truncate(orig_len);
         }
-        Ok(recovered)
+        Ok(rhs)
     }
 }
 
+#[inline]
 fn scale_gf16_slice(slice: &mut [u8], coeff: u8) {
     let coeff = coeff & 0x0f;
     if coeff == 1 {
         return;
     }
-    let mut lut = [0u8; 16];
-    for x in 0..16u8 {
-        lut[x as usize] = gf16_mul(x, coeff);
-    }
+    let lut = &GF16_MUL_BYTE_TABLE[coeff as usize];
     for b in slice.iter_mut() {
-        let hi = lut[(*b >> 4) as usize];
-        let lo = lut[(*b & 0x0f) as usize];
-        *b = (hi << 4) | lo;
+        *b = lut[*b as usize];
     }
 }
 
@@ -1868,6 +2259,105 @@ impl VideoRtpSender {
         self.ssrc
     }
 
+    /// Packetize one video frame and stream each complete RTP packet through `on_packet` using a
+    /// caller-provided reusable scratch buffer, avoiding per-packet heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_each_frame_packet(
+        &mut self,
+        codec: VideoCodec,
+        timestamp_24khz: u32,
+        is_keyframe: bool,
+        annex_b: &[u8],
+        image_description: Option<&AppleImageDescription>,
+        av_footer: Option<&AvFeatureFooter>,
+        rotation: VideoRotation,
+        camera_status: CameraStatus,
+        scratch: &mut Vec<u8>,
+        mut on_packet: impl FnMut(&[u8], &RtpHeaderInfo) -> Result<()>,
+    ) -> Result<()> {
+        let desc_bytes = image_description.map(AppleImageDescription::encode);
+        let raw_nals = split_annex_b_nals(annex_b);
+        let footer_nal = match (av_footer, raw_nals.last()) {
+            (Some(footer), Some(last_nal)) => Some(append_avfeature_footer(last_nal, footer)?),
+            _ => None,
+        };
+
+        let mut nal_slices: Vec<&[u8]> =
+            Vec::with_capacity(raw_nals.len() + usize::from(desc_bytes.is_some()));
+        if let Some(ref desc) = desc_bytes {
+            nal_slices.push(desc.as_slice());
+        }
+        if let Some(ref tailed) = footer_nal {
+            nal_slices.extend_from_slice(&raw_nals[..raw_nals.len() - 1]);
+            nal_slices.push(tailed.as_slice());
+        } else {
+            nal_slices.extend_from_slice(&raw_nals);
+        }
+
+        let mut agg = Vec::new();
+        let mut plans = Vec::with_capacity(nal_slices.len() + annex_b.len() / self.mtu.max(1));
+        match codec {
+            VideoCodec::H264 => plan_h264_packets(&nal_slices, self.mtu, &mut agg, &mut plans)?,
+            VideoCodec::Hevc => plan_hevc_packets(&nal_slices, self.mtu, &mut agg, &mut plans)?,
+        }
+
+        let frame_seq = self.next_frame_seq;
+        self.next_frame_seq = self.next_frame_seq.wrapping_add(1);
+        let total = plans.len();
+        let pkt_count = total.min(u8::MAX as usize) as u8;
+
+        let ctrl = FtVideoControlData {
+            camera_status,
+            rotation,
+            is_keyframe,
+            ltr_flags: 0,
+            packets_per_frame: pkt_count,
+            frame_sequence_number: frame_seq,
+            fec_header: None,
+        };
+        let (ext_stack, ext_len) = ctrl.encode_rtp_extension_stack();
+        let ext_slice = &ext_stack[..ext_len];
+        let ext_padded = (ext_len + 3) & !3;
+        let pt = codec.payload_type();
+
+        for (i, plan) in plans.iter().enumerate() {
+            let marker = i + 1 == total;
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+
+            scratch.clear();
+            scratch.reserve(RTP_FIXED_HEADER_LEN + 4 + ext_padded + plan.payload_len());
+            let header_len = write_rtp_header_into(
+                scratch,
+                pt,
+                marker,
+                seq,
+                timestamp_24khz,
+                self.ssrc,
+                Some((FT_VIDEO_CONTROL_EXT_PROFILE, ext_slice)),
+            );
+            plan.write_payload(&agg, scratch);
+
+            let header = RtpHeaderInfo {
+                version: 2,
+                padding: false,
+                extension: true,
+                csrc_count: 0,
+                marker,
+                payload_type: pt & 0x7f,
+                sequence_number: seq,
+                timestamp: timestamp_24khz,
+                ssrc: self.ssrc,
+                header_len,
+                extension_profile: Some(FT_VIDEO_CONTROL_EXT_PROFILE),
+                extension_range: Some((RTP_FIXED_HEADER_LEN + 4)..header_len),
+            };
+            on_packet(scratch, &header)?;
+        }
+
+        Ok(())
+    }
+
     /// Packetize one video frame into outbound RTP packets (ready for SRTP).
     #[allow(clippy::too_many_arguments)]
     pub fn build_frame_packets(
@@ -1881,32 +2371,36 @@ impl VideoRtpSender {
         rotation: VideoRotation,
         camera_status: CameraStatus,
     ) -> Result<Vec<Vec<u8>>> {
-        let mut combined = Vec::new();
-        if let Some(desc) = image_description {
-            combined.extend_from_slice(&ANNEXB_START_CODE);
-            combined.extend_from_slice(&desc.encode());
-        }
-
-        let nals = split_annex_b_nals(annex_b);
-        for (idx, nal) in nals.iter().enumerate() {
-            combined.extend_from_slice(&ANNEXB_START_CODE);
-            if idx + 1 == nals.len() {
-                if let Some(footer) = av_footer {
-                    combined.extend_from_slice(&append_avfeature_footer(nal, footer)?);
-                    continue;
-                }
-            }
-            combined.extend_from_slice(nal);
-        }
-
-        let payloads = match codec {
-            VideoCodec::H264 => H264RtpPacketizer::packetize(&combined, self.mtu)?,
-            VideoCodec::Hevc => HevcRtpPacketizer::packetize(&combined, self.mtu)?,
+        let desc_bytes = image_description.map(AppleImageDescription::encode);
+        let raw_nals = split_annex_b_nals(annex_b);
+        let footer_nal = match (av_footer, raw_nals.last()) {
+            (Some(footer), Some(last_nal)) => Some(append_avfeature_footer(last_nal, footer)?),
+            _ => None,
         };
+
+        let mut nal_slices: Vec<&[u8]> =
+            Vec::with_capacity(raw_nals.len() + usize::from(desc_bytes.is_some()));
+        if let Some(ref desc) = desc_bytes {
+            nal_slices.push(desc.as_slice());
+        }
+        if let Some(ref tailed) = footer_nal {
+            nal_slices.extend_from_slice(&raw_nals[..raw_nals.len() - 1]);
+            nal_slices.push(tailed.as_slice());
+        } else {
+            nal_slices.extend_from_slice(&raw_nals);
+        }
+
+        let mut agg = Vec::new();
+        let mut plans = Vec::with_capacity(nal_slices.len() + annex_b.len() / self.mtu.max(1));
+        match codec {
+            VideoCodec::H264 => plan_h264_packets(&nal_slices, self.mtu, &mut agg, &mut plans)?,
+            VideoCodec::Hevc => plan_hevc_packets(&nal_slices, self.mtu, &mut agg, &mut plans)?,
+        }
 
         let frame_seq = self.next_frame_seq;
         self.next_frame_seq = self.next_frame_seq.wrapping_add(1);
-        let pkt_count = payloads.len().min(u8::MAX as usize) as u8;
+        let total = plans.len();
+        let pkt_count = total.min(u8::MAX as usize) as u8;
 
         let ctrl = FtVideoControlData {
             camera_status,
@@ -1917,23 +2411,29 @@ impl VideoRtpSender {
             frame_sequence_number: frame_seq,
             fec_header: None,
         };
-        let ext_bytes = ctrl.encode_rtp_extension_bytes();
+        let (ext_stack, ext_len) = ctrl.encode_rtp_extension_stack();
+        let ext_slice = &ext_stack[..ext_len];
+        let ext_padded = (ext_len + 3) & !3;
+        let pt = codec.payload_type();
 
-        let mut packets = Vec::with_capacity(payloads.len());
-        let total = payloads.len();
-        for (i, payload) in payloads.into_iter().enumerate() {
+        let mut packets = Vec::with_capacity(total);
+        for (i, plan) in plans.iter().enumerate() {
             let marker = i + 1 == total;
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
-            packets.push(build_rtp_packet(
-                codec.payload_type(),
+            let mut pkt =
+                Vec::with_capacity(RTP_FIXED_HEADER_LEN + 4 + ext_padded + plan.payload_len());
+            write_rtp_header_into(
+                &mut pkt,
+                pt,
                 marker,
                 seq,
                 timestamp_24khz,
                 self.ssrc,
-                Some((FT_VIDEO_CONTROL_EXT_PROFILE, &ext_bytes)),
-                &payload,
-            ));
+                Some((FT_VIDEO_CONTROL_EXT_PROFILE, ext_slice)),
+            );
+            plan.write_payload(&agg, &mut pkt);
+            packets.push(pkt);
         }
 
         Ok(packets)
@@ -2001,30 +2501,47 @@ impl PendingFrame {
     }
 
     fn assemble(self) -> Result<Option<DecodedVideoFrame>> {
+        let marker = self.marker;
+        let est_bytes: usize = self
+            .packets
+            .iter()
+            .take_while(|&(&k, _)| marker.is_none_or(|m| k <= m))
+            .map(|(_, p)| p.len() + 4)
+            .sum();
+
         let mut h264 = H264RtpDepacketizer::default();
         let mut hevc = HevcRtpDepacketizer::default();
-        let mut annex_b = Vec::new();
+        let mut annex_b = Vec::with_capacity(est_bytes);
         let mut image_description = None;
         let mut av_features = None;
 
-        for payload in self.packets.values().filter(|p| !p.is_empty()) {
-            let depacketized = match self.codec {
-                VideoCodec::H264 => h264.depacketize(payload)?,
-                VideoCodec::Hevc => hevc.depacketize(payload)?,
-            };
-            for nal in split_annex_b_nals(&depacketized) {
+        for (&key, payload) in &self.packets {
+            if let Some(m) = marker
+                && key > m
+            {
+                break;
+            }
+            if payload.is_empty() {
+                continue;
+            }
+            let mut emit = |nal: &[u8]| -> Result<()> {
                 if is_apple_image_description(nal) {
                     let desc = AppleImageDescription::parse(nal)?;
-                    annex_b.extend_from_slice(&desc.to_annex_b_parameter_sets());
+                    desc.append_annex_b_parameter_sets(&mut annex_b);
                     image_description = Some(desc);
                 } else {
-                    let (clean_nal, footer) = strip_avfeature_footer(nal);
+                    let (clean_nal, footer) = strip_avfeature_footer_slice(nal);
                     if footer.is_some() {
                         av_features = footer;
                     }
                     annex_b.extend_from_slice(&ANNEXB_START_CODE);
-                    annex_b.extend_from_slice(&clean_nal);
+                    annex_b.extend_from_slice(clean_nal);
                 }
+                Ok(())
+            };
+            match self.codec {
+                VideoCodec::H264 => h264.depacketize_nals(payload, &mut emit)?,
+                VideoCodec::Hevc => hevc.depacketize_nals(payload, &mut emit)?,
             }
         }
 
@@ -2067,6 +2584,21 @@ impl VideoRtpReceiver {
     /// access unit. A frame with lost packets is discarded once a newer frame completes.
     pub fn process_rtp(&mut self, rtp_packet: &[u8]) -> Result<Option<DecodedVideoFrame>> {
         let header = parse_rtp_header(rtp_packet)?;
+        self.process_rtp_parsed(rtp_packet, &header)
+    }
+
+    /// Feed a decrypted video RTP packet using a pre-parsed header.
+    pub(crate) fn process_rtp_parsed(
+        &mut self,
+        rtp_packet: &[u8],
+        header: &RtpHeaderInfo,
+    ) -> Result<Option<DecodedVideoFrame>> {
+        if rtp_packet.len() < header.header_len {
+            return Err(FaceTimeError::PacketTooShort {
+                expected: header.header_len,
+                actual: rtp_packet.len(),
+            });
+        }
         let codec = VideoCodec::from_payload_type(header.payload_type).ok_or_else(|| {
             FaceTimeError::MalformedPacket(format!(
                 "unsupported video RTP payload type {}",
@@ -2104,10 +2636,10 @@ impl VideoRtpReceiver {
         }
 
         let seq = header.sequence_number;
-        if let Some(next) = self.next_seq {
-            if (1..=MAX_LATE_PACKETS).contains(&next.wrapping_sub(seq)) {
-                return Ok(None);
-            }
+        if let Some(next) = self.next_seq
+            && (1..=MAX_LATE_PACKETS).contains(&next.wrapping_sub(seq))
+        {
+            return Ok(None);
         }
 
         let idx = match self
