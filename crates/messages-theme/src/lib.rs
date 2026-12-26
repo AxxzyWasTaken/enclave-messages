@@ -818,4 +818,263 @@ mod tests {
         ctx.end_frame();
         assert!(ctx.wants_repaint());
     }
+
+    #[test]
+    fn texture_cache_failed_path_recovers_on_invalidate_and_evict_role_drops_stale_inflight() {
+        use rust_glass::prelude::{Context, vec2};
+        use std::time::{Duration, Instant};
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "enclave-theme-inval-{}-{uniq}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let p_later = tmp_dir.join("downloaded_later.png");
+        let p_evict = tmp_dir.join("evict_inflight.png");
+        image::RgbImage::from_pixel(120, 90, image::Rgb([30, 140, 250]))
+            .save(&p_evict)
+            .expect("save evict test PNG");
+
+        let mut cache = TextureCache::new(None);
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(400.0, 300.0), 1.0, 0.016, &[]);
+
+        // `get_cached` on miss must NEVER enqueue a background decode.
+        assert!(cache.get_cached(&ctx, &p_evict, ImageRole::TimelineThumb).is_none());
+        assert_eq!(cache.stats().pending_jobs, 0);
+
+        // Request missing file -> Failed.
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p_later, ImageRole::TimelineThumb),
+            TextureState::Pending
+        );
+        ctx.end_frame();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.stats().pending_jobs > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            let t = ctx.time + 0.016;
+            ctx.begin_frame(vec2(400.0, 300.0), 1.0, t, &[]);
+            cache.pump_uploads(&mut ctx);
+            ctx.end_frame();
+        }
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p_later, ImageRole::TimelineThumb),
+            TextureState::Failed
+        );
+
+        // File finishes downloading -> invalidate_failed_path allows immediate clean recovery.
+        image::RgbImage::from_pixel(64, 64, image::Rgb([80, 220, 120]))
+            .save(&p_later)
+            .expect("write delayed PNG");
+        cache.invalidate_failed_path(&p_later);
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p_later, ImageRole::TimelineThumb),
+            TextureState::Pending
+        );
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while cache.stats().pending_jobs > 0 && Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(5));
+            let t = ctx.time + 0.016;
+            ctx.begin_frame(vec2(400.0, 300.0), 1.0, t, &[]);
+            cache.pump_uploads(&mut ctx);
+            ctx.end_frame();
+        }
+        assert!(matches!(
+            cache.get_or_request(&mut ctx, &p_later, ImageRole::TimelineThumb),
+            TextureState::Ready(e) if e.width == 64 && e.height == 64
+        ));
+        assert!(cache.get_cached(&ctx, &p_later, ImageRole::TimelineThumb).is_some());
+
+        // Enqueue a LightboxFull decode and immediately evict_role before worker finishes:
+        // stale in-flight completion MUST be discarded and never leak into VRAM.
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p_evict, ImageRole::LightboxFull),
+            TextureState::Pending
+        );
+        cache.evict_role(&mut ctx, ImageRole::LightboxFull);
+        assert_eq!(cache.stats().pending_jobs, 0);
+        std::thread::sleep(Duration::from_millis(80));
+        let t = ctx.time + 0.016;
+        ctx.begin_frame(vec2(400.0, 300.0), 1.0, t, &[]);
+        let uploaded_after_evict = cache.pump_uploads(&mut ctx);
+        ctx.end_frame();
+        assert_eq!(
+            uploaded_after_evict, 0,
+            "evicted in-flight LightboxFull decode must be discarded, not uploaded"
+        );
+        assert!(cache.get_cached(&ctx, &p_evict, ImageRole::LightboxFull).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn screen_effects_unfocused_gates_120hz_repaint_and_schedules_single_expiry_timer() {
+        use messages_types::MessageEffect;
+        use rust_glass::input::Event;
+        use rust_glass::prelude::{Context, Id, Order, Ui, vec2};
+
+        let mut engine = ScreenEffectsEngine::new();
+        let mut ctx = Context::new();
+        let dark = tokens(true);
+        let stage = rect(0.0, 0.0, 900.0, 700.0);
+        let bubble = rect(460.0, 420.0, 220.0, 44.0);
+
+        engine.trigger(MessageEffect::Fireworks, 10.0);
+
+        // Blur OS window and paint active screen effect -> zero 120Hz repaint, one-shot expiry deadline only.
+        ctx.begin_frame(vec2(900.0, 700.0), 2.0, 10.45, &[Event::Focus(false)]);
+        let layer = ctx.layer(Id::new("fx_blur"), Order::Content);
+        {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("fx_blur_ui"), stage);
+            engine.paint_backdrop(&mut ui, stage, 10.45, &dark);
+            engine.paint_foreground(&mut ui, stage, Some(bubble), 10.45, &dark);
+        }
+        ctx.end_frame();
+        assert!(
+            !ctx.wants_repaint(),
+            "unfocused screen effect must not spin at 120Hz"
+        );
+        assert!(
+            ctx.repaint_deadline().is_some(),
+            "unfocused screen effect should schedule a single expiry timer"
+        );
+
+        // After 3.0s expiry while still unfocused -> completely idle (no repaint, no timer).
+        ctx.begin_frame(vec2(900.0, 700.0), 2.0, 13.10, &[]);
+        let layer = ctx.layer(Id::new("fx_blur_done"), Order::Content);
+        {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("fx_blur_done_ui"), stage);
+            engine.paint_backdrop(&mut ui, stage, 13.10, &dark);
+            engine.paint_foreground(&mut ui, stage, Some(bubble), 13.10, &dark);
+        }
+        ctx.end_frame();
+        assert!(!ctx.wants_repaint());
+        assert!(ctx.repaint_deadline().is_none());
+    }
+
+    #[test]
+    fn avatar_initials_handles_multibyte_utf8_emoji_and_empty() {
+        use rust_glass::prelude::{Context, Id, Order, Ui, vec2};
+
+        assert_eq!(AvatarPainter::initials("Alice Chen"), "AC");
+        assert_eq!(AvatarPainter::initials("alice"), "A");
+        assert_eq!(AvatarPainter::initials("Ümlaut Özgür"), "ÜÖ");
+        assert_eq!(AvatarPainter::initials("日本語 テスト"), "日テ");
+        assert_eq!(AvatarPainter::initials("+1 (408) 555-0199"), "#");
+        assert_eq!(AvatarPainter::initials("   "), "#");
+
+        // Smoke-paint multi-byte UTF-8, emoji, phone, and empty names through stack-buffered paint_avatar.
+        let mut ctx = Context::new();
+        let dark = tokens(true);
+        ctx.begin_frame(vec2(400.0, 200.0), 2.0, 0.1, &[]);
+        let layer = ctx.layer(Id::new("av_utf8"), Order::Content);
+        {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("av_utf8_ui"), rect(0.0, 0.0, 400.0, 200.0));
+            for (idx, name) in [
+                "Alice Chen",
+                "Ümlaut Özgür",
+                "🚀 Rocket",
+                "日本語 テスト",
+                "+1 (408) 555-0199",
+                "",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                AvatarPainter::paint_avatar(
+                    &mut ui,
+                    rect(10.0 + idx as f32 * 52.0, 20.0, 44.0, 44.0),
+                    name,
+                    "seed",
+                    None,
+                    &dark,
+                );
+            }
+        }
+        ctx.end_frame();
+    }
+
+    #[test]
+    fn icon_size_bucketing_bounds_cache_under_animation() {
+        use rust_glass::prelude::{Color, Context, Id, Order, Ui, vec2};
+
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(600.0, 400.0), 2.0, 0.1, &[]);
+        let layer = ctx.layer(Id::new("icon_bucket"), Order::Content);
+        {
+            let mut ui = Ui::new(
+                &mut ctx,
+                layer,
+                Id::new("icon_bucket_ui"),
+                rect(0.0, 0.0, 600.0, 400.0),
+            );
+            // Simulate 40 smoothly-interpolated spring animation sizes (18pt..38pt at 2x = 36px..76px).
+            for step in 0..40 {
+                let sz = 18.0 + step as f32 * 0.5;
+                paint_icon(&mut ui, vec2(40.0 + step as f32 * 4.0, 80.0), sz, MsgIcon::TapbackHeart, Color::WHITE);
+            }
+        }
+        ctx.end_frame();
+        // Probe next ImageId: bucketing must bound distinct icon textures far below 40.
+        let next_id = ctx.add_image(1, 1, vec![255, 255, 255, 255]);
+        assert!(
+            next_id.0 <= 12,
+            "animated icon size bucketing should upload <= 11 textures across 40 sizes, got {}",
+            next_id.0.saturating_sub(1)
+        );
+    }
+
+    #[test]
+    fn texture_cache_decodes_tall_stitched_screenshot_above_16384px() {
+        use rust_glass::prelude::{Context, vec2};
+        use std::time::{Duration, Instant};
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "enclave-theme-tall-{}-{uniq}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let p_tall = tmp_dir.join("stitched_screenshot.png");
+
+        // 16 x 17,000 tall stitched screenshot exceeds 16,384 px on Y but uses minimal RAM.
+        image::RgbImage::from_pixel(16, 17_000, image::Rgb([40, 120, 240]))
+            .save(&p_tall)
+            .expect("save tall stitched PNG");
+
+        let mut cache = TextureCache::new(None);
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(400.0, 300.0), 1.0, 0.016, &[]);
+        assert_eq!(
+            cache.get_or_request(&mut ctx, &p_tall, ImageRole::TimelineThumb),
+            TextureState::Pending
+        );
+        ctx.end_frame();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.stats().pending_jobs > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            let t = ctx.time + 0.016;
+            ctx.begin_frame(vec2(400.0, 300.0), 1.0, t, &[]);
+            cache.pump_uploads(&mut ctx);
+            ctx.end_frame();
+        }
+        assert!(
+            matches!(
+                cache.get_or_request(&mut ctx, &p_tall, ImageRole::TimelineThumb),
+                TextureState::Ready(e) if e.height == ImageRole::TimelineThumb.max_edge_px()
+            ),
+            "tall stitched screenshot (>16384px) must decode and downscale cleanly instead of failing"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

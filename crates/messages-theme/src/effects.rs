@@ -190,7 +190,15 @@ impl ScreenEffectsEngine {
             _ => Self::paint_celebration(ui, stage_rect, t, u, env * 0.7),
         }
 
-        ui.ctx.request_repaint();
+        if ui.ctx.input.focused {
+            ui.ctx.request_repaint();
+        } else {
+            // Schedule a single expiry wakeup when unfocused so the effect clears cleanly
+            // without burning 120 Hz GPU frames in the background.
+            let rem = (EFFECT_DURATION_S - (now_s - started) + 0.02).clamp(0.02, EFFECT_DURATION_S);
+            ui.ctx
+                .request_repaint_after(Duration::from_secs_f64(rem));
+        }
     }
 
     fn paint_confetti(ui: &mut Ui, stage: Rect, t: f32, u: f32) {
@@ -669,7 +677,7 @@ impl ScreenEffectsEngine {
                 }
             }
             MessageEffect::Slam => {
-                if reduce_motion || !(0.08..0.80).contains(&elapsed_s) {
+                if reduce_motion || !ui.ctx.input.focused || !(0.08..0.80).contains(&elapsed_s) {
                     return;
                 }
                 let p = ((elapsed_s - 0.08) / 0.72).clamp(0.0, 1.0);
@@ -710,7 +718,7 @@ impl ScreenEffectsEngine {
                 }
             }
             MessageEffect::Loud => {
-                if reduce_motion || !(0.0..0.85).contains(&elapsed_s) {
+                if reduce_motion || !ui.ctx.input.focused || !(0.0..0.85).contains(&elapsed_s) {
                     return;
                 }
                 let p = (elapsed_s / 0.85).clamp(0.0, 1.0);
@@ -733,7 +741,7 @@ impl ScreenEffectsEngine {
                 }
             }
             MessageEffect::Gentle => {
-                if reduce_motion || !(0.0..1.15).contains(&elapsed_s) {
+                if reduce_motion || !ui.ctx.input.focused || !(0.0..1.15).contains(&elapsed_s) {
                     return;
                 }
                 let p = (elapsed_s / 1.15).clamp(0.0, 1.0);

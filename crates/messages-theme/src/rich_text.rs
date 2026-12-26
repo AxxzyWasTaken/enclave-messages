@@ -39,26 +39,31 @@ fn needs_rich_flow(runs: &[RichTextRun]) -> bool {
     })
 }
 
-fn split_tokens(segment: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
-    let bytes = segment.as_bytes();
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let is_ws = segment[start..].starts_with(|c: char| c.is_whitespace());
-        let mut end = start;
-        for (off, ch) in segment[start..].char_indices() {
+struct TokenIter<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for TokenIter<'a> {
+    type Item = (&'a str, bool);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let first = self.rest.chars().next()?;
+        let is_ws = first.is_whitespace();
+        let mut split_at = self.rest.len();
+        for (off, ch) in self.rest.char_indices() {
             if ch.is_whitespace() != is_ws {
-                end = start + off;
+                split_at = off;
                 break;
             }
-            end = start + off + ch.len_utf8();
         }
-        if end > start {
-            tokens.push(&segment[start..end]);
-        }
-        start = end;
+        let (tok, tail) = self.rest.split_at(split_at);
+        self.rest = tail;
+        Some((tok, is_ws))
     }
-    tokens
+}
+
+fn split_tokens(segment: &str) -> TokenIter<'_> {
+    TokenIter { rest: segment }
 }
 
 fn run_font_size(base_size: f32, effect: Option<TextEffect>) -> f32 {
@@ -99,8 +104,7 @@ fn layout_rich_runs(
 
         let mut parts = run.text.split('\n').peekable();
         while let Some(line_seg) = parts.next() {
-            for tok in split_tokens(line_seg) {
-                let is_ws = tok.chars().all(char::is_whitespace);
+            for (tok, is_ws) in split_tokens(line_seg) {
                 // Drop leading whitespace after an automatic soft line wrap.
                 if is_ws && cursor_x == 0.0 {
                     continue;
@@ -299,9 +303,11 @@ impl PreparedMessageText {
                 ui.painter().text(origin, layout, color);
             }
             PreparedTextInner::Rich(fragments) => {
+                let block_rect = Rect::from_min_size(origin, self.size);
+                let visible = block_rect.intersects(&ui.clip);
                 let block_center = origin + self.size * 0.5;
                 let reduce_motion = ui.ctx.theme.reduce_motion;
-                let active_t = if reduce_motion || !ui.ctx.input.focused {
+                let active_t = if reduce_motion || !ui.ctx.input.focused || !visible {
                     None
                 } else {
                     anim_elapsed_s.filter(|&t| (0.0..TEXT_EFFECT_DURATION_S).contains(&t))

@@ -390,22 +390,37 @@ impl AvatarPainter {
         (Color::hex(top), Color::hex(bot))
     }
 
-    /// Extract 1–2 uppercase monogram initials from a contact display name.
-    pub fn initials(display_name: &str) -> String {
-        let mut chars = Vec::new();
+    /// Write 1–2 uppercase monogram initials into a stack buffer with zero heap allocation.
+    fn write_initials<'a>(display_name: &str, buf: &'a mut [u8; 16]) -> &'a str {
+        let mut len = 0usize;
+        let mut count = 0usize;
         for part in display_name.split_whitespace() {
             if let Some(ch) = part.chars().find(|c| c.is_alphabetic()) {
-                chars.extend(ch.to_uppercase());
-                if chars.len() >= 2 {
+                for up in ch.to_uppercase() {
+                    let needed = up.len_utf8();
+                    if count >= 2 || len + needed > buf.len() {
+                        break;
+                    }
+                    up.encode_utf8(&mut buf[len..]);
+                    len += needed;
+                    count += 1;
+                }
+                if count >= 2 {
                     break;
                 }
             }
         }
-        if chars.is_empty() {
-            "#".to_owned()
+        if len == 0 {
+            "#"
         } else {
-            chars.into_iter().take(2).collect()
+            std::str::from_utf8(&buf[..len]).unwrap_or("#")
         }
+    }
+
+    /// Extract 1–2 uppercase monogram initials from a contact display name.
+    pub fn initials(display_name: &str) -> String {
+        let mut buf = [0u8; 16];
+        Self::write_initials(display_name, &mut buf).to_owned()
     }
 
     /// Paint a circular contact avatar (uploaded photo or deterministic monogram gradient)
@@ -445,23 +460,24 @@ impl AvatarPainter {
             Color::white(if tokens.dark { 0.22 } else { 0.30 }),
         );
 
-        let text = Self::initials(display_name);
+        let mut buf = [0u8; 16];
+        let text = Self::write_initials(display_name, &mut buf);
         if text == "#" {
             let icon_sz = (avatar_rect.height() * 0.48).clamp(11.0, 28.0);
             ui.painter()
                 .icon(avatar_rect.center(), icon_sz, Icon::Phone, Color::WHITE);
         } else {
             let font_size = (avatar_rect.height() * 0.40).clamp(9.0, 28.0);
-            let layout = ui.layout_text(&text, &TextStyle::new(font_size).weight(Weight::Semibold));
+            let layout = ui.layout_text(text, &TextStyle::new(font_size).weight(Weight::Semibold));
             ui.painter()
                 .text_centered(avatar_rect, &layout, Color::WHITE, 1.0);
         }
     }
 
-    fn paint_collage_member(
+    fn paint_collage_member_ref(
         ui: &mut Ui,
         slot: Rect,
-        member: &(String, String, Option<ImageId>),
+        member: (&str, &str, Option<ImageId>),
         cutout_px: f32,
         tokens: &ThemeTokens,
     ) {
@@ -472,29 +488,30 @@ impl AvatarPainter {
                 tokens.canvas_backdrop,
             );
         }
-        Self::paint_avatar(ui, slot, &member.0, &member.1, member.2, tokens);
+        Self::paint_avatar(ui, slot, member.0, member.1, member.2, tokens);
     }
 
-    /// Paint an overlapped 2-member, 3-circle cluster, or 2×2 group avatar collage inside `rect`.
-    pub fn paint_group_collage(
+    /// Paint an overlapped 2-member, 3-circle cluster, or 2×2 group avatar collage from borrowed
+    /// `(display_name, handle_uri, photo)` entries without heap allocation.
+    pub fn paint_group_collage_refs(
         ui: &mut Ui,
         collage_rect: Rect,
-        members: &[(String, String, Option<ImageId>)],
+        members: &[(&str, &str, Option<ImageId>)],
         tokens: &ThemeTokens,
     ) {
         match members.len() {
             0 => Self::paint_avatar(ui, collage_rect, "G", "group", None, tokens),
             1 => {
-                let (name, uri, img) = &members[0];
-                Self::paint_avatar(ui, collage_rect, name, uri, *img, tokens);
+                let (name, uri, img) = members[0];
+                Self::paint_avatar(ui, collage_rect, name, uri, img, tokens);
             }
             2 => {
                 let d = collage_rect.width().min(collage_rect.height());
                 let sub = d * 0.62;
                 let first = Rect::from_min_size(collage_rect.min, vec2(sub, sub));
                 let second = Rect::from_min_size(collage_rect.max - vec2(sub, sub), vec2(sub, sub));
-                Self::paint_collage_member(ui, first, &members[0], 0.0, tokens);
-                Self::paint_collage_member(ui, second, &members[1], 1.8, tokens);
+                Self::paint_collage_member_ref(ui, first, members[0], 0.0, tokens);
+                Self::paint_collage_member_ref(ui, second, members[1], 1.8, tokens);
             }
             3 => {
                 let d = collage_rect.width().min(collage_rect.height());
@@ -512,9 +529,9 @@ impl AvatarPainter {
                     vec2(collage_rect.max.x - bot_d - d * 0.02, collage_rect.max.y - bot_d),
                     vec2(bot_d, bot_d),
                 );
-                Self::paint_collage_member(ui, bl, &members[1], 0.0, tokens);
-                Self::paint_collage_member(ui, br, &members[2], 1.5, tokens);
-                Self::paint_collage_member(ui, top, &members[0], 1.6, tokens);
+                Self::paint_collage_member_ref(ui, bl, members[1], 0.0, tokens);
+                Self::paint_collage_member_ref(ui, br, members[2], 1.5, tokens);
+                Self::paint_collage_member_ref(ui, top, members[0], 1.6, tokens);
             }
             _ => {
                 let d = collage_rect.width().min(collage_rect.height());
@@ -533,11 +550,26 @@ impl AvatarPainter {
                     collage_rect.max - vec2(sub + inset, sub + inset),
                     vec2(sub, sub),
                 );
-                Self::paint_collage_member(ui, tl, &members[0], 0.0, tokens);
-                Self::paint_collage_member(ui, tr, &members[1], 1.3, tokens);
-                Self::paint_collage_member(ui, bl, &members[2], 1.3, tokens);
-                Self::paint_collage_member(ui, br, &members[3], 1.3, tokens);
+                Self::paint_collage_member_ref(ui, tl, members[0], 0.0, tokens);
+                Self::paint_collage_member_ref(ui, tr, members[1], 1.3, tokens);
+                Self::paint_collage_member_ref(ui, bl, members[2], 1.3, tokens);
+                Self::paint_collage_member_ref(ui, br, members[3], 1.3, tokens);
             }
         }
+    }
+
+    /// Paint an overlapped 2-member, 3-circle cluster, or 2×2 group avatar collage inside `rect`.
+    pub fn paint_group_collage(
+        ui: &mut Ui,
+        collage_rect: Rect,
+        members: &[(String, String, Option<ImageId>)],
+        tokens: &ThemeTokens,
+    ) {
+        let mut stack: [(&str, &str, Option<ImageId>); 4] = [("", "", None); 4];
+        let count = members.len().min(4);
+        for (dst, (name, uri, img)) in stack.iter_mut().zip(members.iter().take(count)) {
+            *dst = (name.as_str(), uri.as_str(), *img);
+        }
+        Self::paint_group_collage_refs(ui, collage_rect, &stack[..count], tokens);
     }
 }

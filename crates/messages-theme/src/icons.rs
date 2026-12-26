@@ -437,6 +437,26 @@ pub fn rasterize_icon_mask(icon: MsgIcon, px: u32) -> Vec<u8> {
         Transform::scale(s, s)
     };
 
+    if spec.parts.len() == 1 {
+        match spec.parts[0] {
+            VectorPart::Fill(d) => {
+                Mask::new(d)
+                    .size(n, n)
+                    .transform(Some(xform))
+                    .style(Fill::NonZero)
+                    .render_into(&mut out, None);
+            }
+            VectorPart::Line(d, stroke_w) => {
+                Mask::new(d)
+                    .size(n, n)
+                    .transform(Some(xform))
+                    .style(Stroke::new(stroke_w).cap(Cap::Round).join(Join::Round))
+                    .render_into(&mut out, None);
+            }
+        }
+        return out;
+    }
+
     let mut scratch = vec![0u8; out.len()];
     for part in spec.parts {
         scratch.fill(0);
@@ -509,9 +529,19 @@ pub fn paint_icon(ui: &mut Ui, center: Vec2, size: f32, icon: MsgIcon, color: Co
         return;
     }
     let ppp = ui.ctx.pixels_per_point.clamp(0.5, 4.0);
-    // Quantize to even pixel sizes (matching rust-glass::Painter::icon) to maximize cache hits
-    // while keeping subpixel sharpness during spring animations.
-    let px = ((((size * ppp) / 2.0).round() * 2.0).clamp(8.0, 128.0)) as u32;
+    // Bucket pixel rasterization sizes so animated icons (Love hearts, Tapback springs) never
+    // churn zeno rasterization or accumulate dozens of unfreed intermediate-size GPU textures,
+    // while keeping small static UI icons crisp at exact HiDPI sizes.
+    let raw = (size * ppp).clamp(8.0, 128.0);
+    let px = if raw <= 36.0 {
+        ((raw / 2.0).round() * 2.0) as u32
+    } else if raw <= 52.0 {
+        ((raw / 4.0).round() * 4.0) as u32
+    } else if raw <= 72.0 {
+        64
+    } else {
+        128
+    };
     let sprite = cached_icon_sprite(ui, icon, px);
     let snapped = if ((size * ppp) - px as f32).abs() < 0.51 {
         bounds.snap(ppp)
