@@ -4,16 +4,51 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use messages_types::{ContactEntry, normalize_handle};
 
-use crate::desktop::{ensure_dir_0700, write_atomic_0600};
+use crate::desktop::{
+    ensure_dir_0700, run_command_with_timeout, sync_parent_dir, write_atomic_0600,
+};
 
 /// Filename inside the state directory storing local contact mappings.
 pub const CONTACTS_FILENAME: &str = "contacts.json";
 
 /// Filename inside the state directory storing the incremental iCloud CardDAV sync token (`0600`).
 pub const CARDDAV_SYNC_TOKEN_FILENAME: &str = "carddav_sync_token";
+
+const HEIC_CONVERT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Extract trailing 9..=10 ASCII digits of a phone-like handle without heap allocation.
+pub(crate) fn phone_suffix10(raw_uri: &str) -> Option<([u8; 10], usize)> {
+    let raw = raw_uri.strip_prefix("tel:").unwrap_or(raw_uri);
+    if raw.contains('@') {
+        return None;
+    }
+    let mut ring = [0u8; 10];
+    let mut total = 0usize;
+    for b in raw.bytes() {
+        if b.is_ascii_digit() {
+            ring[total % 10] = b;
+            total += 1;
+        }
+    }
+    if total < 9 {
+        return None;
+    }
+    let len = total.min(10);
+    let mut out = [0u8; 10];
+    if total <= 10 {
+        out[..len].copy_from_slice(&ring[..len]);
+    } else {
+        let start = total % 10;
+        let first = 10 - start;
+        out[..first].copy_from_slice(&ring[start..10]);
+        out[first..10].copy_from_slice(&ring[..start]);
+    }
+    Some((out, len))
+}
 
 /// Compute a deterministic monogram gradient index (`0..7`) for any handle URI.
 pub fn color_seed_for_uri(uri: &str) -> u8 {
@@ -121,6 +156,10 @@ pub fn format_handle_display(uri: &str) -> String {
 pub struct ContactsStore {
     state_dir: PathBuf,
     entries: HashMap<String, ContactEntry>,
+    /// O(1) lowercase-normalized URI -> canonical key in `entries`.
+    norm_lower: HashMap<String, String>,
+    /// O(1) trailing 9..=10 phone digits -> canonical keys in `entries` (unambiguous iff len == 1).
+    phone_suffix: HashMap<([u8; 10], usize), Vec<String>>,
 }
 
 impl ContactsStore {
@@ -149,7 +188,14 @@ impl ContactsStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => HashMap::new(),
             Err(err) => return Err(err),
         };
-        Ok(Self { state_dir, entries })
+        let mut store = Self {
+            state_dir,
+            entries,
+            norm_lower: HashMap::new(),
+            phone_suffix: HashMap::new(),
+        };
+        store.rebuild_index();
+        Ok(store)
     }
 
     /// Create an empty in-memory store bound to `state_dir`.
@@ -157,6 +203,53 @@ impl ContactsStore {
         Self {
             state_dir: state_dir.as_ref().to_path_buf(),
             entries: HashMap::new(),
+            norm_lower: HashMap::new(),
+            phone_suffix: HashMap::new(),
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.norm_lower = HashMap::with_capacity(self.entries.len());
+        self.phone_suffix = HashMap::with_capacity(self.entries.len());
+        let keys: Vec<String> = self.entries.keys().cloned().collect();
+        for key in keys {
+            self.index_key(&key);
+        }
+    }
+
+    fn index_key(&mut self, key: &str) {
+        let nl = normalize_handle(key).to_ascii_lowercase();
+        if !nl.is_empty() {
+            self.norm_lower.entry(nl).or_insert_with(|| key.to_owned());
+        }
+        if let Some(suf) = phone_suffix10(key) {
+            let bucket = self.phone_suffix.entry(suf).or_default();
+            if !bucket.iter().any(|existing| existing == key) {
+                bucket.push(key.to_owned());
+            }
+        }
+    }
+
+    fn unindex_key(&mut self, key: &str) {
+        let nl = normalize_handle(key).to_ascii_lowercase();
+        if self.norm_lower.get(&nl).is_some_and(|cur| cur == key) {
+            self.norm_lower.remove(&nl);
+            if let Some(replacement) = self
+                .entries
+                .keys()
+                .find(|k| normalize_handle(k).to_ascii_lowercase() == nl)
+                .cloned()
+            {
+                self.norm_lower.insert(nl, replacement);
+            }
+        }
+        if let Some(suf) = phone_suffix10(key)
+            && let Some(bucket) = self.phone_suffix.get_mut(&suf)
+        {
+            bucket.retain(|existing| existing != key);
+            if bucket.is_empty() {
+                self.phone_suffix.remove(&suf);
+            }
         }
     }
 
@@ -208,8 +301,12 @@ impl ContactsStore {
     }
 
     /// Look up a contact by exact URI, normalized URI, case-insensitive match,
-    /// or unambiguous last-10-digit phone suffix (bridging national vs E.164 CardDAV numbers).
+    /// or unambiguous last-10-digit phone suffix (bridging national vs E.164 CardDAV numbers)
+    /// in O(1) time without linear scans or heap allocations on phone suffix extraction.
     pub fn find_contact(&self, uri: &str) -> Option<&ContactEntry> {
+        if self.entries.is_empty() {
+            return None;
+        }
         if let Some(entry) = self.entries.get(uri) {
             return Some(entry);
         }
@@ -217,34 +314,18 @@ impl ContactsStore {
         if let Some(entry) = self.entries.get(&normalized) {
             return Some(entry);
         }
-        if let Some((_, entry)) = self
-            .entries
-            .iter()
-            .find(|(k, _)| normalize_handle(k).eq_ignore_ascii_case(&normalized))
+        let nl = normalized.to_ascii_lowercase();
+        if let Some(orig_key) = self.norm_lower.get(&nl)
+            && let Some(entry) = self.entries.get(orig_key)
         {
             return Some(entry);
         }
-        let raw = normalized.strip_prefix("tel:").unwrap_or(&normalized);
-        if !raw.contains('@') {
-            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() >= 9 {
-                let suffix = &digits[digits.len().saturating_sub(10)..];
-                let mut found: Option<&ContactEntry> = None;
-                for (k, entry) in &self.entries {
-                    let kr = k.strip_prefix("tel:").unwrap_or(k);
-                    if kr.contains('@') {
-                        continue;
-                    }
-                    let kd: String = kr.chars().filter(|c| c.is_ascii_digit()).collect();
-                    if kd.len() >= 9 && &kd[kd.len().saturating_sub(10)..] == suffix {
-                        if found.is_some() {
-                            return None; // ambiguous suffix
-                        }
-                        found = Some(entry);
-                    }
-                }
-                return found;
-            }
+        if let Some(suf) = phone_suffix10(&normalized)
+            && let Some(bucket) = self.phone_suffix.get(&suf)
+            && let [only] = bucket.as_slice()
+            && let Some(entry) = self.entries.get(only)
+        {
+            return Some(entry);
         }
         None
     }
@@ -358,15 +439,26 @@ impl ContactsStore {
         if entry.color_seed >= 7 {
             entry.color_seed = color_seed_for_uri(&key);
         }
-        self.entries.insert(key, entry.clone());
+        self.entries.insert(key.clone(), entry.clone());
+        self.index_key(&key);
         Some(entry)
     }
 
     /// Remove a contact by raw or normalized URI. Returns `true` if an entry was removed.
     pub fn delete(&mut self, uri: &str) -> bool {
-        let removed_exact = self.entries.remove(uri).is_some();
+        let removed_exact = if self.entries.remove(uri).is_some() {
+            self.unindex_key(uri);
+            true
+        } else {
+            false
+        };
         let norm = normalize_handle(uri);
-        let removed_norm = self.entries.remove(&norm).is_some();
+        let removed_norm = if self.entries.remove(&norm).is_some() {
+            self.unindex_key(&norm);
+            true
+        } else {
+            false
+        };
         removed_exact || removed_norm
     }
 
@@ -734,33 +826,49 @@ pub(crate) fn maybe_convert_heic_to_png(
         return saved.to_path_buf();
     }
     let png_path = saved.with_extension("png");
-    if png_path.exists() {
+    if png_path.metadata().is_ok_and(|m| m.len() > 0) {
         return png_path;
     }
-    let converted = std::process::Command::new("heif-dec")
-        .arg(saved)
-        .arg(&png_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success() && png_path.exists())
-        || std::process::Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "error", "-i"])
+    let (_, uuid) = imsg::messages::random_uuid();
+    let stem = saved
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("conv");
+    let tmp_png = saved.with_file_name(format!(
+        ".{stem}.tmp-{}-{}.png",
+        std::process::id(),
+        &uuid[..8]
+    ));
+
+    let try_heif = || -> bool {
+        let mut cmd = std::process::Command::new("heif-dec");
+        cmd.arg(saved).arg(&tmp_png);
+        run_command_with_timeout(&mut cmd, HEIC_CONVERT_TIMEOUT)
+            .is_ok_and(|s| s.success() && tmp_png.metadata().is_ok_and(|m| m.len() > 0))
+    };
+    let try_ffmpeg = || -> bool {
+        let _ = std::fs::remove_file(&tmp_png);
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args(["-y", "-loglevel", "error", "-i"])
             .arg(saved)
             .args(["-frames:v", "1"])
-            .arg(&png_path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success() && png_path.exists());
-    if converted {
+            .arg(&tmp_png);
+        run_command_with_timeout(&mut cmd, HEIC_CONVERT_TIMEOUT)
+            .is_ok_and(|s| s.success() && tmp_png.metadata().is_ok_and(|m| m.len() > 0))
+    };
+
+    if try_heif() || try_ffmpeg() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&png_path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&tmp_png, std::fs::Permissions::from_mode(0o600));
         }
-        return png_path;
+        if std::fs::rename(&tmp_png, &png_path).is_ok() {
+            sync_parent_dir(&png_path);
+            return png_path;
+        }
     }
+    let _ = std::fs::remove_file(&tmp_png);
     saved.to_path_buf()
 }
 
@@ -1183,6 +1291,65 @@ mod tests {
             color_seed: 3,
         });
         assert!(store.find_contact("tel:+115123456789").is_none());
+
+        // Deleting one colliding contact restores unambiguous O(1) suffix lookup!
+        assert!(store.delete("tel:+4415123456789"));
+        assert_eq!(
+            store
+                .find_contact("tel:+115123456789")
+                .map(|c| c.display_name.as_str()),
+            Some("Hannah Klein")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contacts_store_malformed_json_errors_cleanly_and_index_matches_linear_scan() {
+        let dir = temp_dir("malformed-index");
+        ensure_dir_0700(&dir).unwrap();
+        std::fs::write(dir.join(CONTACTS_FILENAME), b"{broken json").unwrap();
+        assert!(ContactsStore::load(&dir).is_err());
+
+        // Stress insert/update/delete parity on 200 contacts.
+        let mut store = ContactsStore::empty(&dir);
+        for i in 0..200usize {
+            store.upsert(ContactEntry {
+                uri: format!("tel:+1415555{:04}", i),
+                display_name: format!("User {i}"),
+                nickname: None,
+                avatar_path: None,
+                color_seed: (i % 7) as u8,
+            });
+        }
+        // Delete even entries, re-insert half, verify O(1) lookups match exact state.
+        for i in (0..200usize).step_by(2) {
+            assert!(store.delete(&format!("tel:+1415555{:04}", i)));
+        }
+        for i in (0..100usize).step_by(2) {
+            store.upsert(ContactEntry {
+                uri: format!("tel:+1415555{:04}", i),
+                display_name: format!("Updated {i}"),
+                nickname: None,
+                avatar_path: None,
+                color_seed: 1,
+            });
+        }
+        for i in 0..200usize {
+            let query = format!("(415) 555-{i:04}");
+            let expected = if i % 2 == 1 {
+                Some(format!("User {i}"))
+            } else if i < 100 {
+                Some(format!("Updated {i}"))
+            } else {
+                None
+            };
+            assert_eq!(
+                store.find_contact(&query).map(|c| c.display_name.clone()),
+                expected,
+                "mismatch for index {i}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

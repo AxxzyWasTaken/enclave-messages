@@ -19,7 +19,7 @@ use imsg::error::{IMessageError, Result as ImsgResult};
 use imsg::message_ops::RenamePayload;
 use imsg::messages::{DeviceTarget, IdSigningKey, ReceivedEvent, random_uuid};
 use imsg::store::{LocalStore, StoredAttachment, StoredMessage};
-use messages_types::{normalize_handle, preview_for_message};
+use messages_types::normalize_handle;
 
 use crate::contacts::ContactsStore;
 use crate::desktop::{
@@ -27,11 +27,13 @@ use crate::desktop::{
 };
 use crate::diagnostics::guid_prefix;
 use crate::live_backend::{
-    CourierBundle, KEEPALIVE_INTERVAL, MESSENGER_STATE_FILENAME, append_redacted_wire_error,
-    base64_encode_standard, has_courier_credentials, hex_encode, is_handle_in_set,
-    load_self_aliases, normalize_timestamp_ns, now_unix_ns, now_unix_secs, open_courier_bundle,
-    project_message_item, resolve_handle_opt, resolve_incoming_chat_id_for_store,
-    resolve_state_dir, restore_messenger_state_with_legacy_fallback, save_messenger_state_atomic,
+    CourierBundle, DEVICE_TARGET_CACHE_TTL, KEEPALIVE_INTERVAL, MESSENGER_STATE_FILENAME,
+    append_redacted_wire_error, base64_encode_standard, cache_insert_device_targets, file_sig,
+    has_courier_credentials, hex_encode, is_handle_in_set, load_self_aliases,
+    normalize_timestamp_ns, now_unix_ns, now_unix_secs, open_courier_bundle,
+    open_local_store_resilient, preview_for_stored_message, resolve_handle_opt,
+    resolve_incoming_chat_id_for_store, resolve_state_dir,
+    restore_messenger_state_with_legacy_fallback, save_messenger_state_if_changed,
 };
 
 /// Exclusive `flock` lock file held by the GUI (`LiveImsgBackend`) for its entire lifetime.
@@ -44,12 +46,11 @@ pub const DAEMON_CTL_SOCKET_FILENAME: &str = "daemon.ctl";
 const PAUSE_READ_TIMEOUT: Duration = Duration::from_millis(5_000);
 const CTL_IO_TIMEOUT: Duration = Duration::from_millis(200);
 const CTL_SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
-const PAUSE_WAIT_SLICE: Duration = Duration::from_secs(1);
+const PAUSE_WAIT_SLICE: Duration = Duration::from_secs(2);
 const APNS_POLL_SLICE: Duration = Duration::from_secs(1);
 const STORE_FLUSH_DEBOUNCE: Duration = Duration::from_millis(500);
 const STORE_FLUSH_MAX_DELAY: Duration = Duration::from_secs(5);
 const UNCONFIGURED_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
-const DEVICE_TARGET_CACHE_TTL: Duration = Duration::from_secs(1_800);
 const MAX_CTL_LINE_BYTES: usize = 256;
 
 /// Global termination flag set by `SIGTERM` / `SIGINT` handlers in daemon mode.
@@ -363,18 +364,25 @@ fn handle_ctl_client(stream: &mut UnixStream, shared: &Arc<(Mutex<DaemonShared>,
         "PAUSE" => {
             let (lock, cvar) = &**shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pause_requested = true;
-            cvar.notify_all();
-            let deadline = Instant::now() + PAUSE_READ_TIMEOUT;
-            while !guard.is_paused && !guard.shutdown {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
+            if !guard.is_paused {
+                guard.pause_requested = true;
+                cvar.notify_all();
+                let deadline = Instant::now() + PAUSE_READ_TIMEOUT;
+                while !guard.is_paused && !guard.shutdown {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next_guard, _) = cvar
+                        .wait_timeout(guard, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
                 }
-                let (next_guard, _) = cvar
-                    .wait_timeout(guard, rem)
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = next_guard;
+            }
+            if guard.is_paused {
+                // Once paused, `gui_active.lock` is the sole authority keeping the daemon
+                // paused so a GUI crash (SIGKILL without RESUME) always recovers cleanly.
+                guard.pause_requested = false;
             }
             let paused = guard.is_paused;
             drop(guard);
@@ -414,15 +422,15 @@ fn handle_ctl_client(stream: &mut UnixStream, shared: &Arc<(Mutex<DaemonShared>,
 struct ActiveDaemonState {
     state_dir: PathBuf,
     store: LocalStore,
+    ephemeral_store_dir: Option<PathBuf>,
     contacts: ContactsStore,
     notifier: DesktopNotifier,
     muted_chat_ids: HashSet<String>,
-    ui_prefs_mtime: Option<SystemTime>,
+    ui_prefs_sig: Option<(Option<SystemTime>, u64)>,
     self_handle: Option<String>,
     self_aliases: HashSet<String>,
     device_target_cache: HashMap<String, (Instant, Vec<DeviceTarget>)>,
     bundle: Option<CourierBundle>,
-    messenger_dirty: bool,
     store_dirty: bool,
     first_dirty_at: Option<Instant>,
     last_mutation_at: Option<Instant>,
@@ -433,31 +441,23 @@ struct ActiveDaemonState {
 
 impl Drop for ActiveDaemonState {
     fn drop(&mut self) {
-        if self.bundle.is_some() {
-            self.flush_messenger_state_now();
-            self.bundle = None;
+        self.flush_now();
+        self.bundle = None;
+        if let Some(ephemeral_dir) = self.ephemeral_store_dir.take() {
+            let _ = std::fs::remove_dir_all(&ephemeral_dir);
         }
     }
 }
 
 impl ActiveDaemonState {
     fn load(state_dir: &Path) -> Self {
-        let store = LocalStore::open(state_dir).unwrap_or_else(|err| {
-            log::warn!(
-                "Daemon failed to open LocalStore at {}: {err}; using recovery store",
-                state_dir.display()
-            );
-            let fallback = state_dir.join("recovery-store");
-            LocalStore::open(&fallback).expect("fallback LocalStore open")
-        });
+        let (store, ephemeral_store_dir) = open_local_store_resilient(state_dir);
         let contacts = ContactsStore::load(state_dir).unwrap_or_else(|err| {
             log::warn!("Daemon failed to load contacts.json: {err}; starting empty");
             ContactsStore::empty(state_dir)
         });
+        let ui_prefs_sig = file_sig(&ui_prefs_path(state_dir));
         let ui_prefs = load_ui_prefs(state_dir);
-        let ui_prefs_mtime = std::fs::metadata(ui_prefs_path(state_dir))
-            .ok()
-            .and_then(|m| m.modified().ok());
         let notifier = DesktopNotifier::from_prefs(&ui_prefs);
         let self_handle = resolve_handle_opt(state_dir);
         let self_aliases = load_self_aliases(state_dir, self_handle.as_deref());
@@ -465,15 +465,15 @@ impl ActiveDaemonState {
         Self {
             state_dir: state_dir.to_path_buf(),
             store,
+            ephemeral_store_dir,
             contacts,
             notifier,
             muted_chat_ids: ui_prefs.muted_chat_ids,
-            ui_prefs_mtime,
+            ui_prefs_sig,
             self_handle,
             self_aliases,
             device_target_cache: HashMap::new(),
             bundle: None,
-            messenger_dirty: false,
             store_dirty: false,
             first_dirty_at: None,
             last_mutation_at: None,
@@ -484,11 +484,9 @@ impl ActiveDaemonState {
     }
 
     fn refresh_ui_prefs_if_changed(&mut self) {
-        let mtime = std::fs::metadata(ui_prefs_path(&self.state_dir))
-            .ok()
-            .and_then(|m| m.modified().ok());
-        if mtime != self.ui_prefs_mtime {
-            self.ui_prefs_mtime = mtime;
+        let sig = file_sig(&ui_prefs_path(&self.state_dir));
+        if sig != self.ui_prefs_sig {
+            self.ui_prefs_sig = sig;
             let prefs = load_ui_prefs(&self.state_dir);
             self.notifier
                 .update_prefs(prefs.notifications_enabled, prefs.show_notification_previews);
@@ -521,24 +519,20 @@ impl ActiveDaemonState {
     }
 
     /// Atomically persist the active messenger's PQ3/Tetra sessions and EC counters
-    /// to `<state_dir>/messenger_state.json` ONLY when the daemon has uncommitted
-    /// ratchet/counter changes (preventing a post-timeout stale flush from clobbering
-    /// newer state written by the GUI).
+    /// to `<state_dir>/messenger_state.json` ONLY when the content SHA-256 digest changed
+    /// since the last load/write (preventing untouched sessions from clobbering newer GUI
+    /// state while guaranteeing every real ratchet/counter mutation is flushed immediately).
     fn flush_messenger_state_now(&mut self) {
-        if !self.messenger_dirty {
-            return;
-        }
-        if let Some(bundle) = self.bundle.as_ref() {
-            match save_messenger_state_atomic(&self.state_dir, &bundle.messenger) {
-                Ok(()) => {
-                    self.messenger_dirty = false;
-                }
-                Err(err) => {
-                    log::warn!(
-                        "Daemon failed to persist {}: {err}",
-                        MESSENGER_STATE_FILENAME
-                    );
-                }
+        if let Some(bundle) = self.bundle.as_mut() {
+            if let Err(err) = save_messenger_state_if_changed(
+                &self.state_dir,
+                &bundle.messenger,
+                &mut bundle.last_persisted_state_sha256,
+            ) {
+                log::warn!(
+                    "Daemon failed to persist {}: {err}",
+                    MESSENGER_STATE_FILENAME
+                );
             }
         }
     }
@@ -553,12 +547,21 @@ impl ActiveDaemonState {
         if let Some(bundle) = self.bundle.as_ref() {
             let _ = self.store.snapshot_messenger(&bundle.messenger);
         }
-        if let Err(err) = self.store.save() {
-            log::warn!("Daemon failed to save store.json: {err}");
+        match self.store.save() {
+            Ok(()) => {
+                self.store_dirty = false;
+                self.first_dirty_at = None;
+                self.last_mutation_at = None;
+            }
+            Err(err) => {
+                log::warn!("Daemon failed to save store.json: {err}");
+                // Retain store_dirty = true and push back flush timestamps so retries
+                // occur on the next debounce window without tight-spinning or data loss.
+                let now = Instant::now();
+                self.first_dirty_at = Some(now);
+                self.last_mutation_at = Some(now);
+            }
         }
-        self.store_dirty = false;
-        self.first_dirty_at = None;
-        self.last_mutation_at = None;
     }
 
     fn next_poll_slice(&self) -> Duration {
@@ -603,8 +606,7 @@ impl ActiveDaemonState {
                 restore_messenger_state_with_legacy_fallback(
                     &self.state_dir,
                     &self.store,
-                    &mut bundle.messenger,
-                    bundle.state_load_outcome,
+                    &mut bundle,
                 );
                 let signer = IdSigningKey::Rsa {
                     key: &bundle.ids_key,
@@ -618,6 +620,7 @@ impl ActiveDaemonState {
                     self.mark_dirty();
                 }
                 self.bundle = Some(bundle);
+                self.device_target_cache.clear();
                 self.reconnect_attempt = 0;
                 self.next_reconnect_at = None;
                 self.last_keepalive_at = Instant::now();
@@ -635,6 +638,7 @@ impl ActiveDaemonState {
     fn schedule_backoff(&mut self) {
         self.flush_messenger_state_now();
         self.bundle = None;
+        self.device_target_cache.clear();
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         // Exponential backoff: 2s -> 4s -> 8s -> 16s -> 32s -> 60s.
         let backoff_secs = (1u64 << self.reconnect_attempt.min(6)).min(60);
@@ -648,18 +652,23 @@ impl ActiveDaemonState {
     /// Snapshot state and attempt one fast in-place APNs reconnect before falling back to
     /// exponential backoff. Returns `true` if still connected.
     fn handle_transport_drop(&mut self) -> bool {
-        self.flush_messenger_state_now();
+        self.flush_now();
+        if is_gui_active(&self.state_dir) {
+            log::info!("GUI took lease before daemon APNs reconnect; dropping bundle");
+            self.bundle = None;
+            return false;
+        }
         if let Some(bundle) = self.bundle.as_mut() {
-            let _ = self.store.snapshot_messenger(&bundle.messenger);
-            if self.store_dirty {
-                let _ = self.store.save();
-                self.store_dirty = false;
-                self.first_dirty_at = None;
-                self.last_mutation_at = None;
-            }
-
             match bundle.messenger.reconnect(&mut bundle.lifecycle) {
-                Ok(_token_changed) => {
+                Ok(token_changed) => {
+                    if is_gui_active(&self.state_dir) {
+                        log::info!("GUI took lease during daemon APNs reconnect; dropping bundle");
+                        self.bundle = None;
+                        return false;
+                    }
+                    if token_changed {
+                        self.device_target_cache.clear();
+                    }
                     if let Some(tok) = bundle.lifecycle.token() {
                         let push_path = self.state_dir.join("push_identity.json");
                         if let Ok(Some(mut push)) = PushIdentity::load_json(&push_path) {
@@ -729,15 +738,18 @@ impl ActiveDaemonState {
         };
         let targets = bundle.messenger.query_devices(&query_uris, &signer)?;
         self.store.cache_peer_targets(&targets, now_unix_secs());
+        if !targets.is_empty() {
+            self.mark_dirty();
+        }
         let mut by_uri: HashMap<String, Vec<DeviceTarget>> = HashMap::new();
         for t in &targets {
-            by_uri
-                .entry(normalize_handle(&t.participant))
-                .or_default()
-                .push(t.clone());
+            let key = normalize_handle(&t.participant);
+            if !key.is_empty() {
+                by_uri.entry(key).or_default().push(t.clone());
+            }
         }
         for (u, devs) in by_uri {
-            self.device_target_cache.insert(u, (now, devs));
+            cache_insert_device_targets(&mut self.device_target_cache, u, now, devs);
         }
         Ok(targets)
     }
@@ -851,13 +863,7 @@ impl ActiveDaemonState {
                         self.refresh_ui_prefs_if_changed();
                         if !self.muted_chat_ids.contains(&chat_id) {
                             let title = self.contacts.display_name_for(&sender);
-                            let item = project_message_item(
-                                &stored,
-                                self.self_handle.as_deref(),
-                                None,
-                                Vec::new(),
-                            );
-                            let preview = preview_for_message(&item);
+                            let preview = preview_for_stored_message(&stored, None);
                             self.notifier.notify_message(&title, &preview);
                         }
                     }
@@ -915,13 +921,7 @@ impl ActiveDaemonState {
                         if !self.muted_chat_ids.contains(&chat_id) {
                             let title = self.contacts.display_name_for(&sender);
                             let parsed = classify_balloon(&payload).ok();
-                            let item = project_message_item(
-                                &stored,
-                                self.self_handle.as_deref(),
-                                parsed,
-                                Vec::new(),
-                            );
-                            let preview = preview_for_message(&item);
+                            let preview = preview_for_stored_message(&stored, parsed.as_ref());
                             self.notifier.notify_message(&title, &preview);
                         }
                     }
@@ -960,6 +960,7 @@ impl ActiveDaemonState {
                     }
                 }
                 ReceivedEvent::SendConfirm { uuid, status } if status != 0 => {
+                    self.device_target_cache.clear();
                     log::error!(
                         "Daemon SendConfirm delivery failed (guid={}, status={status})",
                         uuid.as_deref().map(guid_prefix).unwrap_or("-")
@@ -989,6 +990,7 @@ impl ActiveDaemonState {
                     append_redacted_wire_error(&self.state_dir, command, &outer_keys, &error);
                 }
                 ReceivedEvent::RegistrationRefreshRequired { command } => {
+                    self.device_target_cache.clear();
                     log::warn!(
                         "Daemon received IDS registration refresh request (command={command})"
                     );
@@ -999,7 +1001,6 @@ impl ActiveDaemonState {
 
         // Persist PQ3/Tetra ratchets and EC replay windows immediately after every incoming
         // event batch (including c=100, c=101, c=120/130 eviction, and DecodeError).
-        self.messenger_dirty = true;
         self.flush_messenger_state_now();
         if mutated {
             self.mark_dirty();
@@ -1223,7 +1224,9 @@ fn run_sync_daemon_with_hooks(
 
         let poll_slice = state.next_poll_slice();
         let poll_res = {
-            let bundle = state.bundle.as_mut().expect("bundle checked Some");
+            let Some(bundle) = state.bundle.as_mut() else {
+                continue;
+            };
             let signer = IdSigningKey::Rsa {
                 key: &bundle.ids_key,
                 cert_der: &bundle.ids_cert,
@@ -1258,6 +1261,8 @@ fn run_sync_daemon_with_hooks(
             }
             Err(e) => {
                 log::warn!("Daemon APNs decode error (staying connected): {e}");
+                // Flush any PQ3/EC ratchet steps committed on earlier packets before the error.
+                state.flush_messenger_state_now();
             }
         }
     }
@@ -1701,6 +1706,67 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(parse_status(&dir)["paused"], serde_json::json!(false));
+        assert!(loaded.load(Ordering::Acquire));
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = query_ctl(&dir, "RESUME\n");
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_while_already_paused_does_not_deadlock_if_gui_crashes_without_resume() {
+        let dir = temp_state_dir("pause-crash-recovery");
+
+        // Hold gui_active.lock directly (without GuiLeaseGuard::drop sending RESUME)
+        // to simulate a GUI process that later crashes with SIGKILL.
+        let lock_file = open_lock_file_0600(&dir.join(GUI_ACTIVE_LOCK_FILENAME)).unwrap();
+        flock_ex_blocking(&lock_file).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let loaded = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let loaded_bg = loaded.clone();
+        let dir_bg = dir.clone();
+
+        let handle = thread::spawn(move || {
+            run_sync_daemon_with_hooks(dir_bg, stop_bg, false, Some(loaded_bg)).unwrap();
+        });
+        wait_for_ctl_ready(&dir);
+
+        // Wait for daemon to observe gui_active.lock and enter paused state.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while parse_status(&dir)["paused"] != serde_json::json!(true) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(parse_status(&dir)["paused"], serde_json::json!(true));
+        assert!(!loaded.load(Ordering::Acquire));
+
+        // Send PAUSE while daemon is ALREADY paused (reproduces the common GuiLeaseGuard
+        // race where daemon notices gui_active.lock before receiving "PAUSE\n").
+        let reply = query_ctl(&dir, "PAUSE\n").expect("PAUSE reply");
+        assert_eq!(reply.trim(), "PAUSED");
+
+        // Simulate GUI SIGKILL: release gui_active.lock WITHOUT sending "RESUME\n"!
+        flock_unlock(&lock_file);
+        drop(lock_file);
+
+        // Daemon must automatically recover and resume within PAUSE_WAIT_SLICE (+ margin)
+        // instead of deadlocking forever on stale `pause_requested = true`.
+        let resume_deadline = Instant::now() + PAUSE_WAIT_SLICE + Duration::from_secs(2);
+        while Instant::now() < resume_deadline {
+            if parse_status(&dir)["paused"] == serde_json::json!(false)
+                && loaded.load(Ordering::Acquire)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            parse_status(&dir)["paused"],
+            serde_json::json!(false),
+            "daemon must recover automatically after GUI crash without RESUME"
+        );
         assert!(loaded.load(Ordering::Acquire));
 
         stop.store(true, Ordering::SeqCst);

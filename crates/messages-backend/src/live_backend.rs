@@ -2,9 +2,11 @@
 //! MMCS attachment transfers, CloudKit Messages-in-iCloud sync, Doctor diagnostics,
 //! and guided 4-step account setup with Apple Silicon SEP BAA auto-detection.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -59,18 +61,22 @@ use messages_types::{
     ActiveReaction, BackendCommand, BackendEvent, BackendHandle, ChatSummary, ConnectionState,
     ContactEntry, DeliveryStatus, DoctorReport, EncryptionTier, EscrowDeviceSummary,
     FaceTimeCallKind, MessageItem, ReachabilityState, ReceiptKind, SendMessageReq, SetupStep,
-    extract_core_guid, normalize_handle, preview_for_message,
+    extract_core_guid, normalize_handle, preview_for_message, read_bounded_stdout_with_timeout,
 };
 use rust_glass::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use zeroize::Zeroize as _;
 
 use crate::contacts::{
     ContactsStore, color_seed_for_uri, detect_image_ext, format_handle_display,
-    maybe_convert_heic_to_png,
+    maybe_convert_heic_to_png, phone_suffix10,
 };
 use crate::daemon::GuiLeaseGuard;
-use crate::desktop::{DesktopNotifier, ensure_dir_0700, load_ui_prefs, write_atomic_0600};
+use crate::desktop::{
+    DesktopNotifier, ensure_dir_0700, load_ui_prefs, run_command_with_timeout, sync_parent_dir,
+    ui_prefs_path, write_atomic_0600,
+};
 use crate::diagnostics::guid_prefix;
 use crate::facetime_bridge::{
     DEFAULT_FACETIME_LINK_TTL_SECS, FaceTimeAction, FaceTimeBridge, FaceTimeSessionSignal,
@@ -88,6 +94,22 @@ pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(240);
 const STORE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 const FAST_SYNC_MSG_PAGES: usize = 8;
 const FAST_SYNC_ATT_PAGES: usize = 12;
+const MAX_IN_FLIGHT_DOWNLOADS: usize = 12;
+const MAX_PENDING_CLOUDKIT_DOWNLOADS: usize = 64;
+const MAX_PENDING_MMCS_DOWNLOADS: usize = 64;
+pub(crate) const DEVICE_TARGET_CACHE_TTL: Duration = Duration::from_secs(300);
+pub(crate) const MAX_DEVICE_TARGET_CACHE: usize = 512;
+const MAX_BALLOON_CACHE: usize = 2_048;
+const MAX_RICH_RUN_CACHE: usize = 2_048;
+const MAX_AUDIO_PEAKS_CACHE: usize = 1_024;
+const MAX_LINK_PREVIEW_PATH_CACHE: usize = 4_096;
+const MAX_ATTACHMENT_XML_CACHE: usize = 1_024;
+const MAX_PLAYED_RECEIPT_CACHE: usize = 4_096;
+const MAX_MISSING_CLOUD_ASSETS_CACHE: usize = 4_096;
+const MAX_FETCHED_NICKNAMES_CACHE: usize = 2_048;
+const FFMPEG_AUDIO_TIMEOUT: Duration = Duration::from_secs(10);
+const FFMPEG_AUDIO_MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const FFMPEG_THUMB_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Internal command envelope sent from UI thread to the background worker thread.
 enum WorkerMsg {
@@ -213,6 +235,7 @@ pub(crate) struct CourierBundle {
     pub(crate) ids_key: RsaPrivateKey,
     pub(crate) sep_baa_active: bool,
     pub(crate) state_load_outcome: MessengerStateLoadOutcome,
+    pub(crate) last_persisted_state_sha256: Option<[u8; 32]>,
 }
 
 /// Pending Apple ID credentials held briefly in RAM during 2FA submission (cleared immediately after).
@@ -230,13 +253,7 @@ impl Drop for PendingTwoFa {
 
 impl PendingTwoFa {
     fn clear(&mut self) {
-        // Overwrite bytes in-place before clearing.
-        unsafe {
-            for b in self.password.as_bytes_mut() {
-                std::ptr::write_volatile(b, 0);
-            }
-        }
-        self.password.clear();
+        wipe_string(&mut self.password);
         self.email.clear();
     }
 }
@@ -472,8 +489,21 @@ fn filter_targets_for_token(targets: Vec<DeviceTarget>, failing_token: &[u8]) ->
         .collect()
 }
 
+struct PendingCloudKitDownload {
+    dedup_key: String,
+    chat_id: String,
+    msg_guid: String,
+    attachment_guid: String,
+    zone_name: String,
+    record_name: String,
+    filename: Option<String>,
+    mime_type: Option<String>,
+    is_prefetch: bool,
+}
+
 struct BackendWorker {
     state_dir: PathBuf,
+    att_dir: PathBuf,
     cmd_rx: Receiver<WorkerMsg>,
     event_tx: Sender<BackendEvent>,
     waker: Option<Waker>,
@@ -484,11 +514,15 @@ struct BackendWorker {
     media_worker: Option<JoinHandle<()>>,
 
     store: LocalStore,
+    ephemeral_store_dir: Option<PathBuf>,
     store_dirty: bool,
     last_store_save_at: Instant,
+    chat_last_msg_cache: HashMap<String, Option<String>>,
+    chat_last_msg_store_count: usize,
     contacts: ContactsStore,
     notifier: DesktopNotifier,
     muted_chat_ids: HashSet<String>,
+    ui_prefs_sig: Option<(Option<SystemTime>, u64)>,
     deleted_chat_ids: HashSet<String>,
     self_handle: Option<String>,
     self_aliases: HashSet<String>,
@@ -498,12 +532,16 @@ struct BackendWorker {
     msg_rich_runs: HashMap<String, Vec<RichTextRun>>,
     msg_audio_peaks: HashMap<String, Vec<f32>>,
     msg_audio_durations: HashMap<String, f32>,
+    link_preview_path_cache: HashMap<String, Option<PathBuf>>,
     sent_played_receipts: HashSet<String>,
-    attachment_xml_cache: HashMap<(String, String), AttachmentXml>,
-    device_target_cache: HashMap<String, Vec<DeviceTarget>>,
+    attachment_xml_cache: HashMap<(String, String), (usize, AttachmentXml)>,
+    device_target_cache: HashMap<String, (Instant, Vec<DeviceTarget>)>,
+    facetime_target_cache: HashMap<String, (Instant, Vec<DeviceTarget>)>,
     recent_outbound: OutboundRetryCache,
-    in_flight_downloads: HashSet<String>,
-    pending_mmcs_downloads: Vec<(String, String, String)>,
+    in_flight_cloudkit_downloads: HashSet<String>,
+    pending_cloudkit_downloads: VecDeque<PendingCloudKitDownload>,
+    in_flight_mmcs_downloads: HashSet<String>,
+    pending_mmcs_downloads: VecDeque<(String, String, String)>,
     missing_cloud_assets: HashSet<String>,
     fetched_nicknames: HashSet<String>,
     carddav_sync_running: bool,
@@ -536,16 +574,13 @@ struct BackendWorker {
 
 impl Drop for BackendWorker {
     fn drop(&mut self) {
-        // Ensure the latest PQ3/Tetra ratchets are persisted to `messenger_state.json`
-        // and the APNs bundle is dropped strictly BEFORE `_gui_lease` (last field)
-        // unlocks `gui_active.lock` and wakes the background daemon.
-        if self.bundle.is_some() {
-            self.flush_messenger_state_now();
-            self.bundle = None;
-        }
-        if self.store_dirty {
-            let _ = self.store.save();
-            self.store_dirty = false;
+        // Ensure the latest PQ3/Tetra ratchets are persisted to `messenger_state.json`,
+        // dirty store mutations are saved, and the APNs bundle is dropped strictly BEFORE
+        // `_gui_lease` (last field) unlocks `gui_active.lock` and wakes the background daemon.
+        self.flush_store_now();
+        self.bundle = None;
+        if let Some(ephemeral_dir) = self.ephemeral_store_dir.take() {
+            let _ = std::fs::remove_dir_all(&ephemeral_dir);
         }
     }
 }
@@ -559,28 +594,24 @@ impl BackendWorker {
     ) -> Self {
         let _ = ensure_dir_0700(&state_dir);
         let gui_lease = GuiLeaseGuard::acquire(&state_dir);
-        let mut store = LocalStore::open(&state_dir).unwrap_or_else(|err| {
-            log::warn!(
-                "Failed to open LocalStore at {}: {err}; starting with fresh store",
-                state_dir.display()
-            );
-            let fallback = state_dir.join("recovery-store");
-            LocalStore::open(&fallback).expect("fallback LocalStore open")
-        });
+        let (mut store, ephemeral_store_dir) = open_local_store_resilient(&state_dir);
         let linked_on_open = store.link_all_cloud_attachments();
         if linked_on_open > 0 {
             log::info!("Linked {linked_on_open} cached iCloud attachment(s) on startup");
             let _ = store.save();
         }
+        let store_msg_count = store.message_count();
         let contacts = ContactsStore::load(&state_dir).unwrap_or_else(|err| {
             log::warn!("Failed to load contacts.json: {err}; starting empty");
             ContactsStore::empty(&state_dir)
         });
+        let ui_prefs_sig = file_sig(&ui_prefs_path(&state_dir));
         let ui_prefs = load_ui_prefs(&state_dir);
         let notifier = DesktopNotifier::from_prefs(&ui_prefs);
         let deleted_chat_ids = load_deleted_chats(&state_dir);
         let self_handle = resolve_handle_opt(&state_dir);
         let self_aliases = load_self_aliases(&state_dir, self_handle.as_deref());
+        let att_dir = state_dir.join(ATTACHMENTS_DIRNAME);
 
         let (bg_tx, bg_rx) = unbounded();
         let (ft_sig_tx, ft_sig_rx) = unbounded();
@@ -604,6 +635,7 @@ impl BackendWorker {
 
         Self {
             state_dir,
+            att_dir,
             cmd_rx,
             event_tx,
             waker,
@@ -612,11 +644,15 @@ impl BackendWorker {
             media_tx,
             media_worker,
             store,
+            ephemeral_store_dir,
             store_dirty: false,
             last_store_save_at: Instant::now(),
+            chat_last_msg_cache: HashMap::new(),
+            chat_last_msg_store_count: store_msg_count,
             contacts,
             notifier,
             muted_chat_ids: ui_prefs.muted_chat_ids,
+            ui_prefs_sig,
             deleted_chat_ids,
             self_handle,
             self_aliases,
@@ -624,12 +660,16 @@ impl BackendWorker {
             msg_rich_runs: HashMap::new(),
             msg_audio_peaks: HashMap::new(),
             msg_audio_durations: HashMap::new(),
+            link_preview_path_cache: HashMap::new(),
             sent_played_receipts: HashSet::new(),
             attachment_xml_cache: HashMap::new(),
             device_target_cache: HashMap::new(),
+            facetime_target_cache: HashMap::new(),
             recent_outbound: OutboundRetryCache::default(),
-            in_flight_downloads: HashSet::new(),
-            pending_mmcs_downloads: Vec::new(),
+            in_flight_cloudkit_downloads: HashSet::new(),
+            pending_cloudkit_downloads: VecDeque::new(),
+            in_flight_mmcs_downloads: HashSet::new(),
+            pending_mmcs_downloads: VecDeque::new(),
             missing_cloud_assets: HashSet::new(),
             fetched_nicknames: HashSet::new(),
             carddav_sync_running: false,
@@ -658,6 +698,14 @@ impl BackendWorker {
 
     fn emit(&self, event: BackendEvent) {
         let _ = self.event_tx.send(event);
+        self.wake_ui();
+    }
+
+    fn emit_no_wake(&self, event: BackendEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    fn wake_ui(&self) {
         if let Some(w) = &self.waker {
             w.wake();
         }
@@ -669,6 +717,27 @@ impl BackendWorker {
 
     fn mark_store_dirty(&mut self) {
         self.store_dirty = true;
+    }
+
+    fn record_chat_last_msg(&mut self, msg: &StoredMessage) {
+        if self.chat_last_msg_store_count != self.store.message_count() {
+            self.chat_last_msg_cache.clear();
+            self.chat_last_msg_store_count = self.store.message_count();
+        }
+        let should_replace = match self.chat_last_msg_cache.get(&msg.chat_id) {
+            Some(Some(existing_guid)) => self
+                .store
+                .get_message(existing_guid)
+                .is_none_or(|existing| {
+                    (msg.timestamp_ns, msg.guid.as_str())
+                        >= (existing.timestamp_ns, existing.guid.as_str())
+                }),
+            _ => true,
+        };
+        if should_replace {
+            self.chat_last_msg_cache
+                .insert(msg.chat_id.clone(), Some(msg.guid.clone()));
+        }
     }
 
     fn note_live_msg_touched(&mut self, guid: &str) {
@@ -688,9 +757,13 @@ impl BackendWorker {
         }
     }
 
-    fn flush_messenger_state_now(&self) {
-        if let Some(bundle) = self.bundle.as_ref() {
-            if let Err(err) = save_messenger_state_atomic(&self.state_dir, &bundle.messenger) {
+    fn flush_messenger_state_now(&mut self) {
+        if let Some(bundle) = self.bundle.as_mut() {
+            if let Err(err) = save_messenger_state_if_changed(
+                &self.state_dir,
+                &bundle.messenger,
+                &mut bundle.last_persisted_state_sha256,
+            ) {
                 log::warn!("Failed to persist {}: {err}", MESSENGER_STATE_FILENAME);
             }
         }
@@ -704,18 +777,29 @@ impl BackendWorker {
 
     fn flush_store_now(&mut self) {
         self.flush_messenger_state_now();
+        if !self.store_dirty {
+            return;
+        }
         if let Some(bundle) = self.bundle.as_ref() {
             let _ = self.store.snapshot_messenger(&bundle.messenger);
         }
-        let _ = self.store.save();
-        self.store_dirty = false;
-        self.last_store_save_at = Instant::now();
+        match self.store.save() {
+            Ok(()) => {
+                self.store_dirty = false;
+                self.last_store_save_at = Instant::now();
+            }
+            Err(err) => {
+                log::warn!("Failed to save store.json: {err}");
+                // Keep store_dirty = true so the next debounce window retries cleanly.
+                self.last_store_save_at = Instant::now();
+            }
+        }
     }
 
     fn shutdown_media_worker(&mut self) {
         let _ = self.media_tx.send(MediaJob::Shutdown);
         if let Some(handle) = self.media_worker.take() {
-            if !self.cloudkit_sync_running && self.in_flight_downloads.is_empty() {
+            if !self.cloudkit_sync_running && self.in_flight_cloudkit_downloads.is_empty() {
                 let _ = handle.join();
             }
         }
@@ -755,6 +839,13 @@ impl BackendWorker {
             connection: initial_connection,
             doctor,
         });
+        if self.ephemeral_store_dir.is_some() {
+            self.emit(BackendEvent::Toast {
+                is_warning: true,
+                message: "Local message store unavailable; running with temporary non-persistent storage"
+                    .to_owned(),
+            });
+        }
 
         if !self.needs_setup {
             // Non-blocking startup iCloud Contacts (CardDAV) sync + alias refresh.
@@ -883,7 +974,9 @@ impl BackendWorker {
             };
 
             let poll_res = {
-                let bundle = self.bundle.as_mut().expect("checked bundle.is_some()");
+                let Some(bundle) = self.bundle.as_mut() else {
+                    continue;
+                };
                 let signer = IdSigningKey::Rsa {
                     key: &bundle.ids_key,
                     cert_der: &bundle.ids_cert,
@@ -908,6 +1001,8 @@ impl BackendWorker {
                 }
                 Err(e) => {
                     log::warn!("APNs event decode error (staying connected): {e}");
+                    // Persist any PQ3/EC ratchet steps committed on earlier packets before the error.
+                    self.flush_messenger_state_now();
                 }
             }
         }
@@ -933,8 +1028,7 @@ impl BackendWorker {
                 restore_messenger_state_with_legacy_fallback(
                     &self.state_dir,
                     &self.store,
-                    &mut bundle.messenger,
-                    bundle.state_load_outcome,
+                    &mut bundle,
                 );
                 // Warm self/peer targets so incoming PQ3 initiations verify immediately.
                 let signer = IdSigningKey::Rsa {
@@ -955,6 +1049,8 @@ impl BackendWorker {
                     .is_some();
                 let sep_baa_active = bundle.sep_baa_active;
                 self.bundle = Some(bundle);
+                self.device_target_cache.clear();
+                self.facetime_target_cache.clear();
                 self.reconnect_attempt = 0;
                 self.next_reconnect_at = None;
                 self.last_keepalive_at = Instant::now();
@@ -963,11 +1059,7 @@ impl BackendWorker {
                     pq3_active,
                     sep_baa_active,
                 }));
-                let queued: Vec<(String, String, String)> =
-                    self.pending_mmcs_downloads.drain(..).collect();
-                for (cid, mg, ag) in queued {
-                    self.cmd_download_attachment(cid, mg, ag);
-                }
+                self.drain_pending_mmcs_downloads();
             }
             Err(err) => {
                 log::warn!("APNs connect failed: {err}");
@@ -976,15 +1068,76 @@ impl BackendWorker {
         }
     }
 
+    fn drain_pending_cloudkit_downloads(&mut self) {
+        while self.in_flight_cloudkit_downloads.len() < MAX_IN_FLIGHT_DOWNLOADS {
+            let Some(job) = self.pending_cloudkit_downloads.pop_front() else {
+                break;
+            };
+            if self.missing_cloud_assets.contains(&job.attachment_guid) {
+                continue;
+            }
+            if let Some(existing_path) = self
+                .store
+                .get_message(&job.msg_guid)
+                .and_then(|m| m.attachments.iter().find(|a| a.guid == job.attachment_guid))
+                .and_then(|a| a.local_path.as_deref())
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+            {
+                self.emit(BackendEvent::AttachmentReady {
+                    msg_guid: job.msg_guid,
+                    attachment_guid: job.attachment_guid,
+                    local_path: existing_path,
+                });
+                continue;
+            }
+            if !self.in_flight_cloudkit_downloads.insert(job.dedup_key) {
+                continue;
+            }
+            if !job.is_prefetch {
+                self.emit(BackendEvent::AttachmentProgress {
+                    msg_guid: job.msg_guid.clone(),
+                    attachment_guid: job.attachment_guid.clone(),
+                    fraction: 0.25,
+                });
+            }
+            let _ = self.media_tx.send(MediaJob::DownloadCloudKitAttachment {
+                chat_id: job.chat_id,
+                msg_guid: job.msg_guid,
+                attachment_guid: job.attachment_guid,
+                zone_name: job.zone_name,
+                record_name: job.record_name,
+                filename: job.filename,
+                mime_type: job.mime_type,
+                is_prefetch: job.is_prefetch,
+            });
+        }
+    }
+
+    fn can_start_mmcs_download(&self) -> bool {
+        self.in_flight_mmcs_downloads.len() < MAX_IN_FLIGHT_DOWNLOADS
+    }
+
+    fn drain_pending_mmcs_downloads(&mut self) {
+        if self.bundle.is_none() {
+            return;
+        }
+        while self.can_start_mmcs_download() {
+            let Some((cid, mg, ag)) = self.pending_mmcs_downloads.pop_front() else {
+                break;
+            };
+            self.cmd_download_attachment(cid, mg, ag);
+            if self.bundle.is_none() {
+                break;
+            }
+        }
+    }
+
     fn handle_transport_drop(&mut self, error: &str) {
         // Attempt one fast in-place APNs reconnect preserving the existing CourierLifecycle
         // (and PQ3/Tetra ratchet state) before dropping into exponential backoff.
-        self.flush_messenger_state_now();
+        self.flush_store_now();
         if let Some(bundle) = self.bundle.as_mut() {
-            let _ = self.store.snapshot_messenger(&bundle.messenger);
-            let _ = self.store.save();
-            self.store_dirty = false;
-            self.last_store_save_at = Instant::now();
             match bundle.messenger.reconnect(&mut bundle.lifecycle) {
                 Ok(token_changed) => {
                     if let Some(tok) = bundle.lifecycle.token() {
@@ -1000,6 +1153,8 @@ impl BackendWorker {
                     self.next_reconnect_at = None;
                     self.last_keepalive_at = Instant::now();
                     if token_changed {
+                        self.device_target_cache.clear();
+                        self.facetime_target_cache.clear();
                         log::warn!("APNs rotated push token on reconnect; IDS re-registration may be required");
                         self.emit(BackendEvent::Toast {
                             is_warning: true,
@@ -1017,6 +1172,8 @@ impl BackendWorker {
 
         self.flush_messenger_state_now();
         self.bundle = None;
+        self.device_target_cache.clear();
+        self.facetime_target_cache.clear();
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         let backoff_secs = (1u64 << self.reconnect_attempt.min(5)).min(30);
         self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
@@ -1169,7 +1326,8 @@ impl BackendWorker {
                 local_path,
                 mime_type,
             } => {
-                self.in_flight_downloads.remove(&dedup_key);
+                self.in_flight_cloudkit_downloads.remove(&dedup_key);
+                self.in_flight_mmcs_downloads.remove(&dedup_key);
                 self.update_attachment_local_path(
                     &chat_id,
                     &msg_guid,
@@ -1196,6 +1354,8 @@ impl BackendWorker {
                     attachment_guid,
                     local_path,
                 });
+                self.drain_pending_cloudkit_downloads();
+                self.drain_pending_mmcs_downloads();
             }
             BgResult::AttachmentDownloadFailed {
                 dedup_key,
@@ -1204,7 +1364,8 @@ impl BackendWorker {
                 error,
                 is_prefetch,
             } => {
-                self.in_flight_downloads.remove(&dedup_key);
+                self.in_flight_cloudkit_downloads.remove(&dedup_key);
+                self.in_flight_mmcs_downloads.remove(&dedup_key);
                 if !is_prefetch {
                     append_redacted_wire_error(
                         &self.state_dir,
@@ -1219,7 +1380,11 @@ impl BackendWorker {
                     fraction: -1.0,
                 });
                 if error.contains("has no matching asset field") {
-                    self.missing_cloud_assets.insert(attachment_guid.clone());
+                    insert_bounded_set(
+                        &mut self.missing_cloud_assets,
+                        MAX_MISSING_CLOUD_ASSETS_CACHE,
+                        attachment_guid.clone(),
+                    );
                     if let Some(mut msg) = self.store.get_message(&msg_guid).cloned() {
                         if let Some(att) = msg
                             .attachments
@@ -1230,6 +1395,7 @@ impl BackendWorker {
                         }
                         let cid = msg.chat_id.clone();
                         self.store.upsert_message(msg.clone());
+                        self.record_chat_last_msg(&msg);
                         self.note_live_msg_touched(&msg_guid);
                         self.mark_store_dirty();
                         let item = self.project_stored_message(&msg);
@@ -1262,6 +1428,8 @@ impl BackendWorker {
                         });
                     }
                 }
+                self.drain_pending_cloudkit_downloads();
+                self.drain_pending_mmcs_downloads();
             }
             BgResult::VideoThumbReady {
                 msg_guid,
@@ -1367,12 +1535,12 @@ impl BackendWorker {
     }
 
     fn merge_synced_cloud_store(&mut self, mut synced_store: LocalStore, touched_chat_ids: &[String]) {
-        // Re-apply any live APNs messages/mutations, peer caches, group metadata, and read states
-        // recorded in `self.store` while the background CloudKit sync ran.
+        // Re-apply any live APNs messages/mutations, peer caches, IDS service certs/bags,
+        // group metadata, and read states recorded in `self.store` while the background sync ran.
         let live_guids: Vec<String> = self.sync_live_touched_guids.drain(..).collect();
         for guid in live_guids {
             if let Some(live_msg) = self.store.get_message(&guid).cloned() {
-                synced_store.upsert_message(live_msg);
+                merge_live_message_into_synced(&mut synced_store, live_msg);
             }
         }
         for conv in self.store.conversations() {
@@ -1385,8 +1553,20 @@ impl BackendWorker {
                 );
             }
         }
+        if let Some(bag) = self.store.ids_bag().cloned() {
+            synced_store.set_ids_bag(bag);
+        }
+        if let Some((reg_at, renew_at)) = self.store.registration_schedule() {
+            synced_store.set_registration_schedule(reg_at, renew_at);
+        }
+        if let Some(cert) = self.store.cert_der() {
+            synced_store.set_cert_der(cert.to_vec());
+        }
+        if !self.store.service_certs().is_empty() {
+            synced_store.set_service_certs(self.store.service_certs().clone());
+        }
         let now_s = now_unix_ms() / 1000;
-        for targets in self.device_target_cache.values() {
+        for (_, targets) in self.device_target_cache.values() {
             if !targets.is_empty() {
                 synced_store.cache_peer_targets(targets, now_s);
             }
@@ -1400,25 +1580,29 @@ impl BackendWorker {
         }
         synced_store.link_all_cloud_attachments();
         self.store = synced_store;
+        self.chat_last_msg_cache.clear();
+        self.chat_last_msg_store_count = self.store.message_count();
+        self.msg_balloons.clear();
+        self.link_preview_path_cache.clear();
+        self.mark_store_dirty();
         self.flush_store_now();
 
         for chat_id in touched_chat_ids {
             self.deleted_chat_ids.remove(chat_id);
         }
-        self.emit_all_chat_summaries();
-        let top_chats: Vec<String> = self
-            .project_all_chats()
-            .into_iter()
-            .take(8)
-            .map(|c| c.id)
-            .collect();
+        let all_chats = self.project_all_chats();
+        let top_chats: Vec<String> = all_chats.iter().take(8).map(|c| c.id.clone()).collect();
+        for chat in all_chats {
+            self.emit_no_wake(BackendEvent::GroupMetadataUpdated { chat });
+        }
         for chat_id in &top_chats {
             let messages = self.project_chat_messages(chat_id);
-            self.emit(BackendEvent::ChatMessagesLoaded {
+            self.emit_no_wake(BackendEvent::ChatMessagesLoaded {
                 chat_id: chat_id.clone(),
                 messages,
             });
         }
+        self.wake_ui();
         if let Some(first_chat) = top_chats.first() {
             self.prefetch_recent_cloud_images(first_chat, 4);
         }
@@ -1523,14 +1707,18 @@ impl BackendWorker {
             } => {
                 self.window_focused = window_focused;
                 self.user_typing = user_typing;
-                // Refresh notification prefs and mute set cleanly from ui_state.json when focus changes.
-                let prefs = load_ui_prefs(&self.state_dir);
-                self.notifier.update_prefs(
-                    prefs.notifications_enabled,
-                    prefs.show_notification_previews,
-                );
-                self.muted_chat_ids = prefs.muted_chat_ids;
-                self.auto_sync_icloud = prefs.auto_sync_icloud;
+                // Only re-read & parse ui_state.json when its (mtime, size) actually changed.
+                let sig = file_sig(&ui_prefs_path(&self.state_dir));
+                if sig != self.ui_prefs_sig {
+                    self.ui_prefs_sig = sig;
+                    let prefs = load_ui_prefs(&self.state_dir);
+                    self.notifier.update_prefs(
+                        prefs.notifications_enabled,
+                        prefs.show_notification_previews,
+                    );
+                    self.muted_chat_ids = prefs.muted_chat_ids;
+                    self.auto_sync_icloud = prefs.auto_sync_icloud;
+                }
             }
             BackendCommand::SendMessage(req) => self.cmd_send_message(req),
             BackendCommand::SendVoiceMessage {
@@ -1900,26 +2088,47 @@ impl BackendWorker {
             }
         }
 
+        let mut used_madrid_fallback = false;
         if targets.is_empty() {
             let signer = IdSigningKey::Rsa {
                 key: &bundle.ids_key,
                 cert_der: &bundle.ids_cert,
             };
             if let Ok(madrid_targets) = bundle.messenger.query_devices(&query_uris, &signer) {
+                if !madrid_targets.is_empty() {
+                    used_madrid_fallback = true;
+                }
                 targets = madrid_targets;
             }
         }
 
         if !targets.is_empty() {
-            self.store.cache_peer_targets(&targets, now_unix_secs());
+            let now = Instant::now();
+            if used_madrid_fallback {
+                self.store.cache_peer_targets(&targets, now_unix_secs());
+                self.mark_store_dirty();
+            }
+            let mut by_uri: HashMap<String, Vec<DeviceTarget>> = HashMap::new();
             for t in &targets {
-                let entry = self
-                    .device_target_cache
-                    .entry(t.participant.clone())
-                    .or_default();
+                let key = normalize_handle(&t.participant);
+                if key.is_empty() {
+                    continue;
+                }
+                let entry = by_uri.entry(key).or_default();
                 if !entry.iter().any(|e| e.push_token == t.push_token) {
                     entry.push(t.clone());
                 }
+            }
+            for (u, devs) in by_uri {
+                if used_madrid_fallback {
+                    cache_insert_device_targets(
+                        &mut self.device_target_cache,
+                        u.clone(),
+                        now,
+                        devs.clone(),
+                    );
+                }
+                cache_insert_device_targets(&mut self.facetime_target_cache, u, now, devs);
             }
         }
         Ok(targets)
@@ -2122,10 +2331,14 @@ impl BackendWorker {
 
     fn cmd_decline_facetime_call(&mut self, call_uuid: String) {
         if let Some(peer_handles) = self.facetime.incoming_peer_handles(&call_uuid) {
+            let now = Instant::now();
             let mut cached_targets = Vec::new();
             for h in &peer_handles {
-                if let Some(devs) = self.device_target_cache.get(h) {
-                    cached_targets.extend(devs.iter().cloned());
+                let key = normalize_handle(h);
+                if let Some((ts, devs)) = self.facetime_target_cache.get(&key) {
+                    if now.saturating_duration_since(*ts) < DEVICE_TARGET_CACHE_TTL {
+                        cached_targets.extend(devs.iter().cloned());
+                    }
                 }
             }
             if cached_targets.is_empty() {
@@ -2532,6 +2745,9 @@ impl BackendWorker {
     // Outbound message, reaction, edit, unsend, typing, receipt, group ops
     // -----------------------------------------------------------------------
 
+    /// Always run a fresh `com.apple.madrid` IDS `query_devices` lookup for state-changing
+    /// sends (reactions, edits, unsends, voice messages, URL previews, receipts, group ops)
+    /// so rotated peer prekeys/session tokens and newly registered devices are never stale.
     fn resolve_targets(&mut self, uris: &[String]) -> ImsgResult<Vec<DeviceTarget>> {
         let handle = self
             .self_handle
@@ -2557,18 +2773,61 @@ impl BackendWorker {
             cert_der: &bundle.ids_cert,
         };
         let targets = bundle.messenger.query_devices(&query_uris, &signer)?;
+        let now = Instant::now();
         self.store.cache_peer_targets(&targets, now_unix_secs());
+        if !targets.is_empty() {
+            self.mark_store_dirty();
+        }
         let mut by_uri: HashMap<String, Vec<DeviceTarget>> = HashMap::new();
         for t in &targets {
-            by_uri
-                .entry(t.participant.clone())
-                .or_default()
-                .push(t.clone());
+            let key = normalize_handle(&t.participant);
+            if !key.is_empty() {
+                by_uri.entry(key).or_default().push(t.clone());
+            }
         }
         for (u, devs) in by_uri {
-            self.device_target_cache.insert(u, devs);
+            cache_insert_device_targets(&mut self.device_target_cache, u, now, devs);
         }
         Ok(targets)
+    }
+
+    /// Reuse fresh cached `com.apple.madrid` targets within `DEVICE_TARGET_CACHE_TTL` for
+    /// high-frequency ephemeral traffic (typing indicators and incoming burst `c=101`
+    /// delivery receipts), falling back to a fresh [`Self::resolve_targets`] query.
+    fn resolve_targets_cached(&mut self, uris: &[String]) -> ImsgResult<Vec<DeviceTarget>> {
+        let handle = self
+            .self_handle
+            .clone()
+            .ok_or_else(|| IMessageError::Auth("no active self handle".into()))?;
+        let mut query_uris: Vec<String> = uris
+            .iter()
+            .map(|u| normalize_handle(u))
+            .filter(|u| !u.is_empty())
+            .collect();
+        if !query_uris.iter().any(|u| u.eq_ignore_ascii_case(&handle)) {
+            query_uris.push(handle);
+        }
+        query_uris.sort();
+        query_uris.dedup();
+
+        let now = Instant::now();
+        let mut all_cached = !query_uris.is_empty();
+        let mut cached_targets = Vec::new();
+        for uri in &query_uris {
+            if let Some((ts, devs)) = self.device_target_cache.get(uri) {
+                if now.saturating_duration_since(*ts) < DEVICE_TARGET_CACHE_TTL && !devs.is_empty()
+                {
+                    cached_targets.extend(devs.iter().cloned());
+                    continue;
+                }
+            }
+            all_cached = false;
+            break;
+        }
+        if all_cached {
+            return Ok(cached_targets);
+        }
+        self.resolve_targets(uris)
     }
 
     /// If `err` is a recoverable APNs transport error, attempt one fast in-place courier
@@ -2622,9 +2881,14 @@ impl BackendWorker {
         let group_id = match &req.group_id {
             Some(explicit) if !explicit.is_empty() => {
                 self.store.set_group_id(&participants, explicit);
+                self.mark_store_dirty();
                 explicit.clone()
             }
-            _ => self.store.get_or_create_group_id(&participants),
+            _ => {
+                let id = self.store.get_or_create_group_id(&participants);
+                self.mark_store_dirty();
+                id
+            }
         };
         let chat_id = if req.chat_id.is_empty() {
             if norm_recipients.len() > 1 {
@@ -2910,14 +3174,33 @@ impl BackendWorker {
                     ..Default::default()
                 };
                 self.store.upsert_message(stored.clone());
+                self.record_chat_last_msg(&stored);
                 self.note_live_msg_touched(&stored.guid);
-                if let Some(b) = balloon.clone() {
-                    self.msg_balloons.insert(stored.guid.clone(), b);
+                if let Some(mut b) = balloon.clone() {
+                    let cached_lp = cache_link_preview_image(&self.att_dir, &stored.guid, &b);
+                    insert_bounded_map(
+                        &mut self.link_preview_path_cache,
+                        MAX_LINK_PREVIEW_PATH_CACHE,
+                        stored.guid.clone(),
+                        cached_lp,
+                    );
+                    strip_balloon_image_data(&mut b);
+                    insert_bounded_map(
+                        &mut self.msg_balloons,
+                        MAX_BALLOON_CACHE,
+                        stored.guid.clone(),
+                        b,
+                    );
                 }
                 if !req.rich_runs.is_empty() {
-                    self.msg_rich_runs
-                        .insert(stored.guid.clone(), req.rich_runs.clone());
+                    insert_bounded_map(
+                        &mut self.msg_rich_runs,
+                        MAX_RICH_RUN_CACHE,
+                        stored.guid.clone(),
+                        req.rich_runs.clone(),
+                    );
                 }
+                self.mark_store_dirty();
                 self.flush_store_now();
 
                 let item = self.project_stored_message(&stored);
@@ -3036,9 +3319,14 @@ impl BackendWorker {
         let group_id = match &req_group_id {
             Some(explicit) if !explicit.is_empty() => {
                 self.store.set_group_id(&participants, explicit);
+                self.mark_store_dirty();
                 explicit.clone()
             }
-            _ => self.store.get_or_create_group_id(&participants),
+            _ => {
+                let id = self.store.get_or_create_group_id(&participants);
+                self.mark_store_dirty();
+                id
+            }
         };
         let chat_id = if req_chat_id.is_empty() {
             if norm_recipients.len() > 1 {
@@ -3232,15 +3520,25 @@ impl BackendWorker {
                         .into_iter()
                         .map(|p| p.clamp(0.12, 0.98))
                         .collect();
-                    self.msg_audio_peaks.insert(upper_guid.clone(), clamped);
+                    insert_bounded_map(
+                        &mut self.msg_audio_peaks,
+                        MAX_AUDIO_PEAKS_CACHE,
+                        upper_guid.clone(),
+                        clamped,
+                    );
                 }
                 if duration_secs.is_finite() && duration_secs > 0.0 {
-                    self.msg_audio_durations
-                        .insert(upper_guid.clone(), duration_secs);
+                    insert_bounded_map(
+                        &mut self.msg_audio_durations,
+                        MAX_AUDIO_PEAKS_CACHE,
+                        upper_guid.clone(),
+                        duration_secs,
+                    );
                 }
 
+                self.record_chat_last_msg(&stored);
                 self.note_live_msg_touched(&stored.guid);
-                self.persist_messenger_state();
+                self.mark_store_dirty();
                 self.flush_store_now();
 
                 log::info!(
@@ -3320,7 +3618,11 @@ impl BackendWorker {
             }
             // Idempotent across restarts: skip if already marked played by us in LocalStore.
             if stored.played_by.iter().any(|who| self.is_self_handle(who)) {
-                self.sent_played_receipts.insert(norm_guid);
+                insert_bounded_set(
+                    &mut self.sent_played_receipts,
+                    MAX_PLAYED_RECEIPT_CACHE,
+                    norm_guid,
+                );
                 return;
             }
             if !stored.sender.trim().is_empty() {
@@ -3370,7 +3672,11 @@ impl BackendWorker {
         };
         match res {
             Ok(()) => {
-                self.sent_played_receipts.insert(norm_guid.clone());
+                insert_bounded_set(
+                    &mut self.sent_played_receipts,
+                    MAX_PLAYED_RECEIPT_CACHE,
+                    norm_guid.clone(),
+                );
                 if let Some(handle) = self.self_handle.clone() {
                     if self.store.mark_played(&norm_guid, &handle) {
                         self.note_live_msg_touched(&norm_guid);
@@ -3384,6 +3690,7 @@ impl BackendWorker {
                 );
             }
             Err(err) => {
+                self.flush_messenger_state_now();
                 log::warn!(
                     "SendPlayedReceipt(c=103) failed (guid={}): {err}",
                     guid_prefix(&norm_guid)
@@ -3454,6 +3761,7 @@ impl BackendWorker {
                 self.persist_messenger_state();
             }
             Err(err) => {
+                self.flush_messenger_state_now();
                 log::warn!(
                     "SendReaction failed (target={}): {err}",
                     guid_prefix(&target_guid)
@@ -3509,6 +3817,7 @@ impl BackendWorker {
                 self.persist_messenger_state();
             }
             Err(err) => {
+                self.flush_messenger_state_now();
                 log::warn!(
                     "EditMessage failed (target={}): {err}",
                     guid_prefix(&target_guid)
@@ -3555,6 +3864,7 @@ impl BackendWorker {
                 self.persist_messenger_state();
             }
             Err(err) => {
+                self.flush_messenger_state_now();
                 log::warn!(
                     "UnsendMessage failed (target={}): {err}",
                     guid_prefix(&target_guid)
@@ -3582,24 +3892,10 @@ impl BackendWorker {
         let norm_recipients: Vec<String> = recipients.iter().map(|r| normalize_handle(r)).collect();
         let participants = canonical_participants(&norm_recipients, &handle);
 
-        // Prefer cached DeviceTargets to keep typing indicators snappy without extra id-query roundtrips.
-        let mut cached_targets = Vec::new();
-        let mut all_cached = !norm_recipients.is_empty();
-        for u in &norm_recipients {
-            if let Some(devs) = self.device_target_cache.get(u) {
-                cached_targets.extend(devs.iter().cloned());
-            } else {
-                all_cached = false;
-                break;
-            }
-        }
-        let targets = if all_cached && !cached_targets.is_empty() {
-            cached_targets
-        } else {
-            match self.resolve_targets(&norm_recipients) {
-                Ok(t) => t,
-                Err(_) => return,
-            }
+        // Prefer fresh cached Madrid targets to keep typing indicators snappy without extra id-query roundtrips.
+        let targets = match self.resolve_targets_cached(&norm_recipients) {
+            Ok(t) if !t.is_empty() => t,
+            _ => return,
         };
 
         let payload = TypingPayload {
@@ -3672,10 +3968,15 @@ impl BackendWorker {
             {
                 Ok(targets) => {
                     let now_s = now_unix_secs();
+                    let now = Instant::now();
                     self.store.cache_peer_targets(&targets, now_s);
-                    let _ = self.store.save();
-                    self.device_target_cache
-                        .insert(norm.clone(), targets.clone());
+                    self.mark_store_dirty();
+                    cache_insert_device_targets(
+                        &mut self.device_target_cache,
+                        norm.clone(),
+                        now,
+                        targets,
+                    );
                     let stored_devs = self
                         .store
                         .cached_peer_devices(&norm)
@@ -3724,8 +4025,15 @@ impl BackendWorker {
         // and detect CloudKit vs persisted live-APNs attachments.
         let mut cloudkit_locator: Option<(String, String, Option<String>, Option<String>)> = None;
         let mut stored_att_clone: Option<StoredAttachment> = None;
+        let mut stored_att_idx: usize = 0;
         if let Some(msg) = self.store.get_message(&msg_guid) {
-            if let Some(att) = msg.attachments.iter().find(|a| a.guid == attachment_guid) {
+            if let Some((pos, att)) = msg
+                .attachments
+                .iter()
+                .enumerate()
+                .find(|(_, a)| a.guid == attachment_guid)
+            {
+                stored_att_idx = pos;
                 if let Some(existing_path) = att.local_path.as_deref() {
                     let p = PathBuf::from(existing_path);
                     if p.exists() {
@@ -3774,14 +4082,44 @@ impl BackendWorker {
 
         let dedup_key = format!("{}:{}", msg_guid.to_uppercase(), attachment_guid);
         if let Some((zone_name, rec_name, filename_opt, mime_opt)) = cloudkit_locator {
-            // Bound concurrent/queued downloads so rapid scrolling never head-of-line blocks the worker.
-            const MAX_IN_FLIGHT_DOWNLOADS: usize = 12;
-            if self.in_flight_downloads.len() >= MAX_IN_FLIGHT_DOWNLOADS {
+            if self.in_flight_cloudkit_downloads.contains(&dedup_key)
+                || self
+                    .pending_cloudkit_downloads
+                    .iter()
+                    .any(|p| p.dedup_key == dedup_key)
+            {
                 return;
             }
-            if !self.in_flight_downloads.insert(dedup_key) {
+            // Bound concurrent CloudKit downloads independently of live MMCS transfers and
+            // queue overflow cleanly (without emitting negative progress that would trigger
+            // an immediate UI request/reject repaint loop).
+            if self.in_flight_cloudkit_downloads.len() >= MAX_IN_FLIGHT_DOWNLOADS {
+                if self.pending_cloudkit_downloads.len() >= MAX_PENDING_CLOUDKIT_DOWNLOADS {
+                    if let Some(evicted) = self.pending_cloudkit_downloads.pop_front() {
+                        if !evicted.is_prefetch {
+                            self.emit(BackendEvent::AttachmentProgress {
+                                msg_guid: evicted.msg_guid,
+                                attachment_guid: evicted.attachment_guid,
+                                fraction: -1.0,
+                            });
+                        }
+                    }
+                }
+                self.pending_cloudkit_downloads
+                    .push_back(PendingCloudKitDownload {
+                        dedup_key,
+                        chat_id,
+                        msg_guid,
+                        attachment_guid,
+                        zone_name,
+                        record_name: rec_name,
+                        filename: filename_opt,
+                        mime_type: mime_opt,
+                        is_prefetch: false,
+                    });
                 return;
             }
+            self.in_flight_cloudkit_downloads.insert(dedup_key);
             self.emit(BackendEvent::AttachmentProgress {
                 msg_guid: msg_guid.clone(),
                 attachment_guid: attachment_guid.clone(),
@@ -3801,12 +4139,11 @@ impl BackendWorker {
         }
 
         let key = (msg_guid.to_uppercase(), attachment_guid.clone());
-        let att_xml = self
-            .attachment_xml_cache
-            .get(&key)
-            .cloned()
-            .or_else(|| stored_att_clone.as_ref().and_then(reconstruct_attachment_xml));
-        let Some(att_xml) = att_xml else {
+        let (att_idx, att_xml) = if let Some((idx, xml)) = self.attachment_xml_cache.get(&key) {
+            (*idx, xml.clone())
+        } else if let Some(xml) = stored_att_clone.as_ref().and_then(reconstruct_attachment_xml) {
+            (stored_att_idx, xml)
+        } else {
             log::warn!(
                 "DownloadAttachment metadata unavailable (msg={}, att={})",
                 guid_prefix(&msg_guid),
@@ -3819,19 +4156,34 @@ impl BackendWorker {
             return;
         };
 
-        if self.bundle.is_none() {
-            if !self
+        if self.in_flight_mmcs_downloads.contains(&dedup_key) {
+            return;
+        }
+
+        if self.bundle.is_none() || !self.can_start_mmcs_download() {
+            let already_queued = self
                 .pending_mmcs_downloads
                 .iter()
-                .any(|(_, mg, ag)| mg.eq_ignore_ascii_case(&msg_guid) && ag == &attachment_guid)
-            {
+                .any(|(_, mg, ag)| mg.eq_ignore_ascii_case(&msg_guid) && ag == &attachment_guid);
+            if !already_queued {
+                if self.pending_mmcs_downloads.len() >= MAX_PENDING_MMCS_DOWNLOADS {
+                    if let Some((_, evicted_msg, evicted_att)) =
+                        self.pending_mmcs_downloads.pop_front()
+                    {
+                        self.emit(BackendEvent::AttachmentProgress {
+                            msg_guid: evicted_msg,
+                            attachment_guid: evicted_att,
+                            fraction: -1.0,
+                        });
+                    }
+                }
                 self.pending_mmcs_downloads
-                    .push((chat_id, msg_guid, attachment_guid));
+                    .push_back((chat_id, msg_guid, attachment_guid));
             }
             return;
         }
 
-        if !self.in_flight_downloads.insert(dedup_key.clone()) {
+        if !self.in_flight_mmcs_downloads.insert(dedup_key.clone()) {
             return;
         }
         self.emit(BackendEvent::AttachmentProgress {
@@ -3851,7 +4203,7 @@ impl BackendWorker {
         let auth = match auth_res {
             Ok(auth) => auth,
             Err(err) => {
-                self.in_flight_downloads.remove(&dedup_key);
+                self.in_flight_mmcs_downloads.remove(&dedup_key);
                 log::error!(
                     "DownloadAttachment MMCS auth failed (msg={}, att={}): {err}",
                     guid_prefix(&msg_guid),
@@ -3872,6 +4224,7 @@ impl BackendWorker {
                     is_warning: true,
                     message: format!("Attachment download failed: {err}"),
                 });
+                self.drain_pending_mmcs_downloads();
                 return;
             }
         };
@@ -3882,7 +4235,7 @@ impl BackendWorker {
             fraction: 0.35,
         });
 
-        let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
+        let att_dir = self.att_dir.clone();
         let bg_tx = self.bg_tx.clone();
         let waker = self.waker.clone();
         let dedup_for_bg = dedup_key.clone();
@@ -3892,11 +4245,16 @@ impl BackendWorker {
             .name("enclave-mmcs-download".to_owned())
             .spawn(move || {
                 let res = finish_attachment_download(&att_xml, &mmcs_cfg, &auth).and_then(|bytes| {
-                    let saved_path =
-                        save_downloaded_attachment(&att_dir, &msg_for_bg, 0, &att_xml.name, &bytes)
-                            .map_err(|e| {
-                                IMessageError::Storage(format!("Failed to save attachment: {e}"))
-                            })?;
+                    let saved_path = save_downloaded_attachment(
+                        &att_dir,
+                        &msg_for_bg,
+                        att_idx,
+                        &att_xml.name,
+                        &bytes,
+                    )
+                    .map_err(|e| {
+                        IMessageError::Storage(format!("Failed to save attachment: {e}"))
+                    })?;
                     let out_path = maybe_convert_heic_to_png(
                         &saved_path,
                         att_xml.mime_type.as_deref(),
@@ -3930,7 +4288,7 @@ impl BackendWorker {
                 }
             });
         if let Err(err) = spawn_res {
-            self.in_flight_downloads.remove(&dedup_key);
+            self.in_flight_mmcs_downloads.remove(&dedup_key);
             log::error!(
                 "DownloadAttachment thread spawn failed (msg={}, att={}): {err}",
                 guid_prefix(&msg_guid),
@@ -3945,6 +4303,7 @@ impl BackendWorker {
                 is_warning: true,
                 message: format!("Failed to start attachment download thread: {err}"),
             });
+            self.drain_pending_mmcs_downloads();
         }
     }
 
@@ -4065,6 +4424,7 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                self.flush_messenger_state_now();
                 log::warn!("RenameGroup failed: {err}");
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
@@ -4143,6 +4503,7 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                self.flush_messenger_state_now();
                 log::warn!("UpdateGroupParticipants failed: {err}");
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
@@ -4249,6 +4610,7 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                self.flush_messenger_state_now();
                 log::warn!("SetGroupPhoto failed: {err}");
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
@@ -4265,7 +4627,6 @@ impl BackendWorker {
     fn process_received_events(&mut self, events: Vec<ReceivedEvent>) {
         let mut mutated = false;
         let mmcs_cfg = build_mmcs_config(&self.state_dir);
-        let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
 
         for ev in events {
             match ev {
@@ -4288,8 +4649,12 @@ impl BackendWorker {
 
                     let msg_guid = msg.id.to_uppercase();
                     if !msg.rich_text.is_empty() {
-                        self.msg_rich_runs
-                            .insert(msg_guid.clone(), msg.rich_text.clone());
+                        insert_bounded_map(
+                            &mut self.msg_rich_runs,
+                            MAX_RICH_RUN_CACHE,
+                            msg_guid.clone(),
+                            msg.rich_text.clone(),
+                        );
                     }
 
                     // Automatic iMessage Name & Photo Sharing (`com.apple.messages.nicknames`).
@@ -4298,7 +4663,11 @@ impl BackendWorker {
                             msg.nickname_record_id.as_deref().filter(|s| !s.trim().is_empty()),
                             msg.nickname_record_key.as_deref().filter(|k| !k.is_empty()),
                         ) {
-                            if self.fetched_nicknames.insert(nr.to_owned()) {
+                            if insert_bounded_set(
+                                &mut self.fetched_nicknames,
+                                MAX_FETCHED_NICKNAMES_CACHE,
+                                nr.to_owned(),
+                            ) {
                                 let _ = self.media_tx.send(MediaJob::FetchNickname {
                                     sender: sender.clone(),
                                     record_id: nr.to_owned(),
@@ -4310,74 +4679,25 @@ impl BackendWorker {
 
                     let mut stored_attachments = Vec::with_capacity(msg.attachments.len());
                     for (idx, att) in msg.attachments.iter().enumerate() {
-                        let att_guid = if att.name.is_empty() {
+                        let base_guid = if att.name.is_empty() {
                             format!("att-{idx}")
                         } else {
                             att.name.clone()
                         };
-                        self.attachment_xml_cache
-                            .insert((msg_guid.clone(), att_guid.clone()), att.clone());
-
-                        // Auto-download incoming image and audio attachments into $state_dir/attachments/.
-                        let should_auto_dl = msg.is_audio_message
-                            || att.mime_type.as_deref().is_some_and(|m| {
-                                m.starts_with("image/") || m.starts_with("audio/")
-                            });
-                        let mut local_path: Option<String> = None;
-                        if should_auto_dl {
-                            if let Some(bundle) = self.bundle.as_mut() {
-                                match bundle.messenger.download_attachment(att, &mmcs_cfg) {
-                                    Ok(bytes) => {
-                                        match save_downloaded_attachment(
-                                            &att_dir, &msg_guid, idx, &att.name, &bytes,
-                                        ) {
-                                            Ok(saved_path) => {
-                                                let final_path = maybe_convert_heic_to_png(
-                                                    &saved_path,
-                                                    att.mime_type.as_deref(),
-                                                    &bytes,
-                                                );
-                                                local_path = Some(
-                                                    final_path.to_string_lossy().into_owned(),
-                                                );
-                                                if is_video_path_or_mime(
-                                                    &final_path,
-                                                    att.mime_type.as_deref(),
-                                                ) {
-                                                    let _ = self.media_tx.send(
-                                                        MediaJob::GenerateVideoThumb {
-                                                            msg_guid: msg_guid.clone(),
-                                                            attachment_guid: att_guid.clone(),
-                                                            video_path: final_path.clone(),
-                                                            mime_type: att.mime_type.clone(),
-                                                        },
-                                                    );
-                                                }
-                                                self.emit(BackendEvent::AttachmentReady {
-                                                    msg_guid: msg_guid.clone(),
-                                                    attachment_guid: att_guid.clone(),
-                                                    local_path: final_path,
-                                                });
-                                            }
-                                            Err(err) => {
-                                                log::warn!(
-                                                    "AutoDownloadAttachment save failed (msg={}, att={}): {err}",
-                                                    guid_prefix(&msg_guid),
-                                                    guid_prefix(&att_guid)
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        log::warn!(
-                                            "AutoDownloadAttachment MMCS failed (msg={}, att={}): {err}",
-                                            guid_prefix(&msg_guid),
-                                            guid_prefix(&att_guid)
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                        let att_guid = if stored_attachments
+                            .iter()
+                            .any(|existing: &StoredAttachment| existing.guid == base_guid)
+                        {
+                            format!("{idx}_{base_guid}")
+                        } else {
+                            base_guid
+                        };
+                        insert_bounded_map(
+                            &mut self.attachment_xml_cache,
+                            MAX_ATTACHMENT_XML_CACHE,
+                            (msg_guid.clone(), att_guid.clone()),
+                            (idx, att.clone()),
+                        );
 
                         stored_attachments.push(StoredAttachment {
                             guid: att_guid,
@@ -4387,7 +4707,7 @@ impl BackendWorker {
                             mmcs_url: Some(att.mmcs_url.clone()),
                             mmcs_owner: Some(att.mmcs_owner.clone()),
                             size: Some(att.file_size),
-                            local_path,
+                            local_path: None,
                             mmcs_signature_hex: (!att.signature.is_empty())
                                 .then(|| hex_encode(&att.signature)),
                             decryption_key_hex: (att.decryption_key != [0u8; 32])
@@ -4420,6 +4740,7 @@ impl BackendWorker {
                         ..Default::default()
                     };
                     let is_new = self.store.upsert_message(stored.clone());
+                    self.record_chat_last_msg(&stored);
                     self.note_live_msg_touched(&msg_guid);
                     mutated = true;
 
@@ -4442,7 +4763,7 @@ impl BackendWorker {
                     // Send automatic delivery receipt (`c = 101`) when requested by peer (never for self carbon copies).
                     if wants_delivered && !is_from_me {
                         if let Ok(targets) =
-                            self.resolve_targets(std::slice::from_ref(&sender))
+                            self.resolve_targets_cached(std::slice::from_ref(&sender))
                         {
                             if let Some(bundle) = self.bundle.as_mut() {
                                 let _ = bundle
@@ -4451,6 +4772,10 @@ impl BackendWorker {
                             }
                         }
                     }
+
+                    // Flush updated PQ3/EC ratchets before dispatching non-blocking MMCS downloads
+                    // or emitting UI events so crashes during attachment transfers never lose ratchet state.
+                    self.flush_messenger_state_now();
 
                     let item = self.project_stored_message(&stored);
                     if let Some(chat) = self.project_chat_by_id(&chat_id) {
@@ -4462,9 +4787,8 @@ impl BackendWorker {
                         is_new_incoming: is_new && !is_from_me,
                     });
 
-                    // Automatically download incoming videos (and any images/audio not fetched inline)
-                    // on the non-blocking background MMCS downloader so media & thumbnails appear
-                    // immediately without stalling APNs or requiring a click first.
+                    // Automatically download incoming images, videos, and audio on the non-blocking
+                    // background MMCS downloader so messages render immediately without stalling APNs.
                     for att in &stored.attachments {
                         if att.local_path.is_some()
                             || att.mmcs_url.as_deref().is_none_or(|u| u.is_empty())
@@ -4525,7 +4849,7 @@ impl BackendWorker {
                     }
                 }
                 ReceivedEvent::Balloon { payload, meta } => {
-                    let parsed = classify_balloon(&payload)
+                    let mut parsed = classify_balloon(&payload)
                         .unwrap_or_else(|_| ParsedBalloon::Unknown(payload.clone()));
                     let sender = meta.sender.clone().unwrap_or_default();
                     let is_from_me = self.is_self_handle(&sender);
@@ -4540,7 +4864,14 @@ impl BackendWorker {
                         .clone()
                         .unwrap_or_else(|| random_uuid().1)
                         .to_uppercase();
-                    let _ = cache_link_preview_image(&att_dir, &guid, &parsed);
+                    let cached_lp = cache_link_preview_image(&self.att_dir, &guid, &parsed);
+                    insert_bounded_map(
+                        &mut self.link_preview_path_cache,
+                        MAX_LINK_PREVIEW_PATH_CACHE,
+                        guid.clone(),
+                        cached_lp,
+                    );
+                    strip_balloon_image_data(&mut parsed);
                     let balloon_bundle_id = (!payload.app.bundle_id.trim().is_empty())
                         .then(|| payload.app.bundle_id.clone());
                     let balloon_payload_b64 = payload
@@ -4569,8 +4900,9 @@ impl BackendWorker {
                         ..Default::default()
                     };
                     let is_new = self.store.upsert_message(stored.clone());
+                    self.record_chat_last_msg(&stored);
                     self.note_live_msg_touched(&guid);
-                    self.msg_balloons.insert(guid, parsed);
+                    insert_bounded_map(&mut self.msg_balloons, MAX_BALLOON_CACHE, guid, parsed);
                     mutated = true;
 
                     let item = self.project_stored_message(&stored);
@@ -4756,12 +5088,13 @@ impl BackendWorker {
                         .unwrap_or_else(|| "group".into());
                     let mut saved_photo_path = None;
                     if let Some(photo_att) = &payload.photo {
+                        self.flush_messenger_state_now();
                         if let Some(bundle) = self.bundle.as_mut() {
                             if let Ok(bytes) =
                                 bundle.messenger.download_attachment(photo_att, &mmcs_cfg)
                             {
                                 if let Ok(p) = save_downloaded_attachment(
-                                    &att_dir,
+                                    &self.att_dir,
                                     &format!("group_{chat_id}"),
                                     0,
                                     &photo_att.name,
@@ -4784,6 +5117,8 @@ impl BackendWorker {
                 }
                 ReceivedEvent::SendConfirm { uuid, status } => {
                     if status != 0 {
+                        // Invalidate cached Madrid targets on any delivery error (e.g. 5032 stale token/key).
+                        self.device_target_cache.clear();
                         log::error!(
                             "SendConfirm delivery failed (guid={}, status={status})",
                             uuid.as_deref().map(guid_prefix).unwrap_or("-")
@@ -4830,8 +5165,15 @@ impl BackendWorker {
                                 let refreshed =
                                     bundle.messenger.query_devices(&query_uris, &signer)?;
                                 if let Some(sender_uri) = &plan.sender {
-                                    self.device_target_cache
-                                        .insert(sender_uri.clone(), refreshed.clone());
+                                    let norm_sender = normalize_handle(sender_uri);
+                                    if !norm_sender.is_empty() {
+                                        cache_insert_device_targets(
+                                            &mut self.device_target_cache,
+                                            norm_sender,
+                                            Instant::now(),
+                                            refreshed.clone(),
+                                        );
+                                    }
                                 }
                                 let failing_only =
                                     filter_targets_for_token(refreshed, &plan.sender_token);
@@ -4900,6 +5242,8 @@ impl BackendWorker {
                     }
                 }
                 ReceivedEvent::RegistrationRefreshRequired { command } => {
+                    self.device_target_cache.clear();
+                    self.facetime_target_cache.clear();
                     log::warn!("IDS server requested registration refresh (command={command})");
                     self.emit(BackendEvent::Toast {
                         is_warning: true,
@@ -5362,6 +5706,9 @@ impl BackendWorker {
         // so historical outgoing messages & 1:1 chats re-sync cleanly without re-entering passcode.
         if self.store.has_corrupt_placeholder_senders() {
             self.store.reset_cloud_history_for_resync();
+            self.chat_last_msg_cache.clear();
+            self.chat_last_msg_store_count = 0;
+            self.mark_store_dirty();
             let _ = std::fs::remove_file(self.state_dir.join("sync_token"));
             self.emit(BackendEvent::CloudKitSyncProgress {
                 synced_messages: 0,
@@ -5385,6 +5732,7 @@ impl BackendWorker {
             if let Ok(legacy) = std::fs::read(self.state_dir.join("sync_token")) {
                 if !legacy.is_empty() {
                     self.store.set_sync_token(MSG_ZONE, &legacy);
+                    self.mark_store_dirty();
                 }
             }
         }
@@ -5438,11 +5786,12 @@ impl BackendWorker {
         }
     }
 
-    fn cmd_setup_sign_in(&mut self, email: String, password: String) {
+    fn cmd_setup_sign_in(&mut self, email: String, mut password: String) {
         let email = email.trim().to_owned();
         let sep_detected = AuroraBaaClient::default_socket().is_available();
         if !self.state_dir.join("direct-state.json").exists() {
             if let Err(err) = provision_adi(&self.state_dir) {
+                wipe_string(&mut password);
                 self.emit(BackendEvent::SetupStepChanged(
                     SetupStep::AppleIdCredentials {
                         adi_ready: false,
@@ -5462,6 +5811,7 @@ impl BackendWorker {
 
                 if outcome == AuthOutcome::NeedsTwoFactor {
                     if let Err(err) = client.trigger_2fa(&mut *ani) {
+                        wipe_string(&mut password);
                         self.emit(BackendEvent::SetupStepChanged(
                             SetupStep::AppleIdCredentials {
                                 adi_ready: true,
@@ -5472,6 +5822,7 @@ impl BackendWorker {
                         return;
                     }
                     let _ = client.save_state(&client_state_path(&self.state_dir));
+                    self.pending_2fa.clear();
                     self.pending_2fa.email = email.clone();
                     self.pending_2fa.password = password;
                     self.emit(BackendEvent::SetupStepChanged(SetupStep::TwoFactorCode {
@@ -5479,6 +5830,7 @@ impl BackendWorker {
                         error: None,
                     }));
                 } else {
+                    wipe_string(&mut password);
                     let _ = client.mme_login(&email, &headers.unique_device_id, &mut *ani);
                     let _ = client.save_state(&client_state_path(&self.state_dir));
                     self.pending_2fa.clear();
@@ -5486,6 +5838,7 @@ impl BackendWorker {
                 }
             }
             Err(err) => {
+                wipe_string(&mut password);
                 self.pending_2fa.clear();
                 log::warn!("SetupSignIn failed: {err}");
                 self.emit(BackendEvent::SetupStepChanged(
@@ -5499,8 +5852,9 @@ impl BackendWorker {
         }
     }
 
-    fn cmd_setup_submit_2fa(&mut self, code: String) {
-        let code = code.trim().to_owned();
+    fn cmd_setup_submit_2fa(&mut self, mut code: String) {
+        let mut trimmed_code = code.trim().to_owned();
+        wipe_string(&mut code);
         let email = if !self.pending_2fa.email.is_empty() {
             self.pending_2fa.email.clone()
         } else {
@@ -5508,13 +5862,13 @@ impl BackendWorker {
                 .apple_id_email
                 .unwrap_or_default()
         };
-        let password = self.pending_2fa.password.clone();
+        let mut password = self.pending_2fa.password.clone();
 
         let res: ImsgResult<()> = (|| {
             let (headers, adi_identifier) = device_identity(&self.state_dir)?;
             let mut ani = anisette(&self.state_dir, &adi_identifier)?;
             let mut client = load_client(&self.state_dir)?;
-            client.submit_2fa(&code, &mut *ani)?;
+            client.submit_2fa(&trimmed_code, &mut *ani)?;
             thread::sleep(Duration::from_secs(1));
             if !email.is_empty() && !password.is_empty() {
                 let outcome = client.login(&email, &password, &mut *ani)?;
@@ -5528,6 +5882,8 @@ impl BackendWorker {
             client.save_state(&client_state_path(&self.state_dir))?;
             Ok(())
         })();
+        wipe_string(&mut password);
+        wipe_string(&mut trimmed_code);
 
         match res {
             Ok(()) => {
@@ -5707,7 +6063,9 @@ impl BackendWorker {
             {
                 att.local_path = Some(path_str);
             }
+            self.msg_audio_peaks.remove(&msg.guid);
             self.store.upsert_message(msg.clone());
+            self.record_chat_last_msg(&msg);
             self.note_live_msg_touched(msg_guid);
             self.mark_store_dirty();
             let item = self.project_stored_message(&msg);
@@ -5799,11 +6157,19 @@ impl BackendWorker {
             .collect();
 
         for (msg_guid, att_guid, zone, rec, fname, mime) in candidates {
+            if self.in_flight_cloudkit_downloads.len() >= MAX_IN_FLIGHT_DOWNLOADS {
+                break;
+            }
             if self.missing_cloud_assets.contains(&att_guid) {
                 continue;
             }
             let dedup_key = format!("{}:{}", msg_guid.to_uppercase(), att_guid);
-            if !self.in_flight_downloads.insert(dedup_key) {
+            if self
+                .pending_cloudkit_downloads
+                .iter()
+                .any(|p| p.dedup_key == dedup_key)
+                || !self.in_flight_cloudkit_downloads.insert(dedup_key)
+            {
                 continue;
             }
             let _ = self.media_tx.send(MediaJob::DownloadCloudKitAttachment {
@@ -5819,80 +6185,78 @@ impl BackendWorker {
         }
     }
 
-    fn project_stored_message(&self, stored: &StoredMessage) -> MessageItem {
-        let key = stored.guid.to_uppercase();
-        let balloon = self
-            .msg_balloons
-            .get(&key)
-            .cloned()
-            .or_else(|| decode_stored_balloon(stored));
-        let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
-        let link_preview_image_path = balloon
-            .as_ref()
-            .and_then(|b| cache_link_preview_image(&att_dir, &stored.guid, b));
-        let mut item = project_message_item_with_aliases(
-            stored,
+    fn project_stored_message(&mut self, stored: &StoredMessage) -> MessageItem {
+        project_stored_message_cached(
+            &self.att_dir,
             &self.self_aliases,
-            balloon,
-            self.msg_rich_runs.get(&key).cloned().unwrap_or_default(),
-        );
-        item.link_preview_image_path = link_preview_image_path;
-        if let Some(peaks) = self.msg_audio_peaks.get(&key) {
-            item.audio_peaks = Some(peaks.clone());
-        }
-        if item.is_audio_message
-            && item.text.is_none()
-            && let Some(&secs) = self.msg_audio_durations.get(&key)
-        {
-            let total = secs.max(0.0).round() as u64;
-            item.text = Some(format!("{}:{:02}", total / 60, total % 60));
-        }
-        item
+            &mut self.msg_balloons,
+            &self.msg_rich_runs,
+            &mut self.msg_audio_peaks,
+            &self.msg_audio_durations,
+            &mut self.link_preview_path_cache,
+            stored,
+        )
     }
 
-    fn project_chat_messages(&self, chat_id: &str) -> Vec<MessageItem> {
-        self.store
-            .messages_for_chat(chat_id)
-            .into_iter()
-            .map(|m| self.project_stored_message(m))
-            .collect()
+    fn project_chat_messages(&mut self, chat_id: &str) -> Vec<MessageItem> {
+        let msgs = self.store.messages_for_chat(chat_id);
+        let mut out = Vec::with_capacity(msgs.len());
+        for m in msgs {
+            out.push(project_stored_message_cached(
+                &self.att_dir,
+                &self.self_aliases,
+                &mut self.msg_balloons,
+                &self.msg_rich_runs,
+                &mut self.msg_audio_peaks,
+                &self.msg_audio_durations,
+                &mut self.link_preview_path_cache,
+                m,
+            ));
+        }
+        out
     }
 
-    fn project_chat_by_id(&self, chat_id: &str) -> Option<ChatSummary> {
+    fn sync_chat_last_msg_cache_freshness(&mut self) {
+        let count = self.store.message_count();
+        if self.chat_last_msg_store_count != count {
+            self.chat_last_msg_cache.clear();
+            self.chat_last_msg_store_count = count;
+        }
+    }
+
+    fn project_chat_by_id(&mut self, chat_id: &str) -> Option<ChatSummary> {
         if self.deleted_chat_ids.contains(chat_id) {
             return None;
         }
-        self.store
-            .conversations()
-            .into_iter()
-            .find(|c| c.id == chat_id)
-            .map(|conv| {
-                project_chat_summary_with_aliases(
-                    conv,
-                    &self.store,
-                    &self.contacts,
-                    &self.self_aliases,
-                    &self.msg_balloons,
-                )
-            })
+        self.sync_chat_last_msg_cache_freshness();
+        let conv = self.store.get_conversation(chat_id)?;
+        Some(project_chat_summary_with_aliases_cached(
+            conv,
+            &self.store,
+            &self.contacts,
+            &self.self_aliases,
+            &self.msg_balloons,
+            Some(&mut self.chat_last_msg_cache),
+        ))
     }
 
-    fn project_all_chats(&self) -> Vec<ChatSummary> {
-        let mut chats: Vec<ChatSummary> = self
-            .store
-            .conversations()
-            .into_iter()
-            .filter(|c| !self.deleted_chat_ids.contains(&c.id))
-            .map(|conv| {
-                project_chat_summary_with_aliases(
-                    conv,
-                    &self.store,
-                    &self.contacts,
-                    &self.self_aliases,
-                    &self.msg_balloons,
-                )
-            })
-            .collect();
+    fn project_all_chats(&mut self) -> Vec<ChatSummary> {
+        self.sync_chat_last_msg_cache_freshness();
+        let convs = self.store.conversations();
+        let mut chats: Vec<ChatSummary> = Vec::with_capacity(convs.len());
+        for conv in convs {
+            if self.deleted_chat_ids.contains(&conv.id) {
+                continue;
+            }
+            chats.push(project_chat_summary_with_aliases_cached(
+                conv,
+                &self.store,
+                &self.contacts,
+                &self.self_aliases,
+                &self.msg_balloons,
+                Some(&mut self.chat_last_msg_cache),
+            ));
+        }
         chats.sort_by(|a, b| {
             b.last_message_ns
                 .cmp(&a.last_message_ns)
@@ -5901,10 +6265,15 @@ impl BackendWorker {
         chats
     }
 
-    fn emit_all_chat_summaries(&self) {
-        for chat in self.project_all_chats() {
-            self.emit(BackendEvent::GroupMetadataUpdated { chat });
+    fn emit_all_chat_summaries(&mut self) {
+        let chats = self.project_all_chats();
+        if chats.is_empty() {
+            return;
         }
+        for chat in chats {
+            self.emit_no_wake(BackendEvent::GroupMetadataUpdated { chat });
+        }
+        self.wake_ui();
     }
 }
 
@@ -6003,21 +6372,32 @@ fn project_chat_summary_with_aliases(
     self_aliases: &HashSet<String>,
     balloons: &HashMap<String, ParsedBalloon>,
 ) -> ChatSummary {
-    let non_self: Vec<String> = conv
+    project_chat_summary_with_aliases_cached(conv, store, contacts, self_aliases, balloons, None)
+}
+
+fn project_chat_summary_with_aliases_cached(
+    conv: &StoredConversation,
+    store: &LocalStore,
+    contacts: &ContactsStore,
+    self_aliases: &HashSet<String>,
+    balloons: &HashMap<String, ParsedBalloon>,
+    mut last_msg_cache: Option<&mut HashMap<String, Option<String>>>,
+) -> ChatSummary {
+    let non_self: Vec<&str> = conv
         .participants
         .iter()
-        .filter(|p| {
+        .filter_map(|p| {
             let trimmed = p.trim();
             if trimmed.is_empty()
                 || trimmed == "2"
                 || trimmed == "2\0"
                 || trimmed.chars().any(|c| c.is_control())
+                || is_handle_in_set(trimmed, self_aliases)
             {
-                return false;
+                return None;
             }
-            !is_handle_in_set(trimmed, self_aliases)
+            Some(p.as_str())
         })
-        .cloned()
         .collect();
 
     let is_group = non_self.len() > 1
@@ -6031,7 +6411,7 @@ fn project_chat_summary_with_aliases(
     {
         name.to_owned()
     } else if !is_group {
-        let peer = non_self.first().map(String::as_str).unwrap_or(&conv.id);
+        let peer = non_self.first().copied().unwrap_or(conv.id.as_str());
         contacts.display_name_for(peer)
     } else if !non_self.is_empty() {
         non_self
@@ -6043,14 +6423,22 @@ fn project_chat_summary_with_aliases(
         contacts.display_name_for(&conv.id)
     };
 
-    // Collect deduplicated cached peer devices for all participants.
+    // Collect deduplicated cached peer devices for all participants without redundant allocations.
     let mut peer_devices: Vec<StoredPeerDevice> = Vec::new();
-    let mut seen_tokens: HashSet<String> = HashSet::new();
+    let mut seen_tokens: HashSet<&str> = HashSet::new();
     for participant in conv.participants.iter().chain(std::iter::once(&conv.id)) {
-        for lookup in [participant.as_str(), &normalize_handle(participant)] {
-            if let Some(devs) = store.cached_peer_devices(lookup) {
+        if let Some(devs) = store.cached_peer_devices(participant.as_str()) {
+            for dev in devs {
+                if seen_tokens.insert(dev.push_token_hex.as_str()) {
+                    peer_devices.push(dev.clone());
+                }
+            }
+        }
+        let norm = normalize_handle(participant);
+        if norm != *participant {
+            if let Some(devs) = store.cached_peer_devices(norm.as_str()) {
                 for dev in devs {
-                    if seen_tokens.insert(dev.push_token_hex.clone()) {
+                    if seen_tokens.insert(dev.push_token_hex.as_str()) {
                         peer_devices.push(dev.clone());
                     }
                 }
@@ -6058,16 +6446,46 @@ fn project_chat_summary_with_aliases(
         }
     }
 
-    let msgs = store.messages_for_chat(&conv.id);
-    let last_msg = msgs.last().copied();
+    let last_msg: Option<&StoredMessage> = if let Some(cache) = last_msg_cache.as_deref_mut() {
+        let cached_valid = match cache.get(&conv.id) {
+            Some(Some(guid)) => store.get_message(guid).filter(|m| {
+                m.chat_id == conv.id
+                    && conv
+                        .last_message_ns
+                        .is_none_or(|c_ts| m.timestamp_ns.is_some_and(|m_ts| m_ts >= c_ts))
+            }),
+            Some(None) if conv.last_message_ns.is_none() => None,
+            _ => None,
+        };
+        if cached_valid.is_some()
+            || matches!(cache.get(&conv.id), Some(None)) && conv.last_message_ns.is_none()
+        {
+            cached_valid
+        } else {
+            let computed = store.messages_for_chat(&conv.id).last().copied();
+            cache.insert(conv.id.clone(), computed.map(|m| m.guid.clone()));
+            computed
+        }
+    } else {
+        store.messages_for_chat(&conv.id).last().copied()
+    };
+
     let last_preview = last_msg
         .map(|m| {
-            let balloon = balloons
-                .get(&m.guid.to_uppercase())
-                .cloned()
-                .or_else(|| decode_stored_balloon(m));
-            let item = project_message_item_with_aliases(m, self_aliases, balloon, Vec::new());
-            preview_for_message(&item)
+            let cached_balloon = lookup_guid_map(balloons, &m.guid);
+            if let Some(b) = cached_balloon {
+                preview_for_stored_message(m, Some(b))
+            } else if m.unsent
+                || m.is_audio_message
+                || m.attachments
+                    .iter()
+                    .any(|a| a.mime_type.as_deref().is_some_and(|mt| mt.starts_with("audio/")))
+            {
+                preview_for_stored_message(m, None)
+            } else {
+                let decoded = decode_stored_balloon(m);
+                preview_for_stored_message(m, decoded.as_ref())
+            }
         })
         .unwrap_or_default();
 
@@ -6112,6 +6530,102 @@ fn project_chat_summary_with_aliases(
     }
 }
 
+/// Fast sidebar/notification preview directly from [`StoredMessage`] without constructing
+/// a full [`MessageItem`], reducing reactions, or invoking `ffmpeg` audio peak extraction.
+/// Matches [`preview_for_message`] on [`project_message_item`] identically.
+pub(crate) fn preview_for_stored_message(
+    stored: &StoredMessage,
+    balloon: Option<&ParsedBalloon>,
+) -> String {
+    if stored.unsent {
+        return "Message unsent".to_owned();
+    }
+    let is_audio_message = stored.is_audio_message
+        || stored
+            .attachments
+            .iter()
+            .any(|a| a.mime_type.as_deref().is_some_and(|m| m.starts_with("audio/")));
+    if is_audio_message {
+        return "Audio Message".to_owned();
+    }
+    let has_subject = stored
+        .subject
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_other_content = !stored.attachments.is_empty() || balloon.is_some() || has_subject;
+    let effective_text: Option<Cow<'_, str>> = stored.text.as_deref().and_then(|raw| {
+        if raw.contains('\u{FFFC}') {
+            let cleaned = raw.replace('\u{FFFC}', "");
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                if has_other_content {
+                    None
+                } else {
+                    Some(Cow::Borrowed("Attachment unavailable"))
+                }
+            } else {
+                Some(Cow::Owned(trimmed.to_owned()))
+            }
+        } else {
+            Some(Cow::Borrowed(raw))
+        }
+    });
+
+    if let Some(ParsedBalloon::UrlPreview(u)) = balloon {
+        if let Some(title) = u.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let text_is_just_url = effective_text.as_deref().map(str::trim).is_none_or(|t| {
+                t.is_empty()
+                    || t == u.url.trim()
+                    || u.original_url.as_deref().is_some_and(|o| t == o.trim())
+            });
+            if text_is_just_url {
+                return title.to_owned();
+            }
+        }
+    }
+    if let Some(text) = effective_text.as_deref() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(att) = stored.attachments.first() {
+        let mime = att.mime_type.as_deref().unwrap_or("");
+        if mime.starts_with("image/") {
+            return "Photo".to_owned();
+        }
+        if let Some(name) = att.filename.as_deref() {
+            return name.to_owned();
+        }
+        return "Attachment".to_owned();
+    }
+    if let Some(balloon) = balloon {
+        return match balloon {
+            ParsedBalloon::UrlPreview(u) => u
+                .title
+                .clone()
+                .unwrap_or_else(|| u.url.clone()),
+            ParsedBalloon::Poll(p) => format!("Poll: {}", p.question),
+            ParsedBalloon::CheckIn(c) => c.caption.clone(),
+            ParsedBalloon::FindMy(f) => f
+                .label
+                .clone()
+                .unwrap_or_else(|| "Shared Location".to_owned()),
+            ParsedBalloon::Collaboration(c) => c.title.clone(),
+            ParsedBalloon::BusinessChat(b) => b.title.clone(),
+            ParsedBalloon::AskToBuy(a) => a.title.clone(),
+            ParsedBalloon::AppleCash(a) => a
+                .amount
+                .clone()
+                .map(|amt| format!("Apple Cash {amt}"))
+                .unwrap_or_else(|| "Apple Cash".to_owned()),
+            ParsedBalloon::Drawing(d) => d.caption.clone(),
+            ParsedBalloon::Unknown(b) => b.text.clone(),
+        };
+    }
+    String::new()
+}
+
 /// Project a [`StoredMessage`] from [`LocalStore`] into a normalized UI [`MessageItem`].
 pub fn project_message_item(
     stored: &StoredMessage,
@@ -6126,11 +6640,135 @@ pub fn project_message_item(
     project_message_item_with_aliases(stored, &aliases, balloon, rich_runs)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn project_stored_message_cached(
+    att_dir: &Path,
+    self_aliases: &HashSet<String>,
+    msg_balloons: &mut HashMap<String, ParsedBalloon>,
+    msg_rich_runs: &HashMap<String, Vec<RichTextRun>>,
+    msg_audio_peaks: &mut HashMap<String, Vec<f32>>,
+    msg_audio_durations: &HashMap<String, f32>,
+    link_preview_path_cache: &mut HashMap<String, Option<PathBuf>>,
+    stored: &StoredMessage,
+) -> MessageItem {
+    let key_cow: Cow<'_, str> = if stored.guid.bytes().all(|b| !b.is_ascii_lowercase()) {
+        Cow::Borrowed(stored.guid.as_str())
+    } else {
+        Cow::Owned(stored.guid.to_uppercase())
+    };
+    let key = key_cow.as_ref();
+
+    let balloon = if let Some(cached) = msg_balloons.get(key) {
+        Some(cached.clone())
+    } else if let Some(mut decoded) = decode_stored_balloon(stored) {
+        let lp_path = cache_link_preview_image(att_dir, &stored.guid, &decoded);
+        if lp_path.is_some() || matches!(decoded, ParsedBalloon::UrlPreview(_)) {
+            insert_bounded_map(
+                link_preview_path_cache,
+                MAX_LINK_PREVIEW_PATH_CACHE,
+                key.to_owned(),
+                lp_path,
+            );
+        }
+        strip_balloon_image_data(&mut decoded);
+        if stored.balloon_bundle_id.is_some() {
+            insert_bounded_map(
+                msg_balloons,
+                MAX_BALLOON_CACHE,
+                key.to_owned(),
+                decoded.clone(),
+            );
+        }
+        Some(decoded)
+    } else {
+        None
+    };
+
+    let link_preview_image_path = match balloon.as_ref() {
+        Some(b @ ParsedBalloon::UrlPreview(_)) => {
+            if let Some(cached) = link_preview_path_cache.get(key) {
+                cached.clone()
+            } else {
+                let path = cache_link_preview_image(att_dir, &stored.guid, b);
+                insert_bounded_map(
+                    link_preview_path_cache,
+                    MAX_LINK_PREVIEW_PATH_CACHE,
+                    key.to_owned(),
+                    path.clone(),
+                );
+                path
+            }
+        }
+        _ => None,
+    };
+
+    let is_audio_message = stored.is_audio_message
+        || stored
+            .attachments
+            .iter()
+            .any(|a| a.mime_type.as_deref().is_some_and(|m| m.starts_with("audio/")));
+
+    let precomputed_peaks = if is_audio_message {
+        if let Some(peaks) = msg_audio_peaks.get(key) {
+            Some(peaks.clone())
+        } else {
+            let local_audio = stored
+                .attachments
+                .iter()
+                .find_map(|a| a.local_path.as_deref())
+                .map(Path::new);
+            let peaks = compute_audio_peaks(&stored.guid, local_audio);
+            // Cache computed waveform peaks when the audio file is local so reopening the
+            // chat never re-spawns ffmpeg (un-downloaded audio stays uncached so real peaks
+            // appear as soon as download completes).
+            if local_audio.is_some_and(Path::exists) {
+                insert_bounded_map(
+                    msg_audio_peaks,
+                    MAX_AUDIO_PEAKS_CACHE,
+                    key.to_owned(),
+                    peaks.clone(),
+                );
+            }
+            Some(peaks)
+        }
+    } else {
+        None
+    };
+
+    let rich_runs = msg_rich_runs.get(key).cloned().unwrap_or_default();
+    let mut item = project_message_item_with_aliases_and_peaks(
+        stored,
+        self_aliases,
+        balloon,
+        rich_runs,
+        precomputed_peaks,
+    );
+    item.link_preview_image_path = link_preview_image_path;
+    if item.is_audio_message
+        && item.text.is_none()
+        && let Some(&secs) = msg_audio_durations.get(key)
+    {
+        let total = secs.max(0.0).round() as u64;
+        item.text = Some(format!("{}:{:02}", total / 60, total % 60));
+    }
+    item
+}
+
 fn project_message_item_with_aliases(
     stored: &StoredMessage,
     self_aliases: &HashSet<String>,
     balloon: Option<ParsedBalloon>,
     rich_runs: Vec<RichTextRun>,
+) -> MessageItem {
+    project_message_item_with_aliases_and_peaks(stored, self_aliases, balloon, rich_runs, None)
+}
+
+fn project_message_item_with_aliases_and_peaks(
+    stored: &StoredMessage,
+    self_aliases: &HashSet<String>,
+    balloon: Option<ParsedBalloon>,
+    rich_runs: Vec<RichTextRun>,
+    precomputed_peaks: Option<Vec<f32>>,
 ) -> MessageItem {
     let is_from_me = stored.is_from_me || is_handle_in_set(&stored.sender, self_aliases);
 
@@ -6141,12 +6779,14 @@ fn project_message_item_with_aliases(
             .any(|a| a.mime_type.as_deref().is_some_and(|m| m.starts_with("audio/")));
 
     let audio_peaks = if is_audio_message {
-        let local_audio = stored
-            .attachments
-            .iter()
-            .find_map(|a| a.local_path.as_deref())
-            .map(Path::new);
-        Some(compute_audio_peaks(&stored.guid, local_audio))
+        precomputed_peaks.or_else(|| {
+            let local_audio = stored
+                .attachments
+                .iter()
+                .find_map(|a| a.local_path.as_deref())
+                .map(Path::new);
+            Some(compute_audio_peaks(&stored.guid, local_audio))
+        })
     } else {
         None
     };
@@ -6441,18 +7081,16 @@ fn decode_ffmpeg_pcm16_rms_peaks(path: &Path, bars: usize) -> Option<Vec<f32>> {
     if !path.exists() || bars == 0 {
         return None;
     }
-    let output = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-i"])
         .arg(path)
-        .args(["-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    compute_rms_peaks_from_s16le(&output.stdout, bars)
+        .args(["-t", "600", "-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1"]);
+    let stdout = read_bounded_stdout_with_timeout(
+        &mut cmd,
+        FFMPEG_AUDIO_MAX_STDOUT_BYTES,
+        FFMPEG_AUDIO_TIMEOUT,
+    )?;
+    compute_rms_peaks_from_s16le(&stdout, bars)
 }
 
 fn compute_rms_peaks_from_s16le(data: &[u8], bars: usize) -> Option<Vec<f32>> {
@@ -6692,28 +7330,52 @@ fn maybe_generate_video_thumbnail(video_path: &Path, mime_opt: Option<&str>) -> 
         return None;
     }
     let thumb_path = video_thumb_path(video_path);
-    if thumb_path.exists() {
+    if std::fs::metadata(&thumb_path).is_ok_and(|m| m.len() > 0) {
         return Some(thumb_path);
     }
-    let ok = std::process::Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
+    static THUMB_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = THUMB_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}.png",
+        thumb_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("thumb"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = thumb_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-i"])
         .arg(video_path)
         .args(["-vframes", "1", "-vf", "scale='min(960,iw):-2':flags=lanczos"])
-        .arg(&thumb_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success() && thumb_path.exists());
-    if ok {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&thumb_path, std::fs::Permissions::from_mode(0o600));
-        }
-        Some(thumb_path)
-    } else {
-        None
+        .arg(&tmp_path);
+    let ok = run_command_with_timeout(&mut cmd, FFMPEG_THUMB_TIMEOUT)
+        .is_ok_and(|s| s.success())
+        && std::fs::metadata(&tmp_path).is_ok_and(|m| m.len() > 0);
+    if !ok {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+    }
+    if std::fs::rename(&tmp_path, &thumb_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    sync_parent_dir(&thumb_path);
+    Some(thumb_path)
 }
 
 fn reconstruct_attachment_xml(att: &StoredAttachment) -> Option<AttachmentXml> {
@@ -7063,25 +7725,24 @@ pub fn is_handle_in_set(uri: &str, aliases: &HashSet<String>) -> bool {
     if trimmed.is_empty() || aliases.is_empty() {
         return false;
     }
-    let norm = normalize_handle(trimmed);
-    if aliases
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(trimmed) || normalize_handle(a).eq_ignore_ascii_case(&norm))
-    {
+    if aliases.contains(trimmed) {
         return true;
     }
-    let raw = norm.strip_prefix("tel:").unwrap_or(&norm);
-    if !raw.contains('@') {
-        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() >= 9 {
-            let suffix = &digits[digits.len().saturating_sub(10)..];
-            for alias in aliases {
-                let ar = alias.strip_prefix("tel:").unwrap_or(alias);
-                if ar.contains('@') {
-                    continue;
-                }
-                let ad: String = ar.chars().filter(|c| c.is_ascii_digit()).collect();
-                if ad.len() >= 9 && &ad[ad.len().saturating_sub(10)..] == suffix {
+    let norm = normalize_handle(trimmed);
+    if aliases.contains(&norm) {
+        return true;
+    }
+    if aliases.iter().any(|a| {
+        a.eq_ignore_ascii_case(trimmed)
+            || a.eq_ignore_ascii_case(&norm)
+            || normalize_handle(a).eq_ignore_ascii_case(&norm)
+    }) {
+        return true;
+    }
+    if let Some((suffix, slen)) = phone_suffix10(&norm) {
+        for alias in aliases {
+            if let Some((asuf, alen)) = phone_suffix10(alias) {
+                if slen == alen && suffix[..slen] == asuf[..alen] {
                     return true;
                 }
             }
@@ -7091,16 +7752,10 @@ pub fn is_handle_in_set(uri: &str, aliases: &HashSet<String>) -> bool {
 }
 
 fn phones_match_suffix(a: &str, b: &str) -> bool {
-    let ar = a.strip_prefix("tel:").unwrap_or(a);
-    let br = b.strip_prefix("tel:").unwrap_or(b);
-    if ar.contains('@') || br.contains('@') {
-        return false;
+    match (phone_suffix10(a), phone_suffix10(b)) {
+        (Some((sa, la)), Some((sb, lb))) => la == lb && sa[..la] == sb[..lb],
+        _ => false,
     }
-    let ad: String = ar.chars().filter(|c| c.is_ascii_digit()).collect();
-    let bd: String = br.chars().filter(|c| c.is_ascii_digit()).collect();
-    ad.len() >= 9
-        && bd.len() >= 9
-        && ad[ad.len().saturating_sub(10)..] == bd[bd.len().saturating_sub(10)..]
 }
 
 /// Resolve an incoming APNs message/balloon/typing event's `chat_id` while stripping ALL
@@ -7430,7 +8085,9 @@ fn login_with_reprovision_retry(
             Err(e) => return Err(e),
         }
     }
-    unreachable!("loop always returns on final attempt")
+    Err(IMessageError::Auth(
+        "GSA login failed after maximum ADI reprovision attempts".into(),
+    ))
 }
 
 fn ensure_ids_auth_cert(dir: &Path, store: &mut LocalStore) -> ImsgResult<()> {
@@ -7870,9 +8527,10 @@ fn run_cloudkit_media_worker(
             MediaJob::Shutdown => break,
 
             MediaJob::CloudKitSyncFast { self_handle } => {
-                if cached.is_none() {
-                    match CachedCloudKitSession::connect(&state_dir) {
-                        Ok(s) => cached = Some(s),
+                let sess = match cached.as_mut() {
+                    Some(s) => s,
+                    None => match CachedCloudKitSession::connect(&state_dir) {
+                        Ok(s) => cached.insert(s),
                         Err(err) => {
                             let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
                                 store: None,
@@ -7880,8 +8538,8 @@ fn run_cloudkit_media_worker(
                             });
                             continue;
                         }
-                    }
-                }
+                    },
+                };
                 let mut bg_store = match LocalStore::open(&state_dir) {
                     Ok(s) => s,
                     Err(err) => {
@@ -7892,7 +8550,6 @@ fn run_cloudkit_media_worker(
                         continue;
                     }
                 };
-                let sess = cached.as_mut().expect("checked cached.is_some()");
                 match sync_recent_messages_fast(
                     &sess.ck,
                     &sess.raw_pcs_key,
@@ -7920,9 +8577,10 @@ fn run_cloudkit_media_worker(
             }
 
             MediaJob::CloudKitSyncFull { self_handle } => {
-                if cached.is_none() {
-                    match CachedCloudKitSession::connect(&state_dir) {
-                        Ok(s) => cached = Some(s),
+                let sess = match cached.as_mut() {
+                    Some(s) => s,
+                    None => match CachedCloudKitSession::connect(&state_dir) {
+                        Ok(s) => cached.insert(s),
                         Err(err) => {
                             let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
                                 store: None,
@@ -7930,8 +8588,8 @@ fn run_cloudkit_media_worker(
                             });
                             continue;
                         }
-                    }
-                }
+                    },
+                };
                 let mut bg_store = match LocalStore::open(&state_dir) {
                     Ok(s) => s,
                     Err(err) => {
@@ -7942,7 +8600,6 @@ fn run_cloudkit_media_worker(
                         continue;
                     }
                 };
-                let sess = cached.as_mut().expect("checked cached.is_some()");
                 match sync_messages_from_icloud(
                     &sess.ck,
                     &sess.raw_pcs_key,
@@ -7979,9 +8636,10 @@ fn run_cloudkit_media_worker(
                 is_prefetch,
             } => {
                 let dedup_key = format!("{}:{}", msg_guid.to_uppercase(), attachment_guid);
-                if cached.is_none() {
-                    match CachedCloudKitSession::connect(&state_dir) {
-                        Ok(s) => cached = Some(s),
+                let sess = match cached.as_mut() {
+                    Some(s) => s,
+                    None => match CachedCloudKitSession::connect(&state_dir) {
+                        Ok(s) => cached.insert(s),
                         Err(err) => {
                             let _ = bg_tx.send(BgResult::AttachmentDownloadFailed {
                                 dedup_key,
@@ -7992,9 +8650,8 @@ fn run_cloudkit_media_worker(
                             });
                             continue;
                         }
-                    }
-                }
-                let sess = cached.as_mut().expect("checked cached.is_some()");
+                    },
+                };
                 match sess.download_attachment(
                     &state_dir,
                     &zone_name,
@@ -8184,6 +8841,14 @@ pub(crate) fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<Courie
             "transient I/O error reading {MESSENGER_STATE_FILENAME}: {err}"
         ))
     })?;
+    // Baseline the persisted digest ONLY when an existing valid file was loaded.
+    // For Missing, leave None until `restore_messenger_state_with_legacy_fallback` finishes.
+    // For Corrupt (quarantined), leave None so the first flush writes a fresh empty state file
+    // and prevents a later launch from seeing Missing and replaying stale `store.json` ratchets.
+    let last_persisted_state_sha256 = match state_load_outcome {
+        MessengerStateLoadOutcome::Loaded => snapshot_messenger_state_digest(&messenger),
+        MessengerStateLoadOutcome::Missing | MessengerStateLoadOutcome::Corrupt => None,
+    };
     Ok(CourierBundle {
         lifecycle,
         messenger,
@@ -8191,6 +8856,7 @@ pub(crate) fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<Courie
         ids_key,
         sep_baa_active,
         state_load_outcome,
+        last_persisted_state_sha256,
     })
 }
 
@@ -8252,23 +8918,6 @@ pub(crate) fn save_persisted_messenger_state_atomic(
     let res = write_atomic_0600(&messenger_state_path(state_dir), &bytes);
     wipe_bytes(&mut bytes);
     res
-}
-
-/// Atomically persist `messenger`'s Tetra/PQ3 sessions, EC send counters, and EC
-/// receive replay windows to `<state_dir>/messenger_state.json` (`0600` temp + fsync + rename).
-pub(crate) fn save_messenger_state_atomic(
-    state_dir: &Path,
-    messenger: &Messenger,
-) -> io::Result<()> {
-    let tetra_sessions = messenger.dump_tetra_sessions().map_err(|e| {
-        io::Error::other(format!("dump_tetra_sessions: {e}"))
-    })?;
-    let payload = PersistedMessengerState {
-        tetra_sessions,
-        ec_counters: messenger.dump_ec_counters(),
-        ec_recv_windows: messenger.dump_ec_recv_windows(),
-    };
-    save_persisted_messenger_state_atomic(state_dir, &payload)
 }
 
 /// Read and parse `<state_dir>/messenger_state.json`.
@@ -8346,26 +8995,551 @@ pub(crate) fn load_messenger_state(
 pub(crate) fn restore_messenger_state_with_legacy_fallback(
     state_dir: &Path,
     store: &LocalStore,
-    messenger: &mut Messenger,
-    outcome: MessengerStateLoadOutcome,
+    bundle: &mut CourierBundle,
 ) {
-    if outcome != MessengerStateLoadOutcome::Missing {
+    if bundle.state_load_outcome != MessengerStateLoadOutcome::Missing {
         return;
     }
-    match store.restore_messenger(messenger) {
+    match store.restore_messenger(&mut bundle.messenger) {
         Ok(true) => {
             log::info!(
                 "Migrated legacy ratchet state from store.json to {MESSENGER_STATE_FILENAME}"
             );
-            if let Err(err) = save_messenger_state_atomic(state_dir, messenger) {
+            if let Err(err) = save_messenger_state_if_changed(
+                state_dir,
+                &bundle.messenger,
+                &mut bundle.last_persisted_state_sha256,
+            ) {
                 log::warn!("Failed to write migrated {MESSENGER_STATE_FILENAME}: {err}");
             }
         }
-        Ok(false) => {}
+        Ok(false) => {
+            // No legacy ratchet state in store.json either; baseline empty digest so
+            // untouched fresh sessions do not emit empty state files until first ratchet step.
+            bundle.last_persisted_state_sha256 =
+                snapshot_messenger_state_digest(&bundle.messenger);
+        }
         Err(err) => {
             log::warn!("Failed to migrate legacy messenger state from store.json: {err}");
         }
     }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hasher that zeroizes internal state and block buffer on drop.
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        self.state.zeroize();
+        self.buf.zeroize();
+        self.buf_len = 0;
+        self.total_bits = 0;
+    }
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8]) {
+        debug_assert_eq!(block.len(), 64);
+        const K: [u32; 64] = [
+            0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1,
+            0x923f_82a4, 0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
+            0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786,
+            0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+            0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147,
+            0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
+            0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+            0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+            0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a,
+            0x5b9c_ca4f, 0x682e_6ff3, 0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
+            0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+        ];
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+        w.zeroize();
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf.zeroize();
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            Self::compress(&mut self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let total_bits = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.state, &self.buf);
+            self.buf.zeroize();
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Feed a JSON object string (such as `ec_counters` or `ec_recv_windows`, which `imsg`
+/// serializes from random-seeded `HashMap`s) into `hasher` in canonical sorted-key order.
+fn hash_canonical_json_map(hasher: &mut Sha256, raw: &str) {
+    if let Ok(map) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw) {
+        if let Ok(canon) = serde_json::to_vec(&map) {
+            hasher.update(&(canon.len() as u64).to_le_bytes());
+            hasher.update(&canon);
+            return;
+        }
+    }
+    hasher.update(&(raw.len() as u64).to_le_bytes());
+    hasher.update(raw.as_bytes());
+}
+
+/// Compute a deterministic SHA-256 content digest over a [`PersistedMessengerState`].
+///
+/// `tetra_sessions` is hashed directly in-place without parsing into heap JSON trees so
+/// secret ratchet key material is never duplicated outside zeroized buffers; `ec_counters`
+/// and `ec_recv_windows` (non-secret public token -> integer counters/windows) are sorted
+/// canonically to neutralize `HashMap` iteration order variance.
+pub(crate) fn persisted_messenger_state_digest(payload: &PersistedMessengerState) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(&(payload.tetra_sessions.len() as u64).to_le_bytes());
+    hasher.update(payload.tetra_sessions.as_bytes());
+    hash_canonical_json_map(&mut hasher, &payload.ec_counters);
+    hash_canonical_json_map(&mut hasher, &payload.ec_recv_windows);
+    hasher.finalize()
+}
+
+/// Dump `messenger` state and return its canonical SHA-256 digest (immediately zeroizing
+/// the temporary serialized dump).
+pub(crate) fn snapshot_messenger_state_digest(messenger: &Messenger) -> Option<[u8; 32]> {
+    let tetra_sessions = messenger.dump_tetra_sessions().ok()?;
+    let payload = PersistedMessengerState {
+        tetra_sessions,
+        ec_counters: messenger.dump_ec_counters(),
+        ec_recv_windows: messenger.dump_ec_recv_windows(),
+    };
+    Some(persisted_messenger_state_digest(&payload))
+}
+
+/// Persist `payload` to `<state_dir>/messenger_state.json` atomically (`0600` + `sync_all` +
+/// `rename` + parent-dir `fsync`) ONLY when its SHA-256 digest differs from `*last_digest`.
+/// Returns `Ok(true)` if a disk write occurred, `Ok(false)` if skipped because unchanged.
+pub(crate) fn save_persisted_messenger_state_if_changed(
+    state_dir: &Path,
+    payload: &PersistedMessengerState,
+    last_digest: &mut Option<[u8; 32]>,
+) -> io::Result<bool> {
+    let digest = persisted_messenger_state_digest(payload);
+    if *last_digest == Some(digest) {
+        return Ok(false);
+    }
+    save_persisted_messenger_state_atomic(state_dir, payload)?;
+    *last_digest = Some(digest);
+    Ok(true)
+}
+
+/// Atomically persist `messenger`'s Tetra/PQ3 sessions, EC send counters, and EC receive
+/// replay windows to `<state_dir>/messenger_state.json` ONLY when the state digest changed
+/// since the last successful write/load.
+pub(crate) fn save_messenger_state_if_changed(
+    state_dir: &Path,
+    messenger: &Messenger,
+    last_digest: &mut Option<[u8; 32]>,
+) -> io::Result<bool> {
+    let tetra_sessions = messenger
+        .dump_tetra_sessions()
+        .map_err(|e| io::Error::other(format!("dump_tetra_sessions: {e}")))?;
+    let payload = PersistedMessengerState {
+        tetra_sessions,
+        ec_counters: messenger.dump_ec_counters(),
+        ec_recv_windows: messenger.dump_ec_recv_windows(),
+    };
+    save_persisted_messenger_state_if_changed(state_dir, &payload, last_digest)
+}
+
+/// Create an exclusively-owned, randomly-named `0700` ephemeral fallback directory
+/// preferring `$XDG_RUNTIME_DIR` (per-user private tmpfs) over shared `/tmp`.
+fn create_private_ephemeral_store_dir() -> io::Result<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let mut last_err = None;
+    for _ in 0..4 {
+        let candidate = base.join(format!(
+            "enclave-messages-ephemeral-{}-{}",
+            std::process::id(),
+            random_uuid().1
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("failed creating private ephemeral store dir")))
+}
+
+/// Open [`LocalStore`] at `state_dir`, falling back gracefully without panicking if
+/// `store.json` is corrupt or a subdirectory cannot be opened.
+///
+/// Returns `(store, ephemeral_dir)` where `Some(path)` indicates that both persistent
+/// paths failed and a private randomly-named ephemeral `0700` directory is in use (which
+/// the owner cleans up on drop).
+pub(crate) fn open_local_store_resilient(state_dir: &Path) -> (LocalStore, Option<PathBuf>) {
+    let primary_err = match LocalStore::open(state_dir) {
+        Ok(store) => return (store, None),
+        Err(err) => err,
+    };
+    log::warn!(
+        "Failed to open LocalStore at {}: {primary_err}; trying recovery store",
+        state_dir.display()
+    );
+    let fallback = state_dir.join("recovery-store");
+    let recovery_err = match LocalStore::open(&fallback) {
+        Ok(store) => return (store, None),
+        Err(err) => err,
+    };
+    let ephemeral_dir = create_private_ephemeral_store_dir().unwrap_or_else(|err| {
+        log::error!("Failed creating private ephemeral store dir: {err}");
+        std::env::temp_dir().join(format!(
+            "enclave-messages-ephemeral-{}-{}",
+            std::process::id(),
+            random_uuid().1
+        ))
+    });
+    log::error!(
+        "Failed to open persistent LocalStore at {} ({primary_err}) or {} ({recovery_err}); running with NON-PERSISTENT ephemeral store at {}",
+        state_dir.display(),
+        fallback.display(),
+        ephemeral_dir.display()
+    );
+    let store = LocalStore::open(&ephemeral_dir)
+        .expect("writable runtime or temp directory required for LocalStore");
+    (store, Some(ephemeral_dir))
+}
+
+pub(crate) fn file_sig(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+pub(crate) fn cache_insert_device_targets(
+    cache: &mut HashMap<String, (Instant, Vec<DeviceTarget>)>,
+    uri: String,
+    now: Instant,
+    devs: Vec<DeviceTarget>,
+) {
+    if cache.len() >= MAX_DEVICE_TARGET_CACHE {
+        cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < DEVICE_TARGET_CACHE_TTL);
+        if cache.len() >= MAX_DEVICE_TARGET_CACHE {
+            cache.clear();
+        }
+    }
+    cache.insert(uri, (now, devs));
+}
+
+fn insert_bounded_map<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    max_entries: usize,
+    key: K,
+    val: V,
+) {
+    if !map.contains_key(&key) && map.len() >= max_entries {
+        map.clear();
+    }
+    map.insert(key, val);
+}
+
+fn insert_bounded_set<K: Eq + std::hash::Hash>(
+    set: &mut HashSet<K>,
+    max_entries: usize,
+    key: K,
+) -> bool {
+    if !set.contains(&key) && set.len() >= max_entries {
+        set.clear();
+    }
+    set.insert(key)
+}
+
+fn lookup_guid_map<'a, V>(map: &'a HashMap<String, V>, guid: &str) -> Option<&'a V> {
+    if guid.bytes().all(|b| !b.is_ascii_lowercase()) {
+        map.get(guid)
+    } else {
+        map.get(&guid.to_uppercase())
+    }
+}
+
+fn strip_balloon_image_data(balloon: &mut ParsedBalloon) {
+    if let ParsedBalloon::UrlPreview(u) = balloon {
+        u.image_data = None;
+    }
+}
+
+/// Merge a live-mutated [`StoredMessage`] back into a CloudKit/imported `synced_store`
+/// without losing CloudKit enrichment (balloons, cloud asset flags, older tapbacks) or
+/// live APNs mutations (unsends, edits, local downloaded paths, newer reaction toggles).
+fn merge_live_message_into_synced(synced_store: &mut LocalStore, live_msg: StoredMessage) {
+    let Some(cloud) = synced_store.get_message(&live_msg.guid).cloned() else {
+        synced_store.upsert_message(live_msg);
+        return;
+    };
+    let cloud_text_opt = cloud.text.clone();
+    let mut merged = live_msg;
+    if merged.unsent || cloud.unsent {
+        merged.unsent = true;
+        merged.text = None;
+        merged.attachments.clear();
+    } else {
+        if merged.text.is_none() {
+            merged.text = cloud.text;
+        }
+        if merged.subject.is_none() {
+            merged.subject = cloud.subject;
+        }
+        if merged.reply_to_guid.is_none() {
+            merged.reply_to_guid = cloud.reply_to_guid;
+        }
+        if merged.effect_id.is_none() {
+            merged.effect_id = cloud.effect_id;
+        }
+        if merged.balloon_bundle_id.is_none() {
+            merged.balloon_bundle_id = cloud.balloon_bundle_id;
+        }
+        if merged.balloon_payload_b64.is_none() {
+            merged.balloon_payload_b64 = cloud.balloon_payload_b64;
+        }
+        for cloud_att in cloud.attachments {
+            if let Some(live_att) = merged
+                .attachments
+                .iter_mut()
+                .find(|a| a.guid.eq_ignore_ascii_case(&cloud_att.guid))
+            {
+                if live_att.local_path.is_none() {
+                    live_att.local_path = cloud_att.local_path;
+                }
+                if live_att.filename.is_none() {
+                    live_att.filename = cloud_att.filename;
+                }
+                if live_att.mime_type.is_none() {
+                    live_att.mime_type = cloud_att.mime_type;
+                }
+                if live_att.uti.is_none() {
+                    live_att.uti = cloud_att.uti;
+                }
+                if live_att.mmcs_url.is_none() {
+                    live_att.mmcs_url = cloud_att.mmcs_url;
+                }
+                if live_att.mmcs_owner.is_none() {
+                    live_att.mmcs_owner = cloud_att.mmcs_owner;
+                }
+                if live_att.size.is_none() {
+                    live_att.size = cloud_att.size;
+                }
+                if live_att.has_cloud_asset.is_none() {
+                    live_att.has_cloud_asset = cloud_att.has_cloud_asset;
+                }
+            } else {
+                merged.attachments.push(cloud_att);
+            }
+        }
+    }
+    merged.is_audio_message |= cloud.is_audio_message;
+    if merged.timestamp_ns.is_none() {
+        merged.timestamp_ns = cloud.timestamp_ns;
+    }
+    if merged.verified.is_none() {
+        merged.verified = cloud.verified;
+    }
+    for who in cloud.delivered_by {
+        if !merged.delivered_by.contains(&who) {
+            merged.delivered_by.push(who);
+        }
+    }
+    for who in cloud.read_by {
+        if !merged.read_by.contains(&who) {
+            merged.read_by.push(who);
+        }
+    }
+    for who in cloud.played_by {
+        if !merged.played_by.contains(&who) {
+            merged.played_by.push(who);
+        }
+    }
+    // Preserve complete live toggle/edit logs (including add->remove->re-add and A->B->A edits)
+    // by keeping every entry in `merged` verbatim and prepending only newly-discovered cloud entries
+    // not already present (matching on full key including `timestamp_ns`).
+    if !cloud.edits.is_empty() {
+        let max_live_edit_ts = merged
+            .edits
+            .iter()
+            .filter_map(|e| e.timestamp_ns)
+            .max()
+            .unwrap_or(0);
+        let mut cloud_only_edits: Vec<StoredEdit> = Vec::new();
+        for e in cloud.edits {
+            let in_live = merged.edits.iter().any(|live| {
+                live.text == e.text
+                    && live.part_index == e.part_index
+                    && live.timestamp_ns == e.timestamp_ns
+            });
+            let in_cloud_only = cloud_only_edits.iter().any(|old| {
+                old.text == e.text
+                    && old.part_index == e.part_index
+                    && old.timestamp_ns == e.timestamp_ns
+            });
+            if !in_live && !in_cloud_only {
+                cloud_only_edits.push(e);
+            }
+        }
+        if !cloud_only_edits.is_empty() {
+            let newer_cloud_edit = cloud_only_edits
+                .iter()
+                .filter(|e| e.timestamp_ns.is_some_and(|t| t > max_live_edit_ts))
+                .max_by_key(|e| e.timestamp_ns.unwrap_or(0))
+                .cloned();
+            if !merged.unsent
+                && let Some(newest_ce) = newer_cloud_edit
+            {
+                merged.text = cloud_text_opt.or(Some(newest_ce.text));
+            }
+            cloud_only_edits.extend(merged.edits);
+            cloud_only_edits.sort_by_key(|e| e.timestamp_ns.unwrap_or(0));
+            merged.edits = cloud_only_edits;
+        }
+    }
+    if !cloud.reactions.is_empty() {
+        let mut cloud_only_reactions: Vec<StoredReaction> = Vec::new();
+        for r in cloud.reactions {
+            let in_live = merged.reactions.iter().any(|live| {
+                live.sender == r.sender
+                    && live.reaction_label == r.reaction_label
+                    && live.part_index == r.part_index
+                    && live.removed == r.removed
+                    && live.timestamp_ns == r.timestamp_ns
+            });
+            let in_cloud_only = cloud_only_reactions.iter().any(|old| {
+                old.sender == r.sender
+                    && old.reaction_label == r.reaction_label
+                    && old.part_index == r.part_index
+                    && old.removed == r.removed
+                    && old.timestamp_ns == r.timestamp_ns
+            });
+            if !in_live && !in_cloud_only {
+                cloud_only_reactions.push(r);
+            }
+        }
+        if !cloud_only_reactions.is_empty() {
+            cloud_only_reactions.extend(merged.reactions);
+            cloud_only_reactions.sort_by_key(|r| r.timestamp_ns.unwrap_or(0));
+            merged.reactions = cloud_only_reactions;
+        }
+    }
+    synced_store.upsert_message_with_options(merged, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -8381,23 +9555,11 @@ fn pcs_messages3_path(dir: &Path) -> PathBuf {
 }
 
 fn wipe_bytes(buf: &mut Vec<u8>) {
-    for b in buf.iter_mut() {
-        // SAFETY: volatile write to valid mutable reference prevents dead-store elimination.
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    buf.clear();
+    buf.zeroize();
 }
 
 fn wipe_string(s: &mut String) {
-    // SAFETY: writing 0x00 bytes into UTF-8 buffer before immediately clearing is valid.
-    unsafe {
-        for b in s.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    s.clear();
+    s.zeroize();
 }
 
 fn ensure_mme_client(dir: &Path) -> ImsgResult<(Client, Box<dyn AnisetteProvider>, String)> {
@@ -9475,6 +10637,647 @@ mod tests {
             b"kem768 after reboot"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_matches_nist_fips_180_4_test_vectors() {
+        assert_eq!(
+            hex_encode(&sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_encode(&sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 448-bit (56-byte) exact padding-spill boundary vector from FIPS 180-4
+        assert_eq!(
+            hex_encode(&sha256_bytes(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // 64-byte exact block boundary
+        let block64 = [b'x'; 64];
+        let mut streaming = Sha256::new();
+        streaming.update(&block64[..13]);
+        streaming.update(&block64[13..55]);
+        streaming.update(&block64[55..]);
+        assert_eq!(streaming.finalize(), sha256_bytes(&block64));
+        // 1,000,000 x 'a' official NIST vector
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            hex_encode(&sha256_bytes(&million_a)),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn digest_dedup_messenger_state_skips_unchanged_and_reordered_maps_but_writes_mutations() {
+        let dir = temp_dir("digest-dedup");
+        ensure_dir_0700(&dir).unwrap();
+        let path = messenger_state_path(&dir);
+
+        let state1 = PersistedMessengerState {
+            tetra_sessions: r#"{"tok1":{"default":{"state":"{\"v\":2}"}}}"#.to_owned(),
+            ec_counters: r#"{"aa":1,"bb":2,"cc":3}"#.to_owned(),
+            ec_recv_windows: r#"{"bb":{"high":9,"mask":3},"aa":{"high":4,"mask":1}}"#.to_owned(),
+        };
+        let mut last_digest = None;
+        assert!(
+            save_persisted_messenger_state_if_changed(&dir, &state1, &mut last_digest).unwrap(),
+            "initial save must write to disk"
+        );
+        assert!(last_digest.is_some());
+        #[cfg(unix)]
+        let ino1 = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(&path).unwrap().ino()
+        };
+
+        // Identical state -> 0 disk writes (inode preserved).
+        assert!(
+            !save_persisted_messenger_state_if_changed(&dir, &state1, &mut last_digest).unwrap()
+        );
+
+        // Permuted JSON key ordering in ec_counters / ec_recv_windows (from HashMap iteration)
+        // must produce the EXACT same canonical digest and skip disk write!
+        let state1_reordered = PersistedMessengerState {
+            tetra_sessions: state1.tetra_sessions.clone(),
+            ec_counters: r#"{"cc":3,"aa":1,"bb":2}"#.to_owned(),
+            ec_recv_windows: r#"{"aa":{"mask":1,"high":4},"bb":{"mask":3,"high":9}}"#.to_owned(),
+        };
+        assert!(
+            !save_persisted_messenger_state_if_changed(&dir, &state1_reordered, &mut last_digest)
+                .unwrap(),
+            "key-reordered ec maps must not cause redundant fsyncs"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino1);
+        }
+
+        // Single counter increment MUST trigger atomic write.
+        let state2 = PersistedMessengerState {
+            tetra_sessions: state1.tetra_sessions.clone(),
+            ec_counters: r#"{"aa":1,"bb":2,"cc":4}"#.to_owned(),
+            ec_recv_windows: state1.ec_recv_windows.clone(),
+        };
+        assert!(
+            save_persisted_messenger_state_if_changed(&dir, &state2, &mut last_digest).unwrap(),
+            "mutated ec_counter must write immediately"
+        );
+        let (_, loaded) = read_persisted_messenger_state(&dir).unwrap();
+        assert_eq!(loaded.unwrap().ec_counters, state2.ec_counters);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_for_stored_message_matches_preview_for_message_across_all_variants() {
+        let cases: Vec<(StoredMessage, Option<ParsedBalloon>)> = vec![
+            (
+                StoredMessage {
+                    guid: "G1".into(),
+                    unsent: true,
+                    text: Some("secret".into()),
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                StoredMessage {
+                    guid: "G2".into(),
+                    is_audio_message: true,
+                    text: Some("ignored".into()),
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                StoredMessage {
+                    guid: "G3".into(),
+                    attachments: vec![StoredAttachment {
+                        guid: "a".into(),
+                        mime_type: Some("audio/x-caf".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                StoredMessage {
+                    guid: "G4".into(),
+                    text: Some("\u{FFFC}".into()),
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                StoredMessage {
+                    guid: "G5".into(),
+                    text: Some("\u{FFFC} caption ".into()),
+                    attachments: vec![StoredAttachment {
+                        guid: "img".into(),
+                        mime_type: Some("image/jpeg".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                StoredMessage {
+                    guid: "G6".into(),
+                    text: Some("\u{FFFC}".into()),
+                    attachments: vec![StoredAttachment {
+                        guid: "img".into(),
+                        mime_type: Some("image/png".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                StoredMessage {
+                    guid: "G7".into(),
+                    attachments: vec![StoredAttachment {
+                        guid: "doc".into(),
+                        filename: Some("report.pdf".into()),
+                        mime_type: Some("application/pdf".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                StoredMessage {
+                    guid: "G8".into(),
+                    text: Some("https://aurora.dev/post".into()),
+                    ..Default::default()
+                },
+                Some(ParsedBalloon::UrlPreview(UrlPreviewPayload {
+                    url: "https://aurora.dev/post".into(),
+                    original_url: None,
+                    title: Some("Aurora Post".into()),
+                    summary: None,
+                    site_name: Some("aurora.dev".into()),
+                    image_data: None,
+                    participants: vec![],
+                    group_id: None,
+                    group_name: None,
+                })),
+            ),
+            (
+                StoredMessage {
+                    guid: "G9".into(),
+                    text: Some("Check out https://aurora.dev/post now".into()),
+                    ..Default::default()
+                },
+                Some(ParsedBalloon::UrlPreview(UrlPreviewPayload {
+                    url: "https://aurora.dev/post".into(),
+                    original_url: None,
+                    title: Some("Aurora Post".into()),
+                    summary: None,
+                    site_name: Some("aurora.dev".into()),
+                    image_data: None,
+                    participants: vec![],
+                    group_id: None,
+                    group_name: None,
+                })),
+            ),
+            (StoredMessage { guid: "G10".into(), ..Default::default() }, None),
+        ];
+
+        for (stored, balloon) in cases {
+            let expected = preview_for_message(&project_message_item(
+                &stored,
+                None,
+                balloon.clone(),
+                Vec::new(),
+            ));
+            let fast = preview_for_stored_message(&stored, balloon.as_ref());
+            assert_eq!(fast, expected, "preview mismatch for guid {}", stored.guid);
+        }
+    }
+
+    #[test]
+    fn merge_synced_cloud_store_preserves_service_certs_unsends_and_reaction_chronology() {
+        let dir = temp_dir("merge-cloud");
+        ensure_dir_0700(&dir).unwrap();
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, _event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+
+        // Live store received IDS service cert + live un-react + live unsend + downloaded path while sync ran.
+        worker
+            .store
+            .set_service_cert(FACETIME_MULTI_SERVICE, vec![7, 8, 9]);
+        worker.store.set_registration_schedule(1000, 2000);
+        worker.store.upsert_message(StoredMessage {
+            guid: "MSG-REACT".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            text: Some("Hello".into()),
+            timestamp_ns: Some(100),
+            reactions: vec![StoredReaction {
+                sender: Some("mailto:alice@example.com".into()),
+                reaction_label: "Heart".into(),
+                part_index: 0,
+                removed: true,
+                timestamp_ns: Some(200),
+            }],
+            attachments: vec![StoredAttachment {
+                guid: "ATT-1".into(),
+                local_path: Some("/tmp/local-photo.png".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        worker.store.upsert_message(StoredMessage {
+            guid: "MSG-UNSENT".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            text: None,
+            unsent: true,
+            timestamp_ns: Some(110),
+            ..Default::default()
+        });
+        worker.cloudkit_sync_running = true;
+        worker.note_live_msg_touched("MSG-REACT");
+        worker.note_live_msg_touched("MSG-UNSENT");
+
+        // Synced CloudKit store has older pre-unsend copy + older Heart(removed=false) + balloon enrichment.
+        let mut synced = LocalStore::open(&dir).unwrap();
+        synced.upsert_message(StoredMessage {
+            guid: "MSG-REACT".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            text: Some("Hello".into()),
+            timestamp_ns: Some(100),
+            balloon_bundle_id: Some("com.apple.messages.URLBalloonProvider".into()),
+            reactions: vec![StoredReaction {
+                sender: Some("mailto:alice@example.com".into()),
+                reaction_label: "Heart".into(),
+                part_index: 0,
+                removed: false,
+                timestamp_ns: Some(150),
+            }],
+            attachments: vec![StoredAttachment {
+                guid: "ATT-1".into(),
+                has_cloud_asset: Some(true),
+                mmcs_url: Some("cloudkit:attachmentManateeZone:rec1".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        synced.upsert_message(StoredMessage {
+            guid: "MSG-UNSENT".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            text: Some("Should remain unsent".into()),
+            unsent: false,
+            timestamp_ns: Some(110),
+            ..Default::default()
+        });
+
+        worker.merge_synced_cloud_store(synced, &["mailto:alice@example.com".to_owned()]);
+
+        // 1. Service cert & registration schedule preserved.
+        assert_eq!(
+            worker.store.service_cert(FACETIME_MULTI_SERVICE),
+            Some(&[7, 8, 9][..])
+        );
+        assert_eq!(worker.store.registration_schedule(), Some((1000, 2000)));
+
+        // 2. Live unsend wins over un-retracted cloud copy.
+        let unsent = worker.store.get_message("MSG-UNSENT").unwrap();
+        assert!(unsent.unsent);
+        assert_eq!(unsent.text, None);
+
+        // 3. Balloon & cloud asset enrichment + live local_path both retained; live un-react stays removed!
+        let merged = worker.store.get_message("MSG-REACT").unwrap();
+        assert_eq!(
+            merged.balloon_bundle_id.as_deref(),
+            Some("com.apple.messages.URLBalloonProvider")
+        );
+        assert_eq!(
+            merged.attachments[0].local_path.as_deref(),
+            Some("/tmp/local-photo.png")
+        );
+        assert_eq!(merged.attachments[0].has_cloud_asset, Some(true));
+        let reduced = reduce_stored_reactions(&merged.reactions, None);
+        assert!(
+            reduced.is_empty(),
+            "live reaction removal must override older cloud reaction"
+        );
+
+        // 4. Corrupt store.json opens gracefully without panicking.
+        let corrupt_dir = temp_dir("corrupt-store");
+        ensure_dir_0700(&corrupt_dir).unwrap();
+        std::fs::write(corrupt_dir.join("store.json"), b"{corrupt").unwrap();
+        let (recovered, ephemeral_dir) = open_local_store_resilient(&corrupt_dir);
+        assert_eq!(recovered.message_count(), 0);
+        assert!(ephemeral_dir.is_none(), "recovery-store under state_dir should succeed");
+
+        // 5. Reaction add -> remove -> re-add and A -> B -> A edit history during sync are preserved!
+        let mut synced2 = LocalStore::open(&dir).unwrap();
+        synced2.upsert_message(StoredMessage {
+            guid: "MSG-READD".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            text: Some("B".into()),
+            timestamp_ns: Some(300),
+            reactions: vec![
+                StoredReaction {
+                    sender: Some("mailto:alice@example.com".into()),
+                    reaction_label: "Heart".into(),
+                    part_index: 0,
+                    removed: false,
+                    timestamp_ns: Some(301),
+                },
+                StoredReaction {
+                    sender: Some("mailto:alice@example.com".into()),
+                    reaction_label: "Heart".into(),
+                    part_index: 0,
+                    removed: true,
+                    timestamp_ns: Some(302),
+                },
+            ],
+            edits: vec![
+                StoredEdit {
+                    text: "A".into(),
+                    part_index: 0,
+                    timestamp_ns: Some(301),
+                },
+                StoredEdit {
+                    text: "B".into(),
+                    part_index: 0,
+                    timestamp_ns: Some(302),
+                },
+            ],
+            ..Default::default()
+        });
+        let live_readd = StoredMessage {
+            guid: "MSG-READD".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            text: Some("A".into()),
+            timestamp_ns: Some(300),
+            reactions: vec![
+                StoredReaction {
+                    sender: Some("mailto:alice@example.com".into()),
+                    reaction_label: "Heart".into(),
+                    part_index: 0,
+                    removed: false,
+                    timestamp_ns: Some(301),
+                },
+                StoredReaction {
+                    sender: Some("mailto:alice@example.com".into()),
+                    reaction_label: "Heart".into(),
+                    part_index: 0,
+                    removed: true,
+                    timestamp_ns: Some(302),
+                },
+                StoredReaction {
+                    sender: Some("mailto:alice@example.com".into()),
+                    reaction_label: "Heart".into(),
+                    part_index: 0,
+                    removed: false,
+                    timestamp_ns: Some(303),
+                },
+            ],
+            edits: vec![
+                StoredEdit {
+                    text: "A".into(),
+                    part_index: 0,
+                    timestamp_ns: Some(301),
+                },
+                StoredEdit {
+                    text: "B".into(),
+                    part_index: 0,
+                    timestamp_ns: Some(302),
+                },
+                StoredEdit {
+                    text: "A".into(),
+                    part_index: 0,
+                    timestamp_ns: Some(303),
+                },
+            ],
+            ..Default::default()
+        };
+        merge_live_message_into_synced(&mut synced2, live_readd);
+        let readd_msg = synced2.get_message("MSG-READD").unwrap();
+        assert_eq!(readd_msg.reactions.len(), 3, "re-added reaction must not be dropped");
+        let active_readd = reduce_stored_reactions(&readd_msg.reactions, None);
+        assert_eq!(active_readd.len(), 1, "re-added Heart must stay active");
+        assert_eq!(active_readd[0].reaction, Reaction::Heart);
+        assert_eq!(readd_msg.edits.len(), 3, "A->B->A edit history must not drop 3rd entry");
+
+        // 6. Newer cloud-only reaction removal sorts after older live add.
+        let mut synced3 = LocalStore::open(&dir).unwrap();
+        synced3.upsert_message(StoredMessage {
+            guid: "MSG-CLOUD-NEWER".into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            text: Some("Hi".into()),
+            timestamp_ns: Some(400),
+            reactions: vec![StoredReaction {
+                sender: Some("mailto:alice@example.com".into()),
+                reaction_label: "Like".into(),
+                part_index: 0,
+                removed: true,
+                timestamp_ns: Some(450),
+            }],
+            ..Default::default()
+        });
+        merge_live_message_into_synced(
+            &mut synced3,
+            StoredMessage {
+                guid: "MSG-CLOUD-NEWER".into(),
+                chat_id: "mailto:alice@example.com".into(),
+                sender: "mailto:alice@example.com".into(),
+                text: Some("Hi".into()),
+                timestamp_ns: Some(400),
+                reactions: vec![StoredReaction {
+                    sender: Some("mailto:alice@example.com".into()),
+                    reaction_label: "Like".into(),
+                    part_index: 0,
+                    removed: false,
+                    timestamp_ns: Some(420),
+                }],
+                ..Default::default()
+            },
+        );
+        let newer_cloud = synced3.get_message("MSG-CLOUD-NEWER").unwrap();
+        assert!(
+            reduce_stored_reactions(&newer_cloud.reactions, None).is_empty(),
+            "newer cloud-only removal (t=450) must sort after older live add (t=420)"
+        );
+
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&corrupt_dir);
+    }
+
+    #[test]
+    fn cloudkit_download_overflow_queues_without_negative_loop_and_does_not_block_mmcs() {
+        let dir = temp_dir("ck-queue-isolate");
+        ensure_dir_0700(&dir).unwrap();
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+
+        // Saturate all MAX_IN_FLIGHT_DOWNLOADS CloudKit slots.
+        for i in 0..MAX_IN_FLIGHT_DOWNLOADS {
+            worker
+                .in_flight_cloudkit_downloads
+                .insert(format!("MSG-CK-BUSY-{i:02}:ATT-{i:02}"));
+        }
+
+        // Request one more CloudKit attachment while all 12 CloudKit slots are busy.
+        let ck_msg = "MSG-CK-OVERFLOW";
+        let ck_att = "ATT-CK-OVERFLOW";
+        worker.store.upsert_message(StoredMessage {
+            guid: ck_msg.into(),
+            chat_id: "mailto:alice@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            attachments: vec![StoredAttachment {
+                guid: ck_att.into(),
+                filename: Some("photo.jpg".into()),
+                mime_type: Some("image/jpeg".into()),
+                mmcs_url: Some("cloudkit:attachmentManateeZone:rec-overflow".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        worker.cmd_download_attachment(
+            "mailto:alice@example.com".into(),
+            ck_msg.into(),
+            ck_att.into(),
+        );
+        assert_eq!(worker.pending_cloudkit_downloads.len(), 1);
+
+        // Must NOT emit negative AttachmentProgress (which would clear UI auto_download_requested and loop!).
+        while let Ok(ev) = event_rx.try_recv() {
+            if let BackendEvent::AttachmentProgress {
+                attachment_guid,
+                fraction,
+                ..
+            } = ev
+            {
+                assert!(
+                    !(attachment_guid == ck_att && fraction < 0.0),
+                    "overflow CloudKit request must queue silently instead of emitting -1.0 loop"
+                );
+            }
+        }
+
+        // Verify MMCS admission gate is completely independent of saturated CloudKit slots.
+        assert!(
+            worker.can_start_mmcs_download(),
+            "saturated CloudKit slots must never block live MMCS admission"
+        );
+        for i in 0..MAX_IN_FLIGHT_DOWNLOADS {
+            worker
+                .in_flight_mmcs_downloads
+                .insert(format!("MSG-MMCS-BUSY-{i:02}:ATT-{i:02}"));
+        }
+        assert!(!worker.can_start_mmcs_download());
+        worker.in_flight_mmcs_downloads.clear();
+        assert!(worker.can_start_mmcs_download());
+
+        // When one CloudKit slot finishes (even with bundle == None!), pending CloudKit drains immediately.
+        worker.handle_bg_result(BgResult::AttachmentDownloadFailed {
+            dedup_key: "MSG-CK-BUSY-00:ATT-00".into(),
+            msg_guid: "MSG-CK-BUSY-00".into(),
+            attachment_guid: "ATT-00".into(),
+            error: "transient test failure".into(),
+            is_prefetch: true,
+        });
+        assert_eq!(worker.pending_cloudkit_downloads.len(), 0);
+        assert!(
+            worker
+                .in_flight_cloudkit_downloads
+                .contains("MSG-CK-OVERFLOW:ATT-CK-OVERFLOW"),
+            "pending CloudKit download must drain immediately once a slot opens even while APNs is offline"
+        );
+        let mut saw_started = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let BackendEvent::AttachmentProgress {
+                attachment_guid,
+                fraction,
+                ..
+            } = ev
+                && attachment_guid == ck_att
+                && fraction > 0.0
+            {
+                saw_started = true;
+            }
+        }
+        assert!(saw_started, "drained CloudKit download must emit positive start progress");
+
+        worker.in_flight_cloudkit_downloads.clear();
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_mmcs_queue_eviction_notifies_ui_to_clear_auto_download_marker() {
+        let dir = temp_dir("mmcs-evict");
+        ensure_dir_0700(&dir).unwrap();
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+
+        // Seed MAX_PENDING_MMCS_DOWNLOADS + 1 live MMCS attachments while disconnected.
+        for i in 0..=MAX_PENDING_MMCS_DOWNLOADS {
+            let mg = format!("MSG-EVICT-{i:03}");
+            let ag = format!("photo_{i:03}.jpg");
+            worker.store.upsert_message(StoredMessage {
+                guid: mg.clone(),
+                chat_id: "mailto:alice@example.com".into(),
+                sender: "mailto:alice@example.com".into(),
+                attachments: vec![StoredAttachment {
+                    guid: ag.clone(),
+                    filename: Some(ag.clone()),
+                    mime_type: Some("image/jpeg".into()),
+                    mmcs_url: Some("https://example.invalid/mmcs".into()),
+                    mmcs_owner: Some("owner".into()),
+                    mmcs_signature_hex: Some("aabb".into()),
+                    decryption_key_hex: Some("11".repeat(32)),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            worker.cmd_download_attachment("mailto:alice@example.com".into(), mg, ag);
+        }
+
+        assert_eq!(worker.pending_mmcs_downloads.len(), MAX_PENDING_MMCS_DOWNLOADS);
+        let mut saw_evicted_progress = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let BackendEvent::AttachmentProgress {
+                msg_guid,
+                attachment_guid,
+                fraction,
+            } = ev
+                && msg_guid == "MSG-EVICT-000"
+                && attachment_guid == "photo_000.jpg"
+                && fraction < 0.0
+            {
+                saw_evicted_progress = true;
+            }
+        }
+        assert!(
+            saw_evicted_progress,
+            "evicted pending MMCS download must emit negative AttachmentProgress so UI clears auto_download_requested"
+        );
+
+        worker.shutdown_media_worker();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

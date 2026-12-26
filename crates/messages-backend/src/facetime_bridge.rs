@@ -538,10 +538,13 @@ impl AudioMediaHandle {
     fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         self.inbound_tx.take();
-        if let Ok(mut guard) = self.audio.lock() {
-            if let Some(a) = guard.take() {
-                a.stop();
-            }
+        let audio = self
+            .audio
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(a) = audio {
+            a.stop();
         }
         if let Some(h) = self.capture_bridge_thread.take() {
             let _ = h.join();
@@ -715,10 +718,13 @@ impl LocalVideoMediaHandle {
         if let Some(mut cam) = self.camera.take() {
             cam.stop_camera();
         }
-        if let Ok(mut guard) = self.encoder.lock() {
-            if let Some(enc) = guard.take() {
-                enc.stop();
-            }
+        let encoder = self
+            .encoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(enc) = encoder {
+            enc.stop();
         }
         if let Some(h) = self.preview_thread.take() {
             let _ = h.join();
@@ -854,6 +860,7 @@ struct LiveMediaSinks {
     remote_video: RemoteVideoMediaHandle,
     hardware_media_enabled: bool,
     remote_video_announced: bool,
+    torn_down: bool,
 }
 
 impl LiveMediaSinks {
@@ -864,14 +871,18 @@ impl LiveMediaSinks {
             remote_video: RemoteVideoMediaHandle::new(),
             hardware_media_enabled,
             remote_video_announced: false,
+            torn_down: false,
         }
     }
 
-    fn teardown(&mut self) {
+    /// Mark sinks torn down and extract `RemoteVideoMediaHandle` so the caller can stop/join it
+    /// strictly OUTSIDE the `sinks` mutex and prevent late frames from respawning decoders.
+    fn begin_teardown(&mut self) -> RemoteVideoMediaHandle {
+        self.torn_down = true;
         self.audio_inbound_tx = None;
         self.local_encoder = None;
-        self.remote_video.stop();
         self.remote_video_announced = false;
+        std::mem::replace(&mut self.remote_video, RemoteVideoMediaHandle::new())
     }
 }
 
@@ -1201,16 +1212,21 @@ impl ActiveCallState {
         // 1. Stop camera FIRST so the hardware camera LED turns off immediately.
         self.stop_local_video();
 
-        // 2. Stop remote video & audio sinks.
-        if let Ok(mut guard) = self.sinks.lock() {
-            guard.teardown();
-        }
+        // 2. Signal router to stop & atomically mark sinks torn down before stopping media
+        //    outside the `sinks` mutex so late frames cannot respawn a decoder and `.join()`
+        //    never runs under a lock.
+        self.event_router_stop.store(true, Ordering::Release);
+        let mut extracted_remote_video = self
+            .sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_teardown();
+        extracted_remote_video.stop();
         if let Some(mut aud) = self.audio_media.take() {
             aud.stop();
         }
 
-        // 3. Signal router thread to stop & shut down QuickRelay / SRTP media session.
-        self.event_router_stop.store(true, Ordering::Release);
+        // 3. Shut down QuickRelay / SRTP media session and join router thread.
         if let Some(sess) = self.session.take() {
             sess.shutdown();
         }
@@ -1802,9 +1818,22 @@ impl FaceTimeBridge {
         chat_id: Option<String>,
         self_handle: Option<&str>,
     ) -> Vec<FaceTimeAction> {
+        const MAX_CREATED_LINKS: usize = 64;
         let url = link.url();
         let originator = self_handle.map(handle_from_uri);
         let link_msg = link.build_link_created_message(originator);
+        if self.created_links.len() >= MAX_CREATED_LINKS
+            && !self.created_links.contains_key(&link.pseudonym)
+        {
+            if let Some(oldest_key) = self
+                .created_links
+                .iter()
+                .min_by(|(_, a), (_, b)| a.creation_epoch_secs.total_cmp(&b.creation_epoch_secs))
+                .map(|(k, _)| k.clone())
+            {
+                self.created_links.remove(&oldest_key);
+            }
+        }
         self.created_links.insert(link.pseudonym.clone(), link);
 
         let mut actions = Vec::new();
@@ -2614,7 +2643,9 @@ impl FaceTimeBridge {
 
         match signal {
             FaceTimeSessionSignal::Connected { channel_id, link_id } => {
-                let call = self.active_call.as_mut().unwrap();
+                let Some(call) = self.active_call.as_mut() else {
+                    return Vec::new();
+                };
                 log::info!(
                     "FaceTime QuickRelay connected (call={}, ch={channel_id}, link={link_id})",
                     guid_prefix(call_uuid)
@@ -2635,7 +2666,9 @@ impl FaceTimeBridge {
                 wrapped_mkm,
                 wrapped_skm,
             } => {
-                let call = self.active_call.as_ref().unwrap();
+                let Some(call) = self.active_call.as_ref() else {
+                    return Vec::new();
+                };
                 let Some(ref session) = call.session else {
                     return Vec::new();
                 };
@@ -2694,7 +2727,9 @@ impl FaceTimeBridge {
                 self.metrics
                     .control_messages_received
                     .fetch_add(1, Ordering::Relaxed);
-                let call = self.active_call.as_mut().unwrap();
+                let Some(call) = self.active_call.as_mut() else {
+                    return Vec::new();
+                };
                 match message.message {
                     Some(vccc_message_wrapper::Message::StreamGroupState(sgs)) => {
                         if sgs.stream_group_id == StreamGroupKind::StreamGroupCamera as u32 {
@@ -2730,7 +2765,9 @@ impl FaceTimeBridge {
                 Vec::new()
             }
             FaceTimeSessionSignal::RemoteVideoStarted => {
-                let call = self.active_call.as_mut().unwrap();
+                let Some(call) = self.active_call.as_mut() else {
+                    return Vec::new();
+                };
                 if !call.info.is_remote_video_active || !call.info.is_video() {
                     call.info.kind = FaceTimeCallKind::Video;
                     call.info.is_remote_video_active = true;
@@ -3064,9 +3101,11 @@ fn spawn_session_event_router(
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                         if !stop_flag.load(Ordering::Acquire) {
-                            if let Ok(mut guard) = sinks.lock() {
-                                guard.teardown();
-                            }
+                            let mut rv = sinks
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .begin_teardown();
+                            rv.stop();
                             let _ = signal_tx.send((
                                 call_uuid.clone(),
                                 FaceTimeSessionSignal::Disconnected {
@@ -3085,14 +3124,17 @@ fn spawn_session_event_router(
                         ..
                     } => {
                         metrics.audio_frames_received.fetch_add(1, Ordering::Relaxed);
-                        if let Ok(guard) = sinks.lock() {
-                            if let Some(ref tx) = guard.audio_inbound_tx {
-                                let _ = tx.try_send(InboundAudioPacket {
-                                    payload_type,
-                                    timestamp,
-                                    data,
-                                });
-                            }
+                        let tx = sinks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .audio_inbound_tx
+                            .clone();
+                        if let Some(tx) = tx {
+                            let _ = tx.try_send(InboundAudioPacket {
+                                payload_type,
+                                timestamp,
+                                data,
+                            });
                         }
                     }
                     MediaEvent::VideoFrame {
@@ -3102,25 +3144,28 @@ fn spawn_session_event_router(
                         ..
                     } => {
                         metrics.video_frames_received.fetch_add(1, Ordering::Relaxed);
-                        let announce_video = if let Ok(mut guard) = sinks.lock() {
-                            if guard.hardware_media_enabled {
-                                guard.remote_video.push_bitstream(
-                                    &call_uuid,
-                                    codec,
-                                    timestamp,
-                                    annex_b,
-                                    &event_tx,
-                                    waker.as_ref(),
-                                );
-                            }
-                            if !guard.remote_video_announced {
-                                guard.remote_video_announced = true;
-                                true
-                            } else {
+                        let announce_video = {
+                            let mut guard = sinks.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.torn_down {
                                 false
+                            } else {
+                                if guard.hardware_media_enabled {
+                                    guard.remote_video.push_bitstream(
+                                        &call_uuid,
+                                        codec,
+                                        timestamp,
+                                        annex_b,
+                                        &event_tx,
+                                        waker.as_ref(),
+                                    );
+                                }
+                                if !guard.remote_video_announced {
+                                    guard.remote_video_announced = true;
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                        } else {
-                            false
                         };
                         if announce_video {
                             let _ = signal_tx.send((
@@ -3130,13 +3175,16 @@ fn spawn_session_event_router(
                         }
                     }
                     MediaEvent::KeyFrameRequested { .. } => {
-                        if let Ok(guard) = sinks.lock() {
-                            if let Some(ref enc_arc) = guard.local_encoder {
-                                if let Ok(enc_guard) = enc_arc.lock() {
-                                    if let Some(ref enc) = *enc_guard {
-                                        enc.request_keyframe();
-                                    }
-                                }
+                        let enc_arc = sinks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .local_encoder
+                            .clone();
+                        if let Some(enc_arc) = enc_arc {
+                            if let Ok(enc_guard) = enc_arc.lock()
+                                && let Some(ref enc) = *enc_guard
+                            {
+                                enc.request_keyframe();
                             }
                         }
                     }
@@ -3197,9 +3245,11 @@ fn spawn_session_event_router(
                             .send((call_uuid.clone(), FaceTimeSessionSignal::Error(msg)));
                     }
                     MediaEvent::Disconnected { reason } => {
-                        if let Ok(mut guard) = sinks.lock() {
-                            guard.teardown();
-                        }
+                        let mut rv = sinks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .begin_teardown();
+                        rv.stop();
                         let _ = signal_tx.send((
                             call_uuid.clone(),
                             FaceTimeSessionSignal::Disconnected { reason },
@@ -4168,5 +4218,29 @@ mod tests {
             FaceTimeAction::Emit(BackendEvent::Toast { message, .. })
                 if message.contains("Guest iPhone")
         )));
+    }
+
+    #[test]
+    fn live_media_sinks_teardown_prevents_decoder_respawn_and_caps_created_links() {
+        let mut active_sinks = LiveMediaSinks::new(false);
+        assert!(!active_sinks.torn_down);
+        let detached_video = active_sinks.begin_teardown();
+        assert!(active_sinks.torn_down);
+        assert!(active_sinks.audio_inbound_tx.is_none());
+        assert!(active_sinks.local_encoder.is_none());
+        drop(detached_video);
+
+        // Verify created_links enforces the 64-entry cap and evicts oldest links cleanly.
+        let mut bridge = FaceTimeBridge::new_without_hardware_media();
+        for i in 0..72u64 {
+            let mut link = create_facetime_link_from_pseudonym(
+                &format!("pseud:CapTest{i:03}"),
+                None,
+            )
+            .expect("create link");
+            link.creation_epoch_secs = (1_700_000_000 + i) as f64;
+            let _ = bridge.register_created_link(link, None, None);
+        }
+        assert_eq!(bridge.created_link_count(), 64);
     }
 }

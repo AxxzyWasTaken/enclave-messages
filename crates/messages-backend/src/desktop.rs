@@ -4,26 +4,41 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
+use crossbeam_channel::{Sender, bounded};
 use messages_types::{AppearanceMode, DraftState, QualityPreset, UiState};
 use serde::{Deserialize, Serialize};
 
 /// Filename inside the state directory storing persisted UI preferences and drafts.
 pub const UI_STATE_FILENAME: &str = "ui_state.json";
+/// Hard deadline for fallback `notify-send` subprocess execution.
+const NOTIFY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded async notification queue capacity so a hung DBus daemon can never accumulate memory or stall callers.
+const NOTIFY_QUEUE_CAPACITY: usize = 32;
 
-/// Ensure `dir` exists with mode `0700` on Unix.
+/// Ensure `dir` exists with mode `0700` on Unix (skipping redundant `chmod` when already `0700`).
 pub(crate) fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        if !dir.exists() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
+        match std::fs::metadata(dir) {
+            Ok(meta) => {
+                if (meta.permissions().mode() & 0o777) != 0o700 {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+            Err(err) => return Err(err),
         }
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
     #[cfg(not(unix))]
     {
@@ -32,41 +47,77 @@ pub(crate) fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Best-effort `fsync` on `path`'s parent directory after an atomic rename so directory
+/// entry updates survive sudden power loss on Linux filesystems.
+#[cfg(unix)]
+pub(crate) fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir_fd) = std::fs::File::open(dir) {
+            let _ = dir_fd.sync_all();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_parent_dir(_path: &Path) {}
+
 /// Atomically write `bytes` to `path` using an `O_EXCL` mode-`0600` temp file,
-/// `sync_all`, and atomic rename.
+/// `sync_all`, atomic rename, and parent-directory `fsync`.
 pub(crate) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             ensure_dir_0700(parent)?;
         }
     }
-    let (_, uuid) = imsg::messages::random_uuid();
-    let suffix = &uuid[..8];
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("state");
-    let tmp_name = format!(".{file_name}.tmp-{}-{suffix}", std::process::id());
-    let tmp = path.with_file_name(tmp_name);
 
-    let write_res: io::Result<()> = (|| {
+    let mut tmp = PathBuf::new();
+    let mut created_file: Option<std::fs::File> = None;
+    for attempt in 0..4u8 {
+        let (_, uuid) = imsg::messages::random_uuid();
+        let suffix = &uuid[..8];
+        let tmp_name = format!(".{file_name}.tmp-{}-{suffix}", std::process::id());
+        tmp = path.with_file_name(tmp_name);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::io::Write as _;
             use std::os::unix::fs::OpenOptionsExt as _;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
+            opts.mode(0o600);
         }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&tmp, bytes)?;
+        match opts.open(&tmp) {
+            Ok(f) => {
+                created_file = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 3 => continue,
+            Err(err) => return Err(err),
         }
+    }
+
+    let Some(mut file) = created_file else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create unique atomic temp file",
+        ));
+    };
+
+    let write_res: io::Result<()> = (|| {
+        use std::io::Write as _;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, path)?;
+        sync_parent_dir(path);
         Ok(())
     })();
 
@@ -74,6 +125,34 @@ pub(crate) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     write_res
+}
+
+/// Spawn `cmd` with stdin/stdout/stderr redirected to `/dev/null` and wait up to `timeout`,
+/// forcefully killing and reaping the child if it exceeds the deadline.
+pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<ExitStatus> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(status),
+            None => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "subprocess exceeded timeout deadline",
+                    ));
+                }
+                std::thread::sleep(rem.min(Duration::from_millis(5)));
+            }
+        }
+    }
 }
 
 fn default_sidebar_width() -> f32 {
@@ -293,10 +372,12 @@ impl DesktopNotifier {
         false
     }
 
-    /// Dispatch a silent (no-audio) desktop notification for an incoming message.
+    /// Dispatch a silent (no-audio) desktop notification for an incoming message asynchronously
+    /// via a bounded background worker so stalled D-Bus / notification daemons never block
+    /// the UI thread, APNs loop, or sync daemon.
     ///
-    /// Returns `true` if a notification backend accepted it, or `false` if suppressed
-    /// by preferences or running in a headless/non-DBus environment.
+    /// Returns `true` if the notification was enqueued for delivery, or `false` if suppressed
+    /// by preferences, running in a headless/non-DBus environment, or queue saturated.
     pub fn notify_message(&self, title: &str, preview: &str) -> bool {
         if !self.notifications_enabled {
             return false;
@@ -307,33 +388,23 @@ impl DesktopNotifier {
         }
 
         let summary = if title.trim().is_empty() {
-            "Enclave"
+            "Enclave".to_owned()
         } else {
-            title.trim()
+            title.trim().to_owned()
         };
         let body = self.format_body(preview);
-
-        // Primary: pure-Rust zbus D-Bus notification (no audio hints).
-        let zbus_res = notify_rust::Notification::new()
-            .appname("Enclave")
-            .summary(summary)
-            .body(&body)
-            .timeout(notify_rust::Timeout::Milliseconds(5_000))
-            .show();
-
-        match zbus_res {
-            Ok(_) => true,
-            Err(err) => {
-                log::debug!("notify-rust (zbus) failed ({err}); falling back to notify-send");
-                Self::fallback_notify_send(summary, &body)
-            }
-        }
+        Self::enqueue_notification(NotifyJob {
+            summary,
+            body,
+            timeout_ms: 5_000,
+        })
     }
 
-    /// Dispatch a silent (no-audio) desktop notification for an incoming FaceTime Audio/Video call.
+    /// Dispatch a silent (no-audio) desktop notification for an incoming FaceTime Audio/Video call
+    /// asynchronously via the bounded notification worker.
     ///
-    /// Returns `true` if a notification backend accepted it, or `false` if suppressed
-    /// by preferences or running in a headless/non-DBus environment.
+    /// Returns `true` if the notification was enqueued for delivery, or `false` if suppressed
+    /// by preferences, running in a headless/non-DBus environment, or queue saturated.
     pub fn notify_incoming_facetime(&self, caller: &str, is_video: bool) -> bool {
         if !self.notifications_enabled {
             return false;
@@ -344,51 +415,83 @@ impl DesktopNotifier {
         }
 
         let summary = if caller.trim().is_empty() {
-            "FaceTime"
+            "FaceTime".to_owned()
         } else {
-            caller.trim()
+            caller.trim().to_owned()
         };
         let body = if is_video {
-            "Incoming FaceTime Video Call"
+            "Incoming FaceTime Video Call".to_owned()
         } else {
-            "Incoming FaceTime Audio Call"
+            "Incoming FaceTime Audio Call".to_owned()
         };
+        Self::enqueue_notification(NotifyJob {
+            summary,
+            body,
+            timeout_ms: 10_000,
+        })
+    }
 
-        let zbus_res = notify_rust::Notification::new()
-            .appname("Enclave")
-            .summary(summary)
-            .body(body)
-            .timeout(notify_rust::Timeout::Milliseconds(10_000))
-            .show();
-
-        match zbus_res {
-            Ok(_) => true,
-            Err(err) => {
-                log::debug!("notify-rust (zbus) failed ({err}); falling back to notify-send");
-                Self::fallback_notify_send(summary, body)
-            }
+    fn enqueue_notification(job: NotifyJob) -> bool {
+        static TX: OnceLock<Option<Sender<NotifyJob>>> = OnceLock::new();
+        let sender = TX.get_or_init(|| {
+            let (tx, rx) = bounded::<NotifyJob>(NOTIFY_QUEUE_CAPACITY);
+            let spawned = std::thread::Builder::new()
+                .name("enclave-notify".to_owned())
+                .spawn(move || {
+                    while let Ok(item) = rx.recv() {
+                        Self::deliver_notification(&item);
+                    }
+                });
+            spawned.ok().map(|_| tx)
+        });
+        match sender.as_ref() {
+            Some(tx) => match tx.try_send(job) {
+                Ok(()) => true,
+                Err(err) => {
+                    log::debug!("DesktopNotifier queue full or disconnected ({err}); dropping notification");
+                    false
+                }
+            },
+            None => false,
         }
     }
 
-    fn fallback_notify_send(summary: &str, body: &str) -> bool {
-        match Command::new("notify-send")
-            .arg("--app-name=Enclave")
-            .arg("--expire-time=5000")
+    fn deliver_notification(job: &NotifyJob) {
+        // Primary: pure-Rust zbus D-Bus notification (no audio hints).
+        let zbus_res = notify_rust::Notification::new()
+            .appname("Enclave")
+            .summary(&job.summary)
+            .body(&job.body)
+            .timeout(notify_rust::Timeout::Milliseconds(job.timeout_ms))
+            .show();
+
+        if let Err(err) = zbus_res {
+            log::debug!("notify-rust (zbus) failed ({err}); falling back to notify-send");
+            Self::fallback_notify_send(&job.summary, &job.body, job.timeout_ms);
+        }
+    }
+
+    fn fallback_notify_send(summary: &str, body: &str, timeout_ms: u32) -> bool {
+        let mut cmd = Command::new("notify-send");
+        cmd.arg("--app-name=Enclave")
+            .arg(format!("--expire-time={timeout_ms}"))
             .arg("--")
             .arg(summary)
-            .arg(body)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
+            .arg(body);
+        match run_command_with_timeout(&mut cmd, NOTIFY_SEND_TIMEOUT) {
             Ok(status) => status.success(),
             Err(err) => {
-                log::debug!("notify-send unavailable ({err}); ignoring silently");
+                log::debug!("notify-send unavailable or timed out ({err}); ignoring silently");
                 false
             }
         }
     }
+}
+
+struct NotifyJob {
+    summary: String,
+    body: String,
+    timeout_ms: u32,
 }
 
 #[cfg(test)]
@@ -490,5 +593,68 @@ mod tests {
 
         let disabled = DesktopNotifier::new(false, true);
         assert!(!disabled.notify_message("Alice", "Hello"));
+    }
+
+    #[test]
+    fn write_atomic_0600_concurrent_stress_leaves_valid_0600_file_and_no_temps() {
+        let dir = temp_dir("atomic-stress");
+        ensure_dir_0700(&dir).unwrap();
+        let target = dir.join("state.json");
+
+        let mut handles = Vec::new();
+        for tid in 0..6usize {
+            let path = target.clone();
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..40usize {
+                    let payload = format!(r#"{{"tid":{tid},"iter":{iter},"pad":"aaaaaaaaaaaa"}}"#);
+                    write_atomic_0600(&path, payload.as_bytes()).expect("atomic write");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer finished");
+        }
+
+        let final_raw = std::fs::read_to_string(&target).expect("read final state");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&final_raw).expect("final file must be complete valid JSON");
+        assert!(parsed.get("tid").is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // No leftover .tmp- / .tmp. files in directory.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.contains(".tmp-") || name.contains(".tmp.")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_hung_subprocess_and_passes_fast_one() {
+        let mut fast = std::process::Command::new("sh");
+        fast.args(["-c", "exit 0"]);
+        let ok = run_command_with_timeout(&mut fast, Duration::from_secs(2))
+            .expect("fast command runs");
+        assert!(ok.success());
+
+        let mut hung = std::process::Command::new("sh");
+        hung.args(["-c", "sleep 5"]);
+        let start = Instant::now();
+        let err = run_command_with_timeout(&mut hung, Duration::from_millis(80))
+            .expect_err("hung command must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

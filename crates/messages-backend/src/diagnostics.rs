@@ -6,6 +6,7 @@
 //! keeping error codes, GUIDs, hex framing dumps (`bytes=...`), offsets, and sizes intact.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -29,7 +30,16 @@ const MIN_TAIL_READ_BYTES: u64 = 8 * 1024;
 const MAX_TAIL_READ_BYTES: u64 = 256 * 1024;
 const MAX_PANIC_BACKTRACE_LINES: usize = 24;
 
-static FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+struct CachedLogFile {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    file: File,
+}
+
+static LOG_FILE_STATE: Mutex<Option<CachedLogFile>> = Mutex::new(None);
 static RECENT_ERRORS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static TOTAL_ERROR_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -126,7 +136,7 @@ impl log::Log for EnclaveTeeLogger {
 
         // 2. Format & redact once for persistent log file and/or in-memory error ring.
         let raw_msg = record.args().to_string();
-        let redacted = redact_log_message(&raw_msg);
+        let redacted = redact_log_message_cow(&raw_msg);
         let single_line = sanitize_single_line(&redacted);
         let ts = format_utc_timestamp(SystemTime::now());
         let formatted = format!(
@@ -138,12 +148,13 @@ impl log::Log for EnclaveTeeLogger {
             single_line
         );
 
-        if is_err_or_warn {
-            push_recent_error(formatted.clone());
-        }
-
         if let Some(path) = &self.log_path {
+            if is_err_or_warn {
+                push_recent_error(formatted.clone());
+            }
             let _ = append_log_line_with_limit(path, &formatted, MAX_LOG_FILE_BYTES);
+        } else if is_err_or_warn {
+            push_recent_error(formatted);
         }
     }
 
@@ -222,7 +233,8 @@ pub fn install_panic_hook(state_dir: Option<&Path>, role: &'static str) {
 
         let ts = format_utc_timestamp(SystemTime::now());
         let pid = std::process::id();
-        let redacted_msg = sanitize_single_line(&redact_log_message(&payload));
+        let redacted_payload = redact_log_message(&payload);
+        let redacted_msg = sanitize_single_line(&redacted_payload);
         let header_line = format!(
             "{ts} [pid={pid} role={role}] ERROR panic: {redacted_msg} at {location}"
         );
@@ -279,7 +291,7 @@ pub fn tail_log_file(path: &Path, max_lines: usize) -> io::Result<String> {
     file.seek(SeekFrom::End(-(read_len as i64)))?;
 
     let mut buf = Vec::with_capacity(read_len as usize);
-    file.read_to_end(&mut buf)?;
+    file.take(read_len).read_to_end(&mut buf)?;
 
     // If we seeked into the middle of the file, drop the partial leading line cleanly.
     let slice: &[u8] = if seeked {
@@ -308,20 +320,12 @@ fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn append_log_line_with_limit(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
-    let _guard = FILE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = path.parent() {
+fn open_append_log_file_0600(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         ensure_private_dir(parent)?;
     }
-
-    let should_rotate = fs::metadata(path)
-        .map(|m| m.len() >= max_bytes)
-        .unwrap_or(false);
-    if should_rotate {
-        let backup = rotated_backup_path(path);
-        let _ = fs::rename(path, &backup);
-    }
-
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -329,13 +333,74 @@ fn append_log_line_with_limit(path: &Path, line: &str, max_bytes: u64) -> io::Re
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    let mut file = opts.open(path)?;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.flush()
+    opts.open(path)
 }
 
-fn sanitize_single_line(s: &str) -> String {
+fn append_log_line_with_limit(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
+    // Assemble a single contiguous buffer so `O_APPEND` writes remain atomic across
+    // concurrent GUI and background daemon processes.
+    let mut record = Vec::with_capacity(line.len() + 1);
+    record.extend_from_slice(line.as_bytes());
+    record.push(b'\n');
+
+    let mut slot = LOG_FILE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+
+    let path_meta = fs::metadata(path).ok();
+    let should_rotate = path_meta
+        .as_ref()
+        .is_some_and(|m| m.len() >= max_bytes);
+
+    if should_rotate {
+        *slot = None;
+        let backup = rotated_backup_path(path);
+        let _ = fs::rename(path, &backup);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let reuse_cached = match (slot.as_ref(), path_meta.as_ref()) {
+            (Some(cached), Some(meta)) if !should_rotate => {
+                cached.path == path && cached.dev == meta.dev() && cached.ino == meta.ino()
+            }
+            _ => false,
+        };
+        if !reuse_cached {
+            *slot = None;
+            let file = open_append_log_file_0600(path)?;
+            if let Ok(meta) = file.metadata() {
+                *slot = Some(CachedLogFile {
+                    path: path.to_path_buf(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    file,
+                });
+            } else {
+                let mut f = file;
+                f.write_all(&record)?;
+                return f.flush();
+            }
+        }
+        if let Some(cached) = slot.as_mut() {
+            cached.file.write_all(&record)?;
+            return cached.file.flush();
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        *slot = None;
+        let mut file = open_append_log_file_0600(path)?;
+        file.write_all(&record)?;
+        file.flush()
+    }
+}
+
+fn sanitize_single_line(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+        return Cow::Borrowed(s);
+    }
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -344,7 +409,7 @@ fn sanitize_single_line(s: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Format a `SystemTime` as `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC without external crate dependencies.
@@ -379,10 +444,32 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 /// Redact PII and auth secrets from a log message while preserving error codes, GUIDs,
 /// hex framing dumps (`bytes=...`), file sizes, byte offsets, counts, and Rust module paths.
 pub fn redact_log_message(msg: &str) -> String {
+    redact_log_message_cow(msg).into_owned()
+}
+
+fn redact_log_message_cow(msg: &str) -> Cow<'_, str> {
     let s1 = redact_auth_secrets(msg);
-    let s2 = redact_uri_handles(&s1);
-    let s3 = redact_standalone_emails(&s2);
-    redact_international_phones(&s3)
+    let s2 = match s1 {
+        Cow::Borrowed(b) => redact_uri_handles(b),
+        Cow::Owned(o) => match redact_uri_handles(&o) {
+            Cow::Borrowed(_) => Cow::Owned(o),
+            Cow::Owned(o2) => Cow::Owned(o2),
+        },
+    };
+    let s3 = match s2 {
+        Cow::Borrowed(b) => redact_standalone_emails(b),
+        Cow::Owned(o) => match redact_standalone_emails(&o) {
+            Cow::Borrowed(_) => Cow::Owned(o),
+            Cow::Owned(o3) => Cow::Owned(o3),
+        },
+    };
+    match s3 {
+        Cow::Borrowed(b) => redact_international_phones(b),
+        Cow::Owned(o) => match redact_international_phones(&o) {
+            Cow::Borrowed(_) => Cow::Owned(o),
+            Cow::Owned(o4) => Cow::Owned(o4),
+        },
+    }
 }
 
 fn is_token_value_stop(b: u8) -> bool {
@@ -412,7 +499,28 @@ fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
-fn redact_auth_secrets(input: &str) -> String {
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let first_alt = if first.is_ascii_alphabetic() {
+        first ^ 0x20
+    } else {
+        first
+    };
+    let limit = haystack.len() - needle.len();
+    for i in 0..=limit {
+        let b = haystack[i];
+        if (b == first || b == first_alt) && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn redact_auth_secrets(input: &str) -> Cow<'_, str> {
     const AUTH_HEADERS: &[&[u8]] = &[
         b"authorization:",
         b"x-mobileme-authtoken:",
@@ -438,71 +546,89 @@ fn redact_auth_secrets(input: &str) -> String {
     const SECRET_KEYS: &[&[u8]] = &[b"password=", b"passwd=", b"secret="];
 
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let has_colon = bytes.contains(&b':');
+    let has_eq = bytes.contains(&b'=');
+    let has_bearer = contains_ascii_case_insensitive(bytes, b"bearer ");
+    if !has_colon && !has_eq && !has_bearer {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out: Option<String> = None;
+    let mut emitted = 0usize;
     let mut i = 0usize;
 
     while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
         let rest = &bytes[i..];
 
         // 1. Sensitive HTTP headers (e.g. `Authorization: Bearer ...`, `X-MobileMe-AuthToken: ...`).
-        if is_header_boundary_before(bytes, i) {
-            if let Some(hdr) = AUTH_HEADERS
+        if has_colon
+            && matches!(b, b'a' | b'A' | b'x' | b'X' | b'c' | b'C' | b's' | b'S')
+            && is_header_boundary_before(bytes, i)
+            && let Some(hdr) = AUTH_HEADERS
                 .iter()
                 .copied()
                 .find(|h| starts_with_ignore_ascii_case(rest, h))
+        {
+            let mut j = i + hdr.len();
+            let had_space = j < bytes.len() && matches!(bytes[j], b' ' | b'\t');
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            let val_start = j;
+            while j < bytes.len() && !is_token_value_stop(bytes[j]) {
+                j += 1;
+            }
+            let first_tok = &bytes[val_start..j];
+            if AUTH_SCHEMES
+                .iter()
+                .any(|s| first_tok.eq_ignore_ascii_case(s))
             {
-                out.push_str(&input[i..i + hdr.len()]);
-                let mut j = i + hdr.len();
-                let had_space = j < bytes.len() && matches!(bytes[j], b' ' | b'\t');
-                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                    j += 1;
+                let mut k = j;
+                while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                    k += 1;
                 }
-                if had_space {
-                    out.push(' ');
+                let tok2_start = k;
+                while k < bytes.len() && !is_token_value_stop(bytes[k]) {
+                    k += 1;
                 }
-                // Consume first value token.
-                let val_start = j;
-                while j < bytes.len() && !is_token_value_stop(bytes[j]) {
-                    j += 1;
+                if k > tok2_start {
+                    j = k;
                 }
-                let first_tok = &bytes[val_start..j];
-                // If first token is a scheme (`Bearer`, `Basic`, ...), also consume the following token.
-                if AUTH_SCHEMES
-                    .iter()
-                    .any(|s| first_tok.eq_ignore_ascii_case(s))
+            }
+            if hdr.eq_ignore_ascii_case(b"cookie:") || hdr.eq_ignore_ascii_case(b"set-cookie:") {
+                while j < bytes.len()
+                    && !matches!(bytes[j], b'\r' | b'\n' | b'"' | b'\'' | b'}' | b']')
                 {
-                    let mut k = j;
-                    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
-                        k += 1;
-                    }
-                    let tok2_start = k;
-                    while k < bytes.len() && !is_token_value_stop(bytes[k]) {
-                        k += 1;
-                    }
-                    if k > tok2_start {
-                        j = k;
-                    }
+                    j += 1;
                 }
-                // For Cookie/Set-Cookie, redact through `;`-delimited key=val pairs up to newline/quote/bracket.
-                if hdr.eq_ignore_ascii_case(b"cookie:") || hdr.eq_ignore_ascii_case(b"set-cookie:") {
-                    while j < bytes.len()
-                        && !matches!(bytes[j], b'\r' | b'\n' | b'"' | b'\'' | b'}' | b']')
-                    {
-                        j += 1;
-                    }
-                }
-                if j > val_start {
-                    out.push_str("<redacted>");
-                    i = j;
-                    continue;
-                }
-                i = val_start;
+            }
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[emitted..i + hdr.len()]);
+            if had_space {
+                buf.push(' ');
+            }
+            if j > val_start {
+                buf.push_str("<redacted>");
+                emitted = j;
+                i = j;
                 continue;
             }
+            emitted = val_start;
+            i = val_start;
+            continue;
         }
 
         // 2. Standalone `Bearer <long-token>` outside an Authorization header.
-        if is_word_boundary_before(bytes, i) && starts_with_ignore_ascii_case(rest, b"bearer ") {
+        if has_bearer
+            && matches!(b, b'b' | b'B')
+            && is_word_boundary_before(bytes, i)
+            && starts_with_ignore_ascii_case(rest, b"bearer ")
+        {
             let mut j = i + b"bearer ".len();
             while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                 j += 1;
@@ -513,15 +639,37 @@ fn redact_auth_secrets(input: &str) -> String {
             }
             let val = &bytes[val_start..j];
             if val.len() >= 8 && !starts_with_ignore_ascii_case(val, b"<redacted") {
-                out.push_str(&input[i..i + b"bearer ".len()]);
-                out.push_str("<redacted>");
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[emitted..i + b"bearer ".len()]);
+                buf.push_str("<redacted>");
+                emitted = j;
                 i = j;
                 continue;
             }
         }
 
         // 3. `token=<long>` / `auth_token=<long>` / `password=<val>` query/log fields.
-        if is_word_boundary_before(bytes, i) {
+        if has_eq
+            && matches!(
+                b,
+                b't' | b'T'
+                    | b'a'
+                    | b'A'
+                    | b'r'
+                    | b'R'
+                    | b'i'
+                    | b'I'
+                    | b's'
+                    | b'S'
+                    | b'm'
+                    | b'M'
+                    | b'g'
+                    | b'G'
+                    | b'p'
+                    | b'P'
+            )
+            && is_word_boundary_before(bytes, i)
+        {
             if let Some(key) = LONG_TOKEN_KEYS
                 .iter()
                 .copied()
@@ -534,8 +682,10 @@ fn redact_auth_secrets(input: &str) -> String {
                 }
                 let val = &bytes[val_start..j];
                 if val.len() >= 12 && !starts_with_ignore_ascii_case(val, b"<redacted") {
-                    out.push_str(&input[i..val_start]);
-                    out.push_str("<redacted>");
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    buf.push_str(&input[emitted..val_start]);
+                    buf.push_str("<redacted>");
+                    emitted = j;
                     i = j;
                     continue;
                 }
@@ -552,32 +702,44 @@ fn redact_auth_secrets(input: &str) -> String {
                 }
                 let val = &bytes[val_start..j];
                 if !val.is_empty() && !starts_with_ignore_ascii_case(val, b"<redacted") {
-                    out.push_str(&input[i..val_start]);
-                    out.push_str("<redacted>");
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    buf.push_str(&input[emitted..val_start]);
+                    buf.push_str("<redacted>");
+                    emitted = j;
                     i = j;
                     continue;
                 }
             }
         }
 
-        let ch = input[i..].chars().next().expect("valid utf8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
     }
 
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[emitted..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
-fn redact_uri_handles(input: &str) -> String {
+fn redact_uri_handles(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    if !bytes.contains(&b':') {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out: Option<String> = None;
+    let mut emitted = 0usize;
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let rest = &bytes[i..];
-
-        // `tel:<handle>` -> `tel:<redacted>`
-        if is_header_boundary_before(bytes, i) && starts_with_ignore_ascii_case(rest, b"tel:") {
+        let b = bytes[i];
+        if matches!(b, b't' | b'T')
+            && is_header_boundary_before(bytes, i)
+            && starts_with_ignore_ascii_case(&bytes[i..], b"tel:")
+        {
             let val_start = i + 4;
             let mut j = val_start;
             while j < bytes.len()
@@ -593,7 +755,6 @@ fn redact_uri_handles(input: &str) -> String {
             {
                 j += 1;
             }
-            // Trim trailing punctuation that belongs to surrounding text (e.g. `(tel:+14085550199).`).
             while j > val_start && matches!(bytes[j - 1], b'.' | b')' | b'-') {
                 if bytes[j - 1] == b')' && bytes[val_start..j - 1].contains(&b'(') {
                     break;
@@ -601,14 +762,17 @@ fn redact_uri_handles(input: &str) -> String {
                 j -= 1;
             }
             if j > val_start {
-                out.push_str("tel:<redacted>");
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[emitted..i]);
+                buf.push_str("tel:<redacted>");
+                emitted = j;
                 i = j;
                 continue;
             }
-        }
-
-        // `mailto:<addr>` -> `mailto:<redacted>`
-        if is_header_boundary_before(bytes, i) && starts_with_ignore_ascii_case(rest, b"mailto:") {
+        } else if matches!(b, b'm' | b'M')
+            && is_header_boundary_before(bytes, i)
+            && starts_with_ignore_ascii_case(&bytes[i..], b"mailto:")
+        {
             let val_start = i + 7;
             let mut j = val_start;
             while j < bytes.len() && is_email_uri_char(bytes[j]) {
@@ -618,18 +782,25 @@ fn redact_uri_handles(input: &str) -> String {
                 j -= 1;
             }
             if j > val_start {
-                out.push_str("mailto:<redacted>");
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[emitted..i]);
+                buf.push_str("mailto:<redacted>");
+                emitted = j;
                 i = j;
                 continue;
             }
         }
 
-        let ch = input[i..].chars().next().expect("valid utf8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
     }
 
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[emitted..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 fn is_email_local_char(b: u8) -> bool {
@@ -658,9 +829,13 @@ fn is_valid_email_domain(domain: &[u8]) -> bool {
     (2..=24).contains(&last_label.len()) && last_label.iter().all(u8::is_ascii_alphabetic)
 }
 
-fn redact_standalone_emails(input: &str) -> String {
+fn redact_standalone_emails(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    if !bytes.contains(&b'@') {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out: Option<String> = None;
     let mut emitted = 0usize;
     let mut i = 0usize;
 
@@ -685,8 +860,9 @@ fn redact_standalone_emails(input: &str) -> String {
             let local = &bytes[local_start..i];
             let domain = &bytes[i + 1..dom_end];
             if !local.is_empty() && !local.ends_with(b".") && is_valid_email_domain(domain) {
-                out.push_str(&input[emitted..local_start]);
-                out.push_str("<redacted-email>");
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[emitted..local_start]);
+                buf.push_str("<redacted-email>");
                 emitted = dom_end;
                 i = dom_end;
                 continue;
@@ -695,13 +871,23 @@ fn redact_standalone_emails(input: &str) -> String {
         i += 1;
     }
 
-    out.push_str(&input[emitted..]);
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[emitted..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
-fn redact_international_phones(input: &str) -> String {
+fn redact_international_phones(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    if !bytes.contains(&b'+') {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out: Option<String> = None;
+    let mut emitted = 0usize;
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -709,19 +895,25 @@ fn redact_international_phones(input: &str) -> String {
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
             && i + 1 < bytes.len()
             && bytes[i + 1].is_ascii_digit()
+            && let Some(end) = match_international_phone(bytes, i)
         {
-            if let Some(end) = match_international_phone(bytes, i) {
-                out.push_str("<redacted-phone>");
-                i = end;
-                continue;
-            }
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[emitted..i]);
+            buf.push_str("<redacted-phone>");
+            emitted = end;
+            i = end;
+            continue;
         }
-        let ch = input[i..].chars().next().expect("valid utf8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
     }
 
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[emitted..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 /// Match an international phone number starting at `+` (`bytes[start] == b'+'`) with 7..=15 digits
@@ -933,5 +1125,65 @@ mod tests {
 
         let all = recent_error_lines(500);
         assert!(all.len() <= RECENT_ERROR_CAPACITY);
+    }
+
+    #[test]
+    fn redact_log_message_handles_multibyte_utf8_and_malformed_inputs_without_panicking() {
+        // Clean multibyte UTF-8 with emoji & CJK must pass through unchanged.
+        let clean = "INFO sync: 🚀 こんにちは café status=ok guid=A1B2C3D4-1111-2222-3333-444455556666";
+        assert_eq!(redact_log_message(clean), clean);
+
+        // Multibyte chars immediately adjacent to PII tokens must never split UTF-8 boundaries.
+        let mixed = "🚀mailto:alice@example.com🔥 +1-408-555-0199 Bearer tok_secret_1234567890 中文bob@icloud.com";
+        let redacted = redact_log_message(mixed);
+        assert!(!redacted.contains("alice@example.com"));
+        assert!(!redacted.contains("408-555-0199"));
+        assert!(!redacted.contains("tok_secret_1234567890"));
+        assert!(!redacted.contains("bob@icloud.com"));
+        assert!(redacted.contains("🚀"));
+        assert!(redacted.contains("🔥"));
+        assert!(redacted.contains("中文"));
+        let unspaced = redact_log_message("—Bearer tok_secret_1234567890—中文");
+        assert!(!unspaced.contains("tok_secret_1234567890"));
+
+        // Edge-case short/empty/delimiter-only strings must never panic.
+        for edge in ["", "@", "mailto:", "tel:", "Bearer ", "+++++", "1234567", "password="] {
+            let _ = redact_log_message(edge);
+            let _ = sanitize_single_line(edge);
+        }
+    }
+
+    #[test]
+    fn concurrent_log_appends_and_rotation_preserve_integrity() {
+        let dir = temp_test_dir("concurrent-log");
+        let log_path = enclave_log_path(&dir);
+
+        let mut handles = Vec::new();
+        for tid in 0..6usize {
+            let path = log_path.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..80usize {
+                    let line = format!(
+                        "2026-12-26T12:00:00.000Z [pid=1 role=gui] INFO worker{tid}: seq={i:04} payload=0123456789abcdef0123456789abcdef"
+                    );
+                    let _ = append_log_line_with_limit(&path, &line, 4096);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("log worker completed");
+        }
+
+        assert!(log_path.exists());
+        let contents = fs::read_to_string(&log_path).expect("read active log");
+        assert!(!contents.is_empty());
+        for line in contents.lines() {
+            assert!(
+                line.starts_with("2026-12-26T12:00:00.000Z [pid=1 role=gui] INFO worker"),
+                "corrupted/interleaved log line detected: {line:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
