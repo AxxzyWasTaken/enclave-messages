@@ -49,37 +49,27 @@ pub fn build_timeline_rows_at(
     let n = messages.len();
     let mut rows = Vec::with_capacity(n + n / 4 + 2);
 
-    // Precompute which indices have a DateDivider inserted immediately before them.
-    let mut has_divider_before = vec![false; n];
-    for i in 0..n {
-        if i == 0 {
-            has_divider_before[i] = messages[i].timestamp_ns.is_some();
-        } else {
-            has_divider_before[i] = needs_date_divider(
-                messages[i - 1].timestamp_ns,
-                messages[i].timestamp_ns,
-            );
-        }
-    }
+    // Track adjacent divider flags on the fly (zero extra O(N) heap allocation).
+    let mut div_curr = n > 0 && messages[0].timestamp_ns.is_some();
 
     for i in 0..n {
         let msg = &messages[i];
-        if has_divider_before[i] {
-            if let Some(ts_ns) = msg.timestamp_ns {
-                let (label_bold, label_time) = format_divider_labels(ts_ns, now_unix_s);
-                rows.push(TimelineRow::DateDivider {
-                    label_bold,
-                    label_time,
-                });
-            }
+        if div_curr
+            && let Some(ts_ns) = msg.timestamp_ns
+        {
+            let (label_bold, label_time) = format_divider_labels(ts_ns, now_unix_s);
+            rows.push(TimelineRow::DateDivider {
+                label_bold,
+                label_time,
+            });
         }
 
-        let prev_linked = i > 0
-            && !has_divider_before[i]
-            && same_cluster(&messages[i - 1], msg);
-        let next_linked = i + 1 < n
-            && !has_divider_before[i + 1]
-            && same_cluster(msg, &messages[i + 1]);
+        let div_next = i + 1 < n
+            && needs_date_divider(msg.timestamp_ns, messages[i + 1].timestamp_ns);
+
+        let prev_linked = i > 0 && !div_curr && same_cluster(&messages[i - 1], msg);
+        let next_linked = i + 1 < n && !div_next && same_cluster(msg, &messages[i + 1]);
+        div_curr = div_next;
 
         let cluster = match (prev_linked, next_linked) {
             (false, false) => ClusterPos::Solo,

@@ -767,7 +767,9 @@ pub fn paint_tapback_overlay(
                     ContextAction::ReplayEffect => {
                         if let Some(fx) = msg.effect.clone() {
                             overlay.replay_effect_req = Some(msg.guid.clone());
-                            state.active_screen_effect = Some((fx, mui.ctx.time));
+                            if crate::message_row::is_screen_effect(&fx) {
+                                state.active_screen_effect = Some((fx, mui.ctx.time));
+                            }
                         }
                     }
                 }

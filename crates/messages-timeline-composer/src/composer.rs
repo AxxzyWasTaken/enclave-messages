@@ -717,104 +717,108 @@ pub fn paint_composer_capsule(
             if has_files {
                 let mut cx = content.min.x;
                 let mut remove_idx: Option<usize> = None;
-                let staged = state.active_draft_mut().staged_files.clone();
-                for (idx, path) in staged.iter().enumerate() {
-                    let filename = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("file");
-                    let is_img = is_image_path(filename);
-                    let chip_size = if is_img {
-                        vec2(56.0, 56.0)
-                    } else {
-                        vec2(168.0, 46.0)
-                    };
-                    if cx + chip_size.x > content.max.x {
-                        break;
-                    }
-                    let cy = y + (56.0 - chip_size.y) * 0.5;
-                    let chip_rect = Rect::from_min_size(vec2(cx, cy), chip_size);
-
-                    if is_img {
-                        match textures.get_or_request(ui.ctx, path, ImageRole::Avatar) {
-                            TextureState::Ready(entry) => {
-                                ui.painter().image(
-                                    chip_rect,
-                                    Corner::Radius(12.0),
-                                    entry.image_id,
-                                    rect(0.0, 0.0, 1.0, 1.0),
-                                    Color::WHITE,
-                                );
-                            }
-                            _ => {
-                                let sec_col = ui.surface.secondary_color();
-                                ui.painter()
-                                    .fill(chip_rect, Corner::Radius(12.0), tokens.compose_well_fill);
-                                ui.painter().icon(
-                                    chip_rect.center(),
-                                    20.0,
-                                    Icon::Photo,
-                                    sec_col,
-                                );
-                            }
+                if let Some(staged) = state.active_draft().map(|d| d.staged_files.as_slice()) {
+                    for (idx, path) in staged.iter().enumerate() {
+                        let filename = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file");
+                        let is_img = is_image_path(filename);
+                        let chip_size = if is_img {
+                            vec2(56.0, 56.0)
+                        } else {
+                            vec2(168.0, 46.0)
+                        };
+                        if cx + chip_size.x > content.max.x {
+                            break;
                         }
-                    } else {
+                        let cy = y + (56.0 - chip_size.y) * 0.5;
+                        let chip_rect = Rect::from_min_size(vec2(cx, cy), chip_size);
+
+                        if is_img {
+                            match textures.get_or_request(ui.ctx, path, ImageRole::Avatar) {
+                                TextureState::Ready(entry) => {
+                                    ui.painter().image(
+                                        chip_rect,
+                                        Corner::Radius(12.0),
+                                        entry.image_id,
+                                        rect(0.0, 0.0, 1.0, 1.0),
+                                        Color::WHITE,
+                                    );
+                                }
+                                _ => {
+                                    let sec_col = ui.surface.secondary_color();
+                                    ui.painter().fill(
+                                        chip_rect,
+                                        Corner::Radius(12.0),
+                                        tokens.compose_well_fill,
+                                    );
+                                    ui.painter().icon(
+                                        chip_rect.center(),
+                                        20.0,
+                                        Icon::Photo,
+                                        sec_col,
+                                    );
+                                }
+                            }
+                        } else {
+                            ui.painter()
+                                .fill(chip_rect, Corner::Radius(12.0), tokens.compose_well_fill);
+                            ui.painter().stroke(
+                                chip_rect,
+                                Corner::Radius(12.0),
+                                0.75,
+                                tokens.compose_well_stroke,
+                            );
+                            ui.painter().icon(
+                                vec2(chip_rect.min.x + 18.0, chip_rect.center().y),
+                                16.0,
+                                Icon::Folder,
+                                tokens.imessage_blue_solid,
+                            );
+                            let nl = ui.layout_text(
+                                &truncate_ellipsis(filename, 16),
+                                &TextStyle::new(12.0).weight(Weight::Semibold),
+                            );
+                            let txt_col = ui.surface.text_color();
+                            ui.painter().text(
+                                vec2(chip_rect.min.x + 32.0, chip_rect.min.y + 8.0),
+                                &nl,
+                                txt_col,
+                            );
+                            let sz = composer.staged_path_cache.file_len(path, ui.ctx.time);
+                            let sl = ui.layout_text(&format_bytes(sz), &TextStyle::new(10.5));
+                            let sec_col = ui.surface.secondary_color();
+                            ui.painter().text(
+                                vec2(chip_rect.min.x + 32.0, chip_rect.min.y + 24.0),
+                                &sl,
+                                sec_col,
+                            );
+                        }
+
+                        // Top-right `×` remove badge on staged chip.
+                        let x_rect = Rect::from_center_size(
+                            vec2(chip_rect.max.x - 4.0, chip_rect.min.y + 4.0),
+                            vec2(18.0, 18.0),
+                        );
+                        let xid = ui.make_id(("remove_staged", idx));
+                        let xresp = ui.interact(xid, x_rect, Sense::Click);
+                        if xresp.hovered {
+                            ui.ctx.cursor = Cursor::Pointer;
+                        }
+                        ui.painter().fill(
+                            x_rect,
+                            Corner::Capsule,
+                            Color::hex(0x3A3A3C).alpha(if xresp.hovered { 0.98 } else { 0.85 }),
+                        );
                         ui.painter()
-                            .fill(chip_rect, Corner::Radius(12.0), tokens.compose_well_fill);
-                        ui.painter().stroke(
-                            chip_rect,
-                            Corner::Radius(12.0),
-                            0.75,
-                            tokens.compose_well_stroke,
-                        );
-                        ui.painter().icon(
-                            vec2(chip_rect.min.x + 18.0, chip_rect.center().y),
-                            16.0,
-                            Icon::Folder,
-                            tokens.imessage_blue_solid,
-                        );
-                        let nl = ui.layout_text(
-                            &truncate_ellipsis(filename, 16),
-                            &TextStyle::new(12.0).weight(Weight::Semibold),
-                        );
-                        let txt_col = ui.surface.text_color();
-                        ui.painter().text(
-                            vec2(chip_rect.min.x + 32.0, chip_rect.min.y + 8.0),
-                            &nl,
-                            txt_col,
-                        );
-                        let sz = composer.staged_path_cache.file_len(path, ui.ctx.time);
-                        let sl = ui.layout_text(&format_bytes(sz), &TextStyle::new(10.5));
-                        let sec_col = ui.surface.secondary_color();
-                        ui.painter().text(
-                            vec2(chip_rect.min.x + 32.0, chip_rect.min.y + 24.0),
-                            &sl,
-                            sec_col,
-                        );
-                    }
+                            .icon(x_rect.center(), 9.0, Icon::Close, Color::WHITE);
+                        if xresp.clicked {
+                            remove_idx = Some(idx);
+                        }
 
-                    // Top-right `×` remove badge on staged chip.
-                    let x_rect = Rect::from_center_size(
-                        vec2(chip_rect.max.x - 4.0, chip_rect.min.y + 4.0),
-                        vec2(18.0, 18.0),
-                    );
-                    let xid = ui.make_id(("remove_staged", idx));
-                    let xresp = ui.interact(xid, x_rect, Sense::Click);
-                    if xresp.hovered {
-                        ui.ctx.cursor = Cursor::Pointer;
+                        cx += chip_size.x + 10.0;
                     }
-                    ui.painter().fill(
-                        x_rect,
-                        Corner::Capsule,
-                        Color::hex(0x3A3A3C).alpha(if xresp.hovered { 0.98 } else { 0.85 }),
-                    );
-                    ui.painter()
-                        .icon(x_rect.center(), 9.0, Icon::Close, Color::WHITE);
-                    if xresp.clicked {
-                        remove_idx = Some(idx);
-                    }
-
-                    cx += chip_size.x + 10.0;
                 }
                 if let Some(rm) = remove_idx {
                     let draft = state.active_draft_mut();
@@ -2229,13 +2233,14 @@ fn parse_effect_name(name: &str) -> Option<MessageEffect> {
 }
 
 fn is_image_path(filename: &str) -> bool {
-    let lower = filename.to_ascii_lowercase();
-    lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".heic")
+    let b = filename.as_bytes();
+    let ends = |suf: &[u8]| b.len() >= suf.len() && b[b.len() - suf.len()..].eq_ignore_ascii_case(suf);
+    ends(b".png")
+        || ends(b".jpg")
+        || ends(b".jpeg")
+        || ends(b".webp")
+        || ends(b".gif")
+        || ends(b".heic")
 }
 
 fn guess_mime_type(filename: &str) -> Option<&'static str> {

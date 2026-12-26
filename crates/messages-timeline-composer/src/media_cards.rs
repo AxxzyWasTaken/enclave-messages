@@ -1,9 +1,11 @@
 //! Inline media, file attachment cards, scrubbable 36-bar audio waveform pill,
 //! Rich URL previews, and iOS 26 Ecosystem Balloon cards (`ParsedBalloon`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use messages_theme::{ImageRole, MsgIcon, TextureCache, TextureState, paint_icon};
 use messages_types::{
@@ -73,7 +75,20 @@ impl PathStatusCache {
 
     fn insert(&mut self, path: &Path, now_s: f64, exists: bool, len: u64) {
         if self.entries.len() >= PATH_CACHE_MAX_ENTRIES && !self.entries.contains_key(path) {
-            self.entries.clear();
+            // Prune expired entries first before falling back to clearing all entries so hot
+            // visible paths avoid an unnecessary stat() burst on eviction.
+            self.entries.retain(|_, &mut (checked_at, ex, _)| {
+                let ttl = if ex {
+                    PATH_CACHE_POS_TTL_S
+                } else {
+                    PATH_CACHE_NEG_TTL_S
+                };
+                let age = now_s - checked_at;
+                age >= 0.0 && age < ttl
+            });
+            if self.entries.len() >= PATH_CACHE_MAX_ENTRIES {
+                self.entries.clear();
+            }
         }
         self.entries.insert(path.to_path_buf(), (now_s, exists, len));
     }
@@ -244,7 +259,7 @@ impl AudioPlaybackState {
         if self.playing_guid.as_deref() != Some(guid) {
             return false;
         }
-        let dt = (now_s - self.last_tick_s).clamp(0.0, 0.1) as f32;
+        let dt = (now_s - self.last_tick_s).clamp(0.0, 1.0) as f32;
         self.last_tick_s = now_s;
         let entry = self.progress_by_guid.entry(guid.to_owned()).or_insert(0.0);
         *entry += dt / duration_s.max(1.0);
@@ -263,33 +278,52 @@ impl AudioPlaybackState {
     }
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &[u8]) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Returns `true` when `att` represents a playable audio attachment (`.amr`, `.caf`, `.m4a`, `.mp3`, `.ogg`, `.wav`).
 pub fn is_audio_attachment(att: &StoredAttachment) -> bool {
     if let Some(mime) = att.mime_type.as_deref()
-        && mime.starts_with("audio/")
+        && starts_with_ignore_ascii_case(mime, b"audio/")
     {
         return true;
     }
-    if let Some(uti) = att.uti.as_deref() {
-        let l = uti.to_ascii_lowercase();
-        if l.contains("audio")
-            || l.contains("coreaudio")
-            || l.contains("amr")
-            || l.contains("mp3")
-            || l.contains("wav")
-            || l.contains("ogg")
-        {
-            return true;
-        }
+    if let Some(uti) = att.uti.as_deref()
+        && (contains_ignore_ascii_case(uti, b"audio")
+            || contains_ignore_ascii_case(uti, b"coreaudio")
+            || contains_ignore_ascii_case(uti, b"amr")
+            || contains_ignore_ascii_case(uti, b"mp3")
+            || contains_ignore_ascii_case(uti, b"wav")
+            || contains_ignore_ascii_case(uti, b"ogg"))
+    {
+        return true;
     }
     if let Some(name) = att.filename.as_deref() {
-        let lower = name.to_ascii_lowercase();
-        return lower.ends_with(".amr")
-            || lower.ends_with(".caf")
-            || lower.ends_with(".m4a")
-            || lower.ends_with(".mp3")
-            || lower.ends_with(".ogg")
-            || lower.ends_with(".wav");
+        return ends_with_ignore_ascii_case(name, b".amr")
+            || ends_with_ignore_ascii_case(name, b".caf")
+            || ends_with_ignore_ascii_case(name, b".m4a")
+            || ends_with_ignore_ascii_case(name, b".mp3")
+            || ends_with_ignore_ascii_case(name, b".ogg")
+            || ends_with_ignore_ascii_case(name, b".wav");
     }
     false
 }
@@ -371,56 +405,54 @@ fn spawn_audio_player(path: &Path) -> Option<Child> {
 
 /// Returns `true` when `att` represents an inline renderable image attachment.
 pub fn is_image_attachment(att: &StoredAttachment) -> bool {
-    if let Some(mime) = att.mime_type.as_deref() {
-        if mime.starts_with("image/") {
-            return true;
-        }
+    if let Some(mime) = att.mime_type.as_deref()
+        && starts_with_ignore_ascii_case(mime, b"image/")
+    {
+        return true;
     }
-    if let Some(uti) = att.uti.as_deref() {
-        let l = uti.to_ascii_lowercase();
-        if l.contains("heic")
-            || l.contains("heif")
-            || l.contains("jpeg")
-            || l.contains("png")
-            || l.contains("gif")
-            || l.contains("webp")
-            || l == "public.image"
-        {
-            return true;
-        }
+    if let Some(uti) = att.uti.as_deref()
+        && (contains_ignore_ascii_case(uti, b"heic")
+            || contains_ignore_ascii_case(uti, b"heif")
+            || contains_ignore_ascii_case(uti, b"jpeg")
+            || contains_ignore_ascii_case(uti, b"png")
+            || contains_ignore_ascii_case(uti, b"gif")
+            || contains_ignore_ascii_case(uti, b"webp")
+            || uti.eq_ignore_ascii_case("public.image"))
+    {
+        return true;
     }
     if let Some(name) = att.filename.as_deref() {
-        let lower = name.to_ascii_lowercase();
-        return lower.ends_with(".png")
-            || lower.ends_with(".jpg")
-            || lower.ends_with(".jpeg")
-            || lower.ends_with(".webp")
-            || lower.ends_with(".gif")
-            || lower.ends_with(".heic")
-            || lower.ends_with(".heif");
+        return ends_with_ignore_ascii_case(name, b".png")
+            || ends_with_ignore_ascii_case(name, b".jpg")
+            || ends_with_ignore_ascii_case(name, b".jpeg")
+            || ends_with_ignore_ascii_case(name, b".webp")
+            || ends_with_ignore_ascii_case(name, b".gif")
+            || ends_with_ignore_ascii_case(name, b".heic")
+            || ends_with_ignore_ascii_case(name, b".heif");
     }
     false
 }
 
 /// Returns `true` when `att` represents a video attachment (`.mov`, `.mp4`, `.m4v`, `video/*`).
 pub fn is_video_attachment(att: &StoredAttachment) -> bool {
-    if let Some(mime) = att.mime_type.as_deref() {
-        if mime.starts_with("video/") {
-            return true;
-        }
+    if let Some(mime) = att.mime_type.as_deref()
+        && starts_with_ignore_ascii_case(mime, b"video/")
+    {
+        return true;
     }
-    if let Some(uti) = att.uti.as_deref() {
-        let l = uti.to_ascii_lowercase();
-        if l.contains("movie") || l.contains("mpeg-4") || l.contains("quicktime") || l.contains("video") {
-            return true;
-        }
+    if let Some(uti) = att.uti.as_deref()
+        && (contains_ignore_ascii_case(uti, b"movie")
+            || contains_ignore_ascii_case(uti, b"mpeg-4")
+            || contains_ignore_ascii_case(uti, b"quicktime")
+            || contains_ignore_ascii_case(uti, b"video"))
+    {
+        return true;
     }
     if let Some(name) = att.filename.as_deref() {
-        let lower = name.to_ascii_lowercase();
-        return lower.ends_with(".mov")
-            || lower.ends_with(".mp4")
-            || lower.ends_with(".m4v")
-            || lower.ends_with(".webm");
+        return ends_with_ignore_ascii_case(name, b".mov")
+            || ends_with_ignore_ascii_case(name, b".mp4")
+            || ends_with_ignore_ascii_case(name, b".m4v")
+            || ends_with_ignore_ascii_case(name, b".webm");
     }
     false
 }
@@ -459,7 +491,7 @@ pub fn paint_inline_photo(
     let max_h = 300.0f32;
     let mut target_size = vec2(max_w.min(264.0), 186.0);
 
-    let local_path = att.local_path.as_deref().map(PathBuf::from);
+    let local_path = att.local_path.as_deref().map(Path::new);
     let cloud_unavailable = local_path.is_none()
         && (att.has_cloud_asset == Some(false) || att.mmcs_url.is_none());
     if local_path.is_none()
@@ -476,7 +508,7 @@ pub fn paint_inline_photo(
             attachment_guid: att.guid.clone(),
         });
     }
-    let tex_state = match &local_path {
+    let tex_state = match local_path {
         Some(p) => textures.get_or_request(ui.ctx, p, ImageRole::TimelineThumb),
         None => TextureState::Pending,
     };
@@ -592,7 +624,7 @@ pub fn paint_inline_photo(
 
     if resp.clicked {
         if let Some(path) = local_path {
-            state.lightbox_target = Some((msg.guid.clone(), att.guid.clone(), path));
+            state.lightbox_target = Some((msg.guid.clone(), att.guid.clone(), path.to_path_buf()));
             ui.ctx.request_repaint();
         } else {
             backend.send(BackendCommand::DownloadAttachment {
@@ -766,7 +798,7 @@ fn paint_video_card_inner(
     let thumb_path = ready_path
         .as_deref()
         .map(video_thumbnail_path)
-        .filter(|p| path_exists_opt(path_cache.as_deref_mut(), p, now_s));
+        .filter(|p| path_exists_opt(path_cache, p, now_s));
     let tex_state = match &thumb_path {
         Some(p) => textures.get_or_request(ui.ctx, p, ImageRole::TimelineThumb),
         None => TextureState::Pending,
@@ -1154,20 +1186,34 @@ fn layout_single_line_ellipsis(
     if full.size.x <= max_width {
         return full;
     }
-    let chars: Vec<char> = text.chars().collect();
     let mut lo = 0usize;
-    let mut hi = chars.len();
+    let mut hi = text.len();
     let mut best = ui.layout_text("…", style);
+    let mut candidate = String::with_capacity(text.len() + 3);
     while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let mut candidate: String = chars[..mid].iter().collect();
+        let mid = lo + (hi - lo) / 2;
+        let mut cut = mid;
+        while cut > lo && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut == lo {
+            let Some(ch) = text[lo..hi].chars().next() else {
+                break;
+            };
+            cut = lo + ch.len_utf8();
+        }
+        if cut >= hi {
+            break;
+        }
+        candidate.clear();
+        candidate.push_str(&text[..cut]);
         candidate.push('…');
         let layout = ui.layout_text(&candidate, style);
         if layout.size.x <= max_width {
             best = layout;
-            lo = mid;
+            lo = cut;
         } else {
-            hi = mid - 1;
+            hi = cut;
         }
     }
     best
@@ -1487,7 +1533,7 @@ fn paint_audio_waveform_pill_inner(
     let now_s = ui.ctx.time;
     let ready_path = audio_att
         .and_then(|a| a.local_path.as_deref())
-        .map(PathBuf::from)
+        .map(Path::new)
         .filter(|p| path_exists_opt(path_cache, p, now_s));
     let download_progress = audio_att.and_then(|a| state.downloading_attachments.get(&a.guid).copied());
     let is_downloading = ready_path.is_none() && download_progress.is_some();
@@ -1507,7 +1553,14 @@ fn paint_audio_waveform_pill_inner(
         .unwrap_or(14.0);
 
     if audio.advance(&msg.guid, ui.ctx.time, duration_s) {
-        ui.ctx.request_repaint();
+        // Pace waveform progress updates at 30 Hz while visible & focused (4× less GPU work than
+        // 120 Hz), and 2 Hz when unfocused or off-screen solely to detect natural audio EOF.
+        let delay = if ui.ctx.input.focused && pill_rect.intersects(&ui.clip) {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(500)
+        };
+        ui.ctx.request_repaint_after(delay);
     }
     let playing = audio.is_playing(&msg.guid);
     let progress = audio.progress(&msg.guid);
@@ -1575,7 +1628,7 @@ fn paint_audio_waveform_pill_inner(
     );
     if play_resp.clicked && play_interactive {
         let was_playing = audio.is_playing(&msg.guid);
-        if let Some(path) = ready_path.as_deref() {
+        if let Some(path) = ready_path {
             audio.toggle_with_path(&msg.guid, Some(path), ui.ctx.time);
             if !was_playing && audio.is_playing(&msg.guid) && !msg.is_from_me {
                 audio.queue_played_receipt(&msg.chat_id, &msg.guid);
@@ -1598,14 +1651,14 @@ fn paint_audio_waveform_pill_inner(
     }
 
     // Trailing duration or download/availability status label.
-    let trailing_label = if is_downloading {
-        "Downloading…".to_owned()
+    let trailing_label: Cow<'_, str> = if is_downloading {
+        Cow::Borrowed("Downloading…")
     } else if is_unavailable {
-        "Not in iCloud".to_owned()
+        Cow::Borrowed("Not in iCloud")
     } else if let Some(probed) = audio.duration(&msg.guid) {
-        format_duration_secs(probed)
+        Cow::Owned(format_duration_secs(probed))
     } else {
-        text_duration_label.to_owned()
+        Cow::Borrowed(text_duration_label)
     };
     let dur_fg = if msg.is_from_me {
         tokens.outgoing_text_secondary

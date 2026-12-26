@@ -6,8 +6,10 @@
 //! - Unsent tombstones, delivery/read/played/retry receipts, bubble effects & `"↻ Replay"`
 //! - Hover reaction trigger pill, right-click Tapback overlay, and animated 3-dot typing bubble
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
+use std::time::Duration;
 
 use messages_theme::{
     AvatarPainter, BubblePainter, ImageRole, MsgIcon, RichTextPainter, ScreenEffectsEngine,
@@ -299,45 +301,48 @@ fn paint_message_item(
     let mut bubble_pressed = false;
     let mut media_or_card_active = false;
 
-    let image_atts: Vec<_> = item
-        .attachments
-        .iter()
-        .filter(|a| is_image_attachment(a))
-        .collect();
-    let video_atts: Vec<_> = item
-        .attachments
-        .iter()
-        .filter(|a| !is_image_attachment(a) && is_video_attachment(a))
-        .collect();
-    let has_real_media = !image_atts.is_empty() || !video_atts.is_empty();
-    let file_atts: Vec<_> = item
-        .attachments
-        .iter()
-        .filter(|a| {
-            if is_image_attachment(a) || is_video_attachment(a) {
-                return false;
+    let mut image_atts: Vec<&messages_types::StoredAttachment> = Vec::new();
+    let mut video_atts: Vec<&messages_types::StoredAttachment> = Vec::new();
+    let mut file_atts: Vec<&messages_types::StoredAttachment> = Vec::new();
+    if !item.attachments.is_empty() {
+        for att in &item.attachments {
+            if is_image_attachment(att) {
+                image_atts.push(att);
+            } else if is_video_attachment(att) {
+                video_atts.push(att);
+            } else {
+                file_atts.push(att);
             }
+        }
+        let has_real_media = !image_atts.is_empty() || !video_atts.is_empty();
+        if has_real_media && !file_atts.is_empty() {
             // Suppress unpopulated CloudKit `at_0_<guid>` placeholder ghosts when the message
             // already carries a real live APNs photo or video attachment.
-            let is_empty_ghost = a.local_path.is_none()
-                && a.mmcs_url.is_none()
-                && a.filename.is_none()
-                && a.mime_type.is_none()
-                && a.uti.is_none()
-                && a.size.is_none();
-            !(has_real_media && is_empty_ghost)
-        })
-        .collect();
+            file_atts.retain(|a| {
+                !(a.local_path.is_none()
+                    && a.mmcs_url.is_none()
+                    && a.filename.is_none()
+                    && a.mime_type.is_none()
+                    && a.uti.is_none()
+                    && a.size.is_none())
+            });
+        }
+    }
 
     // Check active bubble effect animation timing (`Slam`, `Loud`, `Gentle`, `InvisibleInk`).
+    // Gate expressive transforms on window focus so unfocused bubbles paint at normal 1.0x size
+    // rather than freezing mid-animation when background repaints are suppressed.
     let effect_elapsed_s = ctx
         .bubble_effect_replays
         .get(&item.guid)
         .map(|&started| (ui.ctx.time - started).max(0.0) as f32);
-    let effect_transform = item
-        .effect
-        .as_ref()
-        .and_then(|fx| bubble_effect_transform(fx, effect_elapsed_s, ui.ctx.theme.reduce_motion));
+    let effect_transform = if ui.ctx.input.focused {
+        item.effect
+            .as_ref()
+            .and_then(|fx| bubble_effect_transform(fx, effect_elapsed_s, ui.ctx.theme.reduce_motion))
+    } else {
+        None
+    };
     if effect_transform.is_some() {
         ui.ctx.request_repaint();
     }
@@ -851,6 +856,11 @@ fn paint_message_item(
                     ctx.state.active_tapback_target = Some((item.guid.clone(), brect));
                     ui.ctx.request_repaint();
                 }
+            } else if ui.ctx.input.focused && brect.intersects(&ui.clip) {
+                // Schedule a single one-shot reveal wakeup so stationary mouse hover over a
+                // bubble reveals the reaction pill after 160ms without needing extra pointer jitter.
+                let rem = (0.16 - hovered_for).clamp(0.01, 0.16);
+                ui.ctx.request_repaint_after(Duration::from_secs_f64(rem));
             }
         } else if ctx
             .hover_since
@@ -1012,7 +1022,13 @@ fn paint_reply_quote_card(
     let snippet = match parent {
         Some(p) if p.unsent => "Message unsent".to_owned(),
         Some(p) => {
-            let cleaned = p.text.as_deref().map(|s| s.replace('\u{FFFC}', ""));
+            let cleaned: Option<Cow<'_, str>> = p.text.as_deref().map(|s| {
+                if s.contains('\u{FFFC}') {
+                    Cow::Owned(s.replace('\u{FFFC}', ""))
+                } else {
+                    Cow::Borrowed(s)
+                }
+            });
             let raw = cleaned
                 .as_deref()
                 .map(str::trim)
@@ -1152,12 +1168,14 @@ fn paint_metadata_footer(
     let mut parts: Vec<FooterPart> = Vec::new();
 
     if show_receipt {
-        let (label, color, is_retry) = match item.delivery {
-            DeliveryStatus::Sending => ("Sending…".to_owned(), ctx.tokens.text_tertiary, false),
-            DeliveryStatus::Sent => ("Sent".to_owned(), ctx.tokens.incoming_text_secondary, false),
-            DeliveryStatus::Delivered => {
-                ("Delivered".to_owned(), ctx.tokens.incoming_text_secondary, false)
-            }
+        let (label, color, is_retry): (Cow<'static, str>, Color, bool) = match item.delivery {
+            DeliveryStatus::Sending => (Cow::Borrowed("Sending…"), ctx.tokens.text_tertiary, false),
+            DeliveryStatus::Sent => (Cow::Borrowed("Sent"), ctx.tokens.incoming_text_secondary, false),
+            DeliveryStatus::Delivered => (
+                Cow::Borrowed("Delivered"),
+                ctx.tokens.incoming_text_secondary,
+                false,
+            ),
             DeliveryStatus::Read { timestamp_ns } => {
                 let txt = if ctx.is_group && !item.read_by.is_empty() {
                     let names: Vec<String> = item
@@ -1166,19 +1184,21 @@ fn paint_metadata_footer(
                         .take(2)
                         .map(|u| ctx.state.display_name_for(u))
                         .collect();
-                    format!("Read by {}", names.join(" & "))
+                    Cow::Owned(format!("Read by {}", names.join(" & ")))
                 } else if let Some(ns) = timestamp_ns {
-                    format!("Read {}", format_clock_time(ns / 1_000_000_000))
+                    Cow::Owned(format!("Read {}", format_clock_time(ns / 1_000_000_000)))
                 } else {
-                    "Read".to_owned()
+                    Cow::Borrowed("Read")
                 };
                 (txt, ctx.tokens.incoming_text_secondary, false)
             }
-            DeliveryStatus::Played { .. } => {
-                ("Played".to_owned(), ctx.tokens.incoming_text_secondary, false)
-            }
+            DeliveryStatus::Played { .. } => (
+                Cow::Borrowed("Played"),
+                ctx.tokens.incoming_text_secondary,
+                false,
+            ),
             DeliveryStatus::Failed => (
-                "! Not Delivered — Retry".to_owned(),
+                Cow::Borrowed("! Not Delivered — Retry"),
                 ctx.tokens.destructive_red,
                 true,
             ),
@@ -1198,11 +1218,7 @@ fn paint_metadata_footer(
         let expanded = ctx.state.expanded_edit_guids.contains(&item.guid);
         parts.push(FooterPart {
             kind: FooterKind::EditedToggle,
-            label: if expanded {
-                "Hide Edits".to_owned()
-            } else {
-                "Edited".to_owned()
-            },
+            label: Cow::Borrowed(if expanded { "Hide Edits" } else { "Edited" }),
             color: ctx.tokens.edited_link,
         });
     }
@@ -1214,9 +1230,9 @@ fn paint_metadata_footer(
             .map(effect_display_name)
             .unwrap_or("Effect");
         let label = if ui.ctx.theme.reduce_motion {
-            format!("Sent with {fx_name} · Replay")
+            Cow::Owned(format!("Sent with {fx_name} · Replay"))
         } else {
-            "↻ Replay".to_owned()
+            Cow::Borrowed("↻ Replay")
         };
         parts.push(FooterPart {
             kind: FooterKind::ReplayEffect,
@@ -1241,7 +1257,7 @@ fn paint_metadata_footer(
     };
     let cy = row_rect.center().y;
 
-    for (i, (part, layout)) in parts.into_iter().zip(layouts.into_iter()).enumerate() {
+    for (i, (part, layout)) in parts.into_iter().zip(layouts).enumerate() {
         if i > 0 {
             ui.painter().text(
                 vec2(cur_x, cy - sep_l.size.y * 0.5),
@@ -1295,10 +1311,11 @@ fn paint_metadata_footer(
                 {
                     let now = ui.ctx.time;
                     *ctx.last_effect_origin = Some(bubble_rect);
-                    ctx.bubble_effect_replays.insert(item.guid.clone(), now);
                     if is_screen_effect(&fx) {
                         ctx.effects.trigger(fx.clone(), now);
                         ctx.state.active_screen_effect = Some((fx, now));
+                    } else {
+                        ctx.bubble_effect_replays.insert(item.guid.clone(), now);
                     }
                     ui.ctx.request_repaint();
                 }
@@ -1346,7 +1363,7 @@ fn paint_metadata_footer(
 
 struct FooterPart {
     kind: FooterKind,
-    label: String,
+    label: Cow<'static, str>,
     color: Color,
 }
 
@@ -1493,10 +1510,10 @@ pub fn effect_display_name(fx: &MessageEffect) -> &'static str {
 /// - When the raw text contained `U+FFFC` and becomes empty after stripping + trimming:
 ///   - returns `(None, false)` if the message already has attachments, a balloon, audio, subject, or is unsent
 ///   - returns `(Some("Attachment unavailable"), true)` otherwise so raw `[OBJ]` never renders.
-pub(crate) fn sanitize_display_text(
-    raw_text: Option<&str>,
+pub(crate) fn sanitize_display_text<'a>(
+    raw_text: Option<&'a str>,
     has_other_content: bool,
-) -> (Option<String>, bool) {
+) -> (Option<Cow<'a, str>>, bool) {
     let Some(raw) = raw_text else {
         return (None, false);
     };
@@ -1507,41 +1524,42 @@ pub(crate) fn sanitize_display_text(
             if has_other_content {
                 (None, false)
             } else {
-                (Some("Attachment unavailable".to_owned()), true)
+                (Some(Cow::Borrowed("Attachment unavailable")), true)
             }
         } else {
-            (Some(trimmed.to_owned()), false)
+            (Some(Cow::Owned(trimmed.to_owned())), false)
         }
     } else if raw.is_empty() {
         (None, false)
     } else {
         let is_placeholder = raw == "Attachment unavailable" && !has_other_content;
-        (Some(raw.to_owned()), is_placeholder)
+        (Some(Cow::Borrowed(raw)), is_placeholder)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::sanitize_display_text;
+    use std::borrow::Cow;
 
     #[test]
     fn sanitize_display_text_eliminates_obj_placeholders() {
         assert_eq!(sanitize_display_text(Some("\u{FFFC}"), true), (None, false));
         assert_eq!(
             sanitize_display_text(Some("\u{FFFC}  "), false),
-            (Some("Attachment unavailable".to_owned()), true)
+            (Some(Cow::Borrowed("Attachment unavailable")), true)
         );
         assert_eq!(
             sanitize_display_text(Some("\u{FFFC} Caption text"), true),
-            (Some("Caption text".to_owned()), false)
+            (Some(Cow::Owned("Caption text".to_owned())), false)
         );
         assert_eq!(
             sanitize_display_text(Some("Normal message"), false),
-            (Some("Normal message".to_owned()), false)
+            (Some(Cow::Borrowed("Normal message")), false)
         );
         assert_eq!(
             sanitize_display_text(Some("Attachment unavailable"), false),
-            (Some("Attachment unavailable".to_owned()), true)
+            (Some(Cow::Borrowed("Attachment unavailable")), true)
         );
     }
 }

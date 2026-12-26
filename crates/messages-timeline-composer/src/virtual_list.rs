@@ -9,11 +9,12 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use messages_theme::{BubblePainter, ScreenEffectsEngine, TextureCache};
 use messages_types::{
-    BackendCommand, BackendHandle, ConnectionState, GlassPresets, ParsedBalloon, ReceiptKind,
-    ThemeTokens, TimelineRow, UiState, extract_core_guid,
+    BackendCommand, BackendHandle, ClusterPos, ConnectionState, GlassPresets, MessageEffect,
+    MessageItem, ParsedBalloon, ReceiptKind, ThemeTokens, TimelineRow, UiState, extract_core_guid,
 };
 use rust_glass::animation::{Spring, Tuning};
 use rust_glass::context::Cursor;
@@ -24,7 +25,10 @@ use rust_glass::prelude::{
 };
 use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
 
-use crate::clustering::{build_timeline_rows, vertical_gap_after_cluster};
+use crate::clustering::{
+    build_timeline_rows_at, format_divider_labels, needs_date_divider, same_cluster,
+    vertical_gap_after_cluster,
+};
 use crate::composer::COMPOSER_INPUT_ID;
 use crate::media_cards::{AudioPlaybackState, PathStatusCache};
 use crate::message_row::{MessageRowContext, paint_timeline_row};
@@ -344,14 +348,14 @@ impl HeightIndex {
         self.total_h = acc;
     }
 
-    /// Rebuild using a persistent `(guid, width_bucket, shape_sig) -> height` map without
-    /// allocating an intermediate per-rebuild `HashMap`.
+    /// Rebuild using a persistent `guid -> (width_bucket, shape_sig, height)` map with zero
+    /// per-row `String` allocations on lookup.
     fn reset_with_bucket_cache(
         &mut self,
         rows: &[TimelineRow],
         column_width: f32,
         bucket: u16,
-        measured_cache: &HashMap<(String, u16, u64), f32>,
+        measured_cache: &HashMap<String, (u16, u64, f32)>,
     ) {
         let n = rows.len();
         self.heights.clear();
@@ -371,23 +375,26 @@ impl HeightIndex {
         self.photo_prefix.push(0);
         for (idx, row) in rows.iter().enumerate() {
             let mut preserved_h = None;
-            if let TimelineRow::Message { item, .. } = row {
+            if let TimelineRow::Message {
+                item,
+                cluster,
+                show_sender_label,
+                ..
+            } = row
+            {
                 self.guid_to_index
                     .insert(extract_core_guid(&item.guid).to_ascii_lowercase(), idx);
-                if !measured_cache.is_empty() {
-                    let sig = message_shape_signature(item);
-                    preserved_h = measured_cache
-                        .get(&(item.guid.clone(), bucket, sig))
-                        .copied();
+                if !measured_cache.is_empty()
+                    && let Some(&(b, sig, h)) = measured_cache.get(item.guid.as_str())
+                    && b == bucket
+                    && sig == row_shape_signature(item, *cluster, *show_sender_label)
+                {
+                    preserved_h = Some(h);
                 }
                 if !item.edits.is_empty() && !item.unsent {
                     edited_acc += 1;
                 }
-                photo_acc += item
-                    .attachments
-                    .iter()
-                    .filter(|a| crate::media_cards::is_image_attachment(a))
-                    .count();
+                photo_acc += row_photo_count(item);
             }
             let h = preserved_h
                 .unwrap_or_else(|| estimate_row_height(row, column_width))
@@ -405,6 +412,104 @@ impl HeightIndex {
             self.photo_prefix.push(photo_acc);
         }
         self.total_h = acc;
+    }
+
+    /// Append a single row at the tail in `O(log N)` without rebuilding the Fenwick tree.
+    pub(crate) fn push_row(&mut self, row: &TimelineRow, height: f32) {
+        let idx = self.heights.len();
+        let h = height.max(1.0);
+        let hf = h as f64;
+        self.heights.push(h);
+
+        // Compute exact Fenwick bucket sum for 1-indexed `k = idx + 1` covering `(k - lowbit(k), k]`
+        // by summing disjoint left-sibling buckets (zero floating-point subtraction drift).
+        let k = idx + 1;
+        let low = k & k.wrapping_neg();
+        let stop = k - low;
+        let mut bucket_sum = hf;
+        let mut j = k - 1;
+        while j > stop {
+            bucket_sum += self.bit[j];
+            j &= j - 1;
+        }
+        if self.bit.is_empty() {
+            self.bit.push(0.0);
+        }
+        self.bit.push(bucket_sum);
+        self.total_h += hf;
+
+        let mut edited_acc = self.edited_prefix.last().copied().unwrap_or(0);
+        let mut photo_acc = self.photo_prefix.last().copied().unwrap_or(0);
+        if self.edited_prefix.is_empty() {
+            self.edited_prefix.push(0);
+        }
+        if self.photo_prefix.is_empty() {
+            self.photo_prefix.push(0);
+        }
+        if let TimelineRow::Message { item, .. } = row {
+            self.guid_to_index
+                .insert(extract_core_guid(&item.guid).to_ascii_lowercase(), idx);
+            if !item.edits.is_empty() && !item.unsent {
+                edited_acc += 1;
+            }
+            photo_acc += row_photo_count(item);
+        }
+        self.edited_prefix.push(edited_acc);
+        self.photo_prefix.push(photo_acc);
+    }
+
+    /// Remove the tail row in `O(log N)` with exact `total_h` recomputation (zero float drift).
+    pub(crate) fn pop_row(&mut self, popped_row: Option<&TimelineRow>) {
+        let Some(idx) = self.heights.len().checked_sub(1) else {
+            return;
+        };
+        self.heights.pop();
+        self.bit.pop();
+        self.edited_prefix.pop();
+        self.photo_prefix.pop();
+        if let Some(TimelineRow::Message { item, .. }) = popped_row {
+            let core = extract_core_guid(&item.guid);
+            let remove_key = lookup_guid_index(&self.guid_to_index, core) == Some(idx);
+            if remove_key {
+                self.guid_to_index.remove(&core.to_ascii_lowercase());
+            }
+        }
+        self.total_h = self.prefix_sum_f64(self.heights.len());
+    }
+
+    /// Adjust `edited_prefix` and `photo_prefix` suffixes after an in-place message update at `idx`.
+    pub(crate) fn adjust_counters(
+        &mut self,
+        idx: usize,
+        old_edited: usize,
+        new_edited: usize,
+        old_photos: usize,
+        new_photos: usize,
+    ) {
+        let start = idx + 1;
+        if old_edited != new_edited && start < self.edited_prefix.len() {
+            let delta = new_edited as isize - old_edited as isize;
+            for v in &mut self.edited_prefix[start..] {
+                *v = v.saturating_add_signed(delta);
+            }
+        }
+        if old_photos != new_photos && start < self.photo_prefix.len() {
+            let delta = new_photos as isize - old_photos as isize;
+            for v in &mut self.photo_prefix[start..] {
+                *v = v.saturating_add_signed(delta);
+            }
+        }
+    }
+
+    #[inline]
+    fn prefix_sum_f64(&self, idx: usize) -> f64 {
+        let mut i = idx.min(self.heights.len());
+        let mut sum = 0.0f64;
+        while i > 0 {
+            sum += self.bit[i];
+            i &= i - 1;
+        }
+        sum
     }
 
     /// Number of edited messages strictly before row `idx` (`O(1)`).
@@ -434,13 +539,7 @@ impl HeightIndex {
 
     /// Top Y offset of row `idx` in content coordinates (`O(log N)`).
     pub fn row_top(&self, idx: usize) -> f32 {
-        let mut i = idx.min(self.heights.len());
-        let mut sum = 0.0f64;
-        while i > 0 {
-            sum += self.bit[i];
-            i &= i - 1;
-        }
-        sum as f32
+        self.prefix_sum_f64(idx) as f32
     }
 
     /// Cached height of row `idx` (`O(1)`).
@@ -448,11 +547,10 @@ impl HeightIndex {
         self.heights.get(idx).copied().unwrap_or(0.0)
     }
 
-    /// Look up the row index for a message GUID (case-insensitive, stripping Apple reply prefixes).
+    /// Look up the row index for a message GUID (case-insensitive, stripping Apple reply prefixes,
+    /// zero heap allocations for standard UUIDs).
     pub fn index_of_guid(&self, guid: &str) -> Option<usize> {
-        self.guid_to_index
-            .get(&extract_core_guid(guid).to_ascii_lowercase())
-            .copied()
+        lookup_guid_index(&self.guid_to_index, extract_core_guid(guid))
     }
 
     /// Largest `pos` in `0..=n` with `prefix(pos) < target` (`O(log N)` binary lifting).
@@ -616,26 +714,120 @@ fn column_width_bucket(column_width: f32) -> u16 {
     (column_width.max(0.0) / 4.0).round() as u16
 }
 
-/// Compact shape signature for a [`MessageItem`] so measured-height cache entries are
-/// automatically invalidated if an off-screen message is edited, unsent, or receives reactions.
+/// Zero-allocation case-insensitive GUID lookup using a stack buffer for standard GUID lengths.
 #[inline]
-fn message_shape_signature(item: &messages_types::MessageItem) -> u64 {
+fn lookup_guid_index(map: &HashMap<String, usize>, core: &str) -> Option<usize> {
+    let bytes = core.as_bytes();
+    if bytes.len() <= 96 {
+        let mut buf = [0u8; 96];
+        for (dst, &b) in buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        if let Ok(key) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return map.get(key).copied();
+        }
+    }
+    map.get(&core.to_ascii_lowercase()).copied()
+}
+
+#[inline]
+fn row_photo_count(item: &MessageItem) -> usize {
+    item.attachments
+        .iter()
+        .filter(|a| crate::media_cards::is_image_attachment(a))
+        .count()
+}
+
+/// Compact shape signature for a message row so measured-height cache entries automatically
+/// invalidate when a message is edited, unsent, re-clustered, or receives reactions.
+#[inline]
+fn row_shape_signature(
+    item: &MessageItem,
+    cluster: ClusterPos,
+    show_sender_label: bool,
+) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |acc: &mut u64, v: u64| {
         *acc ^= v;
         *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
     };
+    let cluster_tag = match cluster {
+        ClusterPos::Solo => 0,
+        ClusterPos::First => 1,
+        ClusterPos::Middle => 2,
+        ClusterPos::Last => 3,
+    };
+    mix(&mut h, cluster_tag);
+    mix(&mut h, u64::from(show_sender_label));
     mix(&mut h, u64::from(item.unsent));
     mix(&mut h, u64::from(item.is_audio_message));
     mix(&mut h, u64::from(item.reply_to_guid.is_some()));
     mix(&mut h, u64::from(item.effect.is_some()));
     mix(&mut h, u64::from(item.balloon.is_some()));
     mix(&mut h, item.text.as_ref().map_or(0, |s| s.len() as u64));
+    if let Some(s) = item.text.as_deref() {
+        let b = s.as_bytes();
+        for &byte in b.iter().take(16) {
+            mix(&mut h, u64::from(byte));
+        }
+        if b.len() > 16 {
+            for &byte in b[b.len() - 16..].iter() {
+                mix(&mut h, u64::from(byte));
+            }
+        }
+    }
+    mix(&mut h, item.rich_runs.len() as u64);
     mix(&mut h, item.subject.as_ref().map_or(0, |s| s.len() as u64));
     mix(&mut h, item.edits.len() as u64);
     mix(&mut h, item.active_reactions.len() as u64);
     mix(&mut h, item.attachments.len() as u64);
+    let downloaded_atts = item
+        .attachments
+        .iter()
+        .filter(|a| a.local_path.is_some())
+        .count();
+    mix(&mut h, downloaded_atts as u64);
     h
+}
+
+/// Returns `true` when two [`MessageItem`]s share every field that affects date dividers or
+/// bubble clustering (`guid`, `timestamp_ns`, `is_from_me`, `sender`, `unsent`, `reply_to_guid`).
+#[inline]
+fn message_structural_eq(a: &MessageItem, b: &MessageItem) -> bool {
+    a.guid == b.guid
+        && a.timestamp_ns == b.timestamp_ns
+        && a.is_from_me == b.is_from_me
+        && a.sender == b.sender
+        && a.unsent == b.unsent
+        && a.reply_to_guid == b.reply_to_guid
+}
+
+/// Returns `true` when two structurally identical [`MessageItem`]s also have identical rendered
+/// content and metadata (text, attachments, reactions, edits, delivery status, etc.).
+#[inline]
+fn message_metadata_eq(a: &MessageItem, b: &MessageItem) -> bool {
+    let peaks_eq = match (&a.audio_peaks, &b.audio_peaks) {
+        (None, None) => true,
+        (Some(pa), Some(pb)) => {
+            pa.len() == pb.len() && pa.iter().zip(pb).all(|(x, y)| x.to_bits() == y.to_bits())
+        }
+        _ => false,
+    };
+    a.chat_id == b.chat_id
+        && a.text == b.text
+        && a.subject == b.subject
+        && a.rich_runs == b.rich_runs
+        && a.verified_pq3 == b.verified_pq3
+        && a.effect == b.effect
+        && a.is_audio_message == b.is_audio_message
+        && peaks_eq
+        && a.attachments == b.attachments
+        && a.balloon == b.balloon
+        && a.link_preview_image_path == b.link_preview_image_path
+        && a.active_reactions == b.active_reactions
+        && a.edits == b.edits
+        && a.delivery == b.delivery
+        && a.read_by == b.read_by
 }
 
 /// Persistent UI controller state for the virtualized message timeline.
@@ -643,11 +835,17 @@ fn message_shape_signature(item: &messages_types::MessageItem) -> u64 {
 pub struct TimelineState {
     pub index: HeightIndex,
     rows: Vec<TimelineRow>,
+    /// Mapping from `messages[msg_idx]` -> `rows[row_idx]` enabling O(1)/O(log N) incremental
+    /// typing toggles, tail appends, and in-place delivery/reaction/edit updates.
+    msg_row_indices: Vec<usize>,
     active_chat_id: Option<String>,
     last_message_count: usize,
+    last_is_group: bool,
     last_typers_key: String,
     last_column_w: f32,
-    last_content_fingerprint: u64,
+    last_msg_fingerprint: u64,
+    last_typers_fingerprint: u64,
+    last_divider_day: u64,
     last_total_content_h: f32,
     last_max_scroll: f32,
     last_rendered_scroll_y: f32,
@@ -666,8 +864,8 @@ pub struct TimelineState {
     jump_is_continuation: bool,
     /// Number of full `build_timeline_rows` rebuilds executed (diagnostic/test metric).
     rebuild_count: u64,
-    /// Persistent measured heights `(msg_guid, width_bucket, shape_sig) -> actual_h`.
-    measured_heights: HashMap<(String, u16, u64), f32>,
+    /// Persistent measured heights `msg_guid -> (width_bucket, shape_sig, actual_h)`.
+    measured_heights: HashMap<String, (u16, u64, f32)>,
     /// Reused per-frame scratch buffer for `(row_idx, screen_y_before, actual_h)` updates.
     measured_scratch: Vec<(usize, f32, f32)>,
     /// Bounded TTL cache for local attachment path existence (0 syscalls during scroll).
@@ -812,55 +1010,64 @@ impl TimelineState {
         column_width: f32,
         ctx: Option<&mut rust_glass::prelude::Context>,
     ) {
+        let now_unix_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_798_062_120);
+        self.sync_rows_at(state, column_width, ctx, now_unix_s);
+    }
+
+    /// Deterministic variant of [`Self::sync_rows`] anchored at `now_unix_s` (handles midnight
+    /// `"Today"`/`"Yesterday"` rollover cleanly and enables exact unit testing).
+    fn sync_rows_at(
+        &mut self,
+        state: &UiState,
+        column_width: f32,
+        ctx: Option<&mut rust_glass::prelude::Context>,
+        now_unix_s: u64,
+    ) {
         let chat_id = state.selected_chat_id.as_deref();
         let chat_changed = self.active_chat_id.as_deref() != chat_id;
+        let now_day = now_unix_s / 86_400;
+        let day_changed = self.last_divider_day != now_day;
 
         let active_chat = state.active_chat();
+        let is_group = active_chat.is_some_and(|c| c.is_group);
         let messages = state.active_messages();
         let raw_typers = chat_id.and_then(|cid| state.active_typers.get(cid));
         let has_typers = raw_typers.is_some_and(|v| !v.is_empty());
 
         let width_changed = (self.last_column_w - column_width).abs() > 2.0;
 
-        // Lightweight O(1)+tail fingerprint so huge chats (10k–100k+ messages)
-        // never rebuild all `TimelineRow`s every frame at 120 Hz.
-        // Mixing only the active chat's per-chat revision catches older-history mutations
-        // (>128 messages back) in this chat while ignoring unrelated background-chat events.
-        let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+        // Separate message fingerprint from typing-indicator fingerprint so typing toggles
+        // always take the O(1)/O(log N) fast path without touching message rows.
+        let mut msg_fp: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, v: u64| {
             *h ^= v;
             *h = h.wrapping_mul(0x0000_0100_0000_01b3);
         };
         let active_chat_rev = chat_id.map_or(0, |cid| state.chat_revision(cid));
-        mix(&mut fp, active_chat_rev);
-        mix(&mut fp, messages.len() as u64);
+        mix(&mut msg_fp, active_chat_rev);
+        mix(&mut msg_fp, messages.len() as u64);
         if let Some(c) = active_chat {
-            mix(&mut fp, u64::from(c.is_group));
-            mix(&mut fp, c.display_title.len() as u64);
-        }
-        if let Some(entries) = raw_typers {
-            for (s, _) in entries {
-                mix(&mut fp, b'|' as u64);
-                for b in s.bytes() {
-                    mix(&mut fp, u64::from(b));
-                }
-            }
+            mix(&mut msg_fp, u64::from(c.is_group));
+            mix(&mut msg_fp, c.display_title.len() as u64);
         }
         // Sample first message + last 128 messages (covers direct mutations in tests/QA as well).
         let sample_start = messages.len().saturating_sub(128);
         let first_iter = if sample_start > 0 { &messages[..1] } else { &messages[..0] };
         for m in first_iter.iter().chain(messages[sample_start..].iter()) {
-            mix(&mut fp, m.timestamp_ns.unwrap_or(0));
-            mix(&mut fp, u64::from(m.is_from_me));
-            mix(&mut fp, u64::from(m.unsent));
-            mix(&mut fp, m.text.as_ref().map_or(0, |s| s.len() as u64));
-            mix(&mut fp, m.edits.len() as u64);
-            mix(&mut fp, m.active_reactions.len() as u64);
-            mix(&mut fp, m.read_by.len() as u64);
-            mix(&mut fp, m.attachments.len() as u64);
+            mix(&mut msg_fp, m.timestamp_ns.unwrap_or(0));
+            mix(&mut msg_fp, u64::from(m.is_from_me));
+            mix(&mut msg_fp, u64::from(m.unsent));
+            mix(&mut msg_fp, m.text.as_ref().map_or(0, |s| s.len() as u64));
+            mix(&mut msg_fp, m.edits.len() as u64);
+            mix(&mut msg_fp, m.active_reactions.len() as u64);
+            mix(&mut msg_fp, m.read_by.len() as u64);
+            mix(&mut msg_fp, m.attachments.len() as u64);
             for a in &m.attachments {
-                mix(&mut fp, u64::from(a.local_path.is_some()));
-                mix(&mut fp, u64::from(a.has_cloud_asset == Some(false)));
+                mix(&mut msg_fp, u64::from(a.local_path.is_some()));
+                mix(&mut msg_fp, u64::from(a.has_cloud_asset == Some(false)));
             }
             let deliv_tag = match m.delivery {
                 messages_types::DeliveryStatus::Sending => 1,
@@ -870,13 +1077,28 @@ impl TimelineState {
                 messages_types::DeliveryStatus::Played { .. } => 5,
                 messages_types::DeliveryStatus::Failed => 6,
             };
-            mix(&mut fp, deliv_tag);
+            mix(&mut msg_fp, deliv_tag);
             for b in m.guid.bytes().take(8) {
-                mix(&mut fp, u64::from(b));
+                mix(&mut msg_fp, u64::from(b));
             }
         }
 
-        if !chat_changed && fp == self.last_content_fingerprint && !width_changed {
+        let mut typers_fp: u64 = 0xcbf2_9ce4_8422_2325;
+        if let Some(entries) = raw_typers {
+            for (s, _) in entries {
+                mix(&mut typers_fp, b'|' as u64);
+                for b in s.bytes() {
+                    mix(&mut typers_fp, u64::from(b));
+                }
+            }
+        }
+
+        if !chat_changed
+            && !day_changed
+            && msg_fp == self.last_msg_fingerprint
+            && typers_fp == self.last_typers_fingerprint
+            && !width_changed
+        {
             return;
         }
 
@@ -908,10 +1130,14 @@ impl TimelineState {
             self.hover_since = None;
             self.drag_reply.cancel();
             self.last_message_count = messages.len();
+            self.last_is_group = is_group;
             self.last_typers_key = typers_key;
             self.last_column_w = column_width;
-            self.last_content_fingerprint = fp;
-            self.rows = build_timeline_rows(active_chat, messages, &typers);
+            self.last_msg_fingerprint = msg_fp;
+            self.last_typers_fingerprint = typers_fp;
+            self.last_divider_day = now_day;
+            self.rows = build_timeline_rows_at(active_chat, messages, &typers, now_unix_s);
+            self.rebuild_msg_row_indices();
             self.rebuild_count = self.rebuild_count.wrapping_add(1);
             self.refresh_last_outgoing_guid();
             self.index
@@ -919,16 +1145,58 @@ impl TimelineState {
             return;
         }
 
-        self.last_content_fingerprint = fp;
+        // Fast Path 1: Typing-indicator-only change (O(log N), zero message clones, zero rebuilds).
+        if !width_changed && !day_changed && msg_fp == self.last_msg_fingerprint {
+            self.sync_trailing_typing_row(typers, column_width);
+            let typers_changed = typers_key != self.last_typers_key;
+            self.last_typers_key = typers_key;
+            self.last_typers_fingerprint = typers_fp;
+            if typers_changed && self.pinned_to_bottom {
+                self.pending_scroll_to_bottom = true;
+            }
+            return;
+        }
 
         let prev_msg_count = self.last_message_count;
         let msg_grew = messages.len() > prev_msg_count;
         let msg_changed = messages.len() != prev_msg_count;
         let typers_changed = typers_key != self.last_typers_key;
 
-        // Always rebuild lightweight row wrappers so edits/reactions/delivery status stay live,
-        // while preserving refined heights when structure & width are unchanged!
-        let new_rows = build_timeline_rows(active_chat, messages, &typers);
+        // Fast Path 2: Incremental tail append and/or in-place metadata updates (delivery receipts,
+        // Tapbacks, edits, downloaded attachments) without cloning the entire chat history or
+        // rebuilding the Fenwick tree & GUID map. Skipped on UTC day rollover so "Today"/"Yesterday"
+        // dividers stay accurate across midnight.
+        if !width_changed
+            && !day_changed
+            && is_group == self.last_is_group
+            && prev_msg_count > 0
+            && messages.len() >= prev_msg_count
+            && messages.len() - prev_msg_count <= 64
+            && self.msg_row_indices.len() == prev_msg_count
+            && self.try_apply_incremental_sync(
+                messages,
+                is_group,
+                &typers,
+                typers_changed,
+                column_width,
+                bucket,
+                now_unix_s,
+            )
+        {
+            self.last_msg_fingerprint = msg_fp;
+            self.last_typers_fingerprint = typers_fp;
+            self.last_message_count = messages.len();
+            self.last_typers_key = typers_key;
+            self.apply_post_sync_scroll(msg_grew, prev_msg_count, messages, typers_changed);
+            return;
+        }
+
+        self.last_msg_fingerprint = msg_fp;
+        self.last_typers_fingerprint = typers_fp;
+        self.last_divider_day = now_day;
+
+        // Full rebuild fallback (initial population, history reload, unsend/delete, reorder, resize, or day rollover).
+        let new_rows = build_timeline_rows_at(active_chat, messages, &typers, now_unix_s);
         self.rebuild_count = self.rebuild_count.wrapping_add(1);
         let guid_order_changed = new_rows.len() == self.rows.len()
             && new_rows.iter().zip(self.rows.iter()).any(|(a, b)| match (a, b) {
@@ -948,9 +1216,12 @@ impl TimelineState {
             || width_changed
             || guid_order_changed;
 
+        self.rows = new_rows;
+        self.rebuild_msg_row_indices();
+        self.refresh_last_outgoing_guid();
+        self.last_is_group = is_group;
+
         if structural_change {
-            self.rows = new_rows;
-            self.refresh_last_outgoing_guid();
             if width_changed {
                 self.fling_anchor_bias = 0.0;
             }
@@ -959,27 +1230,233 @@ impl TimelineState {
             self.last_message_count = messages.len();
             self.last_typers_key = typers_key;
             self.last_column_w = column_width;
+            self.apply_post_sync_scroll(msg_grew, prev_msg_count, messages, typers_changed);
+        }
+    }
 
-            if msg_grew {
-                if self.pinned_to_bottom {
-                    self.pending_scroll_to_bottom = true;
+    fn apply_post_sync_scroll(
+        &mut self,
+        msg_grew: bool,
+        prev_msg_count: usize,
+        messages: &[MessageItem],
+        typers_changed: bool,
+    ) {
+        if msg_grew {
+            if self.pinned_to_bottom {
+                self.pending_scroll_to_bottom = true;
+            } else {
+                let added = messages.len().saturating_sub(prev_msg_count);
+                let latest_is_mine = messages.last().is_some_and(|m| m.is_from_me);
+                if latest_is_mine {
+                    self.scroll_to_bottom();
                 } else {
-                    let added = messages.len().saturating_sub(prev_msg_count);
-                    let latest_is_mine = messages.last().is_some_and(|m| m.is_from_me);
-                    if latest_is_mine {
-                        self.scroll_to_bottom();
-                    } else {
-                        self.unread_while_scrolled_up =
-                            self.unread_while_scrolled_up.saturating_add(added);
+                    self.unread_while_scrolled_up =
+                        self.unread_while_scrolled_up.saturating_add(added);
+                }
+            }
+        } else if typers_changed && self.pinned_to_bottom {
+            self.pending_scroll_to_bottom = true;
+        }
+    }
+
+    fn rebuild_msg_row_indices(&mut self) {
+        self.msg_row_indices.clear();
+        for (idx, row) in self.rows.iter().enumerate() {
+            if matches!(row, TimelineRow::Message { .. }) {
+                self.msg_row_indices.push(idx);
+            }
+        }
+    }
+
+    fn sync_trailing_typing_row(&mut self, typers: Vec<String>, column_width: f32) {
+        if matches!(self.rows.last(), Some(TimelineRow::TypingIndicator { .. })) {
+            let popped = self.rows.pop();
+            self.index.pop_row(popped.as_ref());
+        }
+        if !typers.is_empty() {
+            let row = TimelineRow::TypingIndicator { senders: typers };
+            let h = estimate_row_height(&row, column_width);
+            self.index.push_row(&row, h);
+            self.rows.push(row);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_apply_incremental_sync(
+        &mut self,
+        messages: &[MessageItem],
+        is_group: bool,
+        typers: &[String],
+        typers_changed: bool,
+        column_width: f32,
+        bucket: u16,
+        now_unix_s: u64,
+    ) -> bool {
+        let prev_count = self.msg_row_indices.len();
+        let mut changed_indices: Vec<usize> = Vec::new();
+        for (msg_idx, &row_idx) in self.msg_row_indices.iter().enumerate() {
+            let Some(TimelineRow::Message { item: existing, .. }) = self.rows.get(row_idx) else {
+                return false;
+            };
+            let next_msg = &messages[msg_idx];
+            if !message_structural_eq(existing, next_msg) {
+                return false;
+            }
+            if !message_metadata_eq(existing, next_msg) {
+                changed_indices.push(msg_idx);
+                if changed_indices.len() > 64 {
+                    return false;
+                }
+            }
+        }
+
+        let need_typing_sync = messages.len() > prev_count || typers_changed;
+        if need_typing_sync && matches!(self.rows.last(), Some(TimelineRow::TypingIndicator { .. })) {
+            let popped = self.rows.pop();
+            self.index.pop_row(popped.as_ref());
+        }
+
+        // 1. Apply in-place metadata updates (delivery receipts, reactions, edits, attachment paths).
+        // Leave `self.index` heights untouched here so `paint_timeline` measures any actual delta
+        // with proper viewport scroll-anchor compensation (preventing permanent jump on off-screen
+        // reactions/downloads or transient 1-frame jump when pinned to bottom).
+        for msg_idx in changed_indices {
+            let row_idx = self.msg_row_indices[msg_idx];
+            let new_msg = &messages[msg_idx];
+            let (old_edited, new_edited, old_photos, new_photos) = {
+                let TimelineRow::Message { item, .. } = &mut self.rows[row_idx] else {
+                    continue;
+                };
+                let old_ed = usize::from(!item.edits.is_empty() && !item.unsent);
+                let old_ph = row_photo_count(item);
+
+                *item = new_msg.clone();
+
+                let new_ed = usize::from(!item.edits.is_empty() && !item.unsent);
+                let new_ph = row_photo_count(item);
+                (old_ed, new_ed, old_ph, new_ph)
+            };
+            self.index
+                .adjust_counters(row_idx, old_edited, new_edited, old_photos, new_photos);
+        }
+
+        // 2. Append newly arrived tail messages, updating the previous last message's cluster edge.
+        if messages.len() > prev_count {
+            let prev_last = prev_count - 1;
+            let prev_row_idx = self.msg_row_indices[prev_last];
+            let div_after_prev =
+                needs_date_divider(messages[prev_last].timestamp_ns, messages[prev_count].timestamp_ns);
+            if !div_after_prev && same_cluster(&messages[prev_last], &messages[prev_count]) {
+                let mut cluster_update: Option<(u64, u64, f32)> = None;
+                if let TimelineRow::Message {
+                    item,
+                    cluster,
+                    show_sender_label,
+                    show_avatar,
+                } = &mut self.rows[prev_row_idx]
+                {
+                    let old_cluster = *cluster;
+                    let new_cluster = match old_cluster {
+                        ClusterPos::Solo => ClusterPos::First,
+                        ClusterPos::Last => ClusterPos::Middle,
+                        other => other,
+                    };
+                    if new_cluster != old_cluster {
+                        let old_sig = row_shape_signature(item, old_cluster, *show_sender_label);
+                        *cluster = new_cluster;
+                        *show_avatar = false;
+                        let new_sig = row_shape_signature(item, new_cluster, *show_sender_label);
+                        let gap_delta = vertical_gap_after_cluster(new_cluster)
+                            - vertical_gap_after_cluster(old_cluster);
+                        cluster_update = Some((old_sig, new_sig, gap_delta));
                     }
                 }
-            } else if typers_changed && self.pinned_to_bottom {
-                self.pending_scroll_to_bottom = true;
+                if let Some((old_sig, new_sig, gap_delta)) = cluster_update
+                    && gap_delta.abs() > 0.01
+                {
+                    let cur_h = self.index.row_height(prev_row_idx);
+                    let updated_h = (cur_h + gap_delta).max(1.0);
+                    let _ = self.index.update_height(prev_row_idx, updated_h);
+                    // Refresh cached measured height signature in place so subsequent chat switches
+                    // retain the exact measured height instead of falling back to an estimate.
+                    if let Some(entry) =
+                        self.measured_heights.get_mut(messages[prev_last].guid.as_str())
+                        && entry.0 == bucket
+                        && entry.1 == old_sig
+                    {
+                        entry.1 = new_sig;
+                        entry.2 = updated_h;
+                    }
+                }
             }
-        } else {
-            self.rows = new_rows;
-            self.refresh_last_outgoing_guid();
+
+            for j in prev_count..messages.len() {
+                let msg = &messages[j];
+                let div_curr = needs_date_divider(messages[j - 1].timestamp_ns, msg.timestamp_ns);
+                if div_curr
+                    && let Some(ts_ns) = msg.timestamp_ns
+                {
+                    let (label_bold, label_time) = format_divider_labels(ts_ns, now_unix_s);
+                    let div_row = TimelineRow::DateDivider {
+                        label_bold,
+                        label_time,
+                    };
+                    let dh = estimate_row_height(&div_row, column_width);
+                    self.index.push_row(&div_row, dh);
+                    self.rows.push(div_row);
+                }
+
+                let div_next = j + 1 < messages.len()
+                    && needs_date_divider(msg.timestamp_ns, messages[j + 1].timestamp_ns);
+                let prev_linked = !div_curr && same_cluster(&messages[j - 1], msg);
+                let next_linked =
+                    j + 1 < messages.len() && !div_next && same_cluster(msg, &messages[j + 1]);
+                let cluster = match (prev_linked, next_linked) {
+                    (false, false) => ClusterPos::Solo,
+                    (false, true) => ClusterPos::First,
+                    (true, true) => ClusterPos::Middle,
+                    (true, false) => ClusterPos::Last,
+                };
+                let show_sender_label = is_group
+                    && !msg.is_from_me
+                    && !msg.unsent
+                    && matches!(cluster, ClusterPos::Solo | ClusterPos::First);
+                let show_avatar = is_group
+                    && !msg.is_from_me
+                    && !msg.unsent
+                    && matches!(cluster, ClusterPos::Solo | ClusterPos::Last);
+
+                let row = TimelineRow::Message {
+                    item: msg.clone(),
+                    cluster,
+                    show_sender_label,
+                    show_avatar,
+                };
+                let sig = row_shape_signature(msg, cluster, show_sender_label);
+                let h = self
+                    .measured_heights
+                    .get(msg.guid.as_str())
+                    .and_then(|&(b, s, ch)| (b == bucket && s == sig).then_some(ch))
+                    .unwrap_or_else(|| estimate_row_height(&row, column_width));
+                let row_idx = self.rows.len();
+                self.index.push_row(&row, h);
+                self.rows.push(row);
+                self.msg_row_indices.push(row_idx);
+            }
         }
+
+        // 3. Re-append trailing typing indicator if active and touched.
+        if need_typing_sync && !typers.is_empty() {
+            let row = TimelineRow::TypingIndicator {
+                senders: typers.to_vec(),
+            };
+            let h = estimate_row_height(&row, column_width);
+            self.index.push_row(&row, h);
+            self.rows.push(row);
+        }
+
+        self.refresh_last_outgoing_guid();
+        true
     }
 
     fn refresh_last_outgoing_guid(&mut self) {
@@ -1134,8 +1611,13 @@ pub fn paint_timeline(
     // so bubble offsets and reply badge feedback update with zero 1-frame lag.
     timeline.drag_reply.update(ui, state);
 
-    // Check Slam camera-shake offset for active bubble slam replays.
-    let shake_y = compute_slam_shake(timeline, now_s, ui.ctx.theme.reduce_motion);
+    // Check Slam camera-shake offset strictly for active `MessageEffect::Slam` replays while focused.
+    let shake_y = compute_slam_shake(
+        timeline,
+        now_s,
+        ui.ctx.theme.reduce_motion,
+        ui.ctx.input.focused,
+    );
     if shake_y.abs() > 0.01 {
         ui.ctx.request_repaint();
     }
@@ -1356,20 +1838,27 @@ pub fn paint_timeline(
                     let (changed, delta) = timeline.index.update_height(row_idx, actual_h);
                     if changed {
                         any_height_changed = true;
-                        if let Some(TimelineRow::Message { item, .. }) = timeline.rows.get(row_idx)
+                        if let Some(TimelineRow::Message {
+                            item,
+                            cluster,
+                            show_sender_label,
+                            ..
+                        }) = timeline.rows.get(row_idx)
                         {
-                            if timeline.measured_heights.len() >= MEASURED_HEIGHT_CACHE_LIMIT {
+                            if timeline.measured_heights.len() >= MEASURED_HEIGHT_CACHE_LIMIT
+                                && !timeline.measured_heights.contains_key(item.guid.as_str())
+                            {
                                 timeline
                                     .measured_heights
-                                    .retain(|(_, b, _), _| *b == width_bucket);
+                                    .retain(|_, (b, _, _)| *b == width_bucket);
                                 if timeline.measured_heights.len() >= MEASURED_HEIGHT_CACHE_LIMIT {
                                     timeline.measured_heights.clear();
                                 }
                             }
-                            let sig = message_shape_signature(item);
+                            let sig = row_shape_signature(item, *cluster, *show_sender_label);
                             timeline
                                 .measured_heights
-                                .insert((item.guid.clone(), width_bucket, sig), actual_h);
+                                .insert(item.guid.clone(), (width_bucket, sig, actual_h));
                         }
                         // Preserve viewport stability when a row above the visible top refines height.
                         if y_before < stage_shifted.min.y && !timeline.pinned_to_bottom {
@@ -1535,13 +2024,32 @@ fn scroll_offset_in_stage(ui: &mut Ui, stage_rect: Rect) -> f32 {
     y
 }
 
-/// Compute damped vertical camera shake for active `MessageEffect::Slam` replays.
-fn compute_slam_shake(timeline: &TimelineState, now_s: f64, reduce_motion: bool) -> f32 {
-    if reduce_motion {
+/// Compute damped vertical camera shake strictly for active `MessageEffect::Slam` replays.
+fn compute_slam_shake(
+    timeline: &TimelineState,
+    now_s: f64,
+    reduce_motion: bool,
+    focused: bool,
+) -> f32 {
+    if reduce_motion || !focused || timeline.bubble_effect_replays.is_empty() {
         return 0.0;
     }
     let mut best = 0.0f32;
-    for &started in timeline.bubble_effect_replays.values() {
+    for (guid, &started) in &timeline.bubble_effect_replays {
+        let is_slam = timeline
+            .index
+            .index_of_guid(guid)
+            .and_then(|idx| timeline.rows.get(idx))
+            .is_some_and(|row| {
+                matches!(
+                    row,
+                    TimelineRow::Message { item, .. }
+                        if matches!(item.effect, Some(MessageEffect::Slam))
+                )
+            });
+        if !is_slam {
+            continue;
+        }
         let elapsed = (now_s - started) as f32;
         if (0.12..0.52).contains(&elapsed) {
             let t = elapsed - 0.12;
@@ -3318,6 +3826,602 @@ mod tests {
         assert!(
             (delta_f - 60.0).abs() <= 4.0,
             "small upward wheel after pending bottom snap must travel ~60pt without stale continuation teleport (got {delta_f:.1}pt)"
+        );
+    }
+
+    fn test_msg(guid: &str, is_from_me: bool, ts_ns: u64, text: &str) -> MessageItem {
+        MessageItem {
+            guid: guid.to_owned(),
+            chat_id: "chat:test".to_owned(),
+            sender: if is_from_me {
+                "mailto:me@example.com".to_owned()
+            } else {
+                "mailto:peer@example.com".to_owned()
+            },
+            is_from_me,
+            text: Some(text.to_owned()),
+            subject: None,
+            rich_runs: Vec::new(),
+            timestamp_ns: Some(ts_ns),
+            verified_pq3: true,
+            reply_to_guid: None,
+            effect: None,
+            is_audio_message: false,
+            audio_peaks: None,
+            attachments: Vec::new(),
+            balloon: None,
+            link_preview_image_path: None,
+            active_reactions: Vec::new(),
+            edits: Vec::new(),
+            unsent: false,
+            delivery: messages_types::DeliveryStatus::Delivered,
+            read_by: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fenwick_push_pop_matches_naive_prefix_without_float_drift() {
+        let base_ns = 1_798_000_000_000_000_000u64;
+        let mut idx = HeightIndex::default();
+        let mut ref_heights: Vec<f32> = Vec::new();
+        let mut ref_edited: Vec<usize> = Vec::new();
+        let mut ref_photos: Vec<usize> = Vec::new();
+
+        let make_row = |i: usize, edited: bool, photos: usize| -> TimelineRow {
+            let mut m = test_msg(&format!("FP-{i}"), false, base_ns + i as u64 * 1_000_000_000, "hi");
+            if edited {
+                m.edits.push(messages_types::StoredEdit {
+                    part_index: 0,
+                    text: "edited".to_owned(),
+                    timestamp_ns: Some(base_ns + i as u64 * 1_000_000_000 + 5),
+                });
+            }
+            for p in 0..photos {
+                m.attachments.push(messages_types::StoredAttachment {
+                    guid: format!("ATT-{i}-{p}"),
+                    filename: Some("pic.png".to_owned()),
+                    mime_type: Some("image/png".to_owned()),
+                    ..Default::default()
+                });
+            }
+            TimelineRow::Message {
+                item: m,
+                cluster: ClusterPos::Solo,
+                show_sender_label: false,
+                show_avatar: false,
+            }
+        };
+
+        let mut rows_store: Vec<TimelineRow> = Vec::new();
+        for step in 0..1000usize {
+            let h = 28.0 + ((step * 37) % 190) as f32 + 0.37;
+            let ed = step % 7 == 0;
+            let ph = step % 3;
+            let row = make_row(step, ed, ph);
+            idx.push_row(&row, h);
+            rows_store.push(row);
+            ref_heights.push(h);
+            ref_edited.push(usize::from(ed));
+            ref_photos.push(ph);
+
+            if step % 5 == 2 && !ref_heights.is_empty() {
+                let u = (step * 13) % ref_heights.len();
+                let new_h = 44.0 + ((step * 19) % 140) as f32 + 0.13;
+                idx.update_height(u, new_h);
+                ref_heights[u] = new_h;
+                let old_e = ref_edited[u];
+                let new_e = 1 - old_e;
+                let old_p = ref_photos[u];
+                let new_p = (old_p + 1) % 4;
+                idx.adjust_counters(u, old_e, new_e, old_p, new_p);
+                ref_edited[u] = new_e;
+                ref_photos[u] = new_p;
+            }
+            if step % 9 == 4 && !ref_heights.is_empty() {
+                let popped = rows_store.pop();
+                idx.pop_row(popped.as_ref());
+                ref_heights.pop();
+                ref_edited.pop();
+                ref_photos.pop();
+            }
+        }
+
+        assert_eq!(idx.len(), ref_heights.len());
+        let mut acc_h = 0.0f64;
+        let mut acc_e = 0usize;
+        let mut acc_p = 0usize;
+        for i in 0..ref_heights.len() {
+            assert!(
+                (idx.row_top(i) as f64 - acc_h).abs() < 1e-2,
+                "row_top drift at {i}: got {}, expected {acc_h}",
+                idx.row_top(i)
+            );
+            assert_eq!(idx.edited_before(i), acc_e, "edited_before mismatch at {i}");
+            assert_eq!(idx.photos_before(i), acc_p, "photos_before mismatch at {i}");
+            acc_h += ref_heights[i] as f64;
+            acc_e += ref_edited[i];
+            acc_p += ref_photos[i];
+        }
+        assert!(
+            (idx.total_height() as f64 - acc_h).abs() < 1e-2,
+            "total_height drift: got {}, expected {acc_h}",
+            idx.total_height()
+        );
+    }
+
+    #[test]
+    fn incremental_sync_handles_typing_tail_append_delivery_reaction_and_edit_with_zero_full_rebuilds() {
+        use messages_types::{ActiveReaction, ChatSummary, DeliveryStatus, EncryptionTier, Reaction, StoredAttachment, StoredEdit};
+
+        let base_ns = 1_798_000_000_000_000_000u64;
+        let chat_id = "chat:inc-10k".to_owned();
+        let mut state = UiState::new();
+        state.chats.push(ChatSummary {
+            id: chat_id.clone(),
+            display_title: "Inc 10k Group".to_owned(),
+            participants: vec!["mailto:alice@example.com".into(), "mailto:bob@example.com".into()],
+            is_group: true,
+            group_id: Some("GRP-INC".into()),
+            group_version: 1,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 10_000 * 10_000_000_000),
+            last_preview: String::new(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+        let mut msgs = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            let mut m = test_msg(
+                &format!("INC-{i}"),
+                i % 3 == 0,
+                base_ns + i as u64 * 10_000_000_000,
+                "message body",
+            );
+            m.chat_id = chat_id.clone();
+            m.sender = if m.is_from_me {
+                "mailto:me@example.com".to_owned()
+            } else {
+                "mailto:alice@example.com".to_owned()
+            };
+            msgs.push(m);
+        }
+        state.messages_by_chat.insert(chat_id.clone(), msgs);
+        state.selected_chat_id = Some(chat_id.clone());
+
+        let mut tl = TimelineState::new();
+        tl.sync_rows(&state, 640.0, None);
+        let base_rebuilds = tl.rebuild_count();
+        assert_eq!(base_rebuilds, 1);
+
+        let assert_parity = |tl: &TimelineState, state: &UiState, label: &str| {
+            let typers: Vec<String> = state
+                .active_typers
+                .get(&chat_id)
+                .into_iter()
+                .flatten()
+                .map(|(s, _)| s.clone())
+                .collect();
+            let expected = crate::clustering::build_timeline_rows(
+                state.active_chat(),
+                state.active_messages(),
+                &typers,
+            );
+            assert_eq!(
+                tl.rows().len(),
+                expected.len(),
+                "{label}: row count mismatch"
+            );
+            assert_eq!(tl.index.len(), expected.len(), "{label}: index len mismatch");
+            for (i, (got, exp)) in tl.rows().iter().zip(expected.iter()).enumerate() {
+                match (got, exp) {
+                    (
+                        TimelineRow::Message {
+                            item: ga,
+                            cluster: gc,
+                            show_sender_label: gs,
+                            show_avatar: gav,
+                        },
+                        TimelineRow::Message {
+                            item: ea,
+                            cluster: ec,
+                            show_sender_label: es,
+                            show_avatar: eav,
+                        },
+                    ) => {
+                        assert_eq!(ga.guid, ea.guid, "{label}: guid mismatch at {i}");
+                        assert_eq!(ga.text, ea.text, "{label}: text mismatch at {i}");
+                        assert_eq!(ga.delivery, ea.delivery, "{label}: delivery mismatch at {i}");
+                        assert_eq!(ga.active_reactions, ea.active_reactions, "{label}: reactions mismatch at {i}");
+                        assert_eq!(ga.edits, ea.edits, "{label}: edits mismatch at {i}");
+                        assert_eq!(ga.unsent, ea.unsent, "{label}: unsent mismatch at {i}");
+                        assert_eq!(gc, ec, "{label}: cluster mismatch at {i} ({})", ga.guid);
+                        assert_eq!(gs, es, "{label}: show_sender_label mismatch at {i}");
+                        assert_eq!(gav, eav, "{label}: show_avatar mismatch at {i}");
+                        assert_eq!(tl.index.index_of_guid(&ga.guid), Some(i), "{label}: guid map mismatch at {i}");
+                    }
+                    (TimelineRow::DateDivider { .. }, TimelineRow::DateDivider { .. }) => {}
+                    (
+                        TimelineRow::TypingIndicator { senders: gs },
+                        TimelineRow::TypingIndicator { senders: es },
+                    ) => assert_eq!(gs, es, "{label}: typers mismatch"),
+                    _ => panic!("{label}: row variant mismatch at {i}"),
+                }
+            }
+        };
+
+        // 1. Typing indicator on -> change -> off: 0 full rebuilds.
+        state.active_typers.insert(chat_id.clone(), vec![("mailto:alice@example.com".into(), u64::MAX)]);
+        tl.sync_rows(&state, 640.0, None);
+        assert_eq!(tl.rebuild_count(), base_rebuilds);
+        assert_parity(&tl, &state, "typing-on");
+
+        state.active_typers.insert(
+            chat_id.clone(),
+            vec![("mailto:alice@example.com".into(), u64::MAX), ("mailto:bob@example.com".into(), u64::MAX)],
+        );
+        tl.sync_rows(&state, 640.0, None);
+        assert_eq!(tl.rebuild_count(), base_rebuilds);
+        assert_parity(&tl, &state, "typing-change");
+
+        state.active_typers.remove(&chat_id);
+        tl.sync_rows(&state, 640.0, None);
+        assert_eq!(tl.rebuild_count(), base_rebuilds);
+        assert_parity(&tl, &state, "typing-off");
+
+        // 2. Clustered tail append (same sender as INC-9999 = outgoing/me -> Wait: 9999 % 3 == 0 -> is_from_me=true!).
+        let last_ts = state.active_messages().last().unwrap().timestamp_ns.unwrap();
+        let mut clustered_tail = test_msg("INC-10000", true, last_ts + 20_000_000_000, "same cluster follow-up");
+        clustered_tail.chat_id = chat_id.clone();
+        clustered_tail.sender = "mailto:me@example.com".to_owned();
+        state.messages_by_chat.get_mut(&chat_id).unwrap().push(clustered_tail);
+        tl.sync_rows(&state, 640.0, None);
+        assert_eq!(tl.rebuild_count(), base_rebuilds, "clustered tail append must be incremental");
+        assert_parity(&tl, &state, "clustered-tail-append");
+
+        // 3. Tail append across >15min gap (inserts DateDivider + Solo incoming).
+        let mut new_div_msg = test_msg("INC-10001", false, last_ts + 2_000_000_000_000, "after 30min gap");
+        new_div_msg.chat_id = chat_id.clone();
+        new_div_msg.sender = "mailto:alice@example.com".to_owned();
+        state.messages_by_chat.get_mut(&chat_id).unwrap().push(new_div_msg);
+        tl.sync_rows(&state, 640.0, None);
+        assert_eq!(tl.rebuild_count(), base_rebuilds, "divider tail append must be incremental");
+        assert_parity(&tl, &state, "divider-tail-append");
+
+        // 4. In-place delivery receipt + Tapback reaction + Edit + Attachment ready: 0 full rebuilds!
+        {
+            let list = state.messages_by_chat.get_mut(&chat_id).unwrap();
+            list[10_000].delivery = DeliveryStatus::Read { timestamp_ns: Some(last_ts + 50_000_000_000) };
+            list[9_995].active_reactions.push(ActiveReaction {
+                sender: "mailto:alice@example.com".to_owned(),
+                is_from_me: false,
+                reaction: Reaction::Heart,
+            });
+            list[9_990].text = Some("edited body text".to_owned());
+            list[9_990].edits.push(StoredEdit {
+                part_index: 0,
+                text: "edited body text".to_owned(),
+                timestamp_ns: Some(last_ts + 60_000_000_000),
+            });
+            list[9_985].attachments.push(StoredAttachment {
+                guid: "ATT-INC-PHOTO".to_owned(),
+                filename: Some("photo.png".to_owned()),
+                mime_type: Some("image/png".to_owned()),
+                local_path: Some("/tmp/photo.png".to_owned()),
+                ..Default::default()
+            });
+        }
+        *state.chat_revisions.entry(chat_id.clone()).or_insert(0) += 1;
+        tl.sync_rows(&state, 640.0, None);
+        assert_eq!(tl.rebuild_count(), base_rebuilds, "metadata updates must be incremental");
+        assert_parity(&tl, &state, "metadata-updates");
+        let last_row = tl.rows().len() - 1;
+        assert_eq!(tl.index.edited_before(last_row), 1);
+        assert_eq!(tl.index.photos_before(last_row), 1);
+
+        // 5. Structural unsend cleanly falls back to full rebuild with exact parity.
+        state.messages_by_chat.get_mut(&chat_id).unwrap()[9_998].unsent = true;
+        *state.chat_revisions.entry(chat_id.clone()).or_insert(0) += 1;
+        tl.sync_rows(&state, 640.0, None);
+        assert_eq!(tl.rebuild_count(), base_rebuilds + 1, "unsend should safely full-rebuild");
+        assert_parity(&tl, &state, "unsend-fallback");
+    }
+
+    #[test]
+    fn slam_camera_shake_only_triggers_for_slam_and_never_when_unfocused() {
+        let base_ns = 1_798_000_000_000_000_000u64;
+        let mut state = UiState::new();
+        let mut m_gentle = test_msg("FX-GENTLE", true, base_ns, "whisper");
+        m_gentle.effect = Some(MessageEffect::Gentle);
+        let mut m_slam = test_msg("FX-SLAM", true, base_ns + 5_000_000_000, "BAM!");
+        m_slam.effect = Some(MessageEffect::Slam);
+        state.messages_by_chat.insert("chat:fx".to_owned(), vec![m_gentle, m_slam]);
+        state.selected_chat_id = Some("chat:fx".to_owned());
+
+        let mut tl = TimelineState::new();
+        tl.sync_rows(&state, 600.0, None);
+
+        // Gentle replay must NEVER shake the viewport camera.
+        tl.trigger_bubble_effect("FX-GENTLE".to_owned(), 1.0);
+        assert_eq!(compute_slam_shake(&tl, 1.22, false, true), 0.0);
+
+        // Slam replay shakes when focused & motion enabled, but returns 0 when unfocused or reduce_motion.
+        tl.trigger_bubble_effect("FX-SLAM".to_owned(), 1.0);
+        assert!(
+            compute_slam_shake(&tl, 1.22, false, true).abs() > 0.5,
+            "active Slam replay while focused should shake viewport"
+        );
+        assert_eq!(
+            compute_slam_shake(&tl, 1.22, false, false),
+            0.0,
+            "unfocused Slam replay must not shake or request repaints"
+        );
+        assert_eq!(
+            compute_slam_shake(&tl, 1.22, true, true),
+            0.0,
+            "reduce_motion Slam replay must not shake"
+        );
+    }
+
+    #[test]
+    fn incremental_metadata_update_never_jumps_scrolled_up_or_bottom_pinned_viewport() {
+        use messages_types::{
+            ActiveReaction, ChatSummary, EncryptionTier, MockBackend, QualityPreset, Reaction,
+        };
+        use rust_glass::input::Event;
+        use rust_glass::prelude::{Context, rect};
+
+        let base_ns = 1_798_000_000_000_000_000u64;
+        let chat_id = "chat:jump-reg".to_owned();
+        let backend = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut state = UiState::new();
+        state.chats.push(ChatSummary {
+            id: chat_id.clone(),
+            display_title: "Jump Regression".to_owned(),
+            participants: vec!["mailto:peer@example.com".into()],
+            is_group: false,
+            group_id: None,
+            group_version: 0,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 60 * 60_000_000_000),
+            last_preview: String::new(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+
+        // Create 40 long messages whose estimate differs substantially from actual measured height.
+        let long_body = "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii \
+            iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii \
+            iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii \
+            iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii";
+        let mut msgs = Vec::with_capacity(40);
+        for i in 0..40usize {
+            let mut m = test_msg(
+                &format!("JMP-{i}"),
+                i % 2 == 0,
+                base_ns + i as u64 * 60_000_000_000,
+                if i == 10 || i == 38 { long_body } else { "short message" },
+            );
+            m.chat_id = chat_id.clone();
+            msgs.push(m);
+        }
+        state.messages_by_chat.insert(chat_id.clone(), msgs);
+        state.selected_chat_id = Some(chat_id.clone());
+
+        let mut ctx = Context::new();
+        let mut tl = TimelineState::new();
+        let mut textures = TextureCache::new(None);
+        let mut bubbles = BubblePainter::new();
+        let mut effects = ScreenEffectsEngine::new();
+        let tok = messages_theme::tokens(true);
+        let gl = messages_theme::glass_presets(true, QualityPreset::Balanced, 0.35);
+        let stage = rect(324.0, 0.0, 1180.0, 780.0);
+        let center = stage.center();
+
+        let step = |ctx: &mut Context,
+                    tl: &mut TimelineState,
+                    state: &mut UiState,
+                    textures: &mut TextureCache,
+                    bubbles: &mut BubblePainter,
+                    effects: &mut ScreenEffectsEngine,
+                    t: f64,
+                    evs: &[Event]| {
+            state.marks.0.clear();
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, t, evs);
+            let layer = ctx.layer(Id::new("jmp_stage"), Order::Content);
+            let mut ui = Ui::new(ctx, layer, Id::new("jmp_ui"), stage);
+            paint_timeline(
+                &mut ui,
+                tl,
+                state,
+                &backend,
+                textures,
+                bubbles,
+                effects,
+                &tok,
+                &gl,
+                stage,
+                80.0,
+                76.0,
+            );
+            ctx.end_frame();
+        };
+
+        // Settle pinned to bottom so JMP-38 is measured on screen.
+        let mut t = 0.0;
+        for _ in 0..40 {
+            t += 0.016;
+            step(&mut ctx, &mut tl, &mut state, &mut textures, &mut bubbles, &mut effects, t, &[Event::PointerMoved(center)]);
+        }
+        assert!(tl.is_pinned_to_bottom());
+        let y38_before = state
+            .marks
+            .get("bubble_JMP-38")
+            .expect("JMP-38 visible at bottom")
+            .min
+            .y;
+
+        // Scenario B: Pinned to bottom, add a Tapback to long visible JMP-38.
+        // The VERY NEXT frame must not jump wildly by -100pt due to reverting measured -> estimate!
+        state.messages_by_chat.get_mut(&chat_id).unwrap()[38]
+            .active_reactions
+            .push(ActiveReaction {
+                sender: "mailto:peer@example.com".to_owned(),
+                is_from_me: false,
+                reaction: Reaction::Heart,
+            });
+        *state.chat_revisions.entry(chat_id.clone()).or_insert(0) += 1;
+        t += 0.016;
+        step(&mut ctx, &mut tl, &mut state, &mut textures, &mut bubbles, &mut effects, t, &[Event::PointerMoved(center)]);
+        let y38_after_1 = state
+            .marks
+            .get("bubble_JMP-38")
+            .expect("JMP-38 still visible")
+            .min
+            .y;
+        assert!(
+            (y38_after_1 - y38_before).abs() <= 24.0,
+            "bottom-pinned Tapback update must not spike by estimate delta (before={y38_before:.1}, after={y38_after_1:.1})"
+        );
+
+        // Scenario A: Scroll up past JMP-10 so JMP-10 is measured, then scroll down slightly so
+        // JMP-10 sits strictly ABOVE the viewport while JMP-22 is visible in viewport.
+        for _ in 0..25 {
+            t += 0.016;
+            step(&mut ctx, &mut tl, &mut state, &mut textures, &mut bubbles, &mut effects, t, &[Event::PointerMoved(center), Event::Scroll(vec2(0.0, 120.0))]);
+        }
+        for _ in 0..40 {
+            t += 0.016;
+            step(&mut ctx, &mut tl, &mut state, &mut textures, &mut bubbles, &mut effects, t, &[Event::PointerMoved(center)]);
+        }
+        // Now scroll back down until JMP-10 is above the viewport and we're still unpinned.
+        for _ in 0..10 {
+            t += 0.016;
+            step(&mut ctx, &mut tl, &mut state, &mut textures, &mut bubbles, &mut effects, t, &[Event::PointerMoved(center), Event::Scroll(vec2(0.0, -110.0))]);
+        }
+        for _ in 0..60 {
+            t += 0.016;
+            step(&mut ctx, &mut tl, &mut state, &mut textures, &mut bubbles, &mut effects, t, &[Event::PointerMoved(center)]);
+        }
+        assert!(!tl.is_pinned_to_bottom(), "should be scrolled up for Scenario A");
+        assert!(
+            state.marks.get("bubble_JMP-10").is_none_or(|r| r.max.y < stage.min.y + 80.0),
+            "JMP-10 should be strictly above the visible viewport"
+        );
+        // Pick a currently visible anchor bubble in the middle of the stage.
+        let (anchor_key, anchor_y_before) = state
+            .marks
+            .0
+            .iter()
+            .filter(|(k, r)| k.starts_with("bubble_JMP-") && r.min.y > 140.0 && r.max.y < 640.0)
+            .map(|(k, r)| (k.clone(), r.min.y))
+            .next()
+            .expect("visible anchor bubble");
+
+        // Add a Tapback to off-screen above-viewport JMP-10 -> visible anchor must move by 0 pt!
+        state.messages_by_chat.get_mut(&chat_id).unwrap()[10]
+            .active_reactions
+            .push(ActiveReaction {
+                sender: "mailto:peer@example.com".to_owned(),
+                is_from_me: false,
+                reaction: Reaction::Heart,
+            });
+        *state.chat_revisions.entry(chat_id.clone()).or_insert(0) += 1;
+        for _ in 0..5 {
+            t += 0.016;
+            step(&mut ctx, &mut tl, &mut state, &mut textures, &mut bubbles, &mut effects, t, &[Event::PointerMoved(center)]);
+        }
+        let anchor_y_after = state
+            .marks
+            .get(&anchor_key)
+            .expect("anchor bubble still visible")
+            .min
+            .y;
+        assert!(
+            (anchor_y_after - anchor_y_before).abs() < 0.5,
+            "off-screen above-viewport reaction must cause 0pt jump (before={anchor_y_before:.1}, after={anchor_y_after:.1})"
+        );
+    }
+
+    #[test]
+    fn midnight_rollover_updates_today_divider_to_yesterday_and_cluster_preserves_measured_height() {
+        let day1_s = 20_810u64 * 86_400 + 23 * 3600 + 58 * 60; // 23:58 UTC
+        let day2_s = day1_s + 5 * 60; // 00:03 UTC next day
+        let chat_a = "chat:midnight-a".to_owned();
+        let chat_b = "chat:midnight-b".to_owned();
+
+        let mut state = UiState::new();
+        let mut m1 = test_msg("MID-1", true, day1_s * 1_000_000_000, "before midnight");
+        m1.chat_id = chat_a.clone();
+        state.messages_by_chat.insert(chat_a.clone(), vec![m1]);
+        state.messages_by_chat.insert(chat_b.clone(), vec![]);
+        state.selected_chat_id = Some(chat_a.clone());
+
+        let mut tl = TimelineState::new();
+        tl.sync_rows_at(&state, 600.0, None, day1_s);
+        assert!(matches!(
+            tl.rows().first(),
+            Some(TimelineRow::DateDivider { label_bold, .. }) if label_bold == "Today"
+        ));
+
+        // Simulate real measured height for MID-1 (Solo) before clustering.
+        let bucket = column_width_bucket(600.0);
+        let row_idx = tl.index.index_of_guid("MID-1").unwrap();
+        let solo_sig = match &tl.rows()[row_idx] {
+            TimelineRow::Message {
+                item,
+                cluster,
+                show_sender_label,
+                ..
+            } => row_shape_signature(item, *cluster, *show_sender_label),
+            _ => unreachable!(),
+        };
+        tl.index.update_height(row_idx, 110.0);
+        tl.measured_heights
+            .insert("MID-1".to_owned(), (bucket, solo_sig, 110.0));
+
+        // Append a clustered follow-up within 30s on the SAME day -> Solo -> First (-10pt gap)
+        // must update both the index AND measured_heights in place.
+        let mut m2 = test_msg("MID-2", true, (day1_s + 30) * 1_000_000_000, "same cluster");
+        m2.chat_id = chat_a.clone();
+        state.messages_by_chat.get_mut(&chat_a).unwrap().push(m2);
+        tl.sync_rows_at(&state, 600.0, None, day1_s + 30);
+        assert!(
+            (tl.index.row_height(row_idx) - 100.0).abs() < 0.01,
+            "clustered prev_last height should decrease by 10pt to 100.0, got {}",
+            tl.index.row_height(row_idx)
+        );
+        // Switch away to chat_b and back to chat_a: MID-1 must STILL restore 100.0pt from cache!
+        state.selected_chat_id = Some(chat_b);
+        tl.sync_rows_at(&state, 600.0, None, day1_s + 35);
+        state.selected_chat_id = Some(chat_a.clone());
+        tl.sync_rows_at(&state, 600.0, None, day1_s + 40);
+        let row_idx_back = tl.index.index_of_guid("MID-1").unwrap();
+        assert!(
+            (tl.index.row_height(row_idx_back) - 100.0).abs() < 0.01,
+            "measured_heights must retain updated cluster height 100.0 across chat switch, got {}",
+            tl.index.row_height(row_idx_back)
+        );
+
+        // Now cross UTC midnight and append a message on day2:
+        // Day 1 divider MUST flip from "Today" to "Yesterday", and Day 2 divider must say "Today"!
+        let mut m3 = test_msg("MID-3", true, day2_s * 1_000_000_000, "after midnight");
+        m3.chat_id = chat_a.clone();
+        state.messages_by_chat.get_mut(&chat_a).unwrap().push(m3);
+        tl.sync_rows_at(&state, 600.0, None, day2_s);
+        let dividers: Vec<&str> = tl
+            .rows()
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::DateDivider { label_bold, .. } => Some(label_bold.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dividers,
+            vec!["Yesterday", "Today"],
+            "midnight rollover must refresh stale 'Today' divider to 'Yesterday'"
         );
     }
 }

@@ -1479,4 +1479,207 @@ mod integration_tests {
         assert!(audio.is_playing("VOICE-OUT-01"));
         assert!(audio.take_pending_played_receipts().is_empty());
     }
+
+    #[test]
+    fn tapback_context_menu_replay_bubble_effect_does_not_fire_screen_celebration() {
+        use messages_types::MessageEffect;
+        use rust_glass::input::Event;
+
+        let backend = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut state = UiState::new();
+        drain(&backend, &mut state);
+
+        // Give MSG-ME-LAST a Slam bubble effect (not a screen effect).
+        let guid = "MSG-ME-LAST".to_owned();
+        if let Some(msgs) = state.messages_by_chat.get_mut(MOCK_ALICE_CHAT)
+            && let Some(m) = msgs.iter_mut().find(|m| m.guid == guid)
+        {
+            m.effect = Some(MessageEffect::Slam);
+        }
+
+        let mut ctx = Context::new();
+        let mut overlay = TapbackOverlayState::new();
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let stage = rect(324.0, 0.0, 1180.0, 780.0);
+
+        state.active_tapback_target = Some((guid.clone(), rect(600.0, 300.0, 220.0, 44.0)));
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.1, &[]);
+        {
+            let viewport = ctx.screen;
+            let layer = ctx.layer(rust_glass::Id::new("tp_fx"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, rust_glass::Id::new("tp_fx_ui"), stage);
+            paint_tapback_overlay(&mut ui, &mut overlay, &mut state, &backend, &tok, &gl, viewport);
+        }
+        ctx.end_frame();
+
+        // Click the "Replay Effect" row (last item in the Tapback context menu).
+        let menu_r = state
+            .marks
+            .get("tapback_context_menu")
+            .expect("context menu mark");
+        let replay_pt = vec2(menu_r.center().x, menu_r.max.y - 7.0 - 17.0);
+        for (i, evs) in [
+            vec![Event::PointerMoved(replay_pt)],
+            vec![Event::PointerDown],
+            vec![Event::PointerUp],
+            vec![],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.2 + i as f64 * 0.016, &evs);
+            let viewport = ctx.screen;
+            let layer = ctx.layer(rust_glass::Id::new("tp_fx"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, rust_glass::Id::new("tp_fx_ui"), stage);
+            paint_tapback_overlay(&mut ui, &mut overlay, &mut state, &backend, &tok, &gl, viewport);
+            ctx.end_frame();
+        }
+
+        assert_eq!(
+            overlay.replay_effect_req.as_deref(),
+            Some("MSG-ME-LAST"),
+            "Replay Effect should populate replay_effect_req"
+        );
+        assert!(
+            state.active_screen_effect.is_none(),
+            "Replaying a bubble effect (Slam) must NOT trigger a full-screen Celebration effect"
+        );
+
+        // Now set Confetti (a screen effect) and verify Replay Effect DOES activate active_screen_effect.
+        overlay.replay_effect_req = None;
+        if let Some(msgs) = state.messages_by_chat.get_mut(MOCK_ALICE_CHAT)
+            && let Some(m) = msgs.iter_mut().find(|m| m.guid == guid)
+        {
+            m.effect = Some(MessageEffect::Confetti);
+        }
+        state.active_tapback_target = Some((guid, rect(600.0, 300.0, 220.0, 44.0)));
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.5, &[]);
+        {
+            let viewport = ctx.screen;
+            let layer = ctx.layer(rust_glass::Id::new("tp_fx2"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, rust_glass::Id::new("tp_fx2_ui"), stage);
+            paint_tapback_overlay(&mut ui, &mut overlay, &mut state, &backend, &tok, &gl, viewport);
+        }
+        ctx.end_frame();
+        let menu_r2 = state.marks.get("tapback_context_menu").expect("context menu mark 2");
+        let replay_pt2 = vec2(menu_r2.center().x, menu_r2.max.y - 7.0 - 17.0);
+        for (i, evs) in [
+            vec![Event::PointerMoved(replay_pt2)],
+            vec![Event::PointerDown],
+            vec![Event::PointerUp],
+            vec![],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.6 + i as f64 * 0.016, &evs);
+            let viewport = ctx.screen;
+            let layer = ctx.layer(rust_glass::Id::new("tp_fx2"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, rust_glass::Id::new("tp_fx2_ui"), stage);
+            paint_tapback_overlay(&mut ui, &mut overlay, &mut state, &backend, &tok, &gl, viewport);
+            ctx.end_frame();
+        }
+        assert!(
+            matches!(state.active_screen_effect, Some((MessageEffect::Confetti, _))),
+            "Replaying a screen effect (Confetti) must activate active_screen_effect"
+        );
+    }
+
+    #[test]
+    fn unfocused_bubble_effect_renders_normal_size_without_freezing_or_waking() {
+        use messages_types::MessageEffect;
+        use rust_glass::input::Event;
+
+        let backend = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut state = UiState::new();
+        drain(&backend, &mut state);
+
+        // Give MSG-ME-LAST a Slam bubble effect.
+        let guid = "MSG-ME-LAST".to_owned();
+        if let Some(msgs) = state.messages_by_chat.get_mut(MOCK_ALICE_CHAT)
+            && let Some(m) = msgs.iter_mut().find(|m| m.guid == guid)
+        {
+            m.effect = Some(MessageEffect::Slam);
+        }
+
+        let mut ctx = Context::new();
+        let mut timeline = TimelineState::new();
+        let mut textures = TextureCache::new(None);
+        let mut bubbles = BubblePainter::new();
+        let mut effects = ScreenEffectsEngine::new();
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let stage = rect(324.0, 0.0, 1180.0, 780.0);
+
+        let paint_once = |ctx: &mut Context,
+                          timeline: &mut TimelineState,
+                          state: &mut UiState,
+                          textures: &mut TextureCache,
+                          bubbles: &mut BubblePainter,
+                          effects: &mut ScreenEffectsEngine,
+                          t: f64,
+                          evs: &[Event]| {
+            state.marks.0.clear();
+            ctx.begin_frame(vec2(1180.0, 780.0), 2.0, t, evs);
+            let layer = ctx.layer(rust_glass::Id::new("ufx"), Order::Content);
+            let mut ui = Ui::new(ctx, layer, rust_glass::Id::new("ufx_ui"), stage);
+            paint_timeline(
+                &mut ui,
+                timeline,
+                state,
+                &backend,
+                textures,
+                bubbles,
+                effects,
+                &tok,
+                &gl,
+                stage,
+                80.0,
+                76.0,
+            );
+            ctx.end_frame();
+        };
+
+        // Settle normally while focused to capture the baseline 1.0x bubble size.
+        let mut t = 0.0;
+        for _ in 0..90 {
+            t += 0.016;
+            paint_once(&mut ctx, &mut timeline, &mut state, &mut textures, &mut bubbles, &mut effects, t, &[]);
+        }
+        let normal_rect = state
+            .marks
+            .get("bubble_MSG-ME-LAST")
+            .expect("baseline MSG-ME-LAST mark");
+
+        // Blur the OS window, then trigger Slam replay (simulating arrival while unfocused).
+        t += 0.016;
+        paint_once(
+            &mut ctx,
+            &mut timeline,
+            &mut state,
+            &mut textures,
+            &mut bubbles,
+            &mut effects,
+            t,
+            &[Event::Focus(false)],
+        );
+        timeline.trigger_bubble_effect(guid, t);
+        t += 0.016;
+        paint_once(&mut ctx, &mut timeline, &mut state, &mut textures, &mut bubbles, &mut effects, t, &[]);
+
+        let unfocused_rect = state
+            .marks
+            .get("bubble_MSG-ME-LAST")
+            .expect("unfocused MSG-ME-LAST mark");
+        assert!(
+            (unfocused_rect.width() - normal_rect.width()).abs() < 0.5
+                && (unfocused_rect.height() - normal_rect.height()).abs() < 0.5,
+            "unfocused Slam bubble must render at normal 1.0x size (normal={normal_rect:?}, got={unfocused_rect:?})"
+        );
+        assert!(
+            !ctx.wants_repaint() && ctx.repaint_deadline().is_none(),
+            "unfocused Slam bubble must not spin or freeze with pending repaints"
+        );
+    }
 }

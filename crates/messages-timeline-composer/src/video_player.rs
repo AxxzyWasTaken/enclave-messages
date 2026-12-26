@@ -19,7 +19,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -248,6 +248,8 @@ pub fn probe_video_meta(path: &Path) -> VideoMeta {
 /// Single-slot shared frame handoff between the background `ffmpeg` decoder thread and the UI thread.
 struct FrameSlot {
     rgba: Option<Vec<u8>>,
+    /// Recycled RGBA buffer returned by the UI thread after GPU upload to eliminate per-frame allocs.
+    recycle: Option<Vec<u8>>,
     width: u32,
     height: u32,
     frame_seq: u64,
@@ -263,6 +265,7 @@ struct ActiveVideoPlayback {
     duration_secs: Option<f64>,
     slot: Arc<Mutex<FrameSlot>>,
     stop_flag: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
     ffmpeg_child: Arc<Mutex<Option<Child>>>,
     audio_child: Option<Child>,
     decoder_thread: Option<JoinHandle<()>>,
@@ -510,6 +513,7 @@ impl InlineVideoState {
 
         let slot = Arc::new(Mutex::new(FrameSlot {
             rgba: None,
+            recycle: None,
             width: target_w,
             height: target_h,
             frame_seq: 0,
@@ -517,10 +521,12 @@ impl InlineVideoState {
             finished: false,
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let ffmpeg_child = Arc::new(Mutex::new(Some(ffmpeg)));
 
         let slot_bg = Arc::clone(&slot);
         let stop_bg = Arc::clone(&stop_flag);
+        let signal_bg = Arc::clone(&stop_signal);
         let child_bg = Arc::clone(&ffmpeg_child);
         let waker_bg = self.waker.clone();
 
@@ -535,6 +541,7 @@ impl InlineVideoState {
                     seek_clamped,
                     slot_bg,
                     stop_bg,
+                    signal_bg,
                     child_bg,
                     waker_bg,
                 );
@@ -543,6 +550,10 @@ impl InlineVideoState {
             Err(err) => {
                 log::warn!("Failed to spawn inline video decode thread: {err}");
                 stop_flag.store(true, Ordering::Release);
+                if let Ok(mut stopped) = stop_signal.0.lock() {
+                    *stopped = true;
+                    stop_signal.1.notify_all();
+                }
                 if let Ok(mut guard) = ffmpeg_child.lock() {
                     kill_and_reap(&mut guard);
                 }
@@ -561,6 +572,7 @@ impl InlineVideoState {
             duration_secs: meta.duration_secs,
             slot,
             stop_flag,
+            stop_signal,
             ffmpeg_child,
             audio_child,
             decoder_thread: Some(decoder_thread),
@@ -577,6 +589,10 @@ impl InlineVideoState {
     pub fn stop(&mut self, ctx: Option<&mut Context>) {
         if let Some(mut active) = self.active.take() {
             active.stop_flag.store(true, Ordering::Release);
+            if let Ok(mut stopped) = active.stop_signal.0.lock() {
+                *stopped = true;
+                active.stop_signal.1.notify_all();
+            }
             if let Ok(mut guard) = active.ffmpeg_child.lock() {
                 kill_and_reap(&mut guard);
             }
@@ -661,7 +677,19 @@ impl InlineVideoState {
                 self.current_image = Some(ctx.add_streaming_image(w, h, &rgba));
             }
             self.uploaded_seq = seq;
-            ctx.request_repaint();
+            // Return the consumed RGBA buffer to the decoder thread for zero-allocation reuse.
+            if let Some(active) = self.active.as_ref()
+                && let Ok(mut slot) = active.slot.lock()
+                && slot.recycle.is_none()
+            {
+                slot.recycle = Some(rgba);
+            }
+            // When a window waker is attached and we updated in place, this exact frame is about
+            // to paint the uploaded texture; the decoder thread's waker drives the next video
+            // frame at exact video FPS (halving GPU work vs forcing an extra follow-up frame).
+            if !updated_in_place || self.waker.is_none() {
+                ctx.request_repaint();
+            }
         } else if self.waker.is_none() {
             // Headless / waker-less fallback: keep polling while active.
             ctx.request_repaint();
@@ -678,6 +706,7 @@ fn decode_loop<R: Read>(
     seek_s: f64,
     slot: Arc<Mutex<FrameSlot>>,
     stop_flag: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
     ffmpeg_child: Arc<Mutex<Option<Child>>>,
     waker: Option<Waker>,
 ) {
@@ -706,16 +735,23 @@ fn decode_loop<R: Read>(
         }
 
         // Anchor playback clock on Frame 0 so ffmpeg startup latency never causes an initial stutter burst.
+        // Sleep once via Condvar until the exact presentation instant (1 wakeup/frame instead of
+        // 4ms polling, and instant 0ms wakeup on stop/pause).
         let origin = *start_instant.get_or_insert_with(Instant::now);
         let target_offset = Duration::from_secs_f64(frame_idx as f64 / fps);
         let target_time = origin + target_offset;
-        while !stop_flag.load(Ordering::Acquire) {
-            let now = Instant::now();
-            if now >= target_time {
-                break;
+        if let Ok(mut stopped) = stop_signal.0.lock() {
+            while !*stopped && !stop_flag.load(Ordering::Acquire) {
+                let now = Instant::now();
+                if now >= target_time {
+                    break;
+                }
+                let remaining = target_time.saturating_duration_since(now);
+                match stop_signal.1.wait_timeout(stopped, remaining) {
+                    Ok((guard, _)) => stopped = guard,
+                    Err(_) => break,
+                }
             }
-            let remaining = target_time.saturating_duration_since(now);
-            thread::sleep(remaining.min(Duration::from_millis(4)));
         }
         if stop_flag.load(Ordering::Acquire) {
             break;
@@ -725,16 +761,22 @@ fn decode_loop<R: Read>(
         let elapsed_s = seek_s + (frame_idx as f64 / fps);
 
         if let Ok(mut s) = slot.lock() {
-            // Reuse existing slot allocation if the UI hasn't taken the previous frame yet,
-            // keeping total RGBA memory strictly bounded to 1 slot + 1 read buffer.
-            let mut upload = s.rgba.take().unwrap_or_else(|| Vec::with_capacity(frame_bytes));
-            upload.resize(frame_bytes, 0);
-            upload.copy_from_slice(&frame_buf);
-            s.rgba = Some(upload);
+            // Zero-copy, zero-allocation double-buffer swap with the UI thread's recycled slot.
+            let next_buf = s.rgba.take().or_else(|| s.recycle.take());
+            s.rgba = Some(frame_buf);
             s.width = width;
             s.height = height;
             s.frame_seq = frame_idx;
             s.elapsed_s = elapsed_s;
+            frame_buf = match next_buf {
+                Some(mut b) => {
+                    if b.len() != frame_bytes {
+                        b.resize(frame_bytes, 0);
+                    }
+                    b
+                }
+                None => vec![0u8; frame_bytes],
+            };
         }
         if let Some(w) = &waker {
             w.wake();
@@ -944,6 +986,7 @@ mod tests {
 
         let slot = Arc::new(Mutex::new(FrameSlot {
             rgba: Some(vec![255u8; 4 * 2 * 4]),
+            recycle: None,
             width: 4,
             height: 2,
             frame_seq: 1,
@@ -958,6 +1001,7 @@ mod tests {
             duration_secs: Some(10.0),
             slot: Arc::clone(&slot),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
             ffmpeg_child: Arc::new(Mutex::new(None)),
             audio_child: None,
             decoder_thread: None,
@@ -1001,6 +1045,115 @@ mod tests {
         assert!(
             !ctx.wants_repaint(),
             "finished video playback must stop requesting repaints immediately"
+        );
+    }
+
+    #[test]
+    fn poll_texture_recycles_rgba_buffer_and_condvar_wakes_decoder_immediately() {
+        let mut ctx = Context::new();
+        let mut video = InlineVideoState::new();
+
+        let buf1 = vec![200u8; 4 * 2 * 4];
+        let ptr1 = buf1.as_ptr() as usize;
+        let slot = Arc::new(Mutex::new(FrameSlot {
+            rgba: Some(buf1),
+            recycle: None,
+            width: 4,
+            height: 2,
+            frame_seq: 1,
+            elapsed_s: 0.033,
+            finished: false,
+        }));
+        video.active = Some(ActiveVideoPlayback {
+            guid: "ATT-VID-RECYCLE".to_owned(),
+            path: PathBuf::from("/nonexistent/mock.mp4"),
+            target_w: 640,
+            target_h: 360,
+            duration_secs: Some(10.0),
+            slot: Arc::clone(&slot),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
+            ffmpeg_child: Arc::new(Mutex::new(None)),
+            audio_child: None,
+            decoder_thread: None,
+            last_elapsed_s: 0.0,
+        });
+
+        // Frame 1 uploads and returns the exact consumed RGBA heap allocation to `slot.recycle`.
+        ctx.begin_frame(vec2(800.0, 600.0), 2.0, 0.016, &[]);
+        video.poll_texture(&mut ctx);
+        ctx.end_frame();
+        {
+            let mut s = slot.lock().unwrap();
+            let recycled = s
+                .recycle
+                .take()
+                .expect("UI thread must return consumed RGBA buffer to recycle slot");
+            assert_eq!(
+                recycled.as_ptr() as usize, ptr1,
+                "recycled buffer should be the exact same heap allocation"
+            );
+            s.rgba = Some(recycled);
+            s.frame_seq = 2;
+            s.elapsed_s = 0.066;
+        }
+
+        // Frame 2 updates in-place and recycles again cleanly.
+        ctx.begin_frame(vec2(800.0, 600.0), 2.0, 0.050, &[]);
+        video.poll_texture(&mut ctx);
+        ctx.end_frame();
+        assert!(slot.lock().unwrap().recycle.is_some());
+
+        // Verify Condvar-paced decode_loop wakes instantly (< 200ms) on stop even with a 0.2 fps (5s/frame) cadence.
+        let raw_two_frames = vec![42u8; 4 * 2 * 4 * 2];
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let dec_slot = Arc::new(Mutex::new(FrameSlot {
+            rgba: None,
+            recycle: None,
+            width: 0,
+            height: 0,
+            frame_seq: 0,
+            elapsed_s: 0.0,
+            finished: false,
+        }));
+        let dec_child = Arc::new(Mutex::new(None));
+        let sf_c = Arc::clone(&stop_flag);
+        let ss_c = Arc::clone(&stop_signal);
+        let sl_c = Arc::clone(&dec_slot);
+        let ch_c = Arc::clone(&dec_child);
+        let jh = thread::spawn(move || {
+            decode_loop(
+                std::io::Cursor::new(raw_two_frames),
+                4,
+                2,
+                0.2, // 5 seconds per frame!
+                0.0,
+                sl_c,
+                sf_c,
+                ss_c,
+                ch_c,
+                None,
+            );
+        });
+        // Wait briefly for frame 0 to be posted and decoder to enter 5s Condvar wait for frame 1.
+        let wait_dl = Instant::now() + Duration::from_secs(2);
+        while dec_slot.lock().unwrap().frame_seq == 0 && Instant::now() < wait_dl {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(dec_slot.lock().unwrap().frame_seq, 1);
+
+        let stop_t0 = Instant::now();
+        stop_flag.store(true, Ordering::Release);
+        if let Ok(mut stopped) = stop_signal.0.lock() {
+            *stopped = true;
+            stop_signal.1.notify_all();
+        }
+        jh.join().expect("decoder thread should exit cleanly");
+        assert!(
+            stop_t0.elapsed() < Duration::from_millis(250),
+            "Condvar stop signal must wake decoder immediately instead of waiting full frame interval (took {:?})",
+            stop_t0.elapsed()
         );
     }
 }

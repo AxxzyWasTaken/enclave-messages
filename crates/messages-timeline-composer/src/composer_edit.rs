@@ -12,6 +12,7 @@
 //! - Grapheme-safe cursor & word movement, selection highlight via public `TextLayout::caret`,
 //!   undo/redo history, clipboard copy/cut (`HostCommand::Copy`), IME preedit, and 0%-idle caret blink.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use messages_types::{ThemeTokens, normalize_pasted_text, read_system_clipboard_text};
@@ -68,7 +69,7 @@ pub struct ComposerEditState {
     pub anchor: usize,
     pub scroll_y: f32,
     blink_at: f64,
-    undo: Vec<EditSnap>,
+    undo: VecDeque<EditSnap>,
     redo: Vec<EditSnap>,
     known_text: Option<String>,
     last_kind: EditKind,
@@ -126,13 +127,13 @@ impl ComposerEditState {
             && self.cursor == self.last_caret
             && !self.undo.is_empty();
         if !merge {
-            self.undo.push(EditSnap {
+            self.undo.push_back(EditSnap {
                 text: text.to_owned(),
                 cursor: self.cursor,
                 anchor: self.anchor,
             });
             if self.undo.len() > UNDO_LIMIT {
-                self.undo.remove(0);
+                self.undo.pop_front();
             }
         }
         self.redo.clear();
@@ -142,21 +143,30 @@ impl ComposerEditState {
 
     /// Step undo (`redo = false`) or redo (`redo = true`).
     pub fn step_history(&mut self, redo: bool, text: &mut String) -> bool {
-        let (from, to) = if redo {
-            (&mut self.redo, &mut self.undo)
+        let snap = if redo {
+            self.redo.pop()
         } else {
-            (&mut self.undo, &mut self.redo)
+            self.undo.pop_back()
         };
-        let Some(snap) = from.pop() else {
+        let Some(snap) = snap else {
             return false;
         };
-        to.push(EditSnap {
+        let pushed = EditSnap {
             text: std::mem::replace(text, snap.text),
             cursor: self.cursor,
             anchor: self.anchor,
-        });
+        };
+        if redo {
+            self.undo.push_back(pushed);
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.pop_front();
+            }
+        } else {
+            self.redo.push(pushed);
+        }
         self.cursor = snap.cursor;
         self.anchor = snap.anchor;
+        self.clamp_indices(text);
         self.last_kind = EditKind::None;
         true
     }
@@ -241,7 +251,7 @@ impl ComposerEditState {
                     } else if target_y > l.size.y {
                         text.len()
                     } else {
-                        l.hit(vec2(x, target_y))
+                        clamp_char_boundary(text, l.hit(vec2(x, target_y)))
                     })
                 } else if key == Key::Up {
                     Some(line_start(text, self.cursor))
@@ -380,13 +390,15 @@ impl ComposerEditState {
             max: rect.max - vec2(PAD_X, PAD_Y),
         };
         let style = TextStyle::new(FONT_SIZE).wrap(inner.width().max(40.0));
-        let before = text.clone();
         self.clamp_indices(text);
 
-        if let Some(v) = ui.ctx.take_access_text(id) {
+        if let Some(v) = ui.ctx.take_access_text(id)
+            && v != *text
+        {
             self.record_undo(EditKind::Other, text, now);
             *text = v;
             self.move_to_end(text);
+            out.changed = true;
         }
 
         let preedit = if resp.focused {
@@ -413,15 +425,17 @@ impl ComposerEditState {
                 *k == Key::Char('v') && (m.command || m.ctrl || m.super_key) && !m.alt
             });
 
-            let nav_layout = if keys.iter().any(|(k, _)| matches!(k, Key::Up | Key::Down)) {
-                Some(ui.layout_text(text, &style))
-            } else {
-                None
-            };
+            // Compute `nav_layout` lazily and invalidate immediately after any text mutation so
+            // multi-key frames (e.g. `[Backspace, Down]`) can never query a stale layout or produce
+            // out-of-bounds / mid-UTF-8 byte offsets.
+            let mut nav_layout = None;
 
             let mut consume_enter = false;
             let mut consume_escape = false;
             for (k, m) in keys {
+                if matches!(k, Key::Up | Key::Down) && nav_layout.is_none() && !text.is_empty() {
+                    nav_layout = Some(ui.layout_text(text, &style));
+                }
                 let (kout, copied, drop_focus) = self.apply_key(
                     text,
                     k,
@@ -430,6 +444,9 @@ impl ComposerEditState {
                     has_banner,
                     nav_layout.as_deref(),
                 );
+                if kout.changed {
+                    nav_layout = None;
+                }
                 if k == Key::Enter {
                     consume_enter = true;
                 }
@@ -472,13 +489,14 @@ impl ComposerEditState {
         }
 
         // Layout text & handle mouse click/drag/double-click selection.
+        self.clamp_indices(text);
         let layout = ui.layout_text(text, &style);
         if resp.held
             && preedit.is_none()
             && let Some(p) = resp.pointer
         {
             let q = p - inner.min + vec2(0.0, self.scroll_y);
-            self.cursor = layout.hit(q);
+            self.cursor = clamp_char_boundary(text, layout.hit(q));
             if resp.pressed && !ui.ctx.input.modifiers.shift {
                 self.anchor = self.cursor;
             }
@@ -487,12 +505,16 @@ impl ComposerEditState {
             self.anchor = prev_word(text, next_grapheme(text, self.cursor).max(self.cursor));
             self.cursor = next_word(text, self.anchor);
         }
+        self.clamp_indices(text);
 
         let (sel_a, sel_b) = self.selection_range();
         let (draw_layout, caret_idx, composing_range) = match &preedit {
             Some(p) => {
                 let composed = format!("{}{}{}", &text[..sel_a], p.text, &text[sel_b..]);
-                let at = sel_a + p.cursor.map_or(p.text.len(), |c| c.1.min(p.text.len()));
+                let p_cur = p
+                    .cursor
+                    .map_or(p.text.len(), |c| clamp_char_boundary(&p.text, c.1));
+                let at = sel_a + p_cur;
                 (
                     ui.layout_text(&composed, &style),
                     at,
@@ -515,8 +537,7 @@ impl ComposerEditState {
             .scroll_y
             .clamp(0.0, (draw_layout.size.y - view_h).max(0.0));
 
-        if before != *text {
-            out.changed = true;
+        if out.changed {
             self.known_text = Some(text.clone());
         }
         self.last_caret = self.cursor;
@@ -541,18 +562,17 @@ impl ComposerEditState {
         // Zero-idle-CPU caret blink: schedule a single timer wakeup ONLY when both widget and
         // OS window are focused (0 Hz GPU/CPU idle in background).
         let active_focus = resp.focused && ui.ctx.input.focused;
-        let caret_on =
-            active_focus && (composing_range.is_some() || ((now - self.blink_at) % 1.06) < 0.56);
+        let blink_phase = (now - self.blink_at).max(0.0) % 1.06;
+        let caret_on = active_focus && (composing_range.is_some() || blink_phase < 0.56);
         let origin = inner.min - vec2(0.0, self.scroll_y);
         if active_focus {
             if resp.held {
                 ui.ctx.request_repaint();
             } else if composing_range.is_none() {
-                let phase = (now - self.blink_at) % 1.06;
-                let next = if phase < 0.56 {
-                    0.56 - phase
+                let next = if blink_phase < 0.56 {
+                    0.56 - blink_phase
                 } else {
-                    1.06 - phase
+                    1.06 - blink_phase
                 };
                 ui.ctx
                     .request_repaint_after(Duration::from_secs_f64(next.max(0.001)));
@@ -564,7 +584,8 @@ impl ComposerEditState {
             });
         }
 
-        let hint_layout = ui.layout_text(hint, &style);
+        let show_hint = text.is_empty() && composing_range.is_none();
+        let hint_layout = show_hint.then(|| ui.layout_text(hint, &style));
         let old_clip = ui.clip;
         ui.clip = ui.clip.intersect(inner.expand(2.0));
         let text_color = ui.surface.text_color();
@@ -587,8 +608,8 @@ impl ComposerEditState {
                 text_color.fade(0.8),
             );
         }
-        if text.is_empty() && composing_range.is_none() {
-            p.text(origin, &hint_layout, tokens.text_tertiary);
+        if let Some(ref hl) = hint_layout {
+            p.text(origin, hl, tokens.text_tertiary);
         } else {
             p.text(origin, &draw_layout, text_color);
         }
@@ -613,9 +634,21 @@ impl ComposerEditState {
     }
 }
 
+/// Clamp `idx` downward to a valid UTF-8 character boundary inside `text`.
+#[inline]
+fn clamp_char_boundary(text: &str, idx: usize) -> usize {
+    let mut i = idx.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Reconstruct exact per-line selection rectangles using ONLY public [`TextLayout::caret`].
 pub fn selection_rects(text: &str, layout: &TextLayout, start: usize, end: usize) -> Vec<Rect> {
-    if start >= end || end > text.len() {
+    let start = clamp_char_boundary(text, start);
+    let end = clamp_char_boundary(text, end);
+    if start >= end {
         return Vec::new();
     }
     let (x0, mut cur_top, mut cur_h) = layout.caret(start);
@@ -852,5 +885,84 @@ mod tests {
         let _ = ctx.end_frame();
         assert!(out_enter.submitted);
         assert_eq!(text, "line one\nline two\nline three");
+    }
+
+    #[test]
+    fn adversarial_multibyte_utf8_emoji_multi_key_and_ime_preedit_never_panic() {
+        use rust_glass::input::Event;
+        use rust_glass::prelude::{Order, rect};
+
+        let mut ctx = rust_glass::Context::new();
+        let mut edit = ComposerEditState::new();
+        let mut text = "Hello 👨‍👩‍👧‍👦 🇺🇸\n日本語テスト e\u{0301} line2\n🔥🎉✨".to_owned();
+        let tok = messages_theme::tokens(true);
+        let id = Id::new("test_composer_utf8_stress");
+        let box_rect = rect(10.0, 10.0, 220.0, 84.0);
+
+        // 1. Focus & run multi-key `[Backspace, Down]` and `[Delete, Up]` in the same frame!
+        edit.move_to_end(&text);
+        ctx.begin_frame(
+            vec2(400.0, 200.0),
+            2.0,
+            0.5,
+            &[
+                Event::Modifiers(Modifiers::default()),
+                Event::Key(Key::Backspace),
+                Event::Key(Key::Down),
+                Event::Key(Key::Up),
+                Event::Key(Key::Delete),
+                Event::Key(Key::Up),
+                Event::Key(Key::Backspace),
+                Event::Key(Key::Down),
+            ],
+        );
+        {
+            let layer = ctx.layer(Id::new("utf8_layer"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("utf8_ui"), box_rect);
+            let _ = edit.show(&mut ui, id, box_rect, &mut text, "iMessage", false, true, &tok);
+        }
+        ctx.end_frame();
+        assert!(text.is_char_boundary(edit.cursor));
+        assert!(text.is_char_boundary(edit.anchor));
+
+        // 2. Misaligned mid-UTF-8 offsets passed to `selection_rects` and IME Preedit cursor!
+        let layout = ctx.text.layout(&text, &TextStyle::new(FONT_SIZE).wrap(200.0));
+        let rects = selection_rects(&text, &layout, 1, text.len() + 99);
+        assert!(!rects.is_empty());
+
+        // IME preedit with mid-codepoint cursor offset inside 4-byte emoji + negative clock skew (`now < blink_at`).
+        ctx.begin_frame(
+            vec2(400.0, 200.0),
+            2.0,
+            0.1, // intentionally earlier than prior blink_at = 0.5
+            &[Event::Preedit("🚀日本".to_owned(), Some((1, 2)))],
+        );
+        {
+            let layer = ctx.layer(Id::new("utf8_ime_layer"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("utf8_ime_ui"), box_rect);
+            let _ = edit.show(&mut ui, id, box_rect, &mut text, "iMessage", false, false, &tok);
+        }
+        ctx.end_frame();
+        assert!(text.is_char_boundary(edit.cursor));
+
+        // 3. Undo ring buffer stays strictly bounded at UNDO_LIMIT across 250 distinct edits.
+        let mut ring_text = String::new();
+        let mut ring_edit = ComposerEditState::new();
+        for i in 0..250usize {
+            ring_edit.insert_text(&mut ring_text, &format!("w{i} "), i as f64 * 2.0);
+        }
+        assert_eq!(ring_edit.undo.len(), UNDO_LIMIT);
+        let final_text = ring_text.clone();
+        let mut undone = 0usize;
+        while ring_edit.step_history(false, &mut ring_text) {
+            undone += 1;
+        }
+        assert_eq!(undone, UNDO_LIMIT);
+        let mut redone = 0usize;
+        while ring_edit.step_history(true, &mut ring_text) {
+            redone += 1;
+        }
+        assert_eq!(redone, UNDO_LIMIT);
+        assert_eq!(ring_text, final_text);
     }
 }
