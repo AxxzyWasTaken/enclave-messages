@@ -65,6 +65,10 @@ pub fn paint_lightbox(
     };
 
     if lightbox.active_att_guid.as_deref() != Some(att_guid.as_str()) {
+        if lightbox.active_att_guid.is_some() {
+            // Free the previous full-resolution texture immediately when switching photos.
+            textures.evict_role(ctx, ImageRole::LightboxFull);
+        }
         lightbox.active_att_guid = Some(att_guid.clone());
         lightbox.reset_view();
     }
@@ -86,14 +90,12 @@ pub fn paint_lightbox(
         lightbox.reset_view();
     }
 
-    // Request full-resolution texture, falling back smoothly to TimelineThumb while decoding.
+    // Request full-resolution texture, falling back smoothly to an already-cached TimelineThumb
+    // without enqueuing a duplicate low-res decode while LightboxFull decodes.
     let full_state = textures.get_or_request(ctx, &path, ImageRole::LightboxFull);
     let texture_entry = match full_state {
         TextureState::Ready(entry) => Some(entry),
-        _ => match textures.get_or_request(ctx, &path, ImageRole::TimelineThumb) {
-            TextureState::Ready(entry) => Some(entry),
-            _ => None,
-        },
+        _ => textures.get_cached(ctx, &path, ImageRole::TimelineThumb),
     };
 
     let (img_w, img_h) = texture_entry

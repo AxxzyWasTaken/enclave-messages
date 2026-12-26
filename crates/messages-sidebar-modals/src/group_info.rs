@@ -2,8 +2,9 @@
 //! switcher (`Info` / `Media` / `Links & Docs`), PQ3/Tetra ML-KEM per-device security inspector,
 //! participant management, and shared media/links/documents gallery.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use messages_theme::{AvatarPainter, ImageRole, MsgIcon, TextureCache, TextureState, paint_icon};
 use messages_types::{
@@ -19,9 +20,15 @@ use rust_glass::prelude::{
 };
 
 use crate::helpers::{
-    color_seed_for, cover_crop_uv, find_contact, format_bytes, modal_card_fill, modal_card_stroke,
-    open_local_file, paint_chat_avatar, truncate_chars, try_texture, video_thumbnail_path,
+    color_seed_for, contains_ascii_ignore_case, cover_crop_uv, ends_with_ignore_ascii_case,
+    find_contact, format_bytes, modal_card_fill, modal_card_stroke, open_local_file,
+    paint_chat_avatar, starts_with_ignore_ascii_case, truncate_chars, try_texture,
+    video_thumbnail_path,
 };
+
+const GROUP_PATH_CACHE_POS_TTL_S: f64 = 2.0;
+const GROUP_PATH_CACHE_NEG_TTL_S: f64 = 0.5;
+const GROUP_PATH_CACHE_MAX_ENTRIES: usize = 512;
 
 /// Active top-level tab inside the Group / Contact Info sheet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,75 +102,69 @@ impl SharedGallery {
 
 /// Returns `true` when `att` represents an image attachment.
 pub fn is_image_attachment(att: &StoredAttachment) -> bool {
-    if let Some(mime) = att.mime_type.as_deref() {
-        if mime.to_ascii_lowercase().starts_with("image/") {
-            return true;
-        }
+    if let Some(mime) = att.mime_type.as_deref()
+        && starts_with_ignore_ascii_case(mime, b"image/")
+    {
+        return true;
     }
-    if let Some(uti) = att.uti.as_deref() {
-        let l = uti.to_ascii_lowercase();
-        if l.contains("heic")
-            || l.contains("heif")
-            || l.contains("jpeg")
-            || l.contains("png")
-            || l.contains("gif")
-            || l.contains("webp")
-            || l.contains("tiff")
-            || l.contains("bmp")
-            || l == "public.image"
-        {
-            return true;
-        }
+    if let Some(uti) = att.uti.as_deref()
+        && (contains_ascii_ignore_case(uti, "heic")
+            || contains_ascii_ignore_case(uti, "heif")
+            || contains_ascii_ignore_case(uti, "jpeg")
+            || contains_ascii_ignore_case(uti, "png")
+            || contains_ascii_ignore_case(uti, "gif")
+            || contains_ascii_ignore_case(uti, "webp")
+            || contains_ascii_ignore_case(uti, "tiff")
+            || contains_ascii_ignore_case(uti, "bmp")
+            || uti.eq_ignore_ascii_case("public.image"))
+    {
+        return true;
     }
     if let Some(name) = att.filename.as_deref() {
-        let lower = name.to_ascii_lowercase();
-        return lower.ends_with(".png")
-            || lower.ends_with(".jpg")
-            || lower.ends_with(".jpeg")
-            || lower.ends_with(".webp")
-            || lower.ends_with(".gif")
-            || lower.ends_with(".heic")
-            || lower.ends_with(".heif")
-            || lower.ends_with(".bmp")
-            || lower.ends_with(".tif")
-            || lower.ends_with(".tiff");
+        return ends_with_ignore_ascii_case(name, b".png")
+            || ends_with_ignore_ascii_case(name, b".jpg")
+            || ends_with_ignore_ascii_case(name, b".jpeg")
+            || ends_with_ignore_ascii_case(name, b".webp")
+            || ends_with_ignore_ascii_case(name, b".gif")
+            || ends_with_ignore_ascii_case(name, b".heic")
+            || ends_with_ignore_ascii_case(name, b".heif")
+            || ends_with_ignore_ascii_case(name, b".bmp")
+            || ends_with_ignore_ascii_case(name, b".tif")
+            || ends_with_ignore_ascii_case(name, b".tiff");
     }
     false
 }
 
 /// Returns `true` when `att` represents an audio attachment or voice note.
 pub fn is_audio_attachment(att: &StoredAttachment) -> bool {
-    if let Some(mime) = att.mime_type.as_deref() {
-        if mime.to_ascii_lowercase().starts_with("audio/") {
-            return true;
-        }
+    if let Some(mime) = att.mime_type.as_deref()
+        && starts_with_ignore_ascii_case(mime, b"audio/")
+    {
+        return true;
     }
-    if let Some(uti) = att.uti.as_deref() {
-        let l = uti.to_ascii_lowercase();
-        if l.contains("audio")
-            || l.contains("coreaudio")
-            || l.contains("mp3")
-            || l.contains("aac")
-            || l.contains("opus")
-            || l.contains("waveform")
-            || l.contains("aiff")
-            || l.contains("amr")
-        {
-            return true;
-        }
+    if let Some(uti) = att.uti.as_deref()
+        && (contains_ascii_ignore_case(uti, "audio")
+            || contains_ascii_ignore_case(uti, "coreaudio")
+            || contains_ascii_ignore_case(uti, "mp3")
+            || contains_ascii_ignore_case(uti, "aac")
+            || contains_ascii_ignore_case(uti, "opus")
+            || contains_ascii_ignore_case(uti, "waveform")
+            || contains_ascii_ignore_case(uti, "aiff")
+            || contains_ascii_ignore_case(uti, "amr"))
+    {
+        return true;
     }
     if let Some(name) = att.filename.as_deref() {
-        let lower = name.to_ascii_lowercase();
-        return lower.ends_with(".caf")
-            || lower.ends_with(".m4a")
-            || lower.ends_with(".mp3")
-            || lower.ends_with(".wav")
-            || lower.ends_with(".aac")
-            || lower.ends_with(".ogg")
-            || lower.ends_with(".opus")
-            || lower.ends_with(".amr")
-            || lower.ends_with(".aiff")
-            || lower.ends_with(".flac");
+        return ends_with_ignore_ascii_case(name, b".caf")
+            || ends_with_ignore_ascii_case(name, b".m4a")
+            || ends_with_ignore_ascii_case(name, b".mp3")
+            || ends_with_ignore_ascii_case(name, b".wav")
+            || ends_with_ignore_ascii_case(name, b".aac")
+            || ends_with_ignore_ascii_case(name, b".ogg")
+            || ends_with_ignore_ascii_case(name, b".opus")
+            || ends_with_ignore_ascii_case(name, b".amr")
+            || ends_with_ignore_ascii_case(name, b".aiff")
+            || ends_with_ignore_ascii_case(name, b".flac");
     }
     false
 }
@@ -173,30 +174,28 @@ pub fn is_video_attachment(att: &StoredAttachment) -> bool {
     if is_audio_attachment(att) {
         return false;
     }
-    if let Some(mime) = att.mime_type.as_deref() {
-        if mime.to_ascii_lowercase().starts_with("video/") {
-            return true;
-        }
+    if let Some(mime) = att.mime_type.as_deref()
+        && starts_with_ignore_ascii_case(mime, b"video/")
+    {
+        return true;
     }
-    if let Some(uti) = att.uti.as_deref() {
-        let l = uti.to_ascii_lowercase();
-        if l.contains("movie")
-            || l.contains("quicktime")
-            || l.contains("video")
-            || (l.contains("mpeg-4") && !l.contains("audio"))
-        {
-            return true;
-        }
+    if let Some(uti) = att.uti.as_deref()
+        && (contains_ascii_ignore_case(uti, "movie")
+            || contains_ascii_ignore_case(uti, "quicktime")
+            || contains_ascii_ignore_case(uti, "video")
+            || (contains_ascii_ignore_case(uti, "mpeg-4")
+                && !contains_ascii_ignore_case(uti, "audio")))
+    {
+        return true;
     }
     if let Some(name) = att.filename.as_deref() {
-        let lower = name.to_ascii_lowercase();
-        return lower.ends_with(".mov")
-            || lower.ends_with(".mp4")
-            || lower.ends_with(".m4v")
-            || lower.ends_with(".webm")
-            || lower.ends_with(".mkv")
-            || lower.ends_with(".avi")
-            || lower.ends_with(".3gp");
+        return ends_with_ignore_ascii_case(name, b".mov")
+            || ends_with_ignore_ascii_case(name, b".mp4")
+            || ends_with_ignore_ascii_case(name, b".m4v")
+            || ends_with_ignore_ascii_case(name, b".webm")
+            || ends_with_ignore_ascii_case(name, b".mkv")
+            || ends_with_ignore_ascii_case(name, b".avi")
+            || ends_with_ignore_ascii_case(name, b".3gp");
     }
     false
 }
@@ -216,13 +215,17 @@ pub fn extract_url_domain(url: &str) -> String {
     host.strip_prefix("www.").unwrap_or(host).to_owned()
 }
 
-/// Extract `http://` and `https://` URLs from plain message text.
+/// Extract `http://` and `https://` URLs from plain message text without per-word heap allocations.
 pub fn extract_urls_from_text(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
+    if !text.contains("://") {
+        return urls;
+    }
     for raw_token in text.split_whitespace() {
         let token = raw_token.trim_start_matches(['(', '[', '<', '"', '\'']);
-        let lower = token.to_ascii_lowercase();
-        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        if !(starts_with_ignore_ascii_case(token, b"https://")
+            || starts_with_ignore_ascii_case(token, b"http://"))
+        {
             continue;
         }
         let cleaned = token.trim_end_matches(['.', ',', '!', '?', ';', ':', ')', ']', '>', '"', '\'']);
@@ -237,23 +240,18 @@ pub fn extract_urls_from_text(text: &str) -> Vec<String> {
 /// Collect shared photos, videos, links, and documents from `messages`, sorted newest-first,
 /// skipping unsent messages and excluding audio messages / voice notes.
 pub fn collect_shared_gallery(messages: &[MessageItem]) -> SharedGallery {
-    // Sort message indices newest-first (descending timestamp, then descending original index).
-    let mut order: Vec<usize> = (0..messages.len()).collect();
-    order.sort_by(|&a, &b| {
-        messages[b]
-            .timestamp_ns
-            .unwrap_or(0)
-            .cmp(&messages[a].timestamp_ns.unwrap_or(0))
-            .then_with(|| b.cmp(&a))
-    });
+    // Fast path: most chats are already sorted non-decreasing by timestamp, so iterating in
+    // reverse yields exact newest-first order with zero `order: Vec<usize>` allocation or sort.
+    let monotonic = messages
+        .windows(2)
+        .all(|w| w[0].timestamp_ns.unwrap_or(0) <= w[1].timestamp_ns.unwrap_or(0));
 
     let mut gallery = SharedGallery::default();
     let mut seen_urls: HashSet<String> = HashSet::new();
 
-    for idx in order {
-        let m = &messages[idx];
+    let mut visit = |m: &MessageItem| {
         if m.unsent {
-            continue;
+            return;
         }
 
         // Attachments: split into Photo, Video, or Document; exclude all audio messages/attachments.
@@ -311,8 +309,8 @@ pub fn collect_shared_gallery(messages: &[MessageItem]) -> SharedGallery {
             } else {
                 preview.original_url.as_deref().unwrap_or("").trim()
             };
-            let lower = raw_url.to_ascii_lowercase();
-            if (lower.starts_with("https://") || lower.starts_with("http://"))
+            if (starts_with_ignore_ascii_case(raw_url, b"https://")
+                || starts_with_ignore_ascii_case(raw_url, b"http://"))
                 && seen_urls.insert(raw_url.to_owned())
             {
                 let domain = extract_url_domain(raw_url);
@@ -351,8 +349,14 @@ pub fn collect_shared_gallery(messages: &[MessageItem]) -> SharedGallery {
             }
         }
 
-        if let Some(text) = m.text.as_deref() {
-            let cleaned = text.replace('\u{FFFC}', " ");
+        if let Some(text) = m.text.as_deref()
+            && text.contains("://")
+        {
+            let cleaned: Cow<'_, str> = if text.contains('\u{FFFC}') {
+                Cow::Owned(text.replace('\u{FFFC}', " "))
+            } else {
+                Cow::Borrowed(text)
+            };
             for url in extract_urls_from_text(&cleaned) {
                 if seen_urls.insert(url.clone()) {
                     let domain = extract_url_domain(&url);
@@ -370,6 +374,24 @@ pub fn collect_shared_gallery(messages: &[MessageItem]) -> SharedGallery {
                     });
                 }
             }
+        }
+    };
+
+    if monotonic {
+        for m in messages.iter().rev() {
+            visit(m);
+        }
+    } else {
+        let mut order: Vec<usize> = (0..messages.len()).collect();
+        order.sort_by(|&a, &b| {
+            messages[b]
+                .timestamp_ns
+                .unwrap_or(0)
+                .cmp(&messages[a].timestamp_ns.unwrap_or(0))
+                .then_with(|| b.cmp(&a))
+        });
+        for idx in order {
+            visit(&messages[idx]);
         }
     }
 
@@ -391,12 +413,53 @@ pub struct GroupInfoState {
     pub expanded_participants: HashSet<String>,
     /// Active top-level tab (`Info`, `Media`, or `LinksAndDocs`).
     pub active_tab: GroupInfoTab,
+    /// Memoized shared gallery keyed by `(chat_id, msg_len, chat_rev, edge_fp)`.
+    cached_gallery_key: Option<(String, usize, u64, u64)>,
+    cached_gallery: SharedGallery,
+    /// Bounded TTL cache for local attachment path existence (eliminates per-frame stat() storms).
+    path_cache: HashMap<PathBuf, (f64, bool)>,
 }
 
 impl GroupInfoState {
     /// Create a fresh [`GroupInfoState`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clear the bounded path existence cache (called on `BackendEvent::AttachmentReady`).
+    pub fn invalidate_path_cache(&mut self) {
+        self.path_cache.clear();
+    }
+
+    fn sync_gallery(&mut self, chat_id: &str, messages: &[MessageItem], chat_rev: u64) {
+        let mut edge_fp: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        if let Some(first) = messages.first() {
+            mix(&mut edge_fp, first.attachments.len() as u64);
+            mix(&mut edge_fp, u64::from(first.unsent));
+            mix(&mut edge_fp, u64::from(first.balloon.is_some()));
+        }
+        if let Some(last) = messages.last() {
+            mix(&mut edge_fp, last.attachments.len() as u64);
+            mix(&mut edge_fp, u64::from(last.unsent));
+            mix(&mut edge_fp, u64::from(last.balloon.is_some()));
+            mix(&mut edge_fp, last.timestamp_ns.unwrap_or(0));
+        }
+
+        let cache_hit = self
+            .cached_gallery_key
+            .as_ref()
+            .is_some_and(|(cid, len, rev, fp)| {
+                cid == chat_id && *len == messages.len() && *rev == chat_rev && *fp == edge_fp
+            });
+        if !cache_hit {
+            self.cached_gallery = collect_shared_gallery(messages);
+            self.cached_gallery_key =
+                Some((chat_id.to_owned(), messages.len(), chat_rev, edge_fp));
+        }
     }
 }
 
@@ -485,7 +548,8 @@ pub fn paint_group_info_sheet(
     let mut toggle_mute = false;
     let mut toggle_pin = false;
 
-    let gallery = collect_shared_gallery(state.active_messages());
+    let chat_rev = state.chat_revision(&chat.id);
+    sheet.sync_gallery(&chat.id, state.active_messages(), chat_rev);
 
     let inner = sheet_rect.shrink(18.0);
     let mut ui = Ui::new(ctx, layer, id, inner);
@@ -568,12 +632,12 @@ pub fn paint_group_info_sheet(
     let track_bg = ui.surface.fill_color();
     ui.painter().fill(tab_bar_r, Corner::Capsule, track_bg);
 
-    let media_label = if gallery.media.is_empty() {
+    let media_label = if sheet.cached_gallery.media.is_empty() {
         "Media".to_owned()
     } else {
-        format!("Media ({})", gallery.media.len())
+        format!("Media ({})", sheet.cached_gallery.media.len())
     };
-    let links_docs_count = gallery.links_and_docs_count();
+    let links_docs_count = sheet.cached_gallery.links_and_docs_count();
     let links_docs_label = if links_docs_count == 0 {
         "Links & Docs".to_owned()
     } else {
@@ -994,10 +1058,12 @@ pub fn paint_group_info_sheet(
                 }
 
                 GroupInfoTab::Media => {
+                    let media = &sheet.cached_gallery.media;
                     paint_shared_media_tab(
                         ui,
                         id,
-                        &gallery.media,
+                        media,
+                        &mut sheet.path_cache,
                         state,
                         textures,
                         tokens,
@@ -1009,11 +1075,14 @@ pub fn paint_group_info_sheet(
                 }
 
                 GroupInfoTab::LinksAndDocs => {
+                    let links = &sheet.cached_gallery.links;
+                    let documents = &sheet.cached_gallery.documents;
                     paint_links_and_docs_tab(
                         ui,
                         id,
-                        &gallery.links,
-                        &gallery.documents,
+                        links,
+                        documents,
+                        &mut sheet.path_cache,
                         state,
                         tokens,
                         &mut open_local_paths,
@@ -1093,10 +1162,13 @@ pub fn paint_group_info_sheet(
                     .unwrap_or_else(|| color_seed_for(&uri)),
             };
             state.contacts.insert(uri.clone(), entry.clone());
+            state.contacts_revision = state.contacts_revision.wrapping_add(1);
             let new_title = state.display_name_for(&uri);
             if let Some(c) = state.chats.iter_mut().find(|c| c.id == chat.id) {
                 c.display_title = new_title;
             }
+            state.chats_revision = state.chats_revision.wrapping_add(1);
+            state.data_revision = state.data_revision.wrapping_add(1);
             backend.send(BackendCommand::UpsertContact(entry));
             ctx.toast(Some(Icon::Check), "Contact saved");
         }
@@ -1170,11 +1242,47 @@ pub fn paint_group_info_sheet(
     }
 }
 
+fn group_path_exists(
+    path_cache: &mut HashMap<PathBuf, (f64, bool)>,
+    path: &Path,
+    now_s: f64,
+) -> bool {
+    if let Some(&(checked_at, exists)) = path_cache.get(path) {
+        let ttl = if exists {
+            GROUP_PATH_CACHE_POS_TTL_S
+        } else {
+            GROUP_PATH_CACHE_NEG_TTL_S
+        };
+        let age = now_s - checked_at;
+        if age >= 0.0 && age < ttl {
+            return exists;
+        }
+    }
+    let exists = path.exists();
+    if path_cache.len() >= GROUP_PATH_CACHE_MAX_ENTRIES && !path_cache.contains_key(path) {
+        path_cache.retain(|_, &mut (checked_at, ex)| {
+            let ttl = if ex {
+                GROUP_PATH_CACHE_POS_TTL_S
+            } else {
+                GROUP_PATH_CACHE_NEG_TTL_S
+            };
+            let age = now_s - checked_at;
+            age >= 0.0 && age < ttl
+        });
+        if path_cache.len() >= GROUP_PATH_CACHE_MAX_ENTRIES {
+            path_cache.clear();
+        }
+    }
+    path_cache.insert(path.to_path_buf(), (now_s, exists));
+    exists
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_shared_media_tab(
     ui: &mut Ui,
     sheet_id: Id,
     media: &[SharedMediaItem],
+    path_cache: &mut HashMap<PathBuf, (f64, bool)>,
     state: &UiState,
     textures: &mut TextureCache,
     tokens: &ThemeTokens,
@@ -1209,18 +1317,33 @@ fn paint_shared_media_tab(
     let grid_h = rows as f32 * cell_size + (rows.saturating_sub(1)) as f32 * col_gap;
     let grid_rect = ui.allocate(vec2(grid_w, grid_h));
 
-    for (idx, item) in media.iter().enumerate() {
+    // O(1) visible-row virtualization: only touch cells intersecting `ui.clip` so media-heavy
+    // chats never thrash the 64 MiB TextureCache or run off-screen stat() calls.
+    let stride = cell_size + col_gap;
+    let first_row = (((ui.clip.min.y - grid_rect.min.y) / stride).floor().max(0.0) as usize).min(rows);
+    let last_row = ((((ui.clip.max.y - grid_rect.min.y) / stride).ceil().max(0.0) as usize) + 1).min(rows);
+    let start_idx = first_row * cols;
+    let end_idx = (last_row * cols).min(media.len());
+    let now_s = ui.ctx.time;
+
+    for (idx, item) in media.iter().enumerate().take(end_idx).skip(start_idx) {
         let c = idx % cols;
         let r = idx / cols;
         let cell = Rect::from_min_size(
             vec2(
-                grid_rect.min.x + c as f32 * (cell_size + col_gap),
-                grid_rect.min.y + r as f32 * (cell_size + col_gap),
+                grid_rect.min.x + c as f32 * stride,
+                grid_rect.min.y + r as f32 * stride,
             ),
             Vec2::splat(cell_size),
         );
+        if !ui.clip.intersects(&cell) {
+            continue;
+        }
 
-        let ready_path = item.local_path.as_deref().filter(|p| p.exists());
+        let ready_path = item
+            .local_path
+            .as_deref()
+            .filter(|p| group_path_exists(path_cache, p, now_s));
         let is_ready = ready_path.is_some();
         let dl_progress = state.downloading_attachments.get(&item.att_guid).copied();
         let is_downloading = !is_ready && dl_progress.is_some();
@@ -1335,7 +1458,7 @@ fn paint_shared_media_tab(
             SharedMediaKind::Video => {
                 let thumb_path = ready_path
                     .map(video_thumbnail_path)
-                    .filter(|p| p.exists());
+                    .filter(|p| group_path_exists(path_cache, p, now_s));
                 let tex_state = match thumb_path.as_deref() {
                     Some(p) => textures.get_or_request(ui.ctx, p, ImageRole::TimelineThumb),
                     None => TextureState::Pending,
@@ -1480,6 +1603,7 @@ fn paint_links_and_docs_tab(
     sheet_id: Id,
     links: &[SharedLinkItem],
     documents: &[SharedDocumentItem],
+    path_cache: &mut HashMap<PathBuf, (f64, bool)>,
     state: &UiState,
     tokens: &ThemeTokens,
     open_local_paths: &mut Vec<PathBuf>,
@@ -1518,6 +1642,9 @@ fn paint_links_and_docs_tab(
         for (idx, link) in links.iter().enumerate() {
             let lw = ui.available_width();
             let lr = ui.allocate(vec2(lw, 52.0));
+            if !ui.clip.intersects(&lr) {
+                continue;
+            }
             let resp = ui.interact(sheet_id.with(("shared_link", idx)), lr, Sense::Click);
             if resp.hovered {
                 ui.ctx.cursor = Cursor::Pointer;
@@ -1577,8 +1704,17 @@ fn paint_links_and_docs_tab(
     if documents.is_empty() {
         ui.caption("No shared documents in this conversation.");
     } else {
+        let now_s = ui.ctx.time;
         for (idx, doc) in documents.iter().enumerate() {
-            let ready_path = doc.local_path.as_deref().filter(|p| p.exists());
+            let fw = ui.available_width();
+            let fr = ui.allocate(vec2(fw, 54.0));
+            if !ui.clip.intersects(&fr) {
+                continue;
+            }
+            let ready_path = doc
+                .local_path
+                .as_deref()
+                .filter(|p| group_path_exists(path_cache, p, now_s));
             let is_ready = ready_path.is_some();
             let dl_progress = state.downloading_attachments.get(&doc.att_guid).copied();
             let is_downloading = !is_ready && dl_progress.is_some();
@@ -1586,8 +1722,6 @@ fn paint_links_and_docs_tab(
                 && !is_downloading
                 && (doc.has_cloud_asset == Some(false) || doc.mmcs_url.is_none());
 
-            let fw = ui.available_width();
-            let fr = ui.allocate(vec2(fw, 54.0));
             let sense = if is_unavailable || is_downloading {
                 Sense::Hover
             } else {

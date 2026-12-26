@@ -15,7 +15,8 @@ use rust_glass::prelude::{
 };
 
 use crate::helpers::{
-    commit_recipient_tokens, paint_chat_avatar, sync_new_chat_preview, truncate_chars,
+    commit_recipient_tokens, contains_ascii_ignore_case, paint_chat_avatar, sync_new_chat_preview,
+    truncate_chars,
 };
 
 /// Persistent UI controller state for the floating Liquid Glass header capsule and `"To:"` bar.
@@ -41,9 +42,12 @@ pub struct HeaderState {
     in_chat_search_id: Option<Id>,
     /// Whether the in-chat search text input currently holds focus.
     in_chat_search_focused: bool,
-    /// Memoized in-chat search cache key `(chat_id, msg_count, data_rev, query)` and matching GUIDs.
+    /// Memoized in-chat search cache key `(chat_id, msg_count, chat_rev, query)` and matching GUIDs.
     cached_in_chat_key: Option<(Option<String>, usize, u64, String)>,
     cached_in_chat_matches: Vec<String>,
+    /// Memoized `"To:"` autocomplete results keyed by `(query, recipients, contacts_rev, chats_rev, contacts_len, chats_len)`.
+    cached_autocomplete_key: Option<(String, Vec<String>, u64, u64, usize, usize)>,
+    cached_autocomplete: Vec<AutocompleteCandidate>,
 }
 
 impl HeaderState {
@@ -101,12 +105,12 @@ pub fn build_autocomplete_candidates(
         }
         let c = &state.contacts[uri];
         let pretty = pretty_handle(uri);
-        let matches = c.display_name.to_ascii_lowercase().contains(&q)
+        let matches = contains_ascii_ignore_case(&c.display_name, &q)
             || c.nickname
                 .as_deref()
-                .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
-            || uri.to_ascii_lowercase().contains(&q)
-            || pretty.to_ascii_lowercase().contains(&q);
+                .is_some_and(|n| contains_ascii_ignore_case(n, &q))
+            || contains_ascii_ignore_case(uri, &q)
+            || contains_ascii_ignore_case(&pretty, &q);
         if matches {
             let label = state.display_name_for(uri);
             out.push(AutocompleteCandidate {
@@ -129,9 +133,9 @@ pub fn build_autocomplete_candidates(
             }
             let name = state.display_name_for(uri);
             let pretty = pretty_handle(uri);
-            if name.to_ascii_lowercase().contains(&q)
-                || uri.to_ascii_lowercase().contains(&q)
-                || pretty.to_ascii_lowercase().contains(&q)
+            if contains_ascii_ignore_case(&name, &q)
+                || contains_ascii_ignore_case(uri, &q)
+                || contains_ascii_ignore_case(&pretty, &q)
             {
                 out.push(AutocompleteCandidate {
                     uri: uri.clone(),
@@ -216,42 +220,11 @@ fn paint_conversation_header(
     let mut create_ft_link = false;
     let mut jump_to_guid: Option<String> = None;
 
-    // Memoized in-chat search (avoids O(85k) scan every frame at 120 Hz and ignores
-    // unrelated background-chat activity by keying on the active chat's revision).
-    if let Some(q) = state.in_chat_search_query.as_deref() {
-        let msgs = state.active_messages();
-        let active_chat_rev = state
-            .selected_chat_id
-            .as_deref()
-            .map_or(0, |cid| state.chat_revision(cid));
-        let cache_key = (
-            state.selected_chat_id.clone(),
-            msgs.len(),
-            active_chat_rev,
-            q.to_owned(),
-        );
-        if header.cached_in_chat_key.as_ref() != Some(&cache_key) {
-            let needle = q.trim().to_ascii_lowercase();
-            header.cached_in_chat_matches = if needle.is_empty() {
-                Vec::new()
-            } else {
-                msgs.iter()
-                    .filter(|m| {
-                        !m.unsent
-                            && m.text
-                                .as_deref()
-                                .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
-                    })
-                    .map(|m| m.guid.clone())
-                    .collect()
-            };
-            header.cached_in_chat_key = Some(cache_key);
-        }
-    } else if header.cached_in_chat_key.is_some() {
+    // Clear cached in-chat matches when search strip is closed.
+    if state.in_chat_search_query.is_none() && header.cached_in_chat_key.is_some() {
         header.cached_in_chat_key = None;
         header.cached_in_chat_matches.clear();
     }
-    let in_chat_matches: &[String] = &header.cached_in_chat_matches;
 
     Panel::new("messages_header_capsule", cap_rect)
         .order(Order::Bar)
@@ -633,16 +606,19 @@ fn paint_conversation_header(
             i_resp.on_hover_text(ui, "Conversation Info & PQ3 Keys (Ctrl+I)");
 
             // ---- Integrated In-Chat Search Strip ----
-            if let Some(query) = state.in_chat_search_query.as_mut() {
+            if state.in_chat_search_query.is_some() {
                 ui.horizontal(|ui| {
                     ui.spacing = 6.0;
                     let field_w = (ui.available_width() - 188.0).max(110.0);
-                    let q_resp = ui.add(
-                        TextEdit::new(query)
-                            .hint("Find in conversation…")
-                            .search()
-                            .width(field_w),
-                    );
+                    let q_resp = {
+                        let query = state.in_chat_search_query.as_mut().expect("checked Some above");
+                        ui.add(
+                            TextEdit::new(query)
+                                .hint("Find in conversation…")
+                                .search()
+                                .width(field_w),
+                        )
+                    };
                     header.in_chat_search_id = Some(q_resp.id);
                     header.in_chat_search_focused = q_resp.focused;
                     if header.focus_in_chat_search_req {
@@ -651,22 +627,63 @@ fn paint_conversation_header(
                         header.focus_in_chat_search_req = false;
                     }
 
-                    if *query != header.last_in_chat_query {
-                        header.last_in_chat_query = query.clone();
-                        header.in_chat_match_index = 0;
-                        if let Some(first) = in_chat_matches.last() {
-                            jump_to_guid = Some(first.clone());
+                    // Refresh memoized matches AFTER TextEdit mutates the query so a newly typed
+                    // character immediately jumps to the matching message for the CURRENT query.
+                    let q_str = state.in_chat_search_query.as_deref().unwrap_or("");
+                    let msgs = state.active_messages();
+                    let active_chat_rev = state
+                        .selected_chat_id
+                        .as_deref()
+                        .map_or(0, |cid| state.chat_revision(cid));
+                    let cache_hit = header.cached_in_chat_key.as_ref().is_some_and(
+                        |(cid, len, rev, cached_q)| {
+                            cid.as_deref() == state.selected_chat_id.as_deref()
+                                && *len == msgs.len()
+                                && *rev == active_chat_rev
+                                && cached_q == q_str
+                        },
+                    );
+                    if !cache_hit {
+                        let needle = q_str.trim().to_ascii_lowercase();
+                        header.cached_in_chat_matches = if needle.is_empty() {
+                            Vec::new()
+                        } else {
+                            msgs.iter()
+                                .filter(|m| {
+                                    !m.unsent
+                                        && m.text
+                                            .as_deref()
+                                            .is_some_and(|t| contains_ascii_ignore_case(t, &needle))
+                                })
+                                .map(|m| m.guid.clone())
+                                .collect()
+                        };
+                        header.cached_in_chat_key = Some((
+                            state.selected_chat_id.clone(),
+                            msgs.len(),
+                            active_chat_rev,
+                            q_str.to_owned(),
+                        ));
+                    }
+
+                    let in_chat_matches: &[String] = &header.cached_in_chat_matches;
+                    let count = in_chat_matches.len();
+
+                    if q_str != header.last_in_chat_query {
+                        header.last_in_chat_query = q_str.to_owned();
+                        header.in_chat_match_index = count.saturating_sub(1);
+                        if let Some(newest) = in_chat_matches.last() {
+                            jump_to_guid = Some(newest.clone());
                         }
                     }
 
-                    let count = in_chat_matches.len();
                     if count > 0 {
                         header.in_chat_match_index %= count;
                     } else {
                         header.in_chat_match_index = 0;
                     }
 
-                    let counter_text = if query.trim().is_empty() {
+                    let counter_text = if q_str.trim().is_empty() {
                         String::new()
                     } else if count == 0 {
                         "0 / 0".to_owned()
@@ -1012,13 +1029,34 @@ fn paint_new_chat_to_bar(
             }
         });
 
-    // Handle keyboard shortcuts while `"To:"` input has focus
-    let autocomplete = build_autocomplete_candidates(
-        state,
-        &state.new_chat_input,
-        &state.new_chat_recipients,
-        6,
+    // Memoize `"To:"` autocomplete suggestions so composing does not re-sort all contacts at 120 Hz.
+    let ac_hit = header.cached_autocomplete_key.as_ref().is_some_and(
+        |(q, recips, crev, chrev, clen, chlen)| {
+            q == &state.new_chat_input
+                && recips == &state.new_chat_recipients
+                && *crev == state.contacts_revision
+                && *chrev == state.chats_revision
+                && *clen == state.contacts.len()
+                && *chlen == state.chats.len()
+        },
     );
+    if !ac_hit {
+        header.cached_autocomplete = build_autocomplete_candidates(
+            state,
+            &state.new_chat_input,
+            &state.new_chat_recipients,
+            6,
+        );
+        header.cached_autocomplete_key = Some((
+            state.new_chat_input.clone(),
+            state.new_chat_recipients.clone(),
+            state.contacts_revision,
+            state.chats_revision,
+            state.contacts.len(),
+            state.chats.len(),
+        ));
+    }
+    let autocomplete = &header.cached_autocomplete;
     if input_focused {
         if ctx.input.take_key(Key::Enter) || ctx.input.take_key(Key::Tab) {
             let trimmed = state.new_chat_input.trim().to_owned();
@@ -1071,7 +1109,7 @@ fn paint_new_chat_to_bar(
             .padding(8.0)
             .show(ctx, |ui| {
                 ui.spacing = 2.0;
-                for cand in &autocomplete {
+                for cand in autocomplete {
                     let rw = ui.available_width();
                     let r = ui.allocate(vec2(rw, row_h - 2.0));
                     let resp = ui.interact(

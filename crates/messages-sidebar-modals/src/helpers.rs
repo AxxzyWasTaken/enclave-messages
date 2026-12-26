@@ -1,5 +1,6 @@
 //! Shared layout, avatar, formatting, search, and recipient-chip helpers for sidebar & modals.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -90,6 +91,49 @@ pub fn compute_pinned_grid_layout(pinned_count: usize, avail_width: f32) -> Pinn
     }
 }
 
+/// Zero-allocation case-insensitive ASCII substring search returning the exact byte offset in
+/// `haystack` (identical to `haystack.to_ascii_lowercase().find(&needle.to_ascii_lowercase())`).
+#[inline]
+pub(crate) fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if !needle.is_ascii() {
+        let needle_lower = needle.to_ascii_lowercase();
+        return haystack.to_ascii_lowercase().find(&needle_lower);
+    }
+    let nb = needle.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return None;
+    }
+    let first = nb[0].to_ascii_lowercase();
+    let last_start = hb.len() - nb.len();
+    for i in 0..=last_start {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Zero-allocation case-insensitive ASCII substring check.
+#[inline]
+pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    find_ascii_ignore_case(haystack, needle).is_some()
+}
+
+#[inline]
+pub(crate) fn starts_with_ignore_ascii_case(s: &str, prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+pub(crate) fn ends_with_ignore_ascii_case(s: &str, suffix: &[u8]) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
 /// Filter conversations (by title, contact name/nickname, and handles) and search full message text
 /// across `state.messages_by_chat`, ranking message hits newest-first and capping to `max_msg_hits`.
 pub fn filter_chats_and_messages(
@@ -105,26 +149,25 @@ pub fn filter_chats_and_messages(
 
     let mut matching_chat_ids = Vec::new();
     for chat in &state.chats {
-        let mut matched = chat.display_title.to_ascii_lowercase().contains(&needle)
-            || chat.id.to_ascii_lowercase().contains(&needle);
+        let mut matched = contains_ascii_ignore_case(&chat.display_title, &needle)
+            || contains_ascii_ignore_case(&chat.id, &needle);
         if !matched {
             for uri in &chat.participants {
-                if uri.to_ascii_lowercase().contains(&needle)
-                    || pretty_handle(uri).to_ascii_lowercase().contains(&needle)
-                    || state.display_name_for(uri).to_ascii_lowercase().contains(&needle)
+                if contains_ascii_ignore_case(uri, &needle)
+                    || contains_ascii_ignore_case(&pretty_handle(uri), &needle)
+                    || contains_ascii_ignore_case(&state.display_name_for(uri), &needle)
                 {
                     matched = true;
                     break;
                 }
-                if let Some(c) = state.contacts.get(uri) {
-                    if c.display_name.to_ascii_lowercase().contains(&needle)
+                if let Some(c) = find_contact(state, uri)
+                    && (contains_ascii_ignore_case(&c.display_name, &needle)
                         || c.nickname
                             .as_deref()
-                            .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
-                    {
-                        matched = true;
-                        break;
-                    }
+                            .is_some_and(|n| contains_ascii_ignore_case(n, &needle)))
+                {
+                    matched = true;
+                    break;
                 }
             }
         }
@@ -135,27 +178,35 @@ pub fn filter_chats_and_messages(
 
     let mut hits = Vec::new();
     for (chat_id, msgs) in &state.messages_by_chat {
-        let chat_title = state
-            .chats
-            .iter()
-            .find(|c| &c.id == chat_id)
-            .map(|c| c.display_title.clone())
-            .unwrap_or_else(|| state.display_name_for(chat_id));
+        let mut cached_title: Option<String> = None;
 
         for msg in msgs {
             if msg.unsent {
                 continue;
             }
-            let cleaned_body = msg.text.as_deref().map(|s| s.replace('\u{FFFC}', ""));
-            let Some(body) = cleaned_body
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(raw_text) = msg.text.as_deref() else {
                 continue;
             };
-            let lower = body.to_ascii_lowercase();
-            if let Some(pos) = lower.find(&needle) {
+            let cleaned_body: Cow<'_, str> = if raw_text.contains('\u{FFFC}') {
+                Cow::Owned(raw_text.replace('\u{FFFC}', ""))
+            } else {
+                Cow::Borrowed(raw_text)
+            };
+            let body = cleaned_body.trim();
+            if body.is_empty() {
+                continue;
+            }
+            if let Some(pos) = find_ascii_ignore_case(body, &needle) {
+                let chat_title = cached_title
+                    .get_or_insert_with(|| {
+                        state
+                            .chats
+                            .iter()
+                            .find(|c| &c.id == chat_id)
+                            .map(|c| c.display_title.clone())
+                            .unwrap_or_else(|| state.display_name_for(chat_id))
+                    })
+                    .clone();
                 let (snippet, match_range) = build_match_snippet(body, pos, needle.len(), 64);
                 let sender_name = if msg.is_from_me {
                     "You".to_owned()
@@ -164,7 +215,7 @@ pub fn filter_chats_and_messages(
                 };
                 hits.push(MessageSearchHit {
                     chat_id: chat_id.clone(),
-                    chat_title: chat_title.clone(),
+                    chat_title,
                     msg_guid: msg.guid.clone(),
                     sender_name,
                     timestamp_ns: msg.timestamp_ns,
@@ -401,18 +452,36 @@ pub fn paint_chat_avatar(
                 return;
             }
         }
-        let members: Vec<(String, String, Option<ImageId>)> = chat
-            .participants
-            .iter()
-            .take(4)
-            .map(|uri| {
-                let name = state.display_name_for(uri);
-                let avatar_path = find_contact(state, uri).and_then(|c| c.avatar_path.as_deref());
-                let img = try_texture(ui.ctx, textures, avatar_path, ImageRole::Avatar);
-                (name, uri.clone(), img)
-            })
-            .collect();
-        AvatarPainter::paint_group_collage(ui, rect, &members, tokens);
+        let mut names: [Cow<'_, str>; 4] = [
+            Cow::Borrowed(""),
+            Cow::Borrowed(""),
+            Cow::Borrowed(""),
+            Cow::Borrowed(""),
+        ];
+        let mut uris: [&str; 4] = [""; 4];
+        let mut imgs: [Option<ImageId>; 4] = [None; 4];
+        let mut count = 0usize;
+        for uri in chat.participants.iter().take(4) {
+            let contact = find_contact(state, uri);
+            let avatar_path = contact.and_then(|c| c.avatar_path.as_deref());
+            imgs[count] = try_texture(ui.ctx, textures, avatar_path, ImageRole::Avatar);
+            names[count] = match contact {
+                Some(c) if c.nickname.as_deref().is_some_and(|n| !n.trim().is_empty()) => {
+                    Cow::Borrowed(c.nickname.as_deref().unwrap_or(c.display_name.as_str()))
+                }
+                Some(c) if !c.display_name.trim().is_empty() => {
+                    Cow::Borrowed(c.display_name.as_str())
+                }
+                _ => Cow::Owned(state.display_name_for(uri)),
+            };
+            uris[count] = uri.as_str();
+            count += 1;
+        }
+        let mut refs: [(&str, &str, Option<ImageId>); 4] = [("", "", None); 4];
+        for i in 0..count {
+            refs[i] = (names[i].as_ref(), uris[i], imgs[i]);
+        }
+        AvatarPainter::paint_group_collage_refs(ui, rect, &refs[..count], tokens);
     } else {
         let uri = chat
             .participants

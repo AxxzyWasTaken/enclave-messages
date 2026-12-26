@@ -36,10 +36,32 @@ pub struct SetupWizardState {
     pub step_override: Option<SetupStep>,
 }
 
+impl Drop for SetupWizardState {
+    fn drop(&mut self) {
+        self.clear_secrets();
+    }
+}
+
+fn wipe_secret_buf(buf: &mut String) {
+    // SAFETY: zeroing UTF-8 buffer bytes before immediate `.clear()` preserves validity.
+    unsafe {
+        for b in buf.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    buf.clear();
+}
+
 impl SetupWizardState {
     /// Create a fresh [`SetupWizardState`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Overwrite and clear in-memory password & 2FA code buffers immediately.
+    pub fn clear_secrets(&mut self) {
+        wipe_secret_buf(&mut self.password);
+        wipe_secret_buf(&mut self.two_fa_code);
     }
 
     /// Resolve the active [`SetupStep`] from `state.connection` or `self.step_override`.
@@ -66,6 +88,9 @@ pub fn paint_setup_wizard(
     viewport: Rect,
 ) {
     if !state.setup_wizard_open {
+        if !wizard.password.is_empty() || !wizard.two_fa_code.is_empty() {
+            wizard.clear_secrets();
+        }
         return;
     }
 
@@ -300,14 +325,14 @@ pub fn paint_setup_wizard(
                 wizard.two_fa_code.truncate(6);
             }
 
-            // 6 sculpted Liquid Glass digit cells
+            // 6 sculpted Liquid Glass digit cells (zero heap allocations — ASCII digits only).
             let box_row_w = ui.available_width();
             let box_row = ui.allocate(vec2(box_row_w, 54.0));
             let cell_w = 46.0_f32;
             let gap = 10.0_f32;
             let total_w = cell_w * 6.0 + gap * 5.0;
             let start_x = box_row.center().x - total_w * 0.5;
-            let digits: Vec<char> = wizard.two_fa_code.chars().collect();
+            let digits = wizard.two_fa_code.as_bytes();
             for i in 0..6 {
                 let cr = Rect::from_min_size(
                     vec2(start_x + i as f32 * (cell_w + gap), box_row.min.y + 2.0),
@@ -326,11 +351,14 @@ pub fn paint_setup_wizard(
                         modal_card_stroke(tokens)
                     },
                 );
-                if let Some(&ch) = digits.get(i) {
-                    let s = ch.to_string();
-                    let dl = ui.layout_text(&s, &TextStyle::new(22.0).weight(Weight::Bold).mono());
-                    let tc = ui.surface.text_color();
-                    ui.painter().text_centered(cr, &dl, tc, 1.0);
+                if let Some(&b) = digits.get(i) {
+                    let buf = [b];
+                    if let Ok(s) = std::str::from_utf8(&buf) {
+                        let dl =
+                            ui.layout_text(s, &TextStyle::new(22.0).weight(Weight::Bold).mono());
+                        let tc = ui.surface.text_color();
+                        ui.painter().text_centered(cr, &dl, tc, 1.0);
+                    }
                 }
             }
 
@@ -456,6 +484,9 @@ pub fn paint_setup_wizard(
         }
 
         SetupStep::Complete => {
+            if !wizard.password.is_empty() || !wizard.two_fa_code.is_empty() {
+                wizard.clear_secrets();
+            }
             ui.align = Align::Center;
             ui.space(22.0);
             ui.subheading("iMessage Ready · PQ3 + SEP BAA Active");
@@ -474,6 +505,7 @@ pub fn paint_setup_wizard(
         backend.send(cmd);
     }
     if close_now {
+        wizard.clear_secrets();
         state.setup_wizard_open = false;
     }
 }
@@ -511,8 +543,8 @@ fn paint_stepper(ui: &mut Ui, active_step: usize, tokens: &ThemeTokens) {
         if done {
             ui.painter().icon(dot_r.center(), 11.0, Icon::Check, Color::WHITE);
         } else {
-            let num = (i + 1).to_string();
-            let nl = ui.layout_text(&num, &TextStyle::new(11.0).weight(Weight::Bold));
+            const STEP_NUMS: [&str; 4] = ["1", "2", "3", "4"];
+            let nl = ui.layout_text(STEP_NUMS[i], &TextStyle::new(11.0).weight(Weight::Bold));
             let fg = if current {
                 Color::WHITE
             } else {
@@ -541,12 +573,18 @@ fn paint_stepper(ui: &mut Ui, active_step: usize, tokens: &ThemeTokens) {
 
 fn paint_error_banner(ui: &mut Ui, message: &str, tokens: &ThemeTokens) {
     let w = ui.available_width();
-    let r = ui.allocate(vec2(w, 34.0));
+    let l = ui.layout_text(
+        message,
+        &TextStyle::new(12.0)
+            .weight(Weight::Medium)
+            .wrap((w - 20.0).max(80.0)),
+    );
+    let h = (l.size.y + 16.0).max(34.0);
+    let r = ui.allocate(vec2(w, h));
     ui.painter()
         .fill(r, Corner::Radius(10.0), tokens.destructive_red.alpha(0.16));
     ui.painter()
         .stroke(r, Corner::Radius(10.0), 1.0, tokens.destructive_red.alpha(0.35));
-    let l = ui.layout_text(message, &TextStyle::new(12.0).weight(Weight::Medium).wrap(w - 20.0));
     ui.painter().text(
         vec2(r.min.x + 10.0, r.center().y - l.size.y * 0.5),
         &l,

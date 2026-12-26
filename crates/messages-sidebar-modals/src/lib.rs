@@ -1120,4 +1120,297 @@ mod tests {
         ctx.end_frame();
         assert!(state.marks.get("facetime_minimized_pill").is_some());
     }
+
+    #[test]
+    fn in_chat_search_typing_jumps_immediately_to_current_query_not_stale_previous() {
+        use rust_glass::input::Event;
+
+        let (backend, mut state) = seeded_mock();
+        state.selected_chat_id = Some(MOCK_ALICE_CHAT.to_owned());
+        // Seed two distinct searchable messages so we can prove typing jumps immediately to the
+        // CURRENT query's newest match, never the previous frame's query.
+        if let Some(msgs) = state.messages_by_chat.get_mut(MOCK_ALICE_CHAT)
+            && let Some(template) = msgs.first().cloned()
+        {
+            let mut m1 = template.clone();
+            m1.guid = "SEARCH-ALPHA-1".to_owned();
+            m1.text = Some("Unique needle alpha first".to_owned());
+            let mut m2 = template;
+            m2.guid = "SEARCH-BETA-2".to_owned();
+            m2.text = Some("Unique needle beta second".to_owned());
+            msgs.push(m1);
+            msgs.push(m2);
+        }
+        state.in_chat_search_query = Some(String::new());
+
+        let mut header = HeaderState::new();
+        let mut textures = TextureCache::new(None);
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let stage_rect = rect(324.0, 0.0, 856.0, 780.0);
+        let mut ctx = Context::new();
+        ctx.theme.dark = true;
+
+        // Open search strip & request focus on the in-chat TextEdit.
+        header.focus_in_chat_search_req = true;
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.016, &[]);
+        paint_header_capsule(&mut ctx, &mut header, &mut state, &backend, &mut textures, &tok, &gl, stage_rect);
+        ctx.end_frame();
+
+        // Type "beta" in a single frame: matches AND scroll_to_guid_req MUST reflect "beta"
+        // immediately on this exact frame (not stale empty previous query!).
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.10, &[Event::Text("beta".into())]);
+        paint_header_capsule(&mut ctx, &mut header, &mut state, &backend, &mut textures, &tok, &gl, stage_rect);
+        ctx.end_frame();
+
+        assert_eq!(state.in_chat_search_query.as_deref(), Some("beta"));
+        assert_eq!(header.in_chat_match_index, 0);
+        assert_eq!(
+            state.scroll_to_guid_req.as_deref(),
+            Some("SEARCH-BETA-2"),
+            "scroll_to_guid_req must jump immediately to the current query match"
+        );
+
+        // Replace query with "alpha" and type another character — must jump to SEARCH-ALPHA-1 immediately.
+        state.in_chat_search_query = Some("alph".to_owned());
+        state.scroll_to_guid_req = None;
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.15, &[Event::Text("a".into())]);
+        paint_header_capsule(&mut ctx, &mut header, &mut state, &backend, &mut textures, &tok, &gl, stage_rect);
+        ctx.end_frame();
+        assert_eq!(state.in_chat_search_query.as_deref(), Some("alpha"));
+        assert_eq!(state.scroll_to_guid_req.as_deref(), Some("SEARCH-ALPHA-1"));
+    }
+
+    #[test]
+    fn group_info_media_grid_culls_offscreen_items_without_thrashing_texture_cache() {
+        use messages_types::{DeliveryStatus, MessageItem, StoredAttachment};
+
+        let (backend, mut state) = seeded_mock();
+        state.selected_chat_id = Some(MOCK_GROUP_CHAT.to_owned());
+        let photo_path = backend.alice_photo_path();
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "enclave-gi-cull-{}-{uniq}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        // Populate 300 photo attachments where the newest 60 exist on disk as distinct paths,
+        // proving visible tiles ARE decoded while off-screen tiles are strictly culled.
+        let msgs = state.messages_by_chat.entry(MOCK_GROUP_CHAT.to_owned()).or_default();
+        for i in 0..300usize {
+            let local_path = if i >= 240 {
+                let p = tmp_dir.join(format!("tile_{i}.png"));
+                let _ = std::fs::hard_link(&photo_path, &p).or_else(|_| std::fs::copy(&photo_path, &p).map(|_| ()));
+                p.to_string_lossy().into_owned()
+            } else {
+                format!("/nonexistent/media_grid_{i}.png")
+            };
+            msgs.push(MessageItem {
+                guid: format!("MEDIA-STRESS-{i}"),
+                chat_id: MOCK_GROUP_CHAT.to_owned(),
+                sender: MOCK_ALICE_CHAT.to_owned(),
+                is_from_me: false,
+                text: None,
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(1_798_000_000_000_000_000 + i as u64 * 1_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: vec![StoredAttachment {
+                    guid: format!("ATT-MEDIA-{i}"),
+                    filename: Some(format!("img_{i}.png")),
+                    mime_type: Some("image/png".to_owned()),
+                    local_path: Some(local_path),
+                    ..Default::default()
+                }],
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+        }
+        state.group_info_open = true;
+
+        let mut sheet = GroupInfoState::new();
+        let mut textures = TextureCache::new(None);
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let viewport = rect(0.0, 0.0, 1180.0, 780.0);
+        let mut ctx = Context::new();
+        ctx.theme.dark = true;
+
+        // Frame 0 syncs chat_id, then switch to Media tab and paint.
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.016, &[]);
+        paint_group_info_sheet(&mut ctx, &mut sheet, &mut state, &backend, &mut textures, &tok, &gl, viewport);
+        ctx.end_frame();
+        sheet.active_tab = GroupInfoTab::Media;
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.032, &[]);
+        paint_group_info_sheet(&mut ctx, &mut sheet, &mut state, &backend, &mut textures, &tok, &gl, viewport);
+        ctx.end_frame();
+
+        let st = textures.stats();
+        let total = st.pending_jobs + st.entry_count;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(
+            (1..=24).contains(&total),
+            "Media grid with 300 photos must decode visible rows while culling off-screen rows (got {} pending + {} cached)",
+            st.pending_jobs,
+            st.entry_count
+        );
+    }
+
+    #[test]
+    fn settings_contacts_tab_handles_2000_contacts_fast_and_culls_offscreen() {
+        use messages_types::ContactEntry;
+
+        let (backend, mut state) = seeded_mock();
+        state.contacts.clear();
+        for i in 0..2000usize {
+            let uri = format!("mailto:user{i:04}@example.com");
+            state.contacts.insert(
+                uri.clone(),
+                ContactEntry {
+                    uri,
+                    display_name: format!("Person {i:04}"),
+                    nickname: (i == 1337).then(|| "NeedleNick".to_owned()),
+                    avatar_path: Some(std::path::PathBuf::from(format!(
+                        "/nonexistent/contact_avatar_{i}.png"
+                    ))),
+                    color_seed: (i % 7) as u8,
+                },
+            );
+        }
+        state.contacts_revision = state.contacts_revision.wrapping_add(1);
+        state.settings_open = true;
+
+        let mut settings = SettingsModalState::new();
+        settings.active_tab = 1; // Contacts tab
+        let mut textures = TextureCache::new(None);
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let viewport = rect(0.0, 0.0, 1180.0, 780.0);
+        let mut ctx = Context::new();
+        ctx.theme.dark = true;
+
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.016, &[]);
+        paint_settings_modal(&mut ctx, &mut settings, &mut state, &backend, &mut textures, &tok, &gl, viewport);
+        ctx.end_frame();
+
+        // Visible rows ARE requested while off-screen rows MUST be culled (not 2000 decodes!).
+        let st_all = textures.stats();
+        let all_requested = st_all.pending_jobs + st_all.entry_count;
+        assert!(
+            (1..=30).contains(&all_requested),
+            "Contacts tab with 2000 entries must paint visible rows and cull off-screen rows (requested {all_requested} decodes)"
+        );
+
+        // Search by nickname must filter down to the single matching contact (user1337).
+        let mut filtered_textures = TextureCache::new(None);
+        settings.contact_search = "needlenick".to_owned();
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.032, &[]);
+        paint_settings_modal(
+            &mut ctx,
+            &mut settings,
+            &mut state,
+            &backend,
+            &mut filtered_textures,
+            &tok,
+            &gl,
+            viewport,
+        );
+        ctx.end_frame();
+        let st_match = filtered_textures.stats();
+        assert_eq!(
+            st_match.pending_jobs + st_match.entry_count,
+            1,
+            "nickname search 'needlenick' must match exactly 1 contact row"
+        );
+
+        // Non-matching query must yield 0 rows.
+        let mut empty_textures = TextureCache::new(None);
+        settings.contact_search = "no_such_contact_xyz".to_owned();
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.048, &[]);
+        paint_settings_modal(
+            &mut ctx,
+            &mut settings,
+            &mut state,
+            &backend,
+            &mut empty_textures,
+            &tok,
+            &gl,
+            viewport,
+        );
+        ctx.end_frame();
+        assert_eq!(
+            empty_textures.stats().pending_jobs + empty_textures.stats().entry_count,
+            0,
+            "non-matching contact search must display 0 rows"
+        );
+    }
+
+    #[test]
+    fn zero_alloc_ascii_search_matches_lowercase_reference_on_utf8_and_emoji() {
+        let cases = [
+            ("Hello 🚀 World PQ3!", "pq3"),
+            ("Hello 🚀 World PQ3!", "🚀"),
+            ("日本語 AbCdEf テスト", "abcdef"),
+            ("AAAAB", "aab"),
+            ("short", "longerneedle"),
+            ("exact", "EXACT"),
+            ("Ümlaut Straße", "straße"),
+            ("", ""),
+            ("abc", ""),
+        ];
+        for (hay, needle) in cases {
+            let expected = hay.to_ascii_lowercase().find(&needle.to_ascii_lowercase());
+            let got = helpers::find_ascii_ignore_case(hay, needle);
+            assert_eq!(got, expected, "mismatch for hay={hay:?} needle={needle:?}");
+            assert_eq!(
+                helpers::contains_ascii_ignore_case(hay, needle),
+                expected.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn setup_wizard_wipes_secrets_on_close_and_complete() {
+        let (backend, mut state) = seeded_mock();
+        let mut wizard = SetupWizardState::new();
+        wizard.password = "super-secret-password".to_owned();
+        wizard.two_fa_code = "123456".to_owned();
+
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let viewport = rect(0.0, 0.0, 1180.0, 780.0);
+        let mut ctx = Context::new();
+
+        // Closing the wizard wipes secrets immediately.
+        state.setup_wizard_open = false;
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.016, &[]);
+        paint_setup_wizard(&mut ctx, &mut wizard, &mut state, &backend, &tok, &gl, viewport);
+        ctx.end_frame();
+        assert!(wizard.password.is_empty());
+        assert!(wizard.two_fa_code.is_empty());
+
+        // Reaching SetupStep::Complete also wipes secrets immediately.
+        wizard.password = "another-secret".to_owned();
+        wizard.two_fa_code = "654321".to_owned();
+        state.setup_wizard_open = true;
+        wizard.step_override = Some(SetupStep::Complete);
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.032, &[]);
+        paint_setup_wizard(&mut ctx, &mut wizard, &mut state, &backend, &tok, &gl, viewport);
+        ctx.end_frame();
+        assert!(wizard.password.is_empty());
+        assert!(wizard.two_fa_code.is_empty());
+    }
 }

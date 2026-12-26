@@ -17,8 +17,8 @@ use rust_glass::prelude::{
 };
 
 use crate::helpers::{
-    color_seed_for, modal_card_fill, modal_card_stroke, open_local_file, truncate_chars,
-    try_texture,
+    color_seed_for, contains_ascii_ignore_case, modal_card_fill, modal_card_stroke,
+    open_local_file, truncate_chars, try_texture,
 };
 
 /// Persistent UI controller state for the Liquid Glass Settings Modal.
@@ -39,6 +39,9 @@ pub struct SettingsModalState {
     pub apple_backup_password: String,
     /// One-shot flag set when the user clicks "Copy Recent Log" in Account & Doctor.
     pub copy_diagnostic_log_req: bool,
+    /// Memoized sorted/filtered contact URIs keyed by `(contacts_rev, contacts_len, query)`.
+    cached_contacts_key: Option<(u64, usize, String)>,
+    cached_contact_uris: Vec<String>,
 }
 
 impl Drop for SettingsModalState {
@@ -377,6 +380,7 @@ pub fn paint_settings_modal(
     if let Some(entry) = save_contact_entry {
         let uri = entry.uri.clone();
         state.contacts.insert(uri.clone(), entry.clone());
+        state.contacts_revision = state.contacts_revision.wrapping_add(1);
         let new_title = state.display_name_for(&uri);
         if let Some(chat) = state
             .chats
@@ -385,6 +389,8 @@ pub fn paint_settings_modal(
         {
             chat.display_title = new_title;
         }
+        state.chats_revision = state.chats_revision.wrapping_add(1);
+        state.data_revision = state.data_revision.wrapping_add(1);
         backend.send(BackendCommand::UpsertContact(entry));
         modal_state.show_contact_form = false;
         modal_state.reset_contact_form();
@@ -392,6 +398,8 @@ pub fn paint_settings_modal(
     }
     if let Some(uri) = delete_contact_uri {
         state.contacts.remove(&uri);
+        state.contacts_revision = state.contacts_revision.wrapping_add(1);
+        state.data_revision = state.data_revision.wrapping_add(1);
         backend.send(BackendCommand::DeleteContact { uri });
     }
     if close_now {
@@ -681,28 +689,52 @@ fn paint_contacts_tab(
         });
     }
 
-    let q = modal_state.contact_search.trim().to_ascii_lowercase();
-    let mut contacts: Vec<&ContactEntry> = state
-        .contacts
-        .values()
-        .filter(|c| {
-            q.is_empty()
-                || c.display_name.to_ascii_lowercase().contains(&q)
-                || c.nickname
-                    .as_deref()
-                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q))
-                || c.uri.to_ascii_lowercase().contains(&q)
-                || pretty_handle(&c.uri).to_ascii_lowercase().contains(&q)
-        })
-        .collect();
-    contacts.sort_by(|a, b| a.display_name.cmp(&b.display_name).then_with(|| a.uri.cmp(&b.uri)));
+    // Memoize filtered & sorted contact URIs so scrolling the Contacts tab at 120 Hz does not
+    // re-filter, lowercase, and O(C log C) sort the entire address book every frame.
+    let contacts_cache_hit = modal_state.cached_contacts_key.as_ref().is_some_and(
+        |(rev, len, cached_q)| {
+            *rev == state.contacts_revision
+                && *len == state.contacts.len()
+                && cached_q == &modal_state.contact_search
+        },
+    );
+    if !contacts_cache_hit {
+        let q = modal_state.contact_search.trim().to_ascii_lowercase();
+        let mut matched: Vec<&ContactEntry> = state
+            .contacts
+            .values()
+            .filter(|c| {
+                q.is_empty()
+                    || contains_ascii_ignore_case(&c.display_name, &q)
+                    || c.nickname
+                        .as_deref()
+                        .is_some_and(|n| contains_ascii_ignore_case(n, &q))
+                    || contains_ascii_ignore_case(&c.uri, &q)
+                    || contains_ascii_ignore_case(&pretty_handle(&c.uri), &q)
+            })
+            .collect();
+        matched.sort_by(|a, b| a.display_name.cmp(&b.display_name).then_with(|| a.uri.cmp(&b.uri)));
+        modal_state.cached_contact_uris = matched.into_iter().map(|c| c.uri.clone()).collect();
+        modal_state.cached_contacts_key = Some((
+            state.contacts_revision,
+            state.contacts.len(),
+            modal_state.contact_search.clone(),
+        ));
+    }
 
-    if contacts.is_empty() {
+    if modal_state.cached_contact_uris.is_empty() {
         ui.caption("No contacts match your filter. Click Add or Import .vcf to populate contacts.");
     } else {
-        for c in contacts {
+        let mut clicked_edit: Option<(String, String, String, Option<PathBuf>)> = None;
+        for uri in &modal_state.cached_contact_uris {
+            let Some(c) = state.contacts.get(uri) else {
+                continue;
+            };
             let row_w = ui.available_width();
             let row_r = ui.allocate(vec2(row_w, 50.0));
+            if !ui.clip.intersects(&row_r) {
+                continue;
+            }
             ui.painter()
                 .fill(row_r, Corner::Radius(14.0), modal_card_fill(tokens));
             ui.painter()
@@ -751,11 +783,12 @@ fn paint_contacts_tab(
             ui.painter()
                 .icon(edit_r.center(), 14.0, Icon::Pencil, tokens.imessage_blue_solid);
             if edit_resp.clicked {
-                modal_state.form_uri = c.uri.clone();
-                modal_state.form_display_name = c.display_name.clone();
-                modal_state.form_nickname = c.nickname.clone().unwrap_or_default();
-                modal_state.form_avatar_path = c.avatar_path.clone();
-                modal_state.show_contact_form = true;
+                clicked_edit = Some((
+                    c.uri.clone(),
+                    c.display_name.clone(),
+                    c.nickname.clone().unwrap_or_default(),
+                    c.avatar_path.clone(),
+                ));
             }
 
             let del_resp = ui.interact(Id::new(("del_contact", &c.uri)), del_r, Sense::Click);
@@ -769,6 +802,13 @@ fn paint_contacts_tab(
             if del_resp.clicked {
                 *delete_contact = Some(c.uri.clone());
             }
+        }
+        if let Some((uri, name, nick, avatar)) = clicked_edit {
+            modal_state.form_uri = uri;
+            modal_state.form_display_name = name;
+            modal_state.form_nickname = nick;
+            modal_state.form_avatar_path = avatar;
+            modal_state.show_contact_form = true;
         }
     }
 }

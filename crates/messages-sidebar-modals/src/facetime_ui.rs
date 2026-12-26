@@ -184,7 +184,15 @@ impl FaceTimeUiState {
     ///
     /// Returns `true` if at least one texture was created or updated.
     pub fn upload_pending_frames(&mut self, ctx: &mut Context) -> bool {
+        let (uploaded, _) = self.upload_pending_frames_detailed(ctx);
+        uploaded
+    }
+
+    /// Returns `(any_uploaded, any_newly_allocated)` so callers can avoid requesting a redundant
+    /// duplicate frame when an existing streaming texture was updated in place right before paint.
+    fn upload_pending_frames_detailed(&mut self, ctx: &mut Context) -> (bool, bool) {
         let mut uploaded = false;
+        let mut allocated = false;
         if let Some(frame) = self.pending_remote_frame.take()
             && frame.is_valid()
         {
@@ -197,6 +205,7 @@ impl FaceTimeUiState {
                 }
                 self.remote_video_tex =
                     Some(ctx.add_streaming_image(frame.width, frame.height, &frame.rgba));
+                allocated = true;
             }
             self.remote_video_dims = Some((frame.width, frame.height));
             uploaded = true;
@@ -213,11 +222,12 @@ impl FaceTimeUiState {
                 }
                 self.local_video_tex =
                     Some(ctx.add_streaming_image(frame.width, frame.height, &frame.rgba));
+                allocated = true;
             }
             self.local_video_dims = Some((frame.width, frame.height));
             uploaded = true;
         }
-        uploaded
+        (uploaded, allocated)
     }
 
     /// Free the remote streaming video texture and drop any pending remote frame.
@@ -382,7 +392,10 @@ pub fn paint_facetime_ui(
     viewport: Rect,
 ) {
     // 1. Upload any latched latest video frames in-place before painting.
-    if ft.upload_pending_frames(ctx) {
+    // The updated texture is drawn immediately below in this same frame, so only request a
+    // follow-up frame when a streaming texture was freshly allocated (avoiding 2× GPU frames).
+    let (_uploaded, allocated) = ft.upload_pending_frames_detailed(ctx);
+    if allocated {
         ctx.request_repaint();
     }
 
@@ -422,14 +435,19 @@ fn schedule_call_repaint(ctx: &mut Context, phase: FaceTimeCallPhase) {
         FaceTimeCallPhase::Ringing
         | FaceTimeCallPhase::Connecting
         | FaceTimeCallPhase::Reconnecting => {
-            if ctx.theme.reduce_motion {
+            if ctx.theme.reduce_motion || !ctx.input.focused {
                 ctx.request_repaint_after(Duration::from_secs(1));
             } else {
                 ctx.request_repaint_after(Duration::from_millis(33));
             }
         }
         FaceTimeCallPhase::Active => {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            let delay = if ctx.input.focused {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(1)
+            };
+            ctx.request_repaint_after(delay);
         }
         FaceTimeCallPhase::Ended => {}
     }

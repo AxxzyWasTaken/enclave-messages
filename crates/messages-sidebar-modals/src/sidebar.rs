@@ -1,6 +1,7 @@
 //! Floating macOS 26 Tahoe Liquid Glass left sidebar: top chrome, search + full-text results,
 //! 3×3 pinned conversations grid with unread mini speech bubbles, and virtualized 64pt chat list.
 
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use messages_theme::{MsgIcon, TextureCache, format_relative_time, paint_icon};
@@ -107,6 +108,9 @@ pub struct SidebarState {
     /// Memoized sorted conversation indices keyed by `(filter, chats_rev, chats_len, unread_total, summary_hash)`.
     cached_sorted_key: Option<(SidebarFilter, u64, usize, usize, u64)>,
     cached_sorted_indices: Vec<usize>,
+    /// Memoized `(pin_slot, chat_idx)` pairs keyed by `(filter, chats_rev, chats_len, summary_hash, pins_hash)`.
+    cached_pinned_key: Option<(SidebarFilter, u64, usize, u64, u64)>,
+    cached_pinned_indices: Vec<(usize, usize)>,
 }
 
 impl SidebarState {
@@ -329,18 +333,17 @@ pub fn paint_sidebar(
             if !state.search_query.trim().is_empty() {
                 let loaded_msgs: usize =
                     state.messages_by_chat.values().map(Vec::len).sum();
-                let search_key = (
-                    state.search_query.clone(),
-                    state.chats.len(),
-                    loaded_msgs,
-                    state.contacts.len(),
-                    state.data_revision,
-                );
                 let query_changed = sidebar
                     .cached_search_key
                     .as_ref()
-                    .is_none_or(|k| k.0 != search_key.0);
-                let data_changed = sidebar.cached_search_key.as_ref() != Some(&search_key);
+                    .is_none_or(|k| k.0 != state.search_query);
+                let data_changed = sidebar.cached_search_key.as_ref().is_none_or(|k| {
+                    k.0 != state.search_query
+                        || k.1 != state.chats.len()
+                        || k.2 != loaded_msgs
+                        || k.3 != state.contacts.len()
+                        || k.4 != state.data_revision
+                });
                 let now_s = ui.ctx.time;
                 // Recompute immediately whenever the user edits the query; throttle background
                 // data-driven refreshes to at most once per 0.35s so bursty incoming traffic
@@ -350,7 +353,13 @@ pub fn paint_sidebar(
                 if query_changed || (data_changed && throttle_elapsed) {
                     sidebar.cached_search_results =
                         filter_chats_and_messages(state, &state.search_query, 50);
-                    sidebar.cached_search_key = Some(search_key);
+                    sidebar.cached_search_key = Some((
+                        state.search_query.clone(),
+                        state.chats.len(),
+                        loaded_msgs,
+                        state.contacts.len(),
+                        state.data_revision,
+                    ));
                     sidebar.cached_search_at_s = now_s;
                 } else if data_changed {
                     // Schedule a single deferred refresh once the 0.35s throttle window expires
@@ -561,23 +570,33 @@ pub fn paint_sidebar(
                 }
 
                 // ---- Pinned 3×3 Grid (shown in All mode) + Virtualized 64pt Conversation List ----
-                let pinned_indices: Vec<(usize, usize)> = if sidebar.filter == SidebarFilter::All {
-                    state
-                        .pinned_chat_ids
-                        .iter()
-                        .take(9)
-                        .enumerate()
-                        .filter_map(|(pin_idx, pid)| {
-                            state
-                                .chats
-                                .iter()
-                                .position(|c| &c.id == pid)
-                                .map(|chat_idx| (pin_idx, chat_idx))
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let mut pins_hash: u64 = 0xcbf2_9ce4_8422_2325;
+                for pid in state.pinned_chat_ids.iter().take(9) {
+                    for b in pid.bytes() {
+                        pins_hash ^= u64::from(b);
+                        pins_hash = pins_hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    pins_hash ^= 0xff;
+                }
+                let pinned_key = (
+                    sidebar.filter,
+                    state.chats_revision,
+                    state.chats.len(),
+                    chats_order_hash,
+                    pins_hash,
+                );
+                if sidebar.cached_pinned_key != Some(pinned_key) {
+                    sidebar.cached_pinned_indices.clear();
+                    if sidebar.filter == SidebarFilter::All {
+                        for (pin_idx, pid) in state.pinned_chat_ids.iter().take(9).enumerate() {
+                            if let Some(chat_idx) = state.chats.iter().position(|c| &c.id == pid) {
+                                sidebar.cached_pinned_indices.push((pin_idx, chat_idx));
+                            }
+                        }
+                    }
+                    sidebar.cached_pinned_key = Some(pinned_key);
+                }
+                let pinned_indices: &[(usize, usize)] = &sidebar.cached_pinned_indices;
 
                 let mut deferred_marks: Vec<(String, Rect)> = Vec::new();
                 if !pinned_indices.is_empty() {
@@ -650,7 +669,12 @@ pub fn paint_sidebar(
                             let snippet_text = if is_typing {
                                 "•••".to_owned()
                             } else {
-                                let clean_prev = chat.last_preview.replace('\u{FFFC}', "");
+                                let clean_prev: Cow<'_, str> =
+                                    if chat.last_preview.contains('\u{FFFC}') {
+                                        Cow::Owned(chat.last_preview.replace('\u{FFFC}', ""))
+                                    } else {
+                                        Cow::Borrowed(&chat.last_preview)
+                                    };
                                 truncate_chars(clean_prev.trim(), 10)
                             };
                             if !snippet_text.is_empty() {
@@ -1012,7 +1036,12 @@ pub fn paint_sidebar(
                                 } else {
                                     Weight::Regular
                                 };
-                                let clean_prev = chat.last_preview.replace('\u{FFFC}', "");
+                                let clean_prev: Cow<'_, str> =
+                                    if chat.last_preview.contains('\u{FFFC}') {
+                                        Cow::Owned(chat.last_preview.replace('\u{FFFC}', ""))
+                                    } else {
+                                        Cow::Borrowed(&chat.last_preview)
+                                    };
                                 let prev_l = ui.layout_text(
                                     &truncate_chars(clean_prev.trim(), 84),
                                     &TextStyle::new(13.0).weight(weight).wrap(text_w),
@@ -1326,6 +1355,7 @@ pub fn paint_sidebar(
                     .unwrap_or_else(|| color_seed_for(&uri)),
             };
             state.contacts.insert(uri.clone(), entry.clone());
+            state.contacts_revision = state.contacts_revision.wrapping_add(1);
             // Update 1:1 chat title immediately for snappy UI feedback
             let new_title = state.display_name_for(&uri);
             if let Some(chat) = state
@@ -1335,6 +1365,8 @@ pub fn paint_sidebar(
             {
                 chat.display_title = new_title;
             }
+            state.chats_revision = state.chats_revision.wrapping_add(1);
+            state.data_revision = state.data_revision.wrapping_add(1);
             backend.send(BackendCommand::UpsertContact(entry));
             sidebar.editing_contact_uri = None;
         } else if cancel_clicked || !open {

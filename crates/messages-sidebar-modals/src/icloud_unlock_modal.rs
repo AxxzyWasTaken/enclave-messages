@@ -238,8 +238,8 @@ pub fn paint_icloud_unlock_modal(
                 ui.secondary("Checking iCloud Keychain Escrow devices…");
             });
         });
-    } else if let Some(err) = state.escrow_error.clone() {
-        paint_banner(&mut ui, &err, tokens.destructive_red);
+    } else if let Some(err) = state.escrow_error.as_deref() {
+        paint_banner(&mut ui, err, tokens.destructive_red);
         if ui
             .add(Button::new("Retry Device Lookup").icon(Icon::Download).small())
             .clicked
@@ -366,15 +366,15 @@ pub fn paint_icloud_unlock_modal(
                     .height(6.0)
                     .tint(tokens.imessage_blue_solid),
             );
-        } else if let Some((ok, msg)) = state.pcs_recovery_result.clone() {
-            let c = if ok {
+        } else if let Some((ok, msg)) = state.pcs_recovery_result.as_ref() {
+            let c = if *ok {
                 tokens.pq3_verified_pill_fg
             } else if msg.contains("sent a 6-digit") {
                 tokens.imessage_blue_solid
             } else {
                 tokens.destructive_red
             };
-            paint_banner(&mut ui, &msg, c);
+            paint_banner(&mut ui, msg, c);
         }
 
         let digits_count = modal
@@ -480,15 +480,15 @@ pub fn paint_icloud_unlock_modal(
                     .height(6.0)
                     .tint(tokens.imessage_blue_solid),
             );
-        } else if let Some((ok, msg)) = state.pcs_recovery_result.clone() {
-            let c = if ok {
+        } else if let Some((ok, msg)) = state.pcs_recovery_result.as_ref() {
+            let c = if *ok {
                 tokens.pq3_verified_pill_fg
             } else if state.pcs_recovery_needs_apple_password {
                 tokens.imessage_blue_solid
             } else {
                 tokens.destructive_red
             };
-            paint_banner(&mut ui, &msg, c);
+            paint_banner(&mut ui, msg, c);
         }
 
         // ---- Action Row ----
