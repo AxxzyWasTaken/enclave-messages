@@ -1,7 +1,7 @@
 //! Top-level [`EnclaveApp`] implementing [`rust_glass::App`] for macOS 26 Tahoe Liquid Glass
 //! layout, keyboard shortcuts, drag-and-drop staging, preferences persistence, and backend wiring.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,6 +32,7 @@ const COMPACT_BREAKPOINT_PT: f32 = 740.0;
 const SIDEBAR_INSET_PT: f32 = 10.0;
 const STAGE_GAP_PT: f32 = 12.0;
 const PREFS_DEBOUNCE_S: f64 = 0.75;
+const MAX_SEEN_EFFECT_GUIDS: usize = 4096;
 
 enum BackendSlot {
     PendingLive(Option<PathBuf>),
@@ -57,6 +58,7 @@ pub struct EnclaveApp {
     pub compact_sidebar_open: bool,
     setup_wizard_dismissed: bool,
     seen_effect_guids: HashSet<String>,
+    seen_effect_order: VecDeque<String>,
     last_window_size: Option<(f32, f32)>,
     last_prefs_fingerprint: u64,
     prefs_dirty_since: Option<f64>,
@@ -118,6 +120,7 @@ impl EnclaveApp {
             compact_sidebar_open: false,
             setup_wizard_dismissed: false,
             seen_effect_guids: HashSet::new(),
+            seen_effect_order: VecDeque::new(),
             last_window_size: None,
             last_prefs_fingerprint: fp,
             prefs_dirty_since: None,
@@ -157,6 +160,20 @@ impl EnclaveApp {
         }
     }
 
+    /// Record an effect GUID in a bounded FIFO set; returns `true` only if newly seen.
+    fn record_seen_effect_guid(&mut self, guid_lower: String) -> bool {
+        if !self.seen_effect_guids.insert(guid_lower.clone()) {
+            return false;
+        }
+        self.seen_effect_order.push_back(guid_lower);
+        while self.seen_effect_order.len() > MAX_SEEN_EFFECT_GUIDS {
+            if let Some(evicted) = self.seen_effect_order.pop_front() {
+                self.seen_effect_guids.remove(&evicted);
+            }
+        }
+        true
+    }
+
     /// Commit recipient tokens into `state.new_chat_recipients` and trigger IDS reachability queries.
     pub fn commit_new_chat_recipients(&mut self, raw: &str) -> usize {
         let BackendSlot::Ready(backend) = &self.backend else {
@@ -190,7 +207,7 @@ impl EnclaveApp {
                     if let Some((_, msgs)) = active_chat_messages {
                         for m in msgs {
                             if m.effect.is_some() {
-                                self.seen_effect_guids.insert(m.guid.to_ascii_lowercase());
+                                self.record_seen_effect_guid(m.guid.to_ascii_lowercase());
                             }
                         }
                     }
@@ -204,7 +221,7 @@ impl EnclaveApp {
                 BackendEvent::ChatMessagesLoaded { messages, .. } => {
                     for m in messages {
                         if m.effect.is_some() {
-                            self.seen_effect_guids.insert(m.guid.to_ascii_lowercase());
+                            self.record_seen_effect_guid(m.guid.to_ascii_lowercase());
                         }
                     }
                 }
@@ -220,7 +237,7 @@ impl EnclaveApp {
                 } => {
                     if let Some(fx) = &message.effect {
                         let key = message.guid.to_ascii_lowercase();
-                        let is_fresh = self.seen_effect_guids.insert(key);
+                        let is_fresh = self.record_seen_effect_guid(key);
                         let is_active =
                             self.state.selected_chat_id.as_deref() == Some(chat_id.as_str());
                         if is_fresh && is_active {
@@ -295,8 +312,10 @@ impl EnclaveApp {
                         ctx.toast(Some(Icon::Info), format!("FaceTime: {reason}"));
                     }
                 }
-                BackendEvent::AttachmentReady { .. } => {
+                BackendEvent::AttachmentReady { local_path, .. } => {
                     self.timeline.path_cache.invalidate_all();
+                    self.sidebar_modals.group_info.invalidate_path_cache();
+                    self.textures.invalidate_failed_path(local_path);
                 }
                 _ => {}
             }
@@ -311,12 +330,18 @@ impl EnclaveApp {
             }
         }
 
+        let queued_follow_up = !history_requests.is_empty();
         if let Some(backend) = self.backend() {
             for cid in history_requests {
                 backend.request_chat_history(&cid);
             }
         }
-        ctx.request_repaint();
+        // `drain_backend_events` runs at the top of `update()` before painting, so newly applied
+        // events render in this exact frame; only request an extra frame if we synchronously
+        // enqueued follow-up history requests (e.g. MockBackend without a host waker).
+        if queued_follow_up {
+            ctx.request_repaint();
+        }
         drained
     }
 
@@ -607,6 +632,10 @@ impl App for EnclaveApp {
     }
 
     fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+        // 0. Clear per-frame widget marks so scrolled-off bubbles and closed modals never leak
+        //    unbounded entries into `state.marks` or expose stale geometry.
+        self.state.marks.0.clear();
+
         // 1. Drain backend events, keep contact lookup index fresh, & upload decoded images (max 2/frame).
         self.drain_backend_events(ctx);
         self.state.sync_contact_index();
@@ -941,10 +970,14 @@ impl App for EnclaveApp {
         }
 
         // Auto-close compact sidebar drawer after picking a conversation or starting a new chat.
-        if compact && (self.state.selected_chat_id != self.last_selected_chat || self.state.composing_new_chat) {
+        if self.state.selected_chat_id != self.last_selected_chat {
+            if compact {
+                self.compact_sidebar_open = false;
+            }
+            self.last_selected_chat = self.state.selected_chat_id.clone();
+        } else if compact && self.state.composing_new_chat {
             self.compact_sidebar_open = false;
         }
-        self.last_selected_chat = self.state.selected_chat_id.clone();
 
         // 10. Debounced `ui_state.json` persistence (0% idle CPU once flushed).
         self.check_and_debounce_prefs(ctx);
@@ -1792,6 +1825,348 @@ mod tests {
             app.sidebar_modals.setup_wizard.two_fa_code, "482916",
             "modal 2FA TextEdit must retain keyboard focus across OS window blur/refocus"
         );
+    }
+
+    #[test]
+    fn marks_stay_bounded_across_rapid_chat_switching_and_10k_scrolling() {
+        use messages_types::{ChatSummary, DeliveryStatus, EncryptionTier, MessageItem};
+
+        let mock = MockBackend::with_base_unix_s(1_798_062_120);
+        let photo = mock.alice_photo_path();
+        let mut app = EnclaveApp::with_backend(Box::new(mock), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        let base_ns = 1_798_000_000_000_000_000u64;
+        app.state.chats.clear();
+        app.state.messages_by_chat.clear();
+        for c in 0..40usize {
+            let cid = format!("mailto:rapid{c}@example.com");
+            app.state.chats.push(ChatSummary {
+                id: cid.clone(),
+                display_title: format!("Rapid Chat {c}"),
+                participants: vec![cid.clone()],
+                is_group: false,
+                group_id: None,
+                group_version: 0,
+                group_photo_path: None,
+                last_message_ns: Some(base_ns + c as u64 * 60_000_000_000),
+                last_preview: format!("Preview {c}"),
+                unread_count: 0,
+                encryption: EncryptionTier::Pq3Tetra,
+                peer_devices: Vec::new(),
+            });
+            let count = if c == 0 { 10_000 } else { 30 };
+            let mut msgs = Vec::with_capacity(count);
+            for i in 0..count {
+                msgs.push(MessageItem {
+                    guid: format!("R-{c}-{i}"),
+                    chat_id: cid.clone(),
+                    sender: cid.clone(),
+                    is_from_me: i % 2 == 0,
+                    text: Some(format!("msg {i}")),
+                    subject: None,
+                    rich_runs: Vec::new(),
+                    timestamp_ns: Some(base_ns + i as u64 * 5_000_000_000),
+                    verified_pq3: true,
+                    reply_to_guid: None,
+                    effect: None,
+                    is_audio_message: false,
+                    audio_peaks: None,
+                    attachments: Vec::new(),
+                    balloon: None,
+                    link_preview_image_path: None,
+                    active_reactions: Vec::new(),
+                    edits: Vec::new(),
+                    unsent: false,
+                    delivery: DeliveryStatus::Delivered,
+                    read_by: Vec::new(),
+                });
+            }
+            app.state.messages_by_chat.insert(cid, msgs);
+        }
+
+        let mut t = 0.016;
+        // Rapidly switch across all 40 chats while toggling modals open and closed.
+        for c in 0..40usize {
+            app.state.selected_chat_id = Some(format!("mailto:rapid{c}@example.com"));
+            app.state.settings_open = c % 4 == 1;
+            app.state.group_info_open = c % 4 == 2;
+            app.state.lightbox_target = (c % 4 == 3).then(|| {
+                ("R-0-1".to_owned(), "ATT-1".to_owned(), photo.clone())
+            });
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+
+        // Close all modals and scroll through the 10k chat.
+        app.state.selected_chat_id = Some("mailto:rapid0@example.com".to_owned());
+        app.state.settings_open = false;
+        app.state.group_info_open = false;
+        app.state.lightbox_target = None;
+        let stage_pt = vec2(740.0, 390.0);
+        for _ in 0..40 {
+            t += 0.016;
+            run_frame(
+                &mut app,
+                &mut ctx,
+                (1180.0, 780.0),
+                t,
+                &[Event::PointerMoved(stage_pt), Event::Scroll(vec2(0.0, 600.0))],
+            );
+        }
+
+        assert!(
+            app.state.marks.get("settings_modal").is_none(),
+            "closed settings modal mark must clear immediately"
+        );
+        assert!(
+            app.state.marks.get("group_info_sheet").is_none(),
+            "closed group info mark must clear immediately"
+        );
+        assert!(
+            app.state.marks.get("lightbox_close_btn").is_none(),
+            "closed lightbox mark must clear immediately"
+        );
+        assert!(
+            app.state.marks.0.len() <= 160,
+            "marks map must stay strictly bounded during 10k scrolling (got {} marks)",
+            app.state.marks.0.len()
+        );
+    }
+
+    #[test]
+    fn bench_hot_paths_and_power_profile() {
+        use messages_sidebar_modals::{GroupInfoTab, filter_chats_and_messages};
+        use messages_theme::ImageRole;
+        use messages_types::{
+            ChatSummary, ContactEntry, DeliveryStatus, EncryptionTier, MessageItem,
+            StoredAttachment,
+        };
+        use std::time::Instant;
+
+        let mock = MockBackend::with_base_unix_s(1_798_062_120);
+        let photo = mock.alice_photo_path();
+        let mut app = EnclaveApp::with_backend(Box::new(mock), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        // Seed 20k-message active group chat + 2000 contacts.
+        let bench_chat = "chat:hot-20k".to_owned();
+        let base_ns = 1_798_000_000_000_000_000u64;
+        app.state.contacts.clear();
+        for c in 0..2000usize {
+            let uri = format!("mailto:c{c:04}@example.com");
+            app.state.contacts.insert(
+                uri.clone(),
+                ContactEntry {
+                    uri,
+                    display_name: format!("Contact Name {c:04}"),
+                    nickname: (c == 42).then(|| "HotBenchNick".to_owned()),
+                    avatar_path: None,
+                    color_seed: (c % 7) as u8,
+                },
+            );
+        }
+        app.state.chats.clear();
+        app.state.chats.push(ChatSummary {
+            id: bench_chat.clone(),
+            display_title: "Hot Bench 20k".to_owned(),
+            participants: vec!["mailto:c0001@example.com".into(), "mailto:c0002@example.com".into()],
+            is_group: true,
+            group_id: Some("GRP-HOT".into()),
+            group_version: 1,
+            group_photo_path: None,
+            last_message_ns: Some(base_ns + 20_000 * 5_000_000_000),
+            last_preview: "latest".to_owned(),
+            unread_count: 0,
+            encryption: EncryptionTier::Pq3Tetra,
+            peer_devices: Vec::new(),
+        });
+        let mut msgs = Vec::with_capacity(20_000);
+        for i in 0..20_000usize {
+            let mut atts = Vec::new();
+            if i % 80 == 0 {
+                atts.push(StoredAttachment {
+                    guid: format!("HOT-ATT-{i}"),
+                    filename: Some(format!("photo_{i}.png")),
+                    mime_type: Some("image/png".to_owned()),
+                    local_path: Some(photo.to_string_lossy().into_owned()),
+                    ..Default::default()
+                });
+            }
+            msgs.push(MessageItem {
+                guid: format!("HOT-MSG-{i}"),
+                chat_id: bench_chat.clone(),
+                sender: if i % 2 == 0 {
+                    "mailto:me@example.com".to_owned()
+                } else {
+                    "mailto:c0001@example.com".to_owned()
+                },
+                is_from_me: i % 2 == 0,
+                text: Some(if i == 19_900 {
+                    "Quarterly Liquid Glass milestone with https://enclave.example.org/perf".to_owned()
+                } else {
+                    format!("Message #{i} payload for Enclave UI benchmark")
+                }),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(base_ns + i as u64 * 5_000_000_000),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: atts,
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+        }
+        app.state.messages_by_chat.insert(bench_chat.clone(), msgs);
+        app.state.selected_chat_id = Some(bench_chat.clone());
+
+        let mut t = 0.016;
+        for _ in 0..4 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let rebuilds0 = app.timeline.rebuild_count();
+
+        // 1. Live typing toggle on 20k chat (60 toggles)
+        let t0 = Instant::now();
+        for i in 0..60usize {
+            if i % 2 == 0 {
+                app.state.active_typers.insert(bench_chat.clone(), vec![("mailto:c0001@example.com".into(), u64::MAX)]);
+            } else {
+                app.state.active_typers.remove(&bench_chat);
+            }
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let typing_us = t0.elapsed().as_micros() as f64 / 60.0;
+        let typing_rebuilds = app.timeline.rebuild_count() - rebuilds0;
+
+        // 2. Live tail append on 20k chat (40 messages)
+        let rebuilds1 = app.timeline.rebuild_count();
+        let t1 = Instant::now();
+        for i in 0..40usize {
+            let ts = base_ns + (20_000 + i as u64) * 5_000_000_000;
+            app.state.messages_by_chat.get_mut(&bench_chat).unwrap().push(MessageItem {
+                guid: format!("HOT-LIVE-{i}"),
+                chat_id: bench_chat.clone(),
+                sender: "mailto:c0001@example.com".to_owned(),
+                is_from_me: false,
+                text: Some(format!("Live incoming message #{i}")),
+                subject: None,
+                rich_runs: Vec::new(),
+                timestamp_ns: Some(ts),
+                verified_pq3: true,
+                reply_to_guid: None,
+                effect: None,
+                is_audio_message: false,
+                audio_peaks: None,
+                attachments: Vec::new(),
+                balloon: None,
+                link_preview_image_path: None,
+                active_reactions: Vec::new(),
+                edits: Vec::new(),
+                unsent: false,
+                delivery: DeliveryStatus::Delivered,
+                read_by: Vec::new(),
+            });
+            *app.state.chat_revisions.entry(bench_chat.clone()).or_insert(0) += 1;
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let append_us = t1.elapsed().as_micros() as f64 / 40.0;
+        let append_rebuilds = app.timeline.rebuild_count() - rebuilds1;
+
+        // 3. In-place delivery receipt update on 20k chat (40 updates)
+        let rebuilds2 = app.timeline.rebuild_count();
+        let t2 = Instant::now();
+        for i in 0..40usize {
+            let list = app.state.messages_by_chat.get_mut(&bench_chat).unwrap();
+            let target = list.len() - 2;
+            list[target].delivery = if i % 2 == 0 {
+                DeliveryStatus::Read { timestamp_ns: Some(base_ns + i as u64) }
+            } else {
+                DeliveryStatus::Delivered
+            };
+            *app.state.chat_revisions.entry(bench_chat.clone()).or_insert(0) += 1;
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let receipt_us = t2.elapsed().as_micros() as f64 / 40.0;
+        let receipt_rebuilds = app.timeline.rebuild_count() - rebuilds2;
+
+        // 4. Group Info sheet on 20k chat (60 steady frames on Media tab)
+        app.state.group_info_open = true;
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        app.sidebar_modals.group_info.active_tab = GroupInfoTab::Media;
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        let t3 = Instant::now();
+        for _ in 0..60 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let group_info_us = t3.elapsed().as_micros() as f64 / 60.0;
+        app.state.group_info_open = false;
+
+        // 5. Settings Contacts tab with 2000 contacts (60 steady frames)
+        app.state.settings_open = true;
+        app.sidebar_modals.settings.active_tab = 1; // Contacts tab
+        t += 0.016;
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        let t4 = Instant::now();
+        for _ in 0..60 {
+            t += 0.016;
+            run_frame(&mut app, &mut ctx, (1180.0, 780.0), t, &[]);
+        }
+        let contacts_2k_us = t4.elapsed().as_micros() as f64 / 60.0;
+        app.state.settings_open = false;
+
+        // 6. Full-text search across 20k messages (20 queries)
+        let t5 = Instant::now();
+        for _ in 0..20 {
+            let res = filter_chats_and_messages(&app.state, "milestone", 50);
+            assert_eq!(res.message_hits.len(), 1);
+        }
+        let search_20k_us = t5.elapsed().as_micros() as f64 / 20.0;
+
+        // 7. TextureCache hit lookup speed (100,000 lookups)
+        let _ = app.textures.get_or_request(&mut ctx, &photo, ImageRole::TimelineThumb);
+        let dl = Instant::now() + Duration::from_secs(3);
+        while app.textures.stats().pending_jobs > 0 && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(2));
+            app.textures.pump_uploads(&mut ctx);
+        }
+        let t6 = Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..100_000 {
+            if matches!(
+                app.textures.get_or_request(&mut ctx, &photo, ImageRole::TimelineThumb),
+                messages_theme::TextureState::Ready(_)
+            ) {
+                hits += 1;
+            }
+        }
+        let tex_hit_ns = t6.elapsed().as_nanos() as f64 / 100_000.0;
+        assert_eq!(hits, 100_000);
+
+        println!(
+            "HOT_PATH_BENCH: typing_20k={typing_us:.1}us(rebuilds={typing_rebuilds}) | tail_append_20k={append_us:.1}us(rebuilds={append_rebuilds}) | receipt_20k={receipt_us:.1}us(rebuilds={receipt_rebuilds}) | group_info_20k={group_info_us:.1}us | contacts_2k={contacts_2k_us:.1}us | search_20k={search_20k_us:.1}us | tex_hit={tex_hit_ns:.1}ns"
+        );
+
+        assert_eq!(typing_rebuilds, 0);
+        assert_eq!(append_rebuilds, 0);
+        assert_eq!(receipt_rebuilds, 0);
     }
 }
 
