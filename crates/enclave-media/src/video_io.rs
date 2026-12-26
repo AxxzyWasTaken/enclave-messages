@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -106,24 +106,44 @@ impl<T> Clone for LatestFrameSender<T> {
 }
 
 impl<T> LatestFrameSender<T> {
+    /// Returns `true` if the receiver has been dropped.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// Publishes `frame`, evicting any unread older frame so the receiver
     /// always observes the freshest frame with zero queuing drift.
     ///
     /// Returns `false` if the receiver has been dropped.
-    pub fn send_latest(&self, mut frame: T) -> bool {
+    pub fn send_latest(&self, frame: T) -> bool {
+        self.send_latest_replacing(frame).0
+    }
+
+    /// Publishes `frame` and also returns any evicted stale frame so producers
+    /// can recycle large pixel buffers without repeated multi-MB allocations.
+    pub(crate) fn send_latest_replacing(&self, mut frame: T) -> (bool, Option<T>) {
         if self.closed.load(Ordering::Acquire) {
-            return false;
+            return (false, None);
         }
+        let mut evicted = None;
         loop {
             match self.tx.try_send(frame) {
-                Ok(()) => return true,
-                Err(TrySendError::Disconnected(_)) => return false,
+                Ok(()) => {
+                    // Guard against concurrent receiver drop stranding a large frame in the slot.
+                    if self.closed.load(Ordering::Acquire) {
+                        let _ = self.drain_rx.try_recv();
+                        return (false, evicted);
+                    }
+                    return (true, evicted);
+                }
+                Err(TrySendError::Disconnected(_)) => return (false, evicted),
                 Err(TrySendError::Full(unsent)) => {
                     frame = unsent;
-                    if self.drain_rx.try_recv().is_ok() {
+                    if let Ok(old) = self.drain_rx.try_recv() {
                         self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                        evicted = Some(old);
                     } else if self.closed.load(Ordering::Acquire) {
-                        return false;
+                        return (false, evicted);
                     }
                 }
             }
@@ -168,6 +188,8 @@ impl<T> LatestFrameReceiver<T> {
 impl<T> Drop for LatestFrameReceiver<T> {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
+        // Free any unread frame immediately instead of keeping it alive until the sender drops.
+        while self.rx.try_recv().is_ok() {}
     }
 }
 
@@ -265,8 +287,8 @@ pub fn nv12_to_rgba(
 
 /// Converts an `NV12` buffer into a caller-supplied `RGBA8` slice.
 ///
-/// Uses an AArch64 NEON fast path for unmirrored 8-pixel strips and a bit-exact
-/// portable scalar path for tails and mirrored PiP self-view.
+/// Uses an AArch64 NEON row-pair fast path for both unmirrored and mirrored
+/// 8-pixel strips, with a bit-exact portable scalar path for tails and non-AArch64.
 pub fn nv12_to_rgba_into(
     nv12: &[u8],
     width: usize,
@@ -314,84 +336,181 @@ pub fn nv12_to_rgba_into(
     let coeffs = YuvCoeffs::new(matrix, range);
     let y_plane = &nv12[..y_plane_len];
     let uv_plane = &nv12[y_plane_len..expected_nv12];
+    let rgba_stride = width * 4;
 
-    for row in 0..height {
-        let y_row = &y_plane[row * width..(row + 1) * width];
-        let uv_row = &uv_plane[(row / 2) * width..(row / 2 + 1) * width];
-        let dst_row = &mut out_rgba[row * width * 4..(row + 1) * width * 4];
+    // NV12 is 4:2:0: every pair of luma rows shares one chroma row, so processing two rows
+    // together halves UV loads, shuffles, and chroma multiplications on both NEON and scalar.
+    for pair in 0..(height / 2) {
+        let row0 = pair * 2;
+        let y_row0 = &y_plane[row0 * width..(row0 + 1) * width];
+        let y_row1 = &y_plane[(row0 + 1) * width..(row0 + 2) * width];
+        let uv_row = &uv_plane[pair * width..(pair + 1) * width];
+        let (dst_row0, dst_row1) =
+            out_rgba[row0 * rgba_stride..(row0 + 2) * rgba_stride].split_at_mut(rgba_stride);
 
-        if !mirror_horizontal {
-            #[cfg(target_arch = "aarch64")]
-            let start_x = {
-                let blocks = width / 8;
-                if blocks > 0 {
-                    // SAFETY: NEON is mandatory on aarch64-unknown-linux-gnu; slice bounds verified above.
-                    unsafe {
-                        nv12_row_neon_8px(y_row, uv_row, dst_row, blocks, coeffs);
-                    }
+        #[cfg(target_arch = "aarch64")]
+        let start_x = {
+            let blocks = width / 8;
+            if blocks > 0 {
+                // SAFETY: NEON is mandatory on aarch64-unknown-linux-gnu; slice bounds verified above.
+                unsafe {
+                    nv12_row_pair_neon_8px(
+                        y_row0,
+                        y_row1,
+                        uv_row,
+                        dst_row0,
+                        dst_row1,
+                        blocks,
+                        width,
+                        coeffs,
+                        mirror_horizontal,
+                    );
                 }
-                blocks * 8
-            };
-            #[cfg(not(target_arch = "aarch64"))]
-            let start_x = 0usize;
+            }
+            blocks * 8
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let start_x = 0usize;
 
-            nv12_row_scalar(y_row, uv_row, dst_row, start_x, width, coeffs, false);
-        } else {
-            nv12_row_scalar(y_row, uv_row, dst_row, 0, width, coeffs, true);
+        if start_x < width {
+            nv12_row_pair_scalar(
+                y_row0,
+                y_row1,
+                uv_row,
+                dst_row0,
+                dst_row1,
+                start_x,
+                width,
+                coeffs,
+                mirror_horizontal,
+            );
         }
     }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn nv12_row_scalar(
-    y_row: &[u8],
+fn nv12_row_pair_scalar(
+    y_row0: &[u8],
+    y_row1: &[u8],
     uv_row: &[u8],
-    dst_row: &mut [u8],
+    dst_row0: &mut [u8],
+    dst_row1: &mut [u8],
     start_x: usize,
     width: usize,
     c: YuvCoeffs,
     mirror: bool,
 ) {
-    let mut x = start_x;
-    while x < width {
-        let uv_idx = x & !1;
-        let d = i32::from(uv_row[uv_idx]) - 128;
-        let e = i32::from(uv_row[uv_idx + 1]) - 128;
+    let y0_tail = &y_row0[start_x..width];
+    let y1_tail = &y_row1[start_x..width];
+    let uv_tail = &uv_row[start_x..width];
 
-        let r_uv = c.crv * e + 512;
-        let g_uv = c.cgu * d + c.cgv * e + 512;
-        let b_uv = c.cbu * d + 512;
+    if !mirror {
+        let d0_tail = &mut dst_row0[start_x * 4..width * 4];
+        let d1_tail = &mut dst_row1[start_x * 4..width * 4];
+        for ((((y0, y1), uv), d0), d1) in y0_tail
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(y1_tail.as_chunks::<2>().0.iter())
+            .zip(uv_tail.as_chunks::<2>().0.iter())
+            .zip(d0_tail.as_chunks_mut::<8>().0.iter_mut())
+            .zip(d1_tail.as_chunks_mut::<8>().0.iter_mut())
+        {
+            let d = i32::from(uv[0]) - 128;
+            let e = i32::from(uv[1]) - 128;
 
-        for dx in 0..2 {
-            let sx = x + dx;
-            let y_val = (i32::from(y_row[sx]) - c.y_offset).max(0);
-            let cy = c.cy * y_val;
+            let r_uv = c.crv * e + 512;
+            let g_uv = c.cgu * d + c.cgv * e + 512;
+            let b_uv = c.cbu * d + 512;
 
-            let r = ((cy + r_uv) >> 10).clamp(0, 255) as u8;
-            let g = ((cy + g_uv) >> 10).clamp(0, 255) as u8;
-            let b = ((cy + b_uv) >> 10).clamp(0, 255) as u8;
+            let cy00 = c.cy * (i32::from(y0[0]) - c.y_offset).max(0);
+            d0[0] = ((cy00 + r_uv) >> 10).clamp(0, 255) as u8;
+            d0[1] = ((cy00 + g_uv) >> 10).clamp(0, 255) as u8;
+            d0[2] = ((cy00 + b_uv) >> 10).clamp(0, 255) as u8;
+            d0[3] = 255;
 
-            let dst_x = if mirror { width - 1 - sx } else { sx };
-            let off = dst_x * 4;
-            dst_row[off] = r;
-            dst_row[off + 1] = g;
-            dst_row[off + 2] = b;
-            dst_row[off + 3] = 255;
+            let cy01 = c.cy * (i32::from(y0[1]) - c.y_offset).max(0);
+            d0[4] = ((cy01 + r_uv) >> 10).clamp(0, 255) as u8;
+            d0[5] = ((cy01 + g_uv) >> 10).clamp(0, 255) as u8;
+            d0[6] = ((cy01 + b_uv) >> 10).clamp(0, 255) as u8;
+            d0[7] = 255;
+
+            let cy10 = c.cy * (i32::from(y1[0]) - c.y_offset).max(0);
+            d1[0] = ((cy10 + r_uv) >> 10).clamp(0, 255) as u8;
+            d1[1] = ((cy10 + g_uv) >> 10).clamp(0, 255) as u8;
+            d1[2] = ((cy10 + b_uv) >> 10).clamp(0, 255) as u8;
+            d1[3] = 255;
+
+            let cy11 = c.cy * (i32::from(y1[1]) - c.y_offset).max(0);
+            d1[4] = ((cy11 + r_uv) >> 10).clamp(0, 255) as u8;
+            d1[5] = ((cy11 + g_uv) >> 10).clamp(0, 255) as u8;
+            d1[6] = ((cy11 + b_uv) >> 10).clamp(0, 255) as u8;
+            d1[7] = 255;
         }
-        x += 2;
+    } else {
+        let rem_bytes = (width - start_x) * 4;
+        let d0_tail = &mut dst_row0[..rem_bytes];
+        let d1_tail = &mut dst_row1[..rem_bytes];
+        for ((((y0, y1), uv), d0), d1) in y0_tail
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(y1_tail.as_chunks::<2>().0.iter())
+            .zip(uv_tail.as_chunks::<2>().0.iter())
+            .zip(d0_tail.as_chunks_mut::<8>().0.iter_mut().rev())
+            .zip(d1_tail.as_chunks_mut::<8>().0.iter_mut().rev())
+        {
+            let d = i32::from(uv[0]) - 128;
+            let e = i32::from(uv[1]) - 128;
+
+            let r_uv = c.crv * e + 512;
+            let g_uv = c.cgu * d + c.cgv * e + 512;
+            let b_uv = c.cbu * d + 512;
+
+            // Source pixel 0 maps to right slot [4..8]; source pixel 1 maps to left slot [0..4].
+            let cy00 = c.cy * (i32::from(y0[0]) - c.y_offset).max(0);
+            d0[4] = ((cy00 + r_uv) >> 10).clamp(0, 255) as u8;
+            d0[5] = ((cy00 + g_uv) >> 10).clamp(0, 255) as u8;
+            d0[6] = ((cy00 + b_uv) >> 10).clamp(0, 255) as u8;
+            d0[7] = 255;
+
+            let cy01 = c.cy * (i32::from(y0[1]) - c.y_offset).max(0);
+            d0[0] = ((cy01 + r_uv) >> 10).clamp(0, 255) as u8;
+            d0[1] = ((cy01 + g_uv) >> 10).clamp(0, 255) as u8;
+            d0[2] = ((cy01 + b_uv) >> 10).clamp(0, 255) as u8;
+            d0[3] = 255;
+
+            let cy10 = c.cy * (i32::from(y1[0]) - c.y_offset).max(0);
+            d1[4] = ((cy10 + r_uv) >> 10).clamp(0, 255) as u8;
+            d1[5] = ((cy10 + g_uv) >> 10).clamp(0, 255) as u8;
+            d1[6] = ((cy10 + b_uv) >> 10).clamp(0, 255) as u8;
+            d1[7] = 255;
+
+            let cy11 = c.cy * (i32::from(y1[1]) - c.y_offset).max(0);
+            d1[0] = ((cy11 + r_uv) >> 10).clamp(0, 255) as u8;
+            d1[1] = ((cy11 + g_uv) >> 10).clamp(0, 255) as u8;
+            d1[2] = ((cy11 + b_uv) >> 10).clamp(0, 255) as u8;
+            d1[3] = 255;
+        }
     }
 }
 
 #[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "neon")]
-unsafe fn nv12_row_neon_8px(
-    y_row: &[u8],
+unsafe fn nv12_row_pair_neon_8px(
+    y_row0: &[u8],
+    y_row1: &[u8],
     uv_row: &[u8],
-    dst_row: &mut [u8],
+    dst_row0: &mut [u8],
+    dst_row1: &mut [u8],
     blocks: usize,
+    width: usize,
     c: YuvCoeffs,
+    mirror: bool,
 ) {
     use std::arch::aarch64::*;
 
@@ -406,12 +525,8 @@ unsafe fn nv12_row_neon_8px(
 
     for blk in 0..blocks {
         let x = blk * 8;
-        // Load 8 Y bytes and subtract video-range offset with saturation to 0.
-        let y_u8 = unsafe { vld1_u8(y_row.as_ptr().add(x)) };
-        let y_sub = vqsub_u8(y_u8, v_y_off);
-        let y_s16 = vreinterpretq_s16_u16(vmovl_u8(y_sub));
 
-        // Load 8 interleaved UV bytes (4 U, 4 V) and duplicate each to cover 8 pixels.
+        // Load 8 interleaved UV bytes (4 U, 4 V) once and reuse across both luma rows.
         let uv_raw = unsafe { vld1_u8(uv_row.as_ptr().add(x)) };
         let u4 = vuzp1_u8(uv_raw, uv_raw);
         let v4 = vuzp2_u8(uv_raw, uv_raw);
@@ -421,31 +536,49 @@ unsafe fn nv12_row_neon_8px(
         let d_s16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8_vec)), v_128);
         let e_s16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8_vec)), v_128);
 
-        let y_lo = vget_low_s16(y_s16);
-        let y_hi = vget_high_s16(y_s16);
         let d_lo = vget_low_s16(d_s16);
         let d_hi = vget_high_s16(d_s16);
         let e_lo = vget_low_s16(e_s16);
         let e_hi = vget_high_s16(e_s16);
 
-        let cy_lo = vmull_s16(y_lo, v_cy);
-        let cy_hi = vmull_s16(y_hi, v_cy);
+        let r_uv_lo = vmull_s16(e_lo, v_crv);
+        let r_uv_hi = vmull_s16(e_hi, v_crv);
+        let g_uv_lo = vmlal_s16(vmull_s16(d_lo, v_cgu), e_lo, v_cgv);
+        let g_uv_hi = vmlal_s16(vmull_s16(d_hi, v_cgu), e_hi, v_cgv);
+        let b_uv_lo = vmull_s16(d_lo, v_cbu);
+        let b_uv_hi = vmull_s16(d_hi, v_cbu);
 
-        let r_lo = vqrshrun_n_s32::<10>(vmlal_s16(cy_lo, e_lo, v_crv));
-        let r_hi = vqrshrun_n_s32::<10>(vmlal_s16(cy_hi, e_hi, v_crv));
-        let r_u8 = vqmovn_u16(vcombine_u16(r_lo, r_hi));
+        let dst_off = if mirror { (width - x - 8) * 4 } else { x * 4 };
 
-        let g_lo = vqrshrun_n_s32::<10>(vmlal_s16(vmlal_s16(cy_lo, d_lo, v_cgu), e_lo, v_cgv));
-        let g_hi = vqrshrun_n_s32::<10>(vmlal_s16(vmlal_s16(cy_hi, d_hi, v_cgu), e_hi, v_cgv));
-        let g_u8 = vqmovn_u16(vcombine_u16(g_lo, g_hi));
+        for (y_row, dst_row) in [(y_row0, &mut *dst_row0), (y_row1, &mut *dst_row1)] {
+            let y_u8 = unsafe { vld1_u8(y_row.as_ptr().add(x)) };
+            let y_sub = vqsub_u8(y_u8, v_y_off);
+            let y_s16 = vreinterpretq_s16_u16(vmovl_u8(y_sub));
+            let cy_lo = vmull_s16(vget_low_s16(y_s16), v_cy);
+            let cy_hi = vmull_s16(vget_high_s16(y_s16), v_cy);
 
-        let b_lo = vqrshrun_n_s32::<10>(vmlal_s16(cy_lo, d_lo, v_cbu));
-        let b_hi = vqrshrun_n_s32::<10>(vmlal_s16(cy_hi, d_hi, v_cbu));
-        let b_u8 = vqmovn_u16(vcombine_u16(b_lo, b_hi));
+            let r_lo = vqrshrun_n_s32::<10>(vaddq_s32(cy_lo, r_uv_lo));
+            let r_hi = vqrshrun_n_s32::<10>(vaddq_s32(cy_hi, r_uv_hi));
+            let mut r_u8 = vqmovn_u16(vcombine_u16(r_lo, r_hi));
 
-        let rgba = uint8x8x4_t(r_u8, g_u8, b_u8, v_alpha);
-        unsafe {
-            vst4_u8(dst_row.as_mut_ptr().add(x * 4), rgba);
+            let g_lo = vqrshrun_n_s32::<10>(vaddq_s32(cy_lo, g_uv_lo));
+            let g_hi = vqrshrun_n_s32::<10>(vaddq_s32(cy_hi, g_uv_hi));
+            let mut g_u8 = vqmovn_u16(vcombine_u16(g_lo, g_hi));
+
+            let b_lo = vqrshrun_n_s32::<10>(vaddq_s32(cy_lo, b_uv_lo));
+            let b_hi = vqrshrun_n_s32::<10>(vaddq_s32(cy_hi, b_uv_hi));
+            let mut b_u8 = vqmovn_u16(vcombine_u16(b_lo, b_hi));
+
+            if mirror {
+                r_u8 = vrev64_u8(r_u8);
+                g_u8 = vrev64_u8(g_u8);
+                b_u8 = vrev64_u8(b_u8);
+            }
+
+            let rgba = uint8x8x4_t(r_u8, g_u8, b_u8, v_alpha);
+            unsafe {
+                vst4_u8(dst_row.as_mut_ptr().add(dst_off), rgba);
+            }
         }
     }
 }
@@ -519,6 +652,9 @@ impl CameraCapture {
         if config.fps == 0 {
             return Err(MediaError::InvalidArgument("fps must be non-zero".into()));
         }
+        // Validate frame buffer sizes against integer overflow up front.
+        let _ = checked_rgba_bytes(config.width, config.height)?;
+        let _ = checked_nv12_bytes(config.width, config.height)?;
         let (nv12_tx, nv12_rx) = latest_frame_channel();
         let (preview_tx, preview_rx) = latest_frame_channel();
 
@@ -589,11 +725,22 @@ impl CameraCapture {
         let nv12_tx = self.nv12_tx.clone();
         let preview_tx = self.preview_tx.clone();
 
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("enclave-cam-cap".into())
             .spawn(move || {
                 camera_read_loop(stdout, cfg, stop_flag, nv12_tx, preview_tx);
-            })?;
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                // Reap child and clear state if thread creation fails.
+                if let Ok(mut guard) = self.child.lock()
+                    && let Some(mut child) = guard.take()
+                {
+                    child.kill_and_reap();
+                }
+                return Err(MediaError::Io(err));
+            }
+        };
         self.reader_thread = Some(handle);
         Ok(())
     }
@@ -664,6 +811,29 @@ fn build_camera_command(cfg: &CameraCaptureConfig) -> Result<Command> {
     ))
 }
 
+fn checked_nv12_bytes(width: u32, height: u32) -> Result<usize> {
+    let w = usize::try_from(width)
+        .map_err(|_| MediaError::InvalidArgument("video width overflow".into()))?;
+    let h = usize::try_from(height)
+        .map_err(|_| MediaError::InvalidArgument("video height overflow".into()))?;
+    let y_len = w
+        .checked_mul(h)
+        .ok_or_else(|| MediaError::InvalidArgument("NV12 luma size overflow".into()))?;
+    y_len
+        .checked_add(y_len / 2)
+        .ok_or_else(|| MediaError::InvalidArgument("NV12 frame size overflow".into()))
+}
+
+fn checked_rgba_bytes(width: u32, height: u32) -> Result<usize> {
+    let w = usize::try_from(width)
+        .map_err(|_| MediaError::InvalidArgument("video width overflow".into()))?;
+    let h = usize::try_from(height)
+        .map_err(|_| MediaError::InvalidArgument("video height overflow".into()))?;
+    w.checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| MediaError::InvalidArgument("RGBA frame size overflow".into()))
+}
+
 fn camera_read_loop(
     mut stdout: impl Read,
     cfg: CameraCaptureConfig,
@@ -673,43 +843,66 @@ fn camera_read_loop(
 ) {
     let w = cfg.width as usize;
     let h = cfg.height as usize;
-    let nv12_bytes = w * h * 3 / 2;
-    let rgba_bytes = w * h * 4;
+    let Ok(nv12_bytes) = checked_nv12_bytes(cfg.width, cfg.height) else {
+        return;
+    };
+    let Ok(rgba_bytes) = checked_rgba_bytes(cfg.width, cfg.height) else {
+        return;
+    };
     let origin = Instant::now();
+    let mut recycled_nv12: Option<Vec<u8>> = None;
+    let mut recycled_rgba: Option<Vec<u8>> = None;
 
     while !stop_flag.load(Ordering::Acquire) {
-        let mut nv12 = vec![0u8; nv12_bytes];
+        let mut nv12 = match recycled_nv12.take() {
+            Some(buf) if buf.len() == nv12_bytes => buf,
+            _ => vec![0u8; nv12_bytes],
+        };
         if stdout.read_exact(&mut nv12).is_err() {
             break;
         }
         let pts_us = origin.elapsed().as_micros() as u64;
 
-        let mut rgba = vec![0u8; rgba_bytes];
-        if nv12_to_rgba_into(
-            &nv12,
-            w,
-            h,
-            cfg.color_matrix,
-            cfg.color_range,
-            cfg.mirror_preview,
-            &mut rgba,
-        )
-        .is_ok()
-        {
-            let _ = preview_tx.send_latest(VideoFrameRgba {
-                width: cfg.width,
-                height: cfg.height,
-                pts_us,
-                data: rgba,
-            });
+        // Skip CPU-intensive NV12->RGBA conversion completely if preview receiver was closed.
+        if !preview_tx.is_closed() {
+            let mut rgba = match recycled_rgba.take() {
+                Some(buf) if buf.len() == rgba_bytes => buf,
+                _ => vec![0u8; rgba_bytes],
+            };
+            if nv12_to_rgba_into(
+                &nv12,
+                w,
+                h,
+                cfg.color_matrix,
+                cfg.color_range,
+                cfg.mirror_preview,
+                &mut rgba,
+            )
+            .is_ok()
+            {
+                let (_, evicted) = preview_tx.send_latest_replacing(VideoFrameRgba {
+                    width: cfg.width,
+                    height: cfg.height,
+                    pts_us,
+                    data: rgba,
+                });
+                if let Some(old) = evicted {
+                    recycled_rgba = Some(old.data);
+                }
+            } else {
+                recycled_rgba = Some(rgba);
+            }
         }
 
-        let _ = nv12_tx.send_latest(VideoFrameNv12 {
+        let (_, evicted) = nv12_tx.send_latest_replacing(VideoFrameNv12 {
             width: cfg.width,
             height: cfg.height,
             pts_us,
             data: nv12,
         });
+        if let Some(old) = evicted {
+            recycled_nv12 = Some(old.data);
+        }
     }
 }
 
@@ -717,12 +910,17 @@ fn camera_read_loop(
 // Annex B NAL unit / Access Unit parser (H.264 & HEVC)
 // ---------------------------------------------------------------------------
 
+/// Upper bound on unframed bytes held before any Annex B start code is found (16 MiB).
+const MAX_UNFRAMED_ANNEX_B_BYTES: usize = 16 * 1024 * 1024;
+
 /// Streaming Annex B parser that groups NAL units into complete access units
 /// and tags IDR keyframes cleanly across arbitrary pipe read boundaries.
 #[derive(Debug)]
 pub struct AnnexBAccessUnitParser {
     codec: VideoCodec,
     buffer: Vec<u8>,
+    /// Start-code prefix length (3 or 4) of the leading partial NAL at `buffer[0..]`, if synced.
+    pending_sc_len: Option<usize>,
     current_au: Vec<u8>,
     current_has_vcl: bool,
     current_is_keyframe: bool,
@@ -733,6 +931,7 @@ impl AnnexBAccessUnitParser {
         Self {
             codec,
             buffer: Vec::with_capacity(64 * 1024),
+            pending_sc_len: None,
             current_au: Vec::with_capacity(64 * 1024),
             current_has_vcl: false,
             current_is_keyframe: false,
@@ -741,17 +940,40 @@ impl AnnexBAccessUnitParser {
 
     /// Feeds raw Annex B bytes and returns any completed access units.
     pub fn push(&mut self, bytes: &[u8], pts_us: u64) -> Vec<EncodedVideoFrame> {
-        self.buffer.extend_from_slice(bytes);
         let mut out = Vec::new();
-        let starts = find_start_codes(&self.buffer);
-        if starts.len() < 2 {
+        if bytes.is_empty() {
             return out;
         }
+        let prev_len = self.buffer.len();
+        self.buffer.extend_from_slice(bytes);
 
-        // Process all complete NAL units delimited by pairs of start codes.
-        for pair in starts.windows(2) {
-            let (nal_start, prefix_len) = pair[0];
-            let (next_start, _) = pair[1];
+        let mut nal_start: usize;
+        let mut prefix_len: usize;
+        let mut search_from: usize;
+
+        if let Some(sc_len) = self.pending_sc_len {
+            nal_start = 0;
+            prefix_len = sc_len;
+            // Only scan newly arrived bytes plus the 3-byte overlap where a split start code can begin.
+            search_from = prev_len.saturating_sub(3).max(prefix_len);
+        } else {
+            let sync_from = prev_len.saturating_sub(3);
+            let Some((pos, sc_len)) = find_next_start_code(&self.buffer, sync_from) else {
+                if self.buffer.len() > MAX_UNFRAMED_ANNEX_B_BYTES {
+                    let drop_n = self.buffer.len() - 3;
+                    self.buffer.drain(..drop_n);
+                }
+                return out;
+            };
+            nal_start = pos;
+            prefix_len = sc_len;
+            search_from = pos + sc_len;
+            self.pending_sc_len = Some(sc_len);
+        }
+
+        while let Some((next_start, next_prefix_len)) =
+            find_next_start_code(&self.buffer, search_from)
+        {
             let nal_with_sc = &self.buffer[nal_start..next_start];
             let nal_body = &self.buffer[nal_start + prefix_len..next_start];
             if let Some(frame) = ingest_nal_into(
@@ -765,21 +987,27 @@ impl AnnexBAccessUnitParser {
             ) {
                 out.push(frame);
             }
+            nal_start = next_start;
+            prefix_len = next_prefix_len;
+            search_from = next_start + next_prefix_len;
         }
 
-        // Keep only the trailing partial NAL starting at the last start code.
-        let keep_from = starts.last().map(|&(pos, _)| pos).unwrap_or(0);
-        if keep_from > 0 {
-            self.buffer.drain(..keep_from);
+        // Keep only the trailing partial NAL starting at `nal_start`.
+        if nal_start > 0 {
+            self.buffer.drain(..nal_start);
         }
+        self.pending_sc_len = Some(prefix_len);
         out
     }
 
     /// Flushes any buffered trailing NAL / access unit on stream EOF.
     pub fn flush(&mut self, pts_us: u64) -> Vec<EncodedVideoFrame> {
         let mut out = Vec::new();
-        let starts = find_start_codes(&self.buffer);
-        if let Some(&(nal_start, prefix_len)) = starts.first() {
+        let sc = self
+            .pending_sc_len
+            .map(|len| (0usize, len))
+            .or_else(|| find_next_start_code(&self.buffer, 0));
+        if let Some((nal_start, prefix_len)) = sc {
             let nal_with_sc = &self.buffer[nal_start..];
             let nal_body = &self.buffer[nal_start + prefix_len..];
             if let Some(frame) = ingest_nal_into(
@@ -795,6 +1023,7 @@ impl AnnexBAccessUnitParser {
             }
         }
         self.buffer.clear();
+        self.pending_sc_len = None;
 
         if !self.current_au.is_empty() {
             out.push(EncodedVideoFrame {
@@ -828,11 +1057,12 @@ fn ingest_nal_into(
     // Start a new access unit when we already collected a VCL slice and a new
     // parameter set, AUD, or VCL slice arrives.
     if *current_has_vcl && (is_au_delimiter || is_vcl) {
+        let next_cap = current_au.len().clamp(4096, 128 * 1024);
         emitted = Some(EncodedVideoFrame {
             codec,
             pts_us,
             is_keyframe: *current_is_keyframe,
-            data: std::mem::take(current_au),
+            data: std::mem::replace(current_au, Vec::with_capacity(next_cap)),
         });
         *current_has_vcl = false;
         *current_is_keyframe = false;
@@ -848,27 +1078,24 @@ fn ingest_nal_into(
     emitted
 }
 
-/// Finds `(byte_offset, start_code_len)` for all 3-byte and 4-byte Annex B start codes.
-fn find_start_codes(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut positions = Vec::new();
+/// Finds `(byte_offset, start_code_len)` for the next 3-byte or 4-byte Annex B start code at or after `from`.
+fn find_next_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let len = data.len();
-    let mut i = 0usize;
+    let mut i = from;
     while i + 3 <= len {
-        if data[i] == 0 && data[i + 1] == 0 {
+        let rel = data[i..len - 2].iter().position(|&b| b == 0)?;
+        i += rel;
+        if data[i + 1] == 0 {
             if data[i + 2] == 1 {
-                positions.push((i, 3));
-                i += 3;
-                continue;
+                return Some((i, 3));
             }
             if i + 4 <= len && data[i + 2] == 0 && data[i + 3] == 1 {
-                positions.push((i, 4));
-                i += 4;
-                continue;
+                return Some((i, 4));
             }
         }
         i += 1;
     }
-    positions
+    None
 }
 
 /// Returns `(is_vcl, is_idr_or_cra, starts_new_au)` for the first header byte of a NAL.
@@ -939,6 +1166,7 @@ pub struct VideoEncoder {
     config: VideoEncoderConfig,
     backend: VideoEncoderBackend,
     ave_device: Option<PathBuf>,
+    v4l2_ctl_path: Option<PathBuf>,
     target_bitrate: Arc<AtomicU32>,
     pli_pending: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
@@ -963,6 +1191,7 @@ impl VideoEncoder {
                 config.width, config.height
             )));
         }
+        let expected_nv12 = checked_nv12_bytes(config.width, config.height)?;
         if find_binary("ffmpeg").is_none() {
             return Err(MediaError::MissingTool(
                 "ffmpeg binary not found for video encoding".into(),
@@ -992,7 +1221,6 @@ impl VideoEncoder {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let target_bitrate = Arc::new(AtomicU32::new(config.bitrate_bps));
         let pli_pending = Arc::new(AtomicBool::new(false));
-        let expected_nv12 = (config.width as usize) * (config.height as usize) * 3 / 2;
         let last_pts_us = Arc::new(AtomicU64::new(0));
 
         let w_stop = Arc::clone(&stop_flag);
@@ -1019,7 +1247,7 @@ impl VideoEncoder {
 
         let r_stop = Arc::clone(&stop_flag);
         let r_pts = Arc::clone(&last_pts_us);
-        let reader_thread = thread::Builder::new()
+        let reader_thread = match thread::Builder::new()
             .name("enclave-venc-out".into())
             .spawn(move || {
                 let mut stdout = stdout;
@@ -1042,12 +1270,26 @@ impl VideoEncoder {
                 for au in parser.flush(pts) {
                     let _ = encoded_tx.try_send(au);
                 }
-            })?;
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                stop_flag.store(true, Ordering::Release);
+                drop(stdin_tx);
+                managed.kill_and_reap();
+                let _ = writer_thread.join();
+                return Err(MediaError::Io(err));
+            }
+        };
+
+        let v4l2_ctl_path = (backend == VideoEncoderBackend::AppleAveV4l2M2m)
+            .then(|| find_binary("v4l2-ctl"))
+            .flatten();
 
         Ok(Self {
             config,
             backend,
             ave_device: caps.apple_ave_device,
+            v4l2_ctl_path,
             target_bitrate,
             pli_pending,
             stop_flag,
@@ -1092,9 +1334,9 @@ impl VideoEncoder {
         self.target_bitrate.store(clamped, Ordering::Release);
         if self.backend == VideoEncoderBackend::AppleAveV4l2M2m
             && let Some(dev) = &self.ave_device
-            && find_binary("v4l2-ctl").is_some()
+            && let Some(v4l2_ctl) = &self.v4l2_ctl_path
         {
-            let _ = Command::new("v4l2-ctl")
+            let _ = Command::new(v4l2_ctl)
                 .arg("-d")
                 .arg(dev)
                 .args(["--set-ctrl", &format!("video_bitrate={clamped}")])
@@ -1117,9 +1359,9 @@ impl VideoEncoder {
         self.pli_pending.store(true, Ordering::Release);
         if self.backend == VideoEncoderBackend::AppleAveV4l2M2m
             && let Some(dev) = &self.ave_device
-            && find_binary("v4l2-ctl").is_some()
+            && let Some(v4l2_ctl) = &self.v4l2_ctl_path
         {
-            let _ = Command::new("v4l2-ctl")
+            let _ = Command::new(v4l2_ctl)
                 .arg("-d")
                 .arg(dev)
                 .args(["--set-ctrl", "force_key_frame=1"])
@@ -1179,6 +1421,10 @@ fn select_encoder_backend(
 }
 
 fn ffmpeg_supports_encoder(name: &str) -> bool {
+    static ENCODERS: OnceLock<String> = OnceLock::new();
+    if let Some(table) = ENCODERS.get() {
+        return table.contains(name);
+    }
     let Ok(out) = Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
         .stdin(Stdio::null())
@@ -1190,7 +1436,10 @@ fn ffmpeg_supports_encoder(name: &str) -> bool {
     if !out.status.success() {
         return false;
     }
-    String::from_utf8_lossy(&out.stdout).contains(name)
+    let table = String::from_utf8_lossy(&out.stdout).into_owned();
+    let supported = table.contains(name);
+    let _ = ENCODERS.set(table);
+    supported
 }
 
 /// Builds the `ffmpeg` command line for a given encoder backend (zero B-frames enforced).
@@ -1338,6 +1587,7 @@ impl VideoDecoder {
                 "decoder output dimensions must be non-zero".into(),
             ));
         }
+        let rgba_bytes = checked_rgba_bytes(config.output_width, config.output_height)?;
         if find_binary("ffmpeg").is_none() {
             return Err(MediaError::MissingTool(
                 "ffmpeg binary not found for video decoding".into(),
@@ -1379,7 +1629,6 @@ impl VideoDecoder {
         let (frame_tx, frame_rx) = latest_frame_channel::<VideoFrameRgba>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let last_pts_us = Arc::new(AtomicU64::new(0));
-        let rgba_bytes = (config.output_width as usize) * (config.output_height as usize) * 4;
         let out_w = config.output_width;
         let out_h = config.output_height;
 
@@ -1403,26 +1652,43 @@ impl VideoDecoder {
 
         let r_stop = Arc::clone(&stop_flag);
         let r_pts = Arc::clone(&last_pts_us);
-        let reader_thread = thread::Builder::new()
+        let reader_thread = match thread::Builder::new()
             .name("enclave-vdec-out".into())
             .spawn(move || {
                 let mut stdout = stdout;
+                let mut recycled_rgba: Option<Vec<u8>> = None;
                 while !r_stop.load(Ordering::Acquire) {
-                    let mut rgba = vec![0u8; rgba_bytes];
+                    let mut rgba = match recycled_rgba.take() {
+                        Some(buf) if buf.len() == rgba_bytes => buf,
+                        _ => vec![0u8; rgba_bytes],
+                    };
                     if stdout.read_exact(&mut rgba).is_err() {
                         break;
                     }
                     let pts_us = r_pts.load(Ordering::Acquire);
-                    if !frame_tx.send_latest(VideoFrameRgba {
+                    let (sent, evicted) = frame_tx.send_latest_replacing(VideoFrameRgba {
                         width: out_w,
                         height: out_h,
                         pts_us,
                         data: rgba,
-                    }) {
+                    });
+                    if let Some(old) = evicted {
+                        recycled_rgba = Some(old.data);
+                    }
+                    if !sent {
                         break;
                     }
                 }
-            })?;
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                stop_flag.store(true, Ordering::Release);
+                drop(bitstream_tx);
+                managed.kill_and_reap();
+                let _ = writer_thread.join();
+                return Err(MediaError::Io(err));
+            }
+        };
 
         Ok(Self {
             config,
@@ -1545,7 +1811,7 @@ mod tests {
     fn make_solid_nv12(width: usize, height: usize, y: u8, u: u8, v: u8) -> Vec<u8> {
         let mut buf = vec![y; width * height + width * height / 2];
         let uv = &mut buf[width * height..];
-        for pair in uv.chunks_exact_mut(2) {
+        for pair in uv.as_chunks_mut::<2>().0 {
             pair[0] = u;
             pair[1] = v;
         }
@@ -1799,5 +2065,132 @@ mod tests {
             saw_decoded_rgba,
             "decoder must produce at least one decoded RGBA8 frame"
         );
+    }
+
+    #[test]
+    fn nv12_to_rgba_mirrored_and_unmirrored_match_reference_across_widths() {
+        // Test widths covering pure scalar (<8), exact NEON multiples (8, 16), and NEON+tail (10, 14, 18, 26).
+        for width in [2usize, 6, 8, 10, 14, 16, 18, 26] {
+            let height = 6usize;
+            let mut nv12 = vec![0u8; width * height * 3 / 2];
+            for (i, b) in nv12.iter_mut().enumerate() {
+                *b = ((i * 53 + 17) & 0xff) as u8;
+            }
+            for matrix in [ColorMatrix::Bt601, ColorMatrix::Bt709] {
+                for range in [ColorRange::Limited, ColorRange::Full] {
+                    let normal = nv12_to_rgba(&nv12, width, height, matrix, range, false).unwrap();
+                    let mirrored = nv12_to_rgba(&nv12, width, height, matrix, range, true).unwrap();
+                    let c = YuvCoeffs::new(matrix, range);
+                    let y_len = width * height;
+                    for row in 0..height {
+                        for x in 0..width {
+                            let y = (i32::from(nv12[row * width + x]) - c.y_offset).max(0);
+                            let uv_off = y_len + (row / 2) * width + (x & !1);
+                            let d = i32::from(nv12[uv_off]) - 128;
+                            let e = i32::from(nv12[uv_off + 1]) - 128;
+                            let r = ((c.cy * y + c.crv * e + 512) >> 10).clamp(0, 255) as u8;
+                            let g = ((c.cy * y + c.cgu * d + c.cgv * e + 512) >> 10)
+                                .clamp(0, 255) as u8;
+                            let b = ((c.cy * y + c.cbu * d + 512) >> 10).clamp(0, 255) as u8;
+                            let expected = [r, g, b, 255];
+
+                            let n_off = (row * width + x) * 4;
+                            assert_eq!(
+                                &normal[n_off..n_off + 4],
+                                &expected,
+                                "normal mismatch w={width} row={row} x={x} {matrix:?}/{range:?}"
+                            );
+                            let m_off = (row * width + (width - 1 - x)) * 4;
+                            assert_eq!(
+                                &mirrored[m_off..m_off + 4],
+                                &expected,
+                                "mirror mismatch w={width} row={row} x={x} {matrix:?}/{range:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn annex_b_parser_handles_split_start_codes_all_chunk_sizes_and_bounds_garbage() {
+        let mut stream = Vec::new();
+        // Leading junk before first start code
+        stream.extend_from_slice(&[0xff, 0x00, 0xaa]);
+        // AU 1: 4-byte SPS + 3-byte PPS + 4-byte IDR containing trailing zero run
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e]);
+        stream.extend_from_slice(&[0, 0, 1, 0x68, 0xce, 0x3c, 0x80]);
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x00, 0x00, 0x00]);
+        // AU 2: 4-byte non-IDR slice
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9a, 0x22, 0x11]);
+        // AU 3: 3-byte non-IDR slice
+        stream.extend_from_slice(&[0, 0, 1, 0x41, 0xbb, 0xcc]);
+
+        let mut baseline_parser = AnnexBAccessUnitParser::new(VideoCodec::H264);
+        let mut baseline = baseline_parser.push(&stream, 100);
+        baseline.extend(baseline_parser.flush(100));
+        assert_eq!(baseline.len(), 3);
+        assert!(baseline[0].is_keyframe);
+        assert!(!baseline[1].is_keyframe);
+        assert!(!baseline[2].is_keyframe);
+
+        for chunk_size in [1usize, 2, 3, 4, 5, 7, 13] {
+            let mut p = AnnexBAccessUnitParser::new(VideoCodec::H264);
+            let mut got = Vec::new();
+            for chunk in stream.chunks(chunk_size) {
+                got.extend(p.push(chunk, 100));
+            }
+            got.extend(p.flush(100));
+            assert_eq!(got.len(), baseline.len(), "chunk_size={chunk_size}");
+            for (g, b) in got.iter().zip(baseline.iter()) {
+                assert_eq!(g.is_keyframe, b.is_keyframe, "chunk_size={chunk_size}");
+                assert_eq!(g.data, b.data, "chunk_size={chunk_size}");
+            }
+        }
+
+        // Unframed garbage > MAX_UNFRAMED_ANNEX_B_BYTES must be bounded and still resync cleanly.
+        let mut p = AnnexBAccessUnitParser::new(VideoCodec::H264);
+        let junk = vec![0x55u8; 1024 * 1024];
+        for _ in 0..18 {
+            assert!(p.push(&junk, 0).is_empty());
+        }
+        assert!(p.buffer.len() <= MAX_UNFRAMED_ANNEX_B_BYTES);
+        assert!(p.push(&[0, 0, 0, 1, 0x65, 0x11, 0x22], 50).is_empty());
+        let flushed = p.flush(50);
+        assert_eq!(flushed.len(), 1);
+        assert!(flushed[0].is_keyframe);
+    }
+
+    #[test]
+    fn latest_frame_channel_recycles_evicted_and_frees_on_drop() {
+        let (tx, rx) = latest_frame_channel::<Vec<u8>>();
+        let (sent1, ev1) = tx.send_latest_replacing(vec![1u8; 1024]);
+        assert!(sent1);
+        assert!(ev1.is_none());
+
+        let (sent2, ev2) = tx.send_latest_replacing(vec![2u8; 1024]);
+        assert!(sent2);
+        assert_eq!(ev2.unwrap()[0], 1);
+
+        // Dropping receiver must immediately release any unread frame inside the slot.
+        let drop_flag = Arc::new(AtomicBool::new(false));
+        struct DropTracker(Arc<AtomicBool>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let (tx2, rx2) = latest_frame_channel::<DropTracker>();
+        assert!(tx2.send_latest(DropTracker(Arc::clone(&drop_flag))));
+        assert!(!drop_flag.load(Ordering::Acquire));
+        drop(rx2);
+        assert!(
+            drop_flag.load(Ordering::Acquire),
+            "unread frame must drop immediately when receiver drops"
+        );
+        assert!(!tx2.send_latest(DropTracker(Arc::clone(&drop_flag))));
+        drop(rx);
+        assert!(tx.is_closed());
     }
 }

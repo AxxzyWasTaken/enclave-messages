@@ -83,20 +83,31 @@ impl ManagedChild {
             return;
         };
 
+        // Check if child already exited before sending a signal.
+        if let Ok(Some(_)) = child.try_wait() {
+            self.reaped = true;
+            self.child = None;
+            return;
+        }
+
         // Close stdin first so stdin-driven tools (like ffmpeg) can flush EOF cleanly.
         let _ = child.stdin.take();
 
         #[cfg(unix)]
         {
-            let pid = child.id() as libc::pid_t;
-            let sig = if sigint { libc::SIGINT } else { libc::SIGTERM };
-            // SAFETY: pid came from an active Child we own and have not reaped yet.
-            unsafe {
-                libc::kill(pid, sig);
+            if let Ok(pid) = libc::pid_t::try_from(child.id())
+                && pid > 0
+            {
+                let sig = if sigint { libc::SIGINT } else { libc::SIGTERM };
+                // SAFETY: pid came from an active Child we own and have not reaped yet.
+                unsafe {
+                    libc::kill(pid, sig);
+                }
             }
         }
 
         let deadline = Instant::now() + timeout;
+        let mut poll_ms = 1u64;
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => {
@@ -105,10 +116,13 @@ impl ManagedChild {
                     return;
                 }
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(5));
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(Duration::from_millis(poll_ms).min(remaining));
+                    poll_ms = (poll_ms * 2).min(5);
                 }
                 Err(_) => break,
             }
@@ -223,7 +237,11 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
         opts.mode(0o600);
     }
     let file = opts.open(path)?;
-    enforce_private_file_mode(path)?;
+    #[cfg(unix)]
+    {
+        // Apply mode directly to the open file descriptor (avoids path-based chmod TOCTOU).
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     Ok(file)
 }
 

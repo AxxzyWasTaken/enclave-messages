@@ -392,6 +392,13 @@ pub fn probe_libfdk_aac() -> bool {
     load_fdk_aac_library().is_some()
 }
 
+struct FdkAacScratch {
+    enc_in_buf: Vec<i16>,
+    enc_out_buf: Vec<u8>,
+    dec_in_buf: Vec<u8>,
+    dec_out_buf: Vec<i16>,
+}
+
 /// Runtime-loaded `libfdk-aac.so.2` AAC-ELD encoder & decoder pair.
 ///
 /// Uses `libloading` (`dlopen`) so builds never depend on compile-time
@@ -403,6 +410,7 @@ pub struct FdkAacCodec {
     asc_config: Vec<u8>,
     frame_length: usize,
     max_out_bytes: usize,
+    scratch: Box<FdkAacScratch>,
     fn_enc_close: FnAacEncClose,
     fn_enc_encode: FnAacEncEncode,
     fn_dec_close: FnAacDecClose,
@@ -537,13 +545,23 @@ impl FdkAacCodec {
                 }
             }
 
+            let frame_length = info.frame_length.max(profile.eld_granule_length()) as usize;
+            let max_out_bytes = info.max_out_buf_bytes.max(1024) as usize;
+            let dec_out_samples = frame_length.saturating_mul(4).max(4096);
+
             Ok(Self {
                 profile,
                 enc_handle,
                 dec_handle,
                 asc_config,
-                frame_length: info.frame_length.max(profile.eld_granule_length()) as usize,
-                max_out_bytes: info.max_out_buf_bytes.max(1024) as usize,
+                frame_length,
+                max_out_bytes,
+                scratch: Box::new(FdkAacScratch {
+                    enc_in_buf: vec![0i16; frame_length],
+                    enc_out_buf: vec![0u8; max_out_bytes],
+                    dec_in_buf: Vec::with_capacity(max_out_bytes),
+                    dec_out_buf: vec![0i16; dec_out_samples],
+                }),
                 fn_enc_close,
                 fn_enc_encode,
                 fn_dec_close,
@@ -572,9 +590,12 @@ impl FdkAacCodec {
                 "AudioSpecificConfig must not be empty".into(),
             ));
         }
-        let mut copy = asc.to_vec();
-        let mut ptr = copy.as_mut_ptr();
-        let len = copy.len() as u32;
+        let len = u32::try_from(asc.len()).map_err(|_| {
+            MediaError::InvalidArgument("AudioSpecificConfig exceeds u32::MAX bytes".into())
+        })?;
+        self.scratch.dec_in_buf.clear();
+        self.scratch.dec_in_buf.extend_from_slice(asc);
+        let mut ptr = self.scratch.dec_in_buf.as_mut_ptr();
         let err = unsafe { (self.fn_dec_config_raw)(self.dec_handle, &mut ptr, &len) };
         if err != AAC_DEC_OK {
             return Err(MediaError::Codec(format!(
@@ -594,10 +615,13 @@ impl FdkAacCodec {
             )));
         }
 
-        let mut in_buf = pcm.to_vec();
-        let mut in_ptr = in_buf.as_mut_ptr().cast::<c_void>();
+        self.scratch.enc_in_buf.copy_from_slice(pcm);
+        let mut in_ptr = self.scratch.enc_in_buf.as_mut_ptr().cast::<c_void>();
         let mut in_id = IN_AUDIO_DATA;
-        let mut in_size = (in_buf.len() * std::mem::size_of::<i16>()) as c_int;
+        let mut in_size =
+            c_int::try_from(self.scratch.enc_in_buf.len() * std::mem::size_of::<i16>()).map_err(
+                |_| MediaError::InvalidArgument("PCM frame byte length overflow".into()),
+            )?;
         let mut in_el_size = std::mem::size_of::<i16>() as c_int;
         let in_desc = AacEncBufDesc {
             num_bufs: 1,
@@ -607,10 +631,9 @@ impl FdkAacCodec {
             buf_el_sizes: &mut in_el_size,
         };
 
-        let mut out_buf = vec![0u8; self.max_out_bytes];
-        let mut out_ptr = out_buf.as_mut_ptr().cast::<c_void>();
+        let mut out_ptr = self.scratch.enc_out_buf.as_mut_ptr().cast::<c_void>();
         let mut out_id = OUT_BITSTREAM_DATA;
-        let mut out_size = out_buf.len() as c_int;
+        let mut out_size = c_int::try_from(self.max_out_bytes).unwrap_or(c_int::MAX);
         let mut out_el_size = 1;
         let out_desc = AacEncBufDesc {
             num_bufs: 1,
@@ -621,7 +644,7 @@ impl FdkAacCodec {
         };
 
         let in_args = AacEncInArgs {
-            num_in_samples: in_buf.len() as c_int,
+            num_in_samples: self.scratch.enc_in_buf.len() as c_int,
             num_anc_bytes: 0,
         };
         let mut out_args = AacEncOutArgs::default();
@@ -641,9 +664,8 @@ impl FdkAacCodec {
             )));
         }
 
-        let written = (out_args.num_out_bytes.max(0) as usize).min(out_buf.len());
-        out_buf.truncate(written);
-        Ok(out_buf)
+        let written = (out_args.num_out_bytes.max(0) as usize).min(self.scratch.enc_out_buf.len());
+        Ok(self.scratch.enc_out_buf[..written].to_vec())
     }
 
     /// Decodes a single raw AAC-ELD access unit back into mono `i16` PCM.
@@ -653,9 +675,12 @@ impl FdkAacCodec {
                 "AAC-ELD payload must not be empty".into(),
             ));
         }
-        let mut data = payload.to_vec();
-        let mut ptr = data.as_mut_ptr();
-        let size = data.len() as u32;
+        let size = u32::try_from(payload.len()).map_err(|_| {
+            MediaError::InvalidArgument("AAC-ELD payload exceeds u32::MAX bytes".into())
+        })?;
+        self.scratch.dec_in_buf.clear();
+        self.scratch.dec_in_buf.extend_from_slice(payload);
+        let mut ptr = self.scratch.dec_in_buf.as_mut_ptr();
         let mut valid = size;
 
         let fill_err = unsafe { (self.fn_dec_fill)(self.dec_handle, &mut ptr, &size, &mut valid) };
@@ -665,9 +690,14 @@ impl FdkAacCodec {
             )));
         }
 
-        let mut pcm = vec![0i16; self.frame_length * 2];
+        let dec_len = c_int::try_from(self.scratch.dec_out_buf.len()).unwrap_or(c_int::MAX);
         let dec_err = unsafe {
-            (self.fn_dec_decode)(self.dec_handle, pcm.as_mut_ptr(), pcm.len() as c_int, 0)
+            (self.fn_dec_decode)(
+                self.dec_handle,
+                self.scratch.dec_out_buf.as_mut_ptr(),
+                dec_len,
+                0,
+            )
         };
         if dec_err != AAC_DEC_OK {
             return Err(MediaError::Codec(format!(
@@ -681,17 +711,16 @@ impl FdkAacCodec {
                 let fs = (*info).frame_size.max(0) as usize;
                 let ch = (*info).num_channels.max(1) as usize;
                 let total = fs.saturating_mul(ch);
-                if total > 0 && total <= pcm.len() {
+                if total > 0 && total <= self.scratch.dec_out_buf.len() {
                     total
                 } else {
-                    self.frame_length
+                    self.frame_length.min(self.scratch.dec_out_buf.len())
                 }
             } else {
-                self.frame_length
+                self.frame_length.min(self.scratch.dec_out_buf.len())
             }
         };
-        pcm.truncate(out_samples);
-        Ok(pcm)
+        Ok(self.scratch.dec_out_buf[..out_samples].to_vec())
     }
 }
 
@@ -801,11 +830,17 @@ impl AudioCodec {
     }
 }
 
-fn pcm_to_le_bytes(pcm: &[i16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pcm.len() * 2);
+fn pcm_to_le_bytes_into(pcm: &[i16], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(pcm.len() * 2);
     for &s in pcm {
         out.extend_from_slice(&s.to_le_bytes());
     }
+}
+
+fn pcm_to_le_bytes(pcm: &[i16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pcm.len() * 2);
+    pcm_to_le_bytes_into(pcm, &mut out);
     out
 }
 
@@ -816,90 +851,111 @@ fn le_bytes_to_pcm(bytes: &[u8]) -> Result<Vec<i16>> {
             bytes.len()
         )));
     }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        out.push(i16::from_le_bytes([pair[0], pair[1]]));
-    }
+    let out: Vec<i16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| i16::from_le_bytes(pair))
+        .collect();
     Ok(out)
 }
 
-fn ffmpeg_transcode_pcm_to_adts(pcm: &[i16], profile: AudioProfile) -> Result<Vec<u8>> {
-    let sr = profile.sample_rate().to_string();
-    let bitrate = format!("{}k", (profile.target_bitrate_bps() / 1000).max(24));
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "s16le",
-            "-ar",
-            &sr,
-            "-ac",
-            "1",
-            "-i",
-            "pipe:0",
-            "-c:a",
-            "aac",
-            "-b:a",
-            &bitrate,
-            "-f",
-            "adts",
-            "pipe:1",
-        ])
+/// Runs a short-lived stdin->stdout subprocess without pipe deadlock or zombie leaks.
+fn run_ffmpeg_pipe(mut cmd: Command, input: &[u8], action: &str) -> Result<Vec<u8>> {
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&pcm_to_le_bytes(pcm))?;
-    }
-    let output = child.wait_with_output()?;
+    let stdin = child.stdin.take();
+    // Write stdin concurrently while wait_with_output() drains stdout/stderr so large inputs
+    // cannot deadlock on a full OS pipe buffer, and always reap the child even on EPIPE or
+    // thread-creation failure.
+    let output_res = thread::scope(|s| -> std::io::Result<std::process::Output> {
+        let writer = if let Some(mut pipe) = stdin {
+            match thread::Builder::new()
+                .name("enclave-ffmpeg-in".into())
+                .spawn_scoped(s, move || {
+                    let _ = pipe.write_all(input);
+                    drop(pipe);
+                }) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let res = child.wait_with_output();
+        if let Some(handle) = writer {
+            let _ = handle.join();
+        }
+        res
+    });
+
+    let output = output_res?;
     if !output.status.success() {
         return Err(MediaError::ProcessFailed(format!(
-            "ffmpeg AAC fallback encode failed: {}",
+            "{action} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
     Ok(output.stdout)
 }
 
+fn ffmpeg_transcode_pcm_to_adts(pcm: &[i16], profile: AudioProfile) -> Result<Vec<u8>> {
+    let sr = profile.sample_rate().to_string();
+    let bitrate = format!("{}k", (profile.target_bitrate_bps() / 1000).max(24));
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "s16le",
+        "-ar",
+        &sr,
+        "-ac",
+        "1",
+        "-i",
+        "pipe:0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        &bitrate,
+        "-f",
+        "adts",
+        "pipe:1",
+    ]);
+    let raw = pcm_to_le_bytes(pcm);
+    run_ffmpeg_pipe(cmd, &raw, "ffmpeg AAC fallback encode")
+}
+
 fn ffmpeg_transcode_adts_to_pcm(payload: &[u8], profile: AudioProfile) -> Result<Vec<i16>> {
     let sr = profile.sample_rate().to_string();
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "aac",
-            "-i",
-            "pipe:0",
-            "-ar",
-            &sr,
-            "-ac",
-            "1",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(payload)?;
-    }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(MediaError::ProcessFailed(format!(
-            "ffmpeg AAC fallback decode failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    le_bytes_to_pcm(&output.stdout)
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "aac",
+        "-i",
+        "pipe:0",
+        "-ar",
+        &sr,
+        "-ac",
+        "1",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]);
+    let stdout = run_ffmpeg_pipe(cmd, payload, "ffmpeg AAC fallback decode")?;
+    le_bytes_to_pcm(&stdout)
 }
 
 // ---------------------------------------------------------------------------
@@ -939,9 +995,9 @@ pub struct AudioJitterBuffer {
     target_delay_frames: usize,
     max_delay_frames: usize,
     frame_samples: usize,
-    frames: BTreeMap<u64, AudioFrame>,
-    next_playout_seq: Option<u64>,
-    highest_seen_seq: Option<u64>,
+    frames: BTreeMap<i64, AudioFrame>,
+    next_playout_seq: Option<i64>,
+    highest_seen_seq: Option<i64>,
     primed: bool,
     last_pcm: Vec<i16>,
     plc_streak: u32,
@@ -952,15 +1008,16 @@ impl AudioJitterBuffer {
     pub fn new(target_delay_frames: usize, max_delay_frames: usize, frame_samples: usize) -> Self {
         let target = target_delay_frames.max(1);
         let max_delay = max_delay_frames.max(target + 1);
+        let frame_samples = frame_samples.max(1);
         Self {
             target_delay_frames: target,
             max_delay_frames: max_delay,
-            frame_samples: frame_samples.max(1),
+            frame_samples,
             frames: BTreeMap::new(),
             next_playout_seq: None,
             highest_seen_seq: None,
             primed: false,
-            last_pcm: Vec::new(),
+            last_pcm: Vec::with_capacity(frame_samples),
             plc_streak: 0,
             stats: JitterBufferStats::default(),
         }
@@ -995,23 +1052,16 @@ impl AudioJitterBuffer {
 
         let unwrapped = match self.highest_seen_seq {
             None => {
-                let seq = u64::from(frame.seq);
+                let seq = i64::from(frame.seq);
                 self.highest_seen_seq = Some(seq);
                 self.next_playout_seq = Some(seq);
                 seq
             }
             Some(high) => {
-                let diff = seq_diff_u16(frame.seq, (high & 0xFFFF) as u16);
-                let candidate = if diff >= 0 {
-                    high.saturating_add(diff as u64)
-                } else {
-                    let back = (-diff) as u64;
-                    if back > high {
-                        self.stats.dropped_late += 1;
-                        return;
-                    }
-                    high - back
-                };
+                // Signed unwrapped sequence space handles wraparound cleanly even when the first
+                // packet starts near 0 and an earlier reordered packet arrives at 65535.
+                let diff = seq_diff_u16(frame.seq, high as u16);
+                let candidate = high.saturating_add(i64::from(diff));
                 if candidate < high {
                     self.stats.reordered += 1;
                 } else {
@@ -1052,7 +1102,7 @@ impl AudioJitterBuffer {
                         .keys()
                         .next()
                         .copied()
-                        .or(Some(oldest_seq + 1));
+                        .or_else(|| Some(oldest_seq.saturating_add(1)));
                 }
             }
         }
@@ -1075,21 +1125,22 @@ impl AudioJitterBuffer {
         };
 
         if let Some(frame) = self.frames.remove(&expected) {
-            self.next_playout_seq = Some(expected + 1);
-            self.last_pcm = frame.pcm.clone();
+            self.next_playout_seq = Some(expected.saturating_add(1));
+            self.last_pcm.clear();
+            self.last_pcm.extend_from_slice(&frame.pcm);
             self.plc_streak = 0;
             self.stats.played_frames += 1;
             return JitterPop::Frame(frame);
         }
 
         // Frame missing or buffer empty -> advance cursor and synthesize decayed PLC.
-        self.next_playout_seq = Some(expected + 1);
+        self.next_playout_seq = Some(expected.saturating_add(1));
         self.stats.concealed_underruns += 1;
         self.plc_streak = self.plc_streak.saturating_add(1);
 
         let plc_pcm = self.synthesize_plc_frame();
         JitterPop::PacketLossConcealment {
-            expected_seq: (expected & 0xFFFF) as u16,
+            expected_seq: expected as u16,
             pcm: plc_pcm,
         }
     }
@@ -1101,10 +1152,15 @@ impl AudioJitterBuffer {
         // Exponential attenuation per consecutive lost packet (0.5, 0.25, 0.125, 0.0625).
         let shift = self.plc_streak.min(4);
         let len = self.last_pcm.len();
+        if len >= self.frame_samples {
+            return self.last_pcm[..self.frame_samples]
+                .iter()
+                .map(|&s| s >> shift)
+                .collect();
+        }
         let mut out = Vec::with_capacity(self.frame_samples);
         for i in 0..self.frame_samples {
-            let sample = self.last_pcm[i % len];
-            out.push(sample >> shift);
+            out.push(self.last_pcm[i % len] >> shift);
         }
         out
     }
@@ -1126,9 +1182,10 @@ pub struct AudioPlayoutClock {
     sample_rate: u32,
     origin: Instant,
     samples_played: AtomicU64,
+    /// Seqlock generation counter: 0 = uninitialized, odd = update in progress, non-zero even = consistent.
+    seq: AtomicU64,
     last_rtp_ts: AtomicU64,
     last_update_ns: AtomicU64,
-    has_rtp: AtomicBool,
 }
 
 impl AudioPlayoutClock {
@@ -1137,9 +1194,9 @@ impl AudioPlayoutClock {
             sample_rate: sample_rate.max(1),
             origin: Instant::now(),
             samples_played: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
             last_rtp_ts: AtomicU64::new(0),
             last_update_ns: AtomicU64::new(0),
-            has_rtp: AtomicBool::new(false),
         }
     }
 
@@ -1151,25 +1208,63 @@ impl AudioPlayoutClock {
     pub fn record_played(&self, sample_count: usize, rtp_timestamp: u64) {
         self.samples_played
             .fetch_add(sample_count as u64, Ordering::Relaxed);
+
+        // Claim odd writer sequence so readers never observe a torn (rtp_ts, update_ns) pair
+        // and concurrent writers always stamp `now_ns` in serialization order.
+        let mut s = self.seq.load(Ordering::Relaxed);
+        loop {
+            if (s & 1) != 0 {
+                std::hint::spin_loop();
+                s = self.seq.load(Ordering::Relaxed);
+                continue;
+            }
+            match self.seq.compare_exchange_weak(
+                s,
+                s.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => s = actual,
+            }
+        }
         let now_ns = self.origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.last_rtp_ts.store(rtp_timestamp, Ordering::Release);
         self.last_update_ns.store(now_ns, Ordering::Release);
-        self.has_rtp.store(true, Ordering::Release);
+        // Advance to next non-zero even generation (skipping 0 on 64-bit wrap).
+        let next = s.wrapping_add(2);
+        self.seq
+            .store(if next == 0 { 2 } else { next }, Ordering::Release);
     }
 
     /// Exact cumulative audio duration played so far.
     pub fn playout_duration(&self) -> Duration {
         let samples = self.samples_played.load(Ordering::Relaxed);
-        Duration::from_secs_f64(samples as f64 / f64::from(self.sample_rate))
+        let sr = u64::from(self.sample_rate);
+        let secs = samples / sr;
+        let rem = samples % sr;
+        let nanos = ((u128::from(rem) * 1_000_000_000) / u128::from(sr)) as u32;
+        Duration::new(secs, nanos)
     }
 
     /// Interpolated current RTP audio timestamp (in audio sample clock ticks).
     pub fn estimated_rtp_timestamp_now(&self) -> Option<u64> {
-        if !self.has_rtp.load(Ordering::Acquire) {
-            return None;
-        }
-        let base_ts = self.last_rtp_ts.load(Ordering::Acquire);
-        let updated_ns = self.last_update_ns.load(Ordering::Acquire);
+        let (base_ts, updated_ns) = loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let ts = self.last_rtp_ts.load(Ordering::Acquire);
+            let ns = self.last_update_ns.load(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                break (ts, ns);
+            }
+        };
         let now_ns = self.origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         // Clamp interpolation to 100 ms so silence/pauses never drift wildly.
         let delta_ns = now_ns.saturating_sub(updated_ns).min(100_000_000);
@@ -1182,8 +1277,8 @@ impl AudioPlayoutClock {
     /// Positive means video is ahead of audio (wait before presenting); negative
     /// means video is behind audio (present immediately or drop if very late).
     pub fn av_sync_offset_ms(&self, video_pts_ms: i64) -> i64 {
-        let audio_ms = self.playout_duration().as_millis() as i64;
-        video_pts_ms - audio_ms
+        let audio_ms = self.playout_duration().as_millis().min(i64::MAX as u128) as i64;
+        video_pts_ms.saturating_sub(audio_ms)
     }
 }
 
@@ -1371,7 +1466,7 @@ impl FullDuplexAudio {
         let play_muted = Arc::clone(&speaker_muted);
         let play_rms = Arc::clone(&speaker_rms_bits);
         let play_clock = Arc::clone(&playout_clock);
-        let playback_thread = thread::Builder::new()
+        let playback_thread = match thread::Builder::new()
             .name("enclave-audio-play".into())
             .spawn(move || {
                 run_playback_pump(
@@ -1382,7 +1477,17 @@ impl FullDuplexAudio {
                     play_rms,
                     play_clock,
                 );
-            })?;
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                // Clean up already-spawned capture thread and child processes before returning.
+                stop_flag.store(true, Ordering::Release);
+                cap_managed.kill_and_reap();
+                play_managed.kill_and_reap();
+                let _ = capture_thread.join();
+                return Err(MediaError::Io(err));
+            }
+        };
 
         Ok(Self {
             profile,
@@ -1517,17 +1622,20 @@ fn run_capture_pump(
             break;
         }
         let muted = mic_muted.load(Ordering::Acquire);
-        let mut pcm = Vec::with_capacity(frame_samples);
-        if muted {
-            pcm.resize(frame_samples, 0);
+        let pcm = if muted {
             mic_rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            vec![0i16; frame_samples]
         } else {
-            for pair in buf.chunks_exact(2) {
-                pcm.push(i16::from_le_bytes([pair[0], pair[1]]));
-            }
+            let pcm: Vec<i16> = buf
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| i16::from_le_bytes(pair))
+                .collect();
             let rms = compute_rms_i16(&pcm);
             mic_rms_bits.store(rms.to_bits(), Ordering::Relaxed);
-        }
+            pcm
+        };
 
         let frame = AudioFrame {
             seq,
@@ -1550,20 +1658,27 @@ fn run_playback_pump(
     speaker_rms_bits: Arc<AtomicU32>,
     clock: Arc<AudioPlayoutClock>,
 ) {
+    // Reuse a single scratch buffer across frames (0 allocations per playout frame) and block
+    // purely on `rx.recv()` (0 idle wakeups; shutdown drops `playback_tx` to wake immediately).
+    let mut scratch_bytes = Vec::<u8>::with_capacity(960 * 2);
     while !stop_flag.load(Ordering::Acquire) {
-        let Ok(frame) = rx.recv_timeout(Duration::from_millis(50)) else {
-            continue;
+        let Ok(frame) = rx.recv() else {
+            break;
         };
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
         let muted = speaker_muted.load(Ordering::Acquire);
-        let bytes = if muted {
+        if muted {
             speaker_rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-            vec![0u8; frame.pcm.len() * 2]
+            scratch_bytes.clear();
+            scratch_bytes.resize(frame.pcm.len() * 2, 0);
         } else {
             let rms = compute_rms_i16(&frame.pcm);
             speaker_rms_bits.store(rms.to_bits(), Ordering::Relaxed);
-            pcm_to_le_bytes(&frame.pcm)
-        };
-        if stdin.write_all(&bytes).is_err() {
+            pcm_to_le_bytes_into(&frame.pcm, &mut scratch_bytes);
+        }
+        if stdin.write_all(&scratch_bytes).is_err() {
             break;
         }
         clock.record_played(frame.pcm.len(), frame.timestamp_samples);
@@ -1702,5 +1817,62 @@ mod tests {
                 AudioCodecBackend::FfmpegAac | AudioCodecBackend::PcmLoopback
             ));
         }
+    }
+
+    #[test]
+    fn jitter_buffer_handles_initial_zero_seq_with_reordered_65535() {
+        let mut jb = AudioJitterBuffer::new(2, 6, 480);
+        // First packet arrives at seq=0; an earlier packet at seq=65535 arrives second while pre-filling.
+        jb.push(make_frame(0, 200));
+        jb.push(make_frame(65535, 100));
+        assert_eq!(jb.stats().dropped_late, 0);
+        assert_eq!(jb.stats().reordered, 1);
+
+        match jb.pop() {
+            JitterPop::Frame(f) => {
+                assert_eq!(f.seq, 65535);
+                assert_eq!(f.pcm[0], 100);
+            }
+            other => panic!("expected Frame(65535), got {other:?}"),
+        }
+        match jb.pop() {
+            JitterPop::Frame(f) => {
+                assert_eq!(f.seq, 0);
+                assert_eq!(f.pcm[0], 200);
+            }
+            other => panic!("expected Frame(0), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn playout_clock_seqlock_concurrent_stress_never_tears() {
+        let clock = Arc::new(AudioPlayoutClock::new(24_000));
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_clock = Arc::clone(&clock);
+        let writer_done = Arc::clone(&done);
+        let writer = thread::spawn(move || {
+            for i in 1..=20_000u64 {
+                writer_clock.record_played(480, i * 480);
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        let mut prev = 0u64;
+        while !done.load(Ordering::Acquire) {
+            if let Some(ts) = clock.estimated_rtp_timestamp_now() {
+                // Must never jump impossibly past the max possible timestamp + 100ms interpolation (2400 ticks).
+                assert!(ts <= 20_000 * 480 + 2_400, "torn timestamp observed: {ts}");
+                if prev > 0 {
+                    // Allow small interpolation clamp jitter (<= 2400 ticks) between updates, never wild backwards jump.
+                    assert!(
+                        ts + 2_400 >= prev,
+                        "non-monotonic timestamp jump: prev={prev} now={ts}"
+                    );
+                }
+                prev = prev.max(ts);
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(clock.playout_duration(), Duration::from_secs(400));
     }
 }

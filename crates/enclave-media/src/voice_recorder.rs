@@ -5,7 +5,6 @@
 //! over `crossbeam-channel`, and encodes on stop into Apple `.caf` Opus (with
 //! `.m4a` AAC fallback) using `0600` file permissions.
 
-use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -145,14 +144,19 @@ pub fn compute_rms_i16(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    let sum_sq: f64 = samples
-        .iter()
-        .map(|&s| {
-            let v = f64::from(s) / 32768.0;
-            v * v
-        })
-        .sum();
-    let rms = (sum_sq / samples.len() as f64).sqrt();
+    // Accumulate exact integer squares in 4096-sample u64 blocks (max 4096 * 32768^2 = 2^42 < u64::MAX)
+    // and fold into u128 so any slice length is overflow-free and avoids per-sample float division.
+    let mut total_sq: u128 = 0;
+    for chunk in samples.chunks(4096) {
+        let mut block_sq: u64 = 0;
+        for &s in chunk {
+            let v = i64::from(s);
+            block_sq += (v * v) as u64;
+        }
+        total_sq += u128::from(block_sq);
+    }
+    const SCALE_SQ: f64 = 32768.0 * 32768.0;
+    let rms = ((total_sq as f64) / (samples.len() as f64 * SCALE_SQ)).sqrt();
     (rms as f32).clamp(0.0, 1.0)
 }
 
@@ -177,7 +181,8 @@ pub fn rms_to_display_level(rms: f32) -> f32 {
 #[derive(Debug, Clone)]
 pub struct WaveformAccumulator {
     sample_rate: u32,
-    scrolling: VecDeque<f32>,
+    scrolling: [f32; WAVEFORM_BARS],
+    scroll_head: usize,
     history: Vec<f32>,
     sample_count: u64,
     last_rms: f32,
@@ -186,13 +191,10 @@ pub struct WaveformAccumulator {
 
 impl WaveformAccumulator {
     pub fn new(sample_rate: u32) -> Self {
-        let mut scrolling = VecDeque::with_capacity(WAVEFORM_BARS);
-        for _ in 0..WAVEFORM_BARS {
-            scrolling.push_back(0.0);
-        }
         Self {
             sample_rate: sample_rate.max(1),
-            scrolling,
+            scrolling: [0.0; WAVEFORM_BARS],
+            scroll_head: 0,
             history: Vec::with_capacity(256),
             sample_count: 0,
             last_rms: 0.0,
@@ -208,10 +210,8 @@ impl WaveformAccumulator {
         self.last_rms = rms;
         self.last_level = level;
 
-        if self.scrolling.len() >= WAVEFORM_BARS {
-            self.scrolling.pop_front();
-        }
-        self.scrolling.push_back(level);
+        self.scrolling[self.scroll_head] = level;
+        self.scroll_head = (self.scroll_head + 1) % WAVEFORM_BARS;
 
         if self.history.len() < MAX_HISTORY_CHUNKS {
             self.history.push(level);
@@ -231,7 +231,12 @@ impl WaveformAccumulator {
     /// Returns the current scrolling 36-bar live window (oldest at 0, newest at 35).
     pub fn live_bars(&self) -> [f32; WAVEFORM_BARS] {
         let mut out = [0.0f32; WAVEFORM_BARS];
-        for (dst, &src) in out.iter_mut().zip(self.scrolling.iter()) {
+        let head = self.scroll_head;
+        let tail_len = WAVEFORM_BARS - head;
+        for (dst, &src) in out[..tail_len].iter_mut().zip(&self.scrolling[head..]) {
+            *dst = src.clamp(0.0, 1.0);
+        }
+        for (dst, &src) in out[tail_len..].iter_mut().zip(&self.scrolling[..head]) {
             *dst = src.clamp(0.0, 1.0);
         }
         out
@@ -239,7 +244,11 @@ impl WaveformAccumulator {
 
     /// Returns the elapsed duration derived from captured PCM sample count.
     pub fn elapsed(&self) -> Duration {
-        Duration::from_secs_f64(self.sample_count as f64 / f64::from(self.sample_rate))
+        let sr = u64::from(self.sample_rate);
+        let secs = self.sample_count / sr;
+        let rem = self.sample_count % sr;
+        let nanos = ((u128::from(rem) * 1_000_000_000) / u128::from(sr)) as u32;
+        Duration::new(secs, nanos)
     }
 
     pub fn sample_count(&self) -> u64 {
@@ -284,6 +293,7 @@ pub struct VoiceRecorder {
     output_dir: PathBuf,
     child: Arc<Mutex<Option<ManagedChild>>>,
     stop_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<CaptureOutcome>>,
     meter_rx: Receiver<VoiceMeterUpdate>,
     finished: bool,
@@ -340,13 +350,22 @@ impl VoiceRecorder {
 
         let (meter_tx, meter_rx) = bounded::<VoiceMeterUpdate>(16);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let cancel_clone = Arc::clone(&cancel_flag);
         let sample_rate = config.sample_rate;
 
         let reader_thread = thread::Builder::new()
             .name("enclave-voice-rec".into())
             .spawn(move || {
-                capture_loop(stdout, pcm_file, sample_rate, stop_clone, meter_tx)
+                capture_loop(
+                    stdout,
+                    pcm_file,
+                    sample_rate,
+                    stop_clone,
+                    cancel_clone,
+                    meter_tx,
+                )
             })
             .map_err(|err| {
                 managed.kill_and_reap();
@@ -361,6 +380,7 @@ impl VoiceRecorder {
             output_dir,
             child: Arc::new(Mutex::new(Some(managed))),
             stop_flag,
+            cancel_flag,
             reader_thread: Some(reader_thread),
             meter_rx,
             finished: false,
@@ -458,6 +478,7 @@ impl VoiceRecorder {
     }
 
     fn cleanup_immediately(&mut self) {
+        self.cancel_flag.store(true, Ordering::Release);
         self.stop_flag.store(true, Ordering::Release);
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()
@@ -571,43 +592,71 @@ fn build_capture_command(backend: CaptureBackend, config: &VoiceRecorderConfig) 
     Ok(cmd)
 }
 
+fn decode_le_i16_chunk(bytes: &[u8], dst: &mut [i16]) {
+    for (out, &pair) in dst.iter_mut().zip(bytes.as_chunks::<2>().0.iter()) {
+        *out = i16::from_le_bytes(pair);
+    }
+}
+
 fn capture_loop(
     mut stdout: impl Read,
     pcm_file: File,
     sample_rate: u32,
     stop_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
     meter_tx: Sender<VoiceMeterUpdate>,
 ) -> CaptureOutcome {
+    const STOP_DRAIN_CAP: Duration = Duration::from_millis(500);
+
     let mut writer = BufWriter::new(pcm_file);
     let mut accumulator = WaveformAccumulator::new(sample_rate);
     let mut buf = [0u8; CHUNK_BYTES];
-    let mut pending = Vec::<u8>::with_capacity(CHUNK_BYTES);
-    let mut samples = Vec::<i16>::with_capacity(CHUNK_SAMPLES);
+    let mut pending = Vec::<u8>::with_capacity(CHUNK_BYTES * 2);
+    let mut samples = [0i16; CHUNK_SAMPLES];
     let mut io_error = None;
-    let started = Instant::now();
+    let mut stop_seen_at: Option<Instant> = None;
 
     loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            break;
+        }
         match stdout.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                if cancel_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 if let Err(err) = writer.write_all(&buf[..n]) {
                     io_error = Some(format!("failed writing PCM spool: {err}"));
                     break;
                 }
-                pending.extend_from_slice(&buf[..n]);
-                while pending.len() >= CHUNK_BYTES {
-                    samples.clear();
-                    for pair in pending[..CHUNK_BYTES].chunks_exact(2) {
-                        samples.push(i16::from_le_bytes([pair[0], pair[1]]));
-                    }
-                    pending.drain(..CHUNK_BYTES);
+                if pending.is_empty() && n == CHUNK_BYTES {
+                    // Fast path: full chunk aligned directly in read buffer (no staging copy).
+                    decode_le_i16_chunk(&buf[..CHUNK_BYTES], &mut samples);
                     let update = accumulator.push_samples(&samples);
-                    // Non-blocking publish so UI stalls never backpressure audio capture.
                     let _ = meter_tx.try_send(update);
+                } else {
+                    pending.extend_from_slice(&buf[..n]);
+                    let mut consumed = 0usize;
+                    while pending.len() - consumed >= CHUNK_BYTES {
+                        decode_le_i16_chunk(
+                            &pending[consumed..consumed + CHUNK_BYTES],
+                            &mut samples,
+                        );
+                        consumed += CHUNK_BYTES;
+                        let update = accumulator.push_samples(&samples);
+                        // Non-blocking publish so UI stalls never backpressure audio capture.
+                        let _ = meter_tx.try_send(update);
+                    }
+                    if consumed > 0 {
+                        pending.drain(..consumed);
+                    }
                 }
-                if stop_flag.load(Ordering::Acquire) && started.elapsed() > Duration::from_secs(3600)
-                {
-                    break;
+                if stop_flag.load(Ordering::Acquire) {
+                    let first = *stop_seen_at.get_or_insert_with(Instant::now);
+                    if first.elapsed() >= STOP_DRAIN_CAP {
+                        break;
+                    }
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -620,21 +669,21 @@ fn capture_loop(
         }
     }
 
-    // Flush any remaining partial even-byte PCM tail into the accumulator.
-    let even_len = pending.len() & !1;
-    if even_len > 0 {
-        samples.clear();
-        for pair in pending[..even_len].chunks_exact(2) {
-            samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+    if !cancel_flag.load(Ordering::Acquire) {
+        // Flush any remaining partial even-byte PCM tail into the accumulator.
+        let even_len = pending.len() & !1;
+        if even_len > 0 {
+            let sample_count = (even_len / 2).min(CHUNK_SAMPLES);
+            decode_le_i16_chunk(&pending[..sample_count * 2], &mut samples[..sample_count]);
+            let update = accumulator.push_samples(&samples[..sample_count]);
+            let _ = meter_tx.try_send(update);
         }
-        let update = accumulator.push_samples(&samples);
-        let _ = meter_tx.try_send(update);
-    }
 
-    if let Err(err) = writer.flush()
-        && io_error.is_none()
-    {
-        io_error = Some(format!("failed flushing PCM spool: {err}"));
+        if let Err(err) = writer.flush()
+            && io_error.is_none()
+        {
+            io_error = Some(format!("failed flushing PCM spool: {err}"));
+        }
     }
 
     CaptureOutcome {
@@ -670,8 +719,12 @@ pub fn encode_pcm_i16_to_caf(
     let pcm_path = unique_temp_path(&dir, "voice-mem", "pcm");
     {
         let mut f = BufWriter::new(create_private_file(&pcm_path)?);
-        for &sample in pcm {
-            f.write_all(&sample.to_le_bytes())?;
+        let mut chunk_bytes = [0u8; 4096];
+        for chunk in pcm.chunks(2048) {
+            for (dst, &sample) in chunk_bytes.as_chunks_mut::<2>().0.iter_mut().zip(chunk.iter()) {
+                *dst = sample.to_le_bytes();
+            }
+            f.write_all(&chunk_bytes[..chunk.len() * 2])?;
         }
         f.flush()?;
     }
@@ -702,7 +755,10 @@ fn encode_pcm_file_to_voice_message(
     let _ = fs::remove_file(&caf_path);
 
     let m4a_path = preferred_caf_path.with_extension("m4a");
-    run_ffmpeg_m4a_aac(pcm_path, &m4a_path, sample_rate)?;
+    if let Err(err) = run_ffmpeg_m4a_aac(pcm_path, &m4a_path, sample_rate) {
+        let _ = fs::remove_file(&m4a_path);
+        return Err(err);
+    }
     enforce_private_file_mode(&m4a_path)?;
     Ok((m4a_path, VoiceFormat::M4aAac))
 }
@@ -944,5 +1000,44 @@ mod tests {
 
         let _ = fs::remove_file(&final_path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn compute_rms_i16_and_waveform_ring_match_reference() {
+        // Extreme i16::MIN across >4096 samples must not overflow and must yield 1.0.
+        let max_neg = vec![i16::MIN; 10_000];
+        assert!((compute_rms_i16(&max_neg) - 1.0).abs() < 1e-6);
+        assert_eq!(compute_rms_i16(&[]), 0.0);
+
+        let mixed: Vec<i16> = (0..5_000)
+            .map(|i| (((i * 131) % 65_536) - 32_768) as i16)
+            .collect();
+        let ref_rms = {
+            let sum_sq: f64 = mixed
+                .iter()
+                .map(|&s| {
+                    let v = f64::from(s) / 32768.0;
+                    v * v
+                })
+                .sum();
+            ((sum_sq / mixed.len() as f64).sqrt() as f32).clamp(0.0, 1.0)
+        };
+        assert!((compute_rms_i16(&mixed) - ref_rms).abs() < 1e-6);
+
+        // Verify fixed-size scrolling ring matches VecDeque oldest-to-newest semantics across wraps.
+        let mut acc = WaveformAccumulator::new(24_000);
+        let mut expected_levels = Vec::new();
+        for step in 1..=100u32 {
+            let amp = ((step * 300) % 30_000) as i16;
+            let chunk = [amp; 480];
+            let upd = acc.push_samples(&chunk);
+            expected_levels.push(upd.level);
+        }
+        let tail = &expected_levels[expected_levels.len() - WAVEFORM_BARS..];
+        let bars = acc.live_bars();
+        for (i, (&got, &exp)) in bars.iter().zip(tail.iter()).enumerate() {
+            assert!((got - exp).abs() < 1e-6, "bar {i} mismatch: got={got} exp={exp}");
+        }
+        assert_eq!(acc.elapsed(), Duration::from_secs(2));
     }
 }
