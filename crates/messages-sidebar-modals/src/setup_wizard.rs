@@ -9,8 +9,8 @@ use messages_types::{
 use rust_glass::context::Cursor;
 use rust_glass::input::Key;
 use rust_glass::prelude::{
-    Align, Button, Color, Context, Corner, Glass, Icon, Id, Order, Rect, Sense, TextEdit,
-    TextStyle, Ui, Vec2, Weight, vec2,
+    Align, Button, Color, Context, Corner, Glass, Icon, Id, Order, Rect, ScrollArea, Sense,
+    TextEdit, TextStyle, Ui, Vec2, Weight, vec2,
 };
 
 use crate::helpers::{modal_card_fill, modal_card_stroke};
@@ -118,8 +118,17 @@ pub fn paint_setup_wizard(
 
     let id = Id::new("messages_setup_wizard");
     let layer = ctx.layer(id, Order::Modal);
+    let preferred_card_h = match &step {
+        SetupStep::SelectHandleAndRegister {
+            candidate_handles,
+            error,
+        } if candidate_handles.len() >= 4 || error.is_some() => 580.0_f32,
+        SetupStep::WelcomeProvision if wizard.show_advanced_baa => 560.0_f32,
+        _ => 520.0_f32,
+    };
     let card_w = 510.0_f32.min((viewport.width() - 32.0).max(360.0));
-    let card_h = 520.0_f32.min((viewport.height() - 48.0).max(380.0));
+    let max_card_h = (viewport.height() - 48.0).max(380.0).min((viewport.height() - 16.0).max(320.0));
+    let card_h = preferred_card_h.min(max_card_h);
     let card_rect = Rect::from_center_size(viewport.center(), vec2(card_w, card_h))
         .snap(ctx.pixels_per_point);
 
@@ -425,60 +434,93 @@ pub fn paint_setup_wizard(
             };
             wizard.selected_handle_idx = wizard.selected_handle_idx.min(handles.len() - 1);
 
-            for (i, h) in handles.iter().enumerate() {
-                let rw = ui.available_width();
-                let rr = ui.allocate(vec2(rw, 40.0));
-                let resp = ui.interact(id.with(("wiz_handle", i)), rr, Sense::Click);
-                if resp.hovered {
-                    ui.ctx.cursor = Cursor::Pointer;
-                }
-                let selected = i == wizard.selected_handle_idx;
-                let bg = if selected {
-                    tokens.imessage_blue_solid.alpha(0.20)
-                } else {
-                    modal_card_fill(tokens)
-                };
-                ui.painter().fill(rr, Corner::Radius(12.0), bg);
-                ui.painter().stroke(
-                    rr,
-                    Corner::Radius(12.0),
-                    if selected { 1.6 } else { 1.0 },
-                    if selected {
-                        tokens.imessage_blue_solid
+            const HANDLE_ROW_H: f32 = 40.0;
+            const HANDLE_ROW_GAP: f32 = 8.0;
+            // Reserve spacing + prominent Activate CTA button so it is never clipped off the
+            // bottom of the modal card regardless of handle count, error banners, or viewport size.
+            const ACTIVATE_BTN_RESERVE: f32 = 56.0;
+
+            let natural_list_h = handles.len() as f32 * HANDLE_ROW_H
+                + handles.len().saturating_sub(1) as f32 * HANDLE_ROW_GAP
+                + 4.0;
+            let initial_max_list_h = (ui.available_height() - ACTIVATE_BTN_RESERVE).max(HANDLE_ROW_H + 4.0);
+            let needs_scroll = natural_list_h > initial_max_list_h;
+            if needs_scroll {
+                ui.caption(&format!(
+                    "{} handles available — scroll list to choose",
+                    handles.len()
+                ));
+            }
+            let max_list_h = (ui.available_height() - ACTIVATE_BTN_RESERVE).max(HANDLE_ROW_H + 4.0);
+            let list_h = natural_list_h.min(max_list_h);
+
+            let mut scroll = ScrollArea::new()
+                .id("setup_wizard_handles_scroll")
+                .height(list_h);
+            if needs_scroll {
+                scroll = scroll.fade(6.0, 12.0);
+            }
+            let mut list_rect: Option<Rect> = None;
+            scroll.show(&mut ui, |ui| {
+                list_rect = Some(ui.clip);
+                ui.spacing = HANDLE_ROW_GAP;
+                for (i, h) in handles.iter().enumerate() {
+                    let rw = ui.available_width();
+                    let rr = ui.allocate(vec2(rw, HANDLE_ROW_H));
+                    let resp = ui.interact(id.with(("wiz_handle", i)), rr, Sense::Click);
+                    if resp.hovered {
+                        ui.ctx.cursor = Cursor::Pointer;
+                    }
+                    let selected = i == wizard.selected_handle_idx;
+                    let bg = if selected {
+                        tokens.imessage_blue_solid.alpha(0.20)
                     } else {
-                        modal_card_stroke(tokens)
-                    },
-                );
-                let hl = ui.layout_text(
-                    &pretty_handle(h),
-                    &TextStyle::new(13.5).weight(Weight::Semibold),
-                );
-                let tc = ui.surface.text_color();
-                ui.painter()
-                    .text(vec2(rr.min.x + 14.0, rr.center().y - hl.size.y * 0.5), &hl, tc);
-                if selected {
-                    ui.painter().icon(
-                        vec2(rr.max.x - 18.0, rr.center().y),
-                        16.0,
-                        Icon::Check,
-                        tokens.imessage_blue_solid,
+                        modal_card_fill(tokens)
+                    };
+                    ui.painter().fill(rr, Corner::Radius(12.0), bg);
+                    ui.painter().stroke(
+                        rr,
+                        Corner::Radius(12.0),
+                        if selected { 1.6 } else { 1.0 },
+                        if selected {
+                            tokens.imessage_blue_solid
+                        } else {
+                            modal_card_stroke(tokens)
+                        },
                     );
+                    let hl = ui.layout_text(
+                        &pretty_handle(h),
+                        &TextStyle::new(13.5).weight(Weight::Semibold),
+                    );
+                    let tc = ui.surface.text_color();
+                    ui.painter()
+                        .text(vec2(rr.min.x + 14.0, rr.center().y - hl.size.y * 0.5), &hl, tc);
+                    if selected {
+                        ui.painter().icon(
+                            vec2(rr.max.x - 18.0, rr.center().y),
+                            16.0,
+                            Icon::Check,
+                            tokens.imessage_blue_solid,
+                        );
+                    }
+                    if resp.clicked {
+                        wizard.selected_handle_idx = i;
+                    }
                 }
-                if resp.clicked {
-                    wizard.selected_handle_idx = i;
-                }
+            });
+            if let Some(lr) = list_rect {
+                state.marks.set("setup_wizard_handle_list", lr);
             }
 
-            ui.space(6.0);
-            if ui
-                .add(
-                    Button::new("Activate iMessage (1-Click SEP BAA)")
-                        .icon(Icon::Check)
-                        .prominent()
-                        .width(ui.available_width()),
-                )
-                .clicked
-            {
+            ui.space(4.0);
+            let activate_resp = ui.add(
+                Button::new("Activate iMessage (1-Click SEP BAA)")
+                    .icon(Icon::Check)
+                    .prominent()
+                    .width(ui.available_width()),
+            );
+            state.marks.set("setup_wizard_activate_btn", activate_resp.rect);
+            if activate_resp.clicked {
                 let chosen = handles[wizard.selected_handle_idx].clone();
                 let baa_url = {
                     let s = wizard.baa_url.trim();

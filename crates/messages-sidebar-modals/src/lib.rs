@@ -1437,4 +1437,89 @@ mod tests {
         assert!(wizard.password.is_empty());
         assert!(wizard.two_fa_code.is_empty());
     }
+
+    #[test]
+    fn setup_wizard_step4_activate_button_never_clips_with_many_handles() {
+        let (backend, mut state) = seeded_mock();
+        let mut wizard = SetupWizardState::new();
+        let tok = tokens(true);
+        let gl = glass_presets(true, QualityPreset::Balanced, 0.35);
+        let mut ctx = Context::new();
+        state.setup_wizard_open = true;
+
+        let handle_counts = [1usize, 3, 5, 10];
+        let viewports = [
+            (vec2(1180.0, 780.0), 2.0_f32),
+            (vec2(960.0, 600.0), 2.0_f32),
+            (vec2(800.0, 500.0), 1.0_f32),
+        ];
+        let errors = [
+            None,
+            Some("IDS registration failed: temporary network timeout, please retry".to_owned()),
+        ];
+
+        let mut frame = 1u32;
+        for &count in &handle_counts {
+            let handles: Vec<String> = (0..count)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        format!("tel:+141555501{:02}", i)
+                    } else {
+                        format!("mailto:handle{}@icloud.com", i)
+                    }
+                })
+                .collect();
+            for &(vp_size, ppp) in &viewports {
+                let viewport = rect(0.0, 0.0, vp_size.x, vp_size.y);
+                for err in &errors {
+                    wizard.step_override = Some(SetupStep::SelectHandleAndRegister {
+                        candidate_handles: handles.clone(),
+                        error: err.clone(),
+                    });
+                    state.marks.0.clear();
+                    ctx.begin_frame(vp_size, ppp, frame as f64 * 0.016, &[]);
+                    paint_setup_wizard(
+                        &mut ctx,
+                        &mut wizard,
+                        &mut state,
+                        &backend,
+                        &tok,
+                        &gl,
+                        viewport,
+                    );
+                    ctx.end_frame();
+                    frame += 1;
+
+                    let card = state
+                        .marks
+                        .get("setup_wizard_card")
+                        .expect("setup_wizard_card mark missing");
+                    let btn = state
+                        .marks
+                        .get("setup_wizard_activate_btn")
+                        .expect("setup_wizard_activate_btn mark missing");
+
+                    assert!(
+                        btn.height() >= 28.0,
+                        "Activate button too short ({:?}) for count={count}, vp={vp_size:?}, err={}",
+                        btn,
+                        err.is_some()
+                    );
+                    assert!(
+                        btn.min.y >= card.min.y + 12.0 && btn.max.y <= card.max.y - 8.0,
+                        "Activate button {:?} clipped outside card {:?} for count={count}, vp={vp_size:?}, err={}",
+                        btn,
+                        card,
+                        err.is_some()
+                    );
+                    assert!(
+                        btn.min.x >= card.min.x + 12.0 && btn.max.x <= card.max.x - 12.0,
+                        "Activate button {:?} horizontally outside card {:?}",
+                        btn,
+                        card
+                    );
+                }
+            }
+        }
+    }
 }
