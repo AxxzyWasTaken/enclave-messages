@@ -106,7 +106,18 @@ pub(crate) const PEER_TARGETS_CACHE_FILENAME: &str = "peer_targets_cache.json";
 /// so steady-state incremental `messageManateeZone` sync resolves existing group threads in 1 RTT.
 const CLOUD_CHAT_ALIASES_FILENAME: &str = "cloud_chat_aliases.json";
 const APPLE_EPOCH_OFFSET_SECS: u64 = 978_307_200;
-pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(240);
+/// APNs keepalive interval (90s — safely below common 120–180s residential/CGNAT idle TCP timeouts).
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(90);
+/// Wall-clock jump relative to monotonic `Instant` treated as OS suspend/resume (S2R).
+pub(crate) const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
+/// Minimum interval between automatic IDS re-registration attempts (protects Apple's ~10/serial cap).
+const AUTO_REREGISTER_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+/// Renew IDS registration proactively when `ids_cert.der` expires within 24 hours.
+const IDS_CERT_EXPIRY_MARGIN_SECS: u64 = 24 * 3600;
+/// Minimum interval before triggering an incremental CloudKit catch-up after APNs reconnect/wake.
+const CLOUDKIT_RECONNECT_CATCHUP_MIN_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum interval before triggering an incremental CloudKit catch-up on window focus regain.
+const CLOUDKIT_FOCUS_CATCHUP_MIN_INTERVAL: Duration = Duration::from_secs(180);
 const STORE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 const FAST_SYNC_MSG_PAGES: usize = 8;
 const FAST_SYNC_ATT_PAGES: usize = 12;
@@ -570,6 +581,79 @@ fn filter_targets_for_token(targets: Vec<DeviceTarget>, failing_token: &[u8]) ->
         .collect()
 }
 
+/// Detects OS suspend/resume (S2R) by comparing wall-clock (`SystemTime`) progress against
+/// monotonic (`Instant`, which pauses during Linux suspend) progress.
+#[derive(Clone, Debug)]
+pub(crate) struct SleepWakeDetector {
+    last_mono: Instant,
+    last_wall: SystemTime,
+}
+
+impl Default for SleepWakeDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SleepWakeDetector {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_mono: Instant::now(),
+            last_wall: SystemTime::now(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last_mono = Instant::now();
+        self.last_wall = SystemTime::now();
+    }
+
+    /// Record the current timestamps and return `Some(sleep_gap)` if wall time jumped forward
+    /// ahead of monotonic time by at least [`WAKE_JUMP_THRESHOLD`].
+    pub(crate) fn check_and_update(&mut self) -> Option<Duration> {
+        self.check_with_now(Instant::now(), SystemTime::now())
+    }
+
+    pub(crate) fn check_with_now(
+        &mut self,
+        now_mono: Instant,
+        now_wall: SystemTime,
+    ) -> Option<Duration> {
+        let mono_elapsed = now_mono.saturating_duration_since(self.last_mono);
+        let wall_elapsed = now_wall.duration_since(self.last_wall).ok();
+        self.last_mono = now_mono;
+        self.last_wall = now_wall;
+        let wall = wall_elapsed?;
+        let gap = wall.saturating_sub(mono_elapsed);
+        (gap >= WAKE_JUMP_THRESHOLD).then_some(gap)
+    }
+}
+
+fn has_ids_reregister_prereqs(state_dir: &Path) -> bool {
+    state_dir.join("ids_auth.json").exists()
+        && state_dir.join("push_identity.json").exists()
+        && (client_state_path(state_dir).exists() || state_dir.join("gsa.json").exists())
+}
+
+/// Returns `true` when the saved IDS registration schedule has reached its renewal window
+/// or `ids_cert.der` has expired / is within [`IDS_CERT_EXPIRY_MARGIN_SECS`] of expiry.
+pub(crate) fn ids_registration_due(state_dir: &Path, store: &LocalStore, now_s: u64) -> bool {
+    if let Some((_, renew_at)) = store.registration_schedule() {
+        if now_s >= renew_at {
+            return true;
+        }
+    }
+    let cert_path = state_dir.join("ids_cert.der");
+    if let Ok(der) = std::fs::read(&cert_path) {
+        if let Ok((_, not_after)) = cert_validity_unix(&der) {
+            if now_s.saturating_add(IDS_CERT_EXPIRY_MARGIN_SECS) >= not_after {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 struct PendingCloudKitDownload {
     dedup_key: String,
     chat_id: String,
@@ -651,6 +735,7 @@ struct BackendWorker {
     fetched_nicknames: HashSet<String>,
     carddav_sync_running: bool,
     cloudkit_sync_running: bool,
+    last_cloudkit_sync_at: Option<Instant>,
     cloudkit_chat_prefetch_failures: u8,
     incremental_cloudkit_new_msgs: usize,
     incremental_cloudkit_attachments_indexed: usize,
@@ -678,8 +763,11 @@ struct BackendWorker {
     needs_self_target_warm: bool,
     needs_setup: bool,
     reconnect_attempt: u32,
+    had_transport_drop: bool,
     next_reconnect_at: Option<Instant>,
     last_keepalive_at: Instant,
+    wake_detector: SleepWakeDetector,
+    last_auto_reregister_at: Option<Instant>,
     shutdown: bool,
     // Kept as the last field so APNs (`bundle`), `store`, and media worker drop before
     // `gui_active.lock` is released back to any paused background sync daemon.
@@ -814,6 +902,7 @@ impl BackendWorker {
             fetched_nicknames: HashSet::new(),
             carddav_sync_running: false,
             cloudkit_sync_running: false,
+            last_cloudkit_sync_at: None,
             cloudkit_chat_prefetch_failures: 0,
             incremental_cloudkit_new_msgs: 0,
             incremental_cloudkit_attachments_indexed: 0,
@@ -838,8 +927,11 @@ impl BackendWorker {
             needs_self_target_warm: false,
             needs_setup: false,
             reconnect_attempt: 0,
+            had_transport_drop: false,
             next_reconnect_at: None,
             last_keepalive_at: Instant::now(),
+            wake_detector: SleepWakeDetector::new(),
+            last_auto_reregister_at: None,
             shutdown: false,
             _gui_lease: gui_lease,
         }
@@ -1385,7 +1477,17 @@ impl BackendWorker {
                 continue;
             }
 
-            // Connected: send periodic APNs keepalive to survive NAT timeouts.
+            // Connected: detect OS suspend/resume (Linux `Instant` pauses during S2R, leaving
+            // half-open APNs TCP sockets silent until reconnected) and send periodic keepalives.
+            if let Some(sleep_gap) = self.wake_detector.check_and_update() {
+                log::info!(
+                    "System wake detected (wall-clock gap {}s); reconnecting APNs courier",
+                    sleep_gap.as_secs()
+                );
+                self.had_transport_drop = true;
+                self.handle_transport_drop("system wake detected");
+                continue;
+            }
             if self.last_keepalive_at.elapsed() >= KEEPALIVE_INTERVAL {
                 if let Some(bundle) = self.bundle.as_mut() {
                     if let Err(err) = bundle.messenger.courier.keepalive() {
@@ -1479,7 +1581,7 @@ impl BackendWorker {
         self.emit(BackendEvent::ConnectionChanged(ConnectionState::Connecting));
 
         match open_courier_bundle(&self.state_dir, &handle) {
-            Ok(mut bundle) => {
+            Ok((mut bundle, token_changed)) => {
                 restore_messenger_state_with_legacy_fallback(
                     &self.state_dir,
                     &self.store,
@@ -1505,6 +1607,7 @@ impl BackendWorker {
                     .flatten()
                     .is_some();
                 let sep_baa_active = bundle.sep_baa_active;
+                let recovering_from_drop = self.had_transport_drop || self.reconnect_attempt > 0;
                 self.bundle = Some(bundle);
                 self.peer_cache_seeded_from_disk = seeded_from_disk;
                 self.device_target_cache.clear();
@@ -1517,14 +1620,26 @@ impl BackendWorker {
                     DEVICE_TARGET_CACHE_TTL.as_secs(),
                 );
                 self.reconnect_attempt = 0;
+                self.had_transport_drop = false;
                 self.next_reconnect_at = None;
                 self.last_keepalive_at = Instant::now();
+                self.wake_detector.reset();
                 self.enter_apns_burst_mode();
                 self.emit(BackendEvent::ConnectionChanged(ConnectionState::Connected {
                     handle,
                     pq3_active,
                     sep_baa_active,
                 }));
+                if token_changed {
+                    self.maybe_auto_reregister_ids("APNs push token rotated on connect");
+                } else if ids_registration_due(&self.state_dir, &self.store, now_s) {
+                    self.maybe_auto_reregister_ids("IDS registration renewal due");
+                }
+                if recovering_from_drop {
+                    self.maybe_trigger_incremental_cloudkit_catchup(
+                        CLOUDKIT_RECONNECT_CATCHUP_MIN_INTERVAL,
+                    );
+                }
             }
             Err(err) => {
                 log::warn!("APNs connect failed: {err}");
@@ -1698,19 +1813,19 @@ impl BackendWorker {
                         }
                     }
                     self.reconnect_attempt = 0;
+                    self.had_transport_drop = false;
                     self.next_reconnect_at = None;
                     self.last_keepalive_at = Instant::now();
+                    self.wake_detector.reset();
                     self.enter_apns_burst_mode();
                     if token_changed {
                         self.device_target_cache.clear();
                         self.facetime_target_cache.clear();
-                        log::warn!("APNs rotated push token on reconnect; IDS re-registration may be required");
-                        self.emit(BackendEvent::Toast {
-                            is_warning: true,
-                            message: "APNs rotated push token; IDS re-registration may be required"
-                                .to_owned(),
-                        });
+                        self.maybe_auto_reregister_ids("APNs push token rotated on reconnect");
                     }
+                    self.maybe_trigger_incremental_cloudkit_catchup(
+                        CLOUDKIT_RECONNECT_CATCHUP_MIN_INTERVAL,
+                    );
                     return;
                 }
                 Err(re) => {
@@ -1725,6 +1840,7 @@ impl BackendWorker {
         self.peer_cache_seeded_from_disk = false;
         self.device_target_cache.clear();
         self.facetime_target_cache.clear();
+        self.had_transport_drop = true;
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         let backoff_secs = (1u64 << self.reconnect_attempt.min(5)).min(30);
         self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
@@ -2910,6 +3026,7 @@ impl BackendWorker {
                 window_focused,
                 user_typing,
             } => {
+                let regained_focus = !self.window_focused && window_focused;
                 self.window_focused = window_focused;
                 self.user_typing = user_typing;
                 // Only re-read & parse ui_state.json when its (mtime, size) actually changed.
@@ -2923,6 +3040,11 @@ impl BackendWorker {
                     );
                     self.muted_chat_ids = prefs.muted_chat_ids;
                     self.auto_sync_icloud = prefs.auto_sync_icloud;
+                }
+                if regained_focus && !self.needs_setup {
+                    self.maybe_trigger_incremental_cloudkit_catchup(
+                        CLOUDKIT_FOCUS_CATCHUP_MIN_INTERVAL,
+                    );
                 }
             }
             BackendCommand::SendMessage(req) => self.cmd_send_message(req),
@@ -3885,6 +4007,108 @@ impl BackendWorker {
                 }
             }
         }
+    }
+
+    /// Rate-limited automatic IDS re-registration triggered when Apple rotates our APNs push
+    /// token, sends `RegistrationRefreshRequired`, or the saved IDS certificate approaches expiry.
+    /// Updates the live courier bundle's signing material in place without tearing down the socket.
+    fn maybe_auto_reregister_ids(&mut self, reason: &str) -> bool {
+        if self
+            .last_auto_reregister_at
+            .is_some_and(|t| t.elapsed() < AUTO_REREGISTER_COOLDOWN)
+        {
+            log::debug!("Skipping auto IDS re-registration ({reason}): cooldown active");
+            return false;
+        }
+        if !has_ids_reregister_prereqs(&self.state_dir) {
+            log::warn!(
+                "IDS registration refresh needed ({reason}), but auth prerequisites are missing"
+            );
+            return false;
+        }
+        self.last_auto_reregister_at = Some(Instant::now());
+        log::info!("Refreshing IDS registration automatically ({reason})");
+
+        let cfg = load_imsg_config(&self.state_dir);
+        let fallback_handle = self.self_handle.clone().or(cfg.default_handle.clone());
+        let res = (|| -> ImsgResult<MultiHandleRegistration> {
+            ensure_ids_auth_cert(&self.state_dir, &mut self.store)?;
+            ensure_push_identity(&self.state_dir)?;
+            register_all_ids_handles(
+                &self.state_dir,
+                fallback_handle.as_deref(),
+                None,
+                cfg.baa_url.as_deref(),
+                cfg.baa_cmd.as_deref(),
+                true,
+                &mut self.store,
+            )
+        })();
+
+        match res {
+            Ok(reg) => {
+                let mut updated_cfg = load_imsg_config(&self.state_dir);
+                updated_cfg.default_handle = Some(reg.default_handle.clone());
+                updated_cfg.confirmed_handles = reg.registered_uris.clone();
+                if !reg.service_certs.is_empty() {
+                    updated_cfg.service_certs = reg.service_certs.clone();
+                }
+                let _ = save_imsg_config(&self.state_dir, &updated_cfg);
+
+                self.self_handle = Some(reg.default_handle.clone());
+                self.self_aliases = load_self_aliases(&self.state_dir, Some(&reg.default_handle));
+                for u in &reg.registered_uris {
+                    insert_alias(&mut self.self_aliases, u);
+                }
+                if let Some(bundle) = self.bundle.as_mut() {
+                    bundle.ids_cert = reg.cert_der.clone();
+                    if let Ok(key_der) = std::fs::read(self.state_dir.join("ids_key.der"))
+                        && let Ok(key) = RsaPrivateKey::from_pkcs1_der(&key_der)
+                    {
+                        bundle.ids_key = key;
+                    }
+                }
+                let doctor = compute_doctor_report(&self.state_dir, false);
+                self.emit(BackendEvent::DoctorUpdated(doctor));
+                log::info!(
+                    "Auto-refreshed IDS registration ({reason}): {} handle(s)",
+                    reg.registered_uris.len()
+                );
+                true
+            }
+            Err(err) => {
+                log::warn!("Auto IDS re-registration failed ({reason}): {err}");
+                self.emit(BackendEvent::Toast {
+                    is_warning: true,
+                    message: format!("IDS re-registration required ({reason}): {err}"),
+                });
+                false
+            }
+        }
+    }
+
+    /// Trigger a lightweight steady-state incremental CloudKit catch-up when already enriched
+    /// and throttled by `min_interval` (0 wakeups while unfocused; 1 RTT on wake/reconnect/focus).
+    fn maybe_trigger_incremental_cloudkit_catchup(&mut self, min_interval: Duration) -> bool {
+        if !self.auto_sync_icloud || self.cloudkit_sync_running {
+            return false;
+        }
+        if !pcs_messages3_path(&self.state_dir).exists() {
+            return false;
+        }
+        if self.store.cloud_enrichment_version() < CLOUD_ENRICHMENT_VERSION
+            || self.store.sync_token(MSG_ZONE).is_none()
+        {
+            return false;
+        }
+        if self
+            .last_cloudkit_sync_at
+            .is_some_and(|t| t.elapsed() < min_interval)
+        {
+            return false;
+        }
+        self.cmd_cloudkit_sync();
+        true
     }
 
     fn cmd_register_all_handles(&mut self) {
@@ -5852,6 +6076,7 @@ impl BackendWorker {
         let mut mutated = false;
         let mut outbound_ratchet_mutated = false;
         let mut needs_peer_cache_purge_reconnect = false;
+        let mut registration_refresh_requested = false;
         let mut emitted_any_ui = false;
         let mut touched_chats: Vec<String> = Vec::new();
         let mut touched_chat_set: HashSet<String> = HashSet::new();
@@ -6511,11 +6736,7 @@ impl BackendWorker {
                         self.peer_targets_dirty = true;
                     }
                     log::warn!("IDS server requested registration refresh (command={command})");
-                    self.emit_no_wake(BackendEvent::Toast {
-                        is_warning: true,
-                        message: "Apple requested IDS registration refresh".to_owned(),
-                    });
-                    emitted_any_ui = true;
+                    registration_refresh_requested = true;
                 }
                 ReceivedEvent::DecodeError {
                     command,
@@ -6699,6 +6920,9 @@ impl BackendWorker {
         // contained entries seeded from disk, immediately rebuild the APNs courier bundle
         // with an empty `peer_cache` so subsequent messages run fresh `c=96` lookups and can
         // never remain wedged on a rotated peer identity key.
+        if registration_refresh_requested && !skip_receipts {
+            self.maybe_auto_reregister_ids("Apple requested IDS registration refresh");
+        }
         if needs_peer_cache_purge_reconnect && !skip_receipts {
             log::warn!(
                 "Peer-key verification failure on disk-seeded Messenger::peer_cache; rebuilding courier with empty peer_cache"
@@ -7179,6 +7403,7 @@ impl BackendWorker {
         self.incremental_cloudkit_touched_chats.clear();
         self.incremental_cloudkit_unlinked_guids.clear();
         self.cloudkit_sync_running = true;
+        self.last_cloudkit_sync_at = Some(Instant::now());
 
         let msg_token = self.store.sync_token(MSG_ZONE);
         let job = if self.store.cloud_enrichment_version() >= CLOUD_ENRICHMENT_VERSION
@@ -10868,7 +11093,7 @@ fn run_cloudkit_media_worker(
     }
 }
 
-pub(crate) fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<CourierBundle> {
+pub(crate) fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<(CourierBundle, bool)> {
     let (push_cert, push_key, push_token, push_from_json, sep_baa_active) =
         if let Some(push) = PushIdentity::load_json(&dir.join("push_identity.json"))? {
             let is_sep = push.is_aurora_sep_baa();
@@ -10909,7 +11134,7 @@ pub(crate) fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<Courie
         }
     }
     lifecycle.set_topics(&topics);
-    let courier = lifecycle.connect()?;
+    let (courier, token_changed) = lifecycle.connect_tracking_rotation()?;
     if let Some(tok) = lifecycle.token() {
         if loaded_token.as_deref() != Some(tok) {
             if push_from_json {
@@ -10943,15 +11168,18 @@ pub(crate) fn open_courier_bundle(dir: &Path, handle: &str) -> ImsgResult<Courie
         MessengerStateLoadOutcome::Loaded => snapshot_messenger_state_digest(&messenger),
         MessengerStateLoadOutcome::Missing | MessengerStateLoadOutcome::Corrupt => None,
     };
-    Ok(CourierBundle {
-        lifecycle,
-        messenger,
-        ids_cert,
-        ids_key,
-        sep_baa_active,
-        state_load_outcome,
-        last_persisted_state_sha256,
-    })
+    Ok((
+        CourierBundle {
+            lifecycle,
+            messenger,
+            ids_cert,
+            ids_key,
+            sep_baa_active,
+            state_load_outcome,
+            last_persisted_state_sha256,
+        },
+        token_changed,
+    ))
 }
 
 /// Outcome of loading `<state_dir>/messenger_state.json`.
@@ -15642,6 +15870,81 @@ mod tests {
             last_running,
             Some(false),
             "final CloudKitSyncProgress event must report running=false so retry button stays enabled"
+        );
+
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleep_wake_detector_and_ids_renewal_and_cloudkit_catchup_guards() {
+        // 1. SleepWakeDetector ignores normal ticks and backwards NTP adjustments,
+        //    and triggers when wall clock jumps ahead of monotonic Instant by >= WAKE_JUMP_THRESHOLD.
+        let mono0 = Instant::now();
+        let wall0 = UNIX_EPOCH + Duration::from_secs(1_798_000_000);
+        let mut det = SleepWakeDetector {
+            last_mono: mono0,
+            last_wall: wall0,
+        };
+        assert_eq!(
+            det.check_with_now(mono0 + Duration::from_secs(5), wall0 + Duration::from_secs(5)),
+            None,
+            "normal 5s tick must not trigger wake"
+        );
+        assert_eq!(
+            det.check_with_now(mono0 + Duration::from_secs(10), wall0 + Duration::from_secs(2)),
+            None,
+            "backwards NTP clock jump must not trigger wake"
+        );
+        let gap = det.check_with_now(
+            mono0 + Duration::from_secs(11),
+            wall0 + Duration::from_secs(300),
+        );
+        assert!(
+            gap.is_some_and(|g| g >= WAKE_JUMP_THRESHOLD),
+            "297s wall jump with 1s monotonic advance must detect S2R wake"
+        );
+        // Subsequent normal tick does not re-trigger.
+        assert_eq!(
+            det.check_with_now(
+                mono0 + Duration::from_secs(12),
+                wall0 + Duration::from_secs(301),
+            ),
+            None
+        );
+
+        // 2. ids_registration_due detects due registration schedules cleanly.
+        let dir = temp_dir("issue5-guards");
+        let mut store = LocalStore::open(&dir).expect("open store");
+        assert!(!ids_registration_due(&dir, &store, 1_000));
+        store.set_registration_schedule(900, 1_500);
+        assert!(!ids_registration_due(&dir, &store, 1_499));
+        assert!(ids_registration_due(&dir, &store, 1_500));
+
+        // 3. Incremental CloudKit catch-up enforces enrichment + token + min_interval + focus transition.
+        store.set_cloud_enrichment_version(CLOUD_ENRICHMENT_VERSION);
+        store.set_sync_token(MSG_ZONE, b"tok-catchup-1");
+        store.save().expect("save store");
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, _event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+        worker.auto_sync_icloud = true;
+        // Missing PCS key -> must not trigger.
+        assert!(!worker.maybe_trigger_incremental_cloudkit_catchup(Duration::from_secs(60)));
+        std::fs::write(pcs_messages3_path(&dir), b"dummy-pcs-key").unwrap();
+        // Cooldown respected when synced recently.
+        worker.last_cloudkit_sync_at = Some(Instant::now());
+        assert!(!worker.maybe_trigger_incremental_cloudkit_catchup(Duration::from_secs(60)));
+        // Once min_interval elapses, focus regain triggers incremental sync once.
+        worker.last_cloudkit_sync_at = Some(Instant::now() - Duration::from_secs(240));
+        worker.window_focused = false;
+        worker.handle_command(BackendCommand::SetActivityHint {
+            window_focused: true,
+            user_typing: false,
+        });
+        assert!(
+            worker.cloudkit_sync_running,
+            "regaining focus after >= 180s with saved sync token must trigger incremental CloudKit catch-up"
         );
 
         worker.shutdown_media_worker();

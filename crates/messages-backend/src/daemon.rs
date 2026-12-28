@@ -29,7 +29,7 @@ use crate::diagnostics::guid_prefix;
 use crate::live_backend::{
     APNS_BURST_POLL_SLICE, APNS_BURST_QUIET_THRESHOLD, APNS_POST_CONNECT_BURST_WINDOW,
     CourierBundle, DEVICE_TARGET_CACHE_TTL, KEEPALIVE_INTERVAL, MESSENGER_STATE_FILENAME,
-    PEER_TARGETS_CACHE_FILENAME, PeerTargetsCache, append_redacted_wire_error,
+    PEER_TARGETS_CACHE_FILENAME, PeerTargetsCache, SleepWakeDetector, append_redacted_wire_error,
     base64_encode_standard, cache_insert_device_targets, file_sig,
     filter_receipt_targets_for_sender, has_courier_credentials, hex_encode, is_handle_in_set,
     is_peer_key_verification_error, load_self_aliases, merge_incoming_apns_with_existing,
@@ -468,6 +468,7 @@ struct ActiveDaemonState {
     reconnect_attempt: u32,
     next_reconnect_at: Option<Instant>,
     last_keepalive_at: Instant,
+    wake_detector: SleepWakeDetector,
 }
 
 impl Drop for ActiveDaemonState {
@@ -521,6 +522,7 @@ impl ActiveDaemonState {
             reconnect_attempt: 0,
             next_reconnect_at: None,
             last_keepalive_at: Instant::now(),
+            wake_detector: SleepWakeDetector::new(),
         }
     }
 
@@ -743,7 +745,12 @@ impl ActiveDaemonState {
         }
 
         match open_courier_bundle(&self.state_dir, &handle) {
-            Ok(mut bundle) => {
+            Ok((mut bundle, token_changed)) => {
+                if token_changed {
+                    log::warn!(
+                        "Daemon observed APNs push token rotation on connect; open GUI or run imsg register to refresh IDS"
+                    );
+                }
                 // If the GUI acquired the lease while we were connecting to APNs,
                 // abort immediately without touching messenger_state.json or polling.
                 if is_gui_active(&self.state_dir) {
@@ -779,6 +786,7 @@ impl ActiveDaemonState {
                 self.reconnect_attempt = 0;
                 self.next_reconnect_at = None;
                 self.last_keepalive_at = Instant::now();
+                self.wake_detector.reset();
                 self.enter_apns_burst_mode();
                 log::info!("Daemon connected to APNs courier for {handle}");
                 true
@@ -847,6 +855,7 @@ impl ActiveDaemonState {
                     self.reconnect_attempt = 0;
                     self.next_reconnect_at = None;
                     self.last_keepalive_at = Instant::now();
+                    self.wake_detector.reset();
                     self.enter_apns_burst_mode();
                     log::info!("Daemon reconnected APNs courier in place");
                     return true;
@@ -1543,7 +1552,20 @@ fn run_sync_daemon_with_hooks(
             continue;
         }
 
-        // Connected: send periodic APNs keepalive every 4 minutes.
+        // Connected: detect OS suspend/resume (S2R) and send periodic APNs keepalives.
+        if let Some(sleep_gap) = state.wake_detector.check_and_update() {
+            log::info!(
+                "Daemon detected system wake (wall-clock gap {}s); reconnecting APNs courier",
+                sleep_gap.as_secs()
+            );
+            let still_connected = state.handle_transport_drop();
+            shared
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .connected = still_connected;
+            continue;
+        }
         if state.last_keepalive_at.elapsed() >= KEEPALIVE_INTERVAL {
             let ka_err = state
                 .bundle

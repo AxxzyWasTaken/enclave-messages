@@ -63,6 +63,7 @@ pub struct EnclaveApp {
     last_prefs_fingerprint: u64,
     prefs_dirty_since: Option<f64>,
     last_selected_chat: Option<String>,
+    requested_history_chat: Option<String>,
     last_window_focused: Option<bool>,
     suspended_focus_on_blur: Option<Id>,
     last_user_typing: bool,
@@ -125,6 +126,7 @@ impl EnclaveApp {
             last_prefs_fingerprint: fp,
             prefs_dirty_since: None,
             last_selected_chat: None,
+            requested_history_chat: None,
             last_window_focused: None,
             suspended_focus_on_blur: None,
             last_user_typing: false,
@@ -218,7 +220,10 @@ impl EnclaveApp {
                         self.state.setup_wizard_open = true;
                     }
                 }
-                BackendEvent::ChatMessagesLoaded { messages, .. } => {
+                BackendEvent::ChatMessagesLoaded { chat_id, messages } => {
+                    if self.requested_history_chat.as_deref() == Some(chat_id.as_str()) {
+                        self.requested_history_chat = None;
+                    }
                     for m in messages {
                         if m.effect.is_some() {
                             self.record_seen_effect_guid(m.guid.to_ascii_lowercase());
@@ -969,6 +974,22 @@ impl App for EnclaveApp {
             && matches!(self.state.connection, ConnectionState::NeedsSetup(_))
         {
             self.setup_wizard_dismissed = true;
+        }
+
+        // Ensure the currently selected conversation is always loaded in the backend's
+        // `loaded_ui_chats` set (e.g. when `GroupMetadataUpdated` auto-selects a chat on an
+        // initially empty store), so live `MessageUpserted` updates are never dropped.
+        if let Some(cid) = self.state.selected_chat_id.clone() {
+            if self.state.messages_by_chat.contains_key(&cid) {
+                if self.requested_history_chat.as_deref() == Some(cid.as_str()) {
+                    self.requested_history_chat = None;
+                }
+            } else if self.requested_history_chat.as_deref() != Some(cid.as_str()) {
+                self.requested_history_chat = Some(cid.clone());
+                backend.request_chat_history(&cid);
+            }
+        } else {
+            self.requested_history_chat = None;
         }
 
         // Auto-close compact sidebar drawer after picking a conversation or starting a new chat.
@@ -2343,6 +2364,71 @@ mod tests {
             TextureState::Pending,
             "AttachmentReady on video_path must clear TextureCache failure state for <video>.thumb.png"
         );
+    }
+
+    #[test]
+    fn auto_selected_chat_from_group_metadata_requests_history_once() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingBackend {
+            events: Arc<Mutex<VecDeque<BackendEvent>>>,
+            history_reqs: Arc<Mutex<Vec<String>>>,
+        }
+        impl BackendHandle for RecordingBackend {
+            fn send(&self, _cmd: BackendCommand) {}
+            fn try_recv(&self) -> Option<BackendEvent> {
+                self.events.lock().unwrap().pop_front()
+            }
+            fn request_chat_history(&self, chat_id: &str) {
+                self.history_reqs.lock().unwrap().push(chat_id.to_owned());
+            }
+        }
+
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let history_reqs = Arc::new(Mutex::new(Vec::new()));
+        let backend = RecordingBackend {
+            events: Arc::clone(&events),
+            history_reqs: Arc::clone(&history_reqs),
+        };
+        let mut app = EnclaveApp::with_backend(Box::new(backend), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        // Start with no selected chat and receive a chat summary via GroupMetadataUpdated.
+        events
+            .lock()
+            .unwrap()
+            .push_back(BackendEvent::GroupMetadataUpdated {
+                chat: messages_types::ChatSummary {
+                    id: "mailto:auto@icloud.com".to_owned(),
+                    display_title: "Auto Peer".to_owned(),
+                    is_group: false,
+                    group_id: None,
+                    group_version: 0,
+                    participants: vec!["mailto:auto@icloud.com".to_owned()],
+                    group_photo_path: None,
+                    last_preview: "hello".to_owned(),
+                    last_message_ns: Some(1_000),
+                    unread_count: 1,
+                    encryption: messages_types::EncryptionTier::Pq3Tetra,
+                    peer_devices: Vec::new(),
+                },
+            });
+
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), 0.016, &[]);
+        assert_eq!(
+            app.state.selected_chat_id.as_deref(),
+            Some("mailto:auto@icloud.com")
+        );
+        assert_eq!(
+            history_reqs.lock().unwrap().as_slice(),
+            &["mailto:auto@icloud.com".to_owned()],
+            "auto-selected chat missing from messages_by_chat must trigger request_chat_history"
+        );
+
+        // Second frame while waiting for ChatMessagesLoaded must not spam duplicate requests.
+        run_frame(&mut app, &mut ctx, (1180.0, 780.0), 0.032, &[]);
+        assert_eq!(history_reqs.lock().unwrap().len(), 1);
     }
 }
 
