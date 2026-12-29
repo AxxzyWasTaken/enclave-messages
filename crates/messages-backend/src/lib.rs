@@ -6,7 +6,9 @@ pub mod daemon;
 pub mod desktop;
 pub mod diagnostics;
 pub mod facetime_bridge;
+pub mod link_preview;
 pub mod live_backend;
+pub mod net_watch;
 
 pub use contacts::{
     CONTACTS_FILENAME, ContactsStore, color_seed_for_uri, format_email_display,
