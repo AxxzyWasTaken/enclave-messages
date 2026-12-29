@@ -482,7 +482,7 @@ fn paint_incoming_banner(
     Panel::new("facetime_incoming_banner", banner_rect)
         .order(Order::Popup)
         .material(glass.tapback_bar)
-        .corner(Corner::Radius(24.0))
+        .corner(tokens.card_corner())
         .padding(14.0)
         .show(ctx, |ui| {
             let area = ui.available();
@@ -672,7 +672,7 @@ fn paint_active_audio_card(
     Panel::new("facetime_audio_card", card_rect)
         .order(Order::Popup)
         .material(glass.modal_sheet)
-        .corner(Corner::Radius(26.0))
+        .corner(tokens.modal_corner())
         .padding(16.0)
         .show(ctx, |ui| {
             let area = ui.available();
@@ -887,7 +887,7 @@ fn paint_minimized_audio_pill(
     Panel::new("facetime_minimized_audio_pill", pill_rect)
         .order(Order::Popup)
         .material(glass.tapback_bar)
-        .corner(Corner::Capsule)
+        .corner(tokens.pill_corner())
         .padding(7.0)
         .show(ctx, |ui| {
             let area = ui.available();

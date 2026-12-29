@@ -1522,4 +1522,166 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn header_identity_centers_on_wide_tahoe_never_overlaps_on_compact_and_docks_in_native_flat() {
+        use messages_theme::{VisualStyle, glass_presets_for, tokens_for};
+
+        let (backend, mut state) = seeded_mock();
+        let mut ctx = Context::new();
+        let mut header = HeaderState::new();
+        let mut textures = TextureCache::new(None);
+
+        // 1. Wide Tahoe Glass stage (860pt wide): centered identity strictly clear of FaceTime pill.
+        let tok_tahoe = tokens_for(false, VisualStyle::TahoeGlass);
+        let gl_tahoe = glass_presets_for(false, QualityPreset::Balanced, 0.2, VisualStyle::TahoeGlass);
+        let wide_stage = rect(312.0, 0.0, 868.0, 780.0);
+        header.compact_show_back = false;
+        state.marks.0.clear();
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.016, &[]);
+        let wide_cap = paint_header_capsule(
+            &mut ctx,
+            &mut header,
+            &mut state,
+            &backend,
+            &mut textures,
+            &tok_tahoe,
+            &gl_tahoe,
+            wide_stage,
+        );
+        ctx.end_frame();
+        assert!(wide_cap.min.x > wide_stage.min.x + 4.0, "Tahoe header must float inset");
+        let id_wide = state.marks.get("header_identity_btn").expect("header_identity_btn");
+        let ft_wide = state.marks.get("header_facetime_video_btn").expect("ft video btn");
+        assert!(
+            id_wide.max.x <= ft_wide.min.x - 4.0,
+            "wide header identity {id_wide:?} must not overlap FaceTime buttons {ft_wide:?}"
+        );
+        assert!(
+            (id_wide.center().x - wide_cap.center().x).abs() < 28.0,
+            "wide Tahoe header identity should sit centered around capsule center (id={id_wide:?}, cap={wide_cap:?})"
+        );
+
+        // 2. Compact 520pt & 640pt viewports with back button: zero overlap with FaceTime controls.
+        for width in [640.0_f32, 520.0_f32] {
+            let compact_stage = rect(0.0, 0.0, width, 680.0);
+            header.compact_show_back = true;
+            state.marks.0.clear();
+            ctx.begin_frame(vec2(width, 680.0), 2.0, 0.032, &[]);
+            paint_header_capsule(
+                &mut ctx,
+                &mut header,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok_tahoe,
+                &gl_tahoe,
+                compact_stage,
+            );
+            ctx.end_frame();
+            let id_c = state.marks.get("header_identity_btn").expect("compact identity");
+            let ft_c = state.marks.get("header_facetime_video_btn").expect("compact ft video");
+            assert!(
+                id_c.max.x <= ft_c.min.x - 2.0,
+                "compact width={width} identity {id_c:?} overlapped FaceTime {ft_c:?}"
+            );
+            assert!(id_c.width() >= 60.0, "compact width={width} identity too narrow: {id_c:?}");
+        }
+
+        // 3. NativeFlat mode: header docks flush edge-to-edge at stage top with zero floating inset.
+        let tok_flat = tokens_for(false, VisualStyle::NativeFlat);
+        let gl_flat = glass_presets_for(false, QualityPreset::Balanced, 0.2, VisualStyle::NativeFlat);
+        let flat_stage = rect(296.0, 0.0, 884.0, 780.0);
+        header.compact_show_back = false;
+        state.marks.0.clear();
+        ctx.begin_frame(vec2(1180.0, 780.0), 2.0, 0.048, &[]);
+        let flat_cap = paint_header_capsule(
+            &mut ctx,
+            &mut header,
+            &mut state,
+            &backend,
+            &mut textures,
+            &tok_flat,
+            &gl_flat,
+            flat_stage,
+        );
+        ctx.end_frame();
+        assert!((flat_cap.min.x - flat_stage.min.x).abs() < 0.1);
+        assert!((flat_cap.min.y - flat_stage.min.y).abs() < 0.1);
+        assert!((flat_cap.width() - flat_stage.width()).abs() < 0.1);
+    }
+
+    #[test]
+    fn settings_visual_style_switcher_toggles_between_tahoe_glass_and_native_flat() {
+        use messages_theme::{VisualStyle, glass_presets_for, tokens_for};
+        use rust_glass::input::Event;
+
+        let (backend, mut state) = seeded_mock();
+        state.settings_open = true;
+        let mut settings = SettingsModalState::new();
+        assert_eq!(settings.visual_style, VisualStyle::TahoeGlass);
+
+        let mut ctx = Context::new();
+        let mut textures = TextureCache::new(None);
+        let vp = rect(0.0, 0.0, 1180.0, 780.0);
+
+        let mut t = 0.016;
+        for _ in 0..4 {
+            let tok = tokens_for(false, settings.visual_style);
+            let gl = glass_presets_for(false, QualityPreset::Balanced, 0.2, settings.visual_style);
+            state.marks.0.clear();
+            ctx.begin_frame(vp.size(), 2.0, t, &[]);
+            paint_settings_modal(&mut ctx, &mut settings, &mut state, &backend, &mut textures, &tok, &gl, vp);
+            ctx.end_frame();
+            t += 0.016;
+        }
+
+        let flat_btn = state
+            .marks
+            .get("settings_style_flat")
+            .expect("settings_style_flat mark must exist");
+        for evs in [
+            vec![Event::PointerMoved(flat_btn.center())],
+            vec![Event::PointerDown],
+            vec![Event::PointerUp],
+        ] {
+            t += 0.016;
+            let tok = tokens_for(false, settings.visual_style);
+            let gl = glass_presets_for(false, QualityPreset::Balanced, 0.2, settings.visual_style);
+            ctx.begin_frame(vp.size(), 2.0, t, &evs);
+            paint_settings_modal(&mut ctx, &mut settings, &mut state, &backend, &mut textures, &tok, &gl, vp);
+            ctx.end_frame();
+        }
+        assert_eq!(settings.visual_style, VisualStyle::NativeFlat);
+
+        // Render settled frames in NativeFlat and verify zero idle repaint leakage.
+        for _ in 0..8 {
+            t += 0.05;
+            let tok = tokens_for(false, settings.visual_style);
+            let gl = glass_presets_for(false, QualityPreset::Balanced, 0.2, settings.visual_style);
+            ctx.begin_frame(vp.size(), 2.0, t, &[]);
+            paint_settings_modal(&mut ctx, &mut settings, &mut state, &backend, &mut textures, &tok, &gl, vp);
+            ctx.end_frame();
+        }
+        assert!(!ctx.wants_repaint(), "NativeFlat settings modal must settle to zero idle repaints");
+
+        // Switch back to Tahoe Glass.
+        let tahoe_btn = state
+            .marks
+            .get("settings_style_tahoe")
+            .expect("settings_style_tahoe mark must exist");
+        for evs in [
+            vec![Event::PointerMoved(tahoe_btn.center())],
+            vec![Event::PointerDown],
+            vec![Event::PointerUp],
+        ] {
+            t += 0.016;
+            let tok = tokens_for(false, settings.visual_style);
+            let gl = glass_presets_for(false, QualityPreset::Balanced, 0.2, settings.visual_style);
+            ctx.begin_frame(vp.size(), 2.0, t, &evs);
+            paint_settings_modal(&mut ctx, &mut settings, &mut state, &backend, &mut textures, &tok, &gl, vp);
+            ctx.end_frame();
+        }
+        assert_eq!(settings.visual_style, VisualStyle::TahoeGlass);
+    }
 }

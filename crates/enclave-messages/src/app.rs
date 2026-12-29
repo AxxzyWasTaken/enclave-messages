@@ -2491,5 +2491,54 @@ mod tests {
         run_frame(&mut app, &mut ctx, (1180.0, 780.0), 0.032, &[]);
         assert_eq!(history_reqs.lock().unwrap().len(), 1);
     }
+
+    #[test]
+    fn visual_style_persistence_roundtrip_and_native_flat_idle_quiescence() {
+        let dir = std::env::temp_dir().join(format!(
+            "enclave-visual-style-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_visual_style(&dir), VisualStyle::TahoeGlass);
+
+        save_visual_style(&dir, VisualStyle::NativeFlat).expect("save NativeFlat");
+        assert_eq!(load_visual_style(&dir), VisualStyle::NativeFlat);
+
+        save_visual_style(&dir, VisualStyle::TahoeGlass).expect("save TahoeGlass");
+        assert_eq!(load_visual_style(&dir), VisualStyle::TahoeGlass);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Full EnclaveApp smoke in NativeFlat (Light & Dark, wide & compact) -> zero idle repaints.
+        let mock = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut app = EnclaveApp::with_backend(Box::new(mock), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+        app.sidebar_modals.settings.visual_style = VisualStyle::NativeFlat;
+
+        let mut t = 0.016;
+        for (appearance, size) in [
+            (AppearanceMode::Light, (1180.0_f32, 780.0_f32)),
+            (AppearanceMode::Dark, (1180.0_f32, 780.0_f32)),
+            (AppearanceMode::Dark, (520.0_f32, 680.0_f32)),
+        ] {
+            app.state.appearance = appearance;
+            for _ in 0..16 {
+                t += 0.05;
+                run_frame(&mut app, &mut ctx, size, t, &[]);
+            }
+            assert!(
+                app.state.marks.get("header_identity_btn").is_some(),
+                "header_identity_btn mark missing for {appearance:?} @ {size:?}"
+            );
+            assert!(
+                app.state.marks.get("composer_capsule").is_some(),
+                "composer_capsule mark missing for {appearance:?} @ {size:?}"
+            );
+            assert!(
+                !ctx.wants_repaint(),
+                "NativeFlat {appearance:?} @ {size:?} must settle to 0% idle repaints"
+            );
+        }
+    }
 }
 

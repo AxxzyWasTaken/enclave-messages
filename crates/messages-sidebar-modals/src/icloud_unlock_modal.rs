@@ -136,20 +136,26 @@ pub fn paint_icloud_unlock_modal(
 
     let id = Id::new("messages_icloud_unlock_modal");
     let layer = ctx.layer(id, Order::Modal);
-    let modal_w = 520.0_f32.min((viewport.width() - 32.0).max(360.0));
-    let modal_h = 620.0_f32.min((viewport.height() - 40.0).max(420.0));
+    let modal_w = 520.0_f32.min((viewport.width() - 32.0).max(320.0));
+    let modal_h = 620.0_f32.min((viewport.height() - 40.0).max(340.0));
     let modal_rect = Rect::from_center_size(viewport.center(), vec2(modal_w, modal_h))
         .snap(ctx.pixels_per_point);
 
     let dim_resp = ctx.interact(id.with("dim"), viewport, Rect::EVERYTHING, layer, Sense::Click);
     ctx.interact(id.with("block"), modal_rect, Rect::EVERYTHING, layer, Sense::Hover);
 
-    let mut g = Glass::new(modal_rect, Corner::Radius(30.0), glass.modal_sheet);
+    let modal_corner = tokens.modal_corner();
+    let card_corner = tokens.card_corner();
+    let pill_corner = tokens.pill_corner();
+    let mut g = Glass::new(modal_rect, modal_corner, glass.modal_sheet);
     let backdrop = ctx.prepare_glass(id, &mut g, false);
     {
         let mut p = ctx.painter(layer, viewport.expand(64.0));
         p.fill(viewport.expand(64.0), 0.0, Color::black(0.36));
         p.glass(&g);
+        if tokens.is_flat() {
+            p.stroke(modal_rect, modal_corner, 1.0, tokens.card_stroke);
+        }
     }
 
     state.marks.set("icloud_unlock_modal", modal_rect);
@@ -211,7 +217,7 @@ pub fn paint_icloud_unlock_modal(
         .fill_color()
         .fade(if close_resp.hovered && !busy { 1.1 } else { 0.65 });
     let close_fg = ui.surface.text_color();
-    ui.painter().fill(close_r, Corner::Capsule, close_bg);
+    ui.painter().fill(close_r, pill_corner, close_bg);
     ui.painter().icon(close_r.center(), 13.0, Icon::Close, close_fg);
     if close_resp.clicked && !busy {
         close_now = true;
@@ -227,10 +233,9 @@ pub fn paint_icloud_unlock_modal(
 
     if state.escrow_loading {
         let r = ui.allocate(vec2(ui.available_width(), 44.0));
+        ui.painter().fill(r, card_corner, modal_card_fill(tokens));
         ui.painter()
-            .fill(r, Corner::Radius(14.0), modal_card_fill(tokens));
-        ui.painter()
-            .stroke(r, Corner::Radius(14.0), 1.0, modal_card_stroke(tokens));
+            .stroke(r, card_corner, 1.0, modal_card_stroke(tokens));
         ui.in_rect("escrow_loading_row", r.shrink(10.0), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing = 8.0;

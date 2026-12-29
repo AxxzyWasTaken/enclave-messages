@@ -514,7 +514,7 @@ pub fn paint_group_info_sheet(
     let id = Id::new("messages_group_info_sheet");
     let layer = ctx.layer(id, Order::Modal);
     let sheet_w = 468.0_f32.min((viewport.width() - 32.0).max(320.0));
-    let sheet_h = (viewport.height() - 52.0).clamp(400.0, 690.0);
+    let sheet_h = (viewport.height() - 44.0).clamp(320.0, 690.0);
     let sheet_rect = Rect::from_center_size(viewport.center(), vec2(sheet_w, sheet_h))
         .snap(ctx.pixels_per_point);
 
@@ -522,12 +522,19 @@ pub fn paint_group_info_sheet(
     let dim_resp = ctx.interact(id.with("dim"), viewport, Rect::EVERYTHING, layer, Sense::Click);
     ctx.interact(id.with("block"), sheet_rect, Rect::EVERYTHING, layer, Sense::Hover);
 
-    let mut g = Glass::new(sheet_rect, Corner::Radius(30.0), glass.modal_sheet);
+    let modal_corner = tokens.modal_corner();
+    let pill_corner = tokens.pill_corner();
+    let is_flat = tokens.is_flat();
+
+    let mut g = Glass::new(sheet_rect, modal_corner, glass.modal_sheet);
     let backdrop = ctx.prepare_glass(id, &mut g, false);
     {
         let mut p = ctx.painter(layer, viewport.expand(64.0));
         p.fill(viewport.expand(64.0), 0.0, Color::black(0.32));
         p.glass(&g);
+        if is_flat {
+            p.stroke(sheet_rect, modal_corner, 1.0, tokens.card_stroke);
+        }
     }
 
     state.marks.set("group_info_sheet", sheet_rect);
@@ -582,7 +589,7 @@ pub fn paint_group_info_sheet(
         .fill_color()
         .fade(if close_resp.hovered { 1.1 } else { 0.7 });
     let close_fg = ui.surface.text_color();
-    ui.painter().fill(close_r, Corner::Capsule, close_bg);
+    ui.painter().fill(close_r, pill_corner, close_bg);
     ui.painter().icon(close_r.center(), 13.0, Icon::Close, close_fg);
     if close_resp.clicked {
         close_sheet = true;
@@ -626,11 +633,15 @@ pub fn paint_group_info_sheet(
         );
     }
 
-    // ---- Tahoe Surface-Filled 3-Tab Segmented Control (zero Glass-on-Glass) ----
+    // ---- Surface-Filled 3-Tab Segmented Control (zero Glass-on-Glass) ----
     let tab_w = ui.available_width();
     let tab_bar_r = ui.allocate(vec2(tab_w, 34.0));
     let track_bg = ui.surface.fill_color();
-    ui.painter().fill(tab_bar_r, Corner::Capsule, track_bg);
+    ui.painter().fill(tab_bar_r, pill_corner, track_bg);
+    if is_flat {
+        ui.painter()
+            .stroke(tab_bar_r, pill_corner, 0.75, tokens.card_stroke);
+    }
 
     let media_label = if sheet.cached_gallery.media.is_empty() {
         "Media".to_owned()
@@ -665,15 +676,25 @@ pub fn paint_group_info_sheet(
         }
         let active = sheet.active_tab == *tab_kind;
         if active {
-            let pill_bg = if tokens.dark {
+            let pill_bg = if is_flat {
+                if tokens.dark {
+                    Color::hex(0x31363B)
+                } else {
+                    Color::WHITE
+                }
+            } else if tokens.dark {
                 Color::white(0.22)
             } else {
                 Color::WHITE
             };
-            ui.painter().fill(seg_r, Corner::Capsule, pill_bg);
+            ui.painter().fill(seg_r, pill_corner, pill_bg);
+            if is_flat {
+                ui.painter()
+                    .stroke(seg_r, pill_corner, 0.75, tokens.card_stroke);
+            }
         } else if seg_resp.hovered {
             let hover_bg = ui.surface.fill_color().fade(0.65);
-            ui.painter().fill(seg_r, Corner::Capsule, hover_bg);
+            ui.painter().fill(seg_r, pill_corner, hover_bg);
         }
         let fg = if active {
             ui.surface.text_color()

@@ -126,7 +126,7 @@ pub fn paint_setup_wizard(
         SetupStep::WelcomeProvision if wizard.show_advanced_baa => 560.0_f32,
         _ => 520.0_f32,
     };
-    let card_w = 510.0_f32.min((viewport.width() - 32.0).max(360.0));
+    let card_w = 510.0_f32.min((viewport.width() - 32.0).max(320.0));
     let max_card_h = (viewport.height() - 48.0).max(380.0).min((viewport.height() - 16.0).max(320.0));
     let card_h = preferred_card_h.min(max_card_h);
     let card_rect = Rect::from_center_size(viewport.center(), vec2(card_w, card_h))
@@ -135,12 +135,16 @@ pub fn paint_setup_wizard(
     let dim_resp = ctx.interact(id.with("dim"), viewport, Rect::EVERYTHING, layer, Sense::Click);
     ctx.interact(id.with("block"), card_rect, Rect::EVERYTHING, layer, Sense::Hover);
 
-    let mut g = Glass::new(card_rect, Corner::Radius(32.0), glass.modal_sheet);
+    let modal_corner = tokens.modal_corner();
+    let mut g = Glass::new(card_rect, modal_corner, glass.modal_sheet);
     let backdrop = ctx.prepare_glass(id, &mut g, false);
     {
         let mut p = ctx.painter(layer, viewport.expand(64.0));
         p.fill(viewport.expand(64.0), 0.0, Color::black(0.36));
         p.glass(&g);
+        if tokens.is_flat() {
+            p.stroke(card_rect, modal_corner, 1.0, tokens.card_stroke);
+        }
     }
 
     state.marks.set("setup_wizard_card", card_rect);
