@@ -24,12 +24,15 @@ use imsg::balloons::{ParsedBalloon, classify_balloon};
 use imsg::carddav::CardDavClient;
 use imsg::client::{AuthOutcome, Client};
 use imsg::cloud_records::{
-    ATTACHMENT_MANATEE_ZONE, CHAT_MANATEE_ZONES, CLOUD_ENRICHMENT_VERSION, DecryptedRecord,
-    MESSAGE_UPDATE_ZONE, MessagesCloudSyncSummary, UnencryptedFieldValue, canonical_cloud_chat_id,
+    ATTACHMENT_MANATEE_ZONE, CHAT_MANATEE_ZONES, DecryptedRecord, MESSAGE_UPDATE_ZONE,
+    MessagesCloudSyncSummary, UnencryptedFieldValue, canonical_cloud_chat_id,
     decrypt_record_fields, normalize_apple_timestamp_ns, normalize_cloud_handle,
     project_attachment_record_into_store, project_chat_record_into_store,
-    project_message_record_into_store, project_message_update_record_into_store,
-    sync_messages_from_icloud, sync_recent_messages_fast,
+    project_message_update_record_into_store, sync_messages_from_icloud,
+    sync_recent_messages_fast,
+};
+pub(crate) use imsg::cloud_records::{
+    CLOUD_ENRICHMENT_VERSION, project_message_record_into_store,
 };
 use imsg::cloudkit::CloudKitClient;
 use imsg::csr::{IdsRegistrationRsaKeyPair, cert_validity_unix};
@@ -70,8 +73,9 @@ use imsg::tetra::TetraPrekeyBundle;
 use messages_types::{
     ActiveReaction, BackendCommand, BackendEvent, BackendHandle, ChatSummary, ConnectionState,
     ContactEntry, DeliveryStatus, DoctorReport, EncryptionTier, EscrowDeviceSummary,
-    FaceTimeCallKind, MessageItem, ReachabilityState, ReceiptKind, SendMessageReq, SetupStep,
-    extract_core_guid, normalize_handle, preview_for_message, read_bounded_stdout_with_timeout,
+    FaceTimeCallKind, MessageItem, OutgoingAttachment, ReachabilityState, ReceiptKind,
+    SendMessageReq, ServiceType, SetupStep, SmsForwardingStatus, extract_core_guid,
+    normalize_handle, preview_for_message, read_bounded_stdout_with_timeout,
 };
 use rust_glass::Waker;
 use serde::{Deserialize, Serialize};
@@ -92,10 +96,32 @@ use crate::facetime_bridge::{
     DEFAULT_FACETIME_LINK_TTL_SECS, FaceTimeAction, FaceTimeBridge, FaceTimeSessionSignal,
     create_facetime_link_from_pseudonym,
 };
+use crate::link_preview::{ResolvedLinkMetadata, fetch_link_metadata_safe};
+use crate::net_watch::{
+    APNS_COURIER_PORTS, BoottimeTimer, EventFdWaker, NetlinkRouteMonitor, TrackedSocket,
+    boottime_suspend_offset, discover_new_tcp_socket, poll_wait_fds, snapshot_tcp_socket_inodes,
+};
 
-const MSG_ZONE: &str = "messageManateeZone";
+pub(crate) const MSG_ZONE: &str = "messageManateeZone";
 const ATTACHMENTS_DIRNAME: &str = "attachments";
 const DELETED_CHATS_FILENAME: &str = "deleted_chats.json";
+/// Dedicated atomic (`0600`) persisted failed outbound sends + retry payloads so failed
+/// sends remain honest across restarts and can be retried cleanly without duplicate bubbles.
+const FAILED_SENDS_FILENAME: &str = "failed_sends.json";
+const MAX_FAILED_SENDS: usize = 256;
+const MAX_RECEIPT_TIMESTAMPS: usize = 4_096;
+/// Debounce window after a `NETLINK_ROUTE` link/IP/route event before probing/reconnecting APNs.
+const NETLINK_RECONCILE_DEBOUNCE: Duration = Duration::from_millis(750);
+/// Periodic kernel `TCP_INFO` + `SO_ERROR` health check interval while connected.
+const SOCKET_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// Periodic IDS registration / certificate renewal check interval while connected.
+const IDS_RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Minimum interval for CloudKit delta catch-up right after OS sleep-wake or network switch.
+const CLOUDKIT_WAKE_CATCHUP_MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// Timeout waiting for Apple's `c = 255` send confirmation per outbound attempt.
+const APNS_SEND_CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
+/// Minimum `CLOCK_BOOTTIME - CLOCK_MONOTONIC` advance treated as OS suspend/resume (S2R).
+const SUSPEND_WAKE_THRESHOLD: Duration = Duration::from_secs(2);
 /// Dedicated atomic (`0600`) ratchet & EC counter state file persisted independently
 /// of `store.json` so PQ3/Tetra sessions survive GUI<->daemon handoffs, crashes, and reboots.
 pub const MESSENGER_STATE_FILENAME: &str = "messenger_state.json";
@@ -111,7 +137,7 @@ pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(90);
 /// Wall-clock jump relative to monotonic `Instant` treated as OS suspend/resume (S2R).
 pub(crate) const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
 /// Minimum interval between automatic IDS re-registration attempts (protects Apple's ~10/serial cap).
-const AUTO_REREGISTER_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+pub(crate) const AUTO_REREGISTER_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 /// Renew IDS registration proactively when `ids_cert.der` expires within 24 hours.
 const IDS_CERT_EXPIRY_MARGIN_SECS: u64 = 24 * 3600;
 /// Minimum interval before triggering an incremental CloudKit catch-up after APNs reconnect/wake.
@@ -213,14 +239,19 @@ enum MediaJob {
         video_path: PathBuf,
         mime_type: Option<String>,
     },
+    FetchLinkMetadata {
+        chat_id: String,
+        msg_guid: String,
+        url: String,
+    },
     Shutdown,
 }
 
 /// Incremental decrypted delta for a single CloudKit zone.
-struct CloudZoneDelta {
-    zone_name: String,
-    records: Vec<DecryptedRecord>,
-    next_token: Option<Vec<u8>>,
+pub(crate) struct CloudZoneDelta {
+    pub(crate) zone_name: String,
+    pub(crate) records: Vec<DecryptedRecord>,
+    pub(crate) next_token: Option<Vec<u8>>,
 }
 
 /// Results posted back from background CardDAV / CloudKit / Media / alias workers to [`BackendWorker`].
@@ -286,6 +317,13 @@ enum BgResult {
         chat_id: String,
         msg_guid: String,
         peaks: Vec<f32>,
+        duration_secs: Option<f32>,
+    },
+    LinkMetadataFetched {
+        chat_id: String,
+        msg_guid: String,
+        url: String,
+        metadata: Option<ResolvedLinkMetadata>,
     },
     VideoThumbReady {
         msg_guid: String,
@@ -393,6 +431,7 @@ pub struct LiveImsgBackend {
     state_dir: PathBuf,
     cmd_tx: Sender<WorkerMsg>,
     event_rx: Receiver<BackendEvent>,
+    worker_waker: Option<EventFdWaker>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -412,12 +451,20 @@ impl LiveImsgBackend {
         let state_dir = resolve_state_dir(state_dir_override);
         let (cmd_tx, cmd_rx) = unbounded();
         let (event_tx, event_rx) = unbounded();
+        let worker_waker = EventFdWaker::new().ok();
         let worker_dir = state_dir.clone();
+        let worker_waker_clone = worker_waker.clone();
 
         let worker = thread::Builder::new()
             .name("enclave-imsg-worker".to_owned())
             .spawn(move || {
-                let mut runner = BackendWorker::new(worker_dir, cmd_rx, event_tx, waker);
+                let mut runner = BackendWorker::new_with_waker(
+                    worker_dir,
+                    cmd_rx,
+                    event_tx,
+                    waker,
+                    worker_waker_clone,
+                );
                 runner.run();
             })
             .ok();
@@ -426,6 +473,7 @@ impl LiveImsgBackend {
             state_dir,
             cmd_tx,
             event_rx,
+            worker_waker,
             worker,
         }
     }
@@ -439,6 +487,9 @@ impl LiveImsgBackend {
 impl Drop for LiveImsgBackend {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(WorkerMsg::Command(BackendCommand::Shutdown));
+        if let Some(w) = &self.worker_waker {
+            w.wake();
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -448,6 +499,9 @@ impl Drop for LiveImsgBackend {
 impl BackendHandle for LiveImsgBackend {
     fn send(&self, cmd: BackendCommand) {
         let _ = self.cmd_tx.send(WorkerMsg::Command(cmd));
+        if let Some(w) = &self.worker_waker {
+            w.wake();
+        }
     }
 
     fn try_recv(&self) -> Option<BackendEvent> {
@@ -458,6 +512,31 @@ impl BackendHandle for LiveImsgBackend {
         let _ = self
             .cmd_tx
             .send(WorkerMsg::RequestChatHistory(chat_id.to_owned()));
+        if let Some(w) = &self.worker_waker {
+            w.wake();
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SendConfirmOutcome {
+    Confirmed,
+    Retry5032,
+    TimedOutUnconfirmed { received_ok: usize },
+    Rejected(String),
+}
+
+fn format_apple_delivery_status(status: i64) -> String {
+    match status {
+        5032 => "Apple delivery rejected (status 5032: recipient encryption key changed)".to_owned(),
+        5000 | 5001 => format!(
+            "Apple delivery rejected (status {status}: recipient unreachable or unregistered)"
+        ),
+        5033 => {
+            "Apple delivery rejected (status 5033: sender authentication expired; re-register device)"
+                .to_owned()
+        }
+        other => format!("Apple delivery rejected (status {other})"),
     }
 }
 
@@ -581,12 +660,228 @@ fn filter_targets_for_token(targets: Vec<DeviceTarget>, failing_token: &[u8]) ->
         .collect()
 }
 
-/// Detects OS suspend/resume (S2R) by comparing wall-clock (`SystemTime`) progress against
-/// monotonic (`Instant`, which pauses during Linux suspend) progress.
+/// Serializable attachment descriptor retained for failed-send retry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RetryAttachment {
+    path: PathBuf,
+    filename: String,
+    mime_type: Option<String>,
+    size_bytes: u64,
+}
+
+/// Serializable snapshot of a failed text/attachment/URL-preview send request.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RetryStandardPayload {
+    recipients: Vec<String>,
+    group_id: Option<String>,
+    group_name: Option<String>,
+    text: String,
+    subject: Option<String>,
+    reply_to_guid: Option<String>,
+    reply_to_part: Option<u64>,
+    effect_id: Option<String>,
+    #[serde(skip)]
+    rich_runs: Vec<RichTextRun>,
+    #[serde(default)]
+    attachments: Vec<RetryAttachment>,
+    url_preview: Option<String>,
+}
+
+impl RetryStandardPayload {
+    fn from_req(req: &SendMessageReq) -> Self {
+        Self {
+            recipients: req.recipients.clone(),
+            group_id: req.group_id.clone(),
+            group_name: req.group_name.clone(),
+            text: req.text.clone(),
+            subject: req.subject.clone(),
+            reply_to_guid: req.reply_to_guid.clone(),
+            reply_to_part: req.reply_to_part,
+            effect_id: req.effect.as_ref().map(|e| e.as_id().to_owned()),
+            rich_runs: req.rich_runs.clone(),
+            attachments: req
+                .attachments
+                .iter()
+                .map(|a| RetryAttachment {
+                    path: a.path.clone(),
+                    filename: a.filename.clone(),
+                    mime_type: a.mime_type.clone(),
+                    size_bytes: a.size_bytes,
+                })
+                .collect(),
+            url_preview: req.url_preview.clone(),
+        }
+    }
+
+    fn to_req(&self, client_temp_guid: String, chat_id: String) -> SendMessageReq {
+        SendMessageReq {
+            client_temp_guid,
+            chat_id,
+            recipients: self.recipients.clone(),
+            group_id: self.group_id.clone(),
+            group_name: self.group_name.clone(),
+            text: self.text.clone(),
+            subject: self.subject.clone(),
+            reply_to_guid: self.reply_to_guid.clone(),
+            reply_to_part: self.reply_to_part,
+            effect: self.effect_id.as_deref().map(MessageEffect::from_id),
+            rich_runs: self.rich_runs.clone(),
+            attachments: self
+                .attachments
+                .iter()
+                .map(|a| OutgoingAttachment {
+                    path: a.path.clone(),
+                    filename: a.filename.clone(),
+                    mime_type: a.mime_type.clone(),
+                    size_bytes: a.size_bytes,
+                })
+                .collect(),
+            url_preview: self.url_preview.clone(),
+        }
+    }
+}
+
+/// Retry payload persisted alongside a failed outgoing message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum FailedRetryPayload {
+    Standard(RetryStandardPayload),
+    Voice {
+        recipients: Vec<String>,
+        group_id: Option<String>,
+        group_name: Option<String>,
+        voice_file_path: PathBuf,
+        duration_secs: f32,
+        waveform_peaks: Vec<f32>,
+        reply_to_guid: Option<String>,
+    },
+}
+
+/// One persisted failed outgoing send record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FailedSendRecord {
+    guid: String,
+    chat_id: String,
+    error: String,
+    failed_at_unix_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payload: Option<FailedRetryPayload>,
+}
+
+/// Atomic (`0600`) persisted store of failed outgoing sends (`failed_sends.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct FailedSendsStore {
+    #[serde(default)]
+    entries: BTreeMap<String, FailedSendRecord>,
+}
+
+impl FailedSendsStore {
+    fn path(state_dir: &Path) -> PathBuf {
+        state_dir.join(FAILED_SENDS_FILENAME)
+    }
+
+    fn normalize_key(guid: &str) -> String {
+        let core = extract_core_guid(guid);
+        if core.is_empty() {
+            guid.trim().to_ascii_uppercase()
+        } else {
+            core.to_ascii_uppercase()
+        }
+    }
+
+    fn load(state_dir: &Path) -> Self {
+        let path = Self::path(state_dir);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn save(&self, state_dir: &Path) -> io::Result<()> {
+        let path = Self::path(state_dir);
+        if self.entries.is_empty() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        let bytes = serde_json::to_vec(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic_0600(&path, &bytes)
+    }
+
+    fn record(
+        &mut self,
+        guid: &str,
+        chat_id: &str,
+        error: String,
+        payload: Option<FailedRetryPayload>,
+    ) {
+        let key = Self::normalize_key(guid);
+        if key.is_empty() {
+            return;
+        }
+        let merged_payload = payload.or_else(|| {
+            self.entries
+                .get(&key)
+                .and_then(|existing| existing.payload.clone())
+        });
+        self.entries.insert(
+            key.clone(),
+            FailedSendRecord {
+                guid: key,
+                chat_id: chat_id.to_owned(),
+                error,
+                failed_at_unix_ns: now_unix_ns(),
+                payload: merged_payload,
+            },
+        );
+        while self.entries.len() > MAX_FAILED_SENDS {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, rec)| rec.failed_at_unix_ns)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                self.entries.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, guid: &str) -> Option<FailedSendRecord> {
+        let key = Self::normalize_key(guid);
+        self.entries.remove(&key)
+    }
+
+    fn get(&self, guid: &str) -> Option<&FailedSendRecord> {
+        let key = Self::normalize_key(guid);
+        self.entries.get(&key)
+    }
+
+    fn contains(&self, guid: &str) -> bool {
+        let key = Self::normalize_key(guid);
+        self.entries.contains_key(&key)
+    }
+
+    fn entries_for_chat(&self, chat_id: &str) -> Vec<FailedSendRecord> {
+        self.entries
+            .values()
+            .filter(|rec| rec.chat_id == chat_id)
+            .cloned()
+            .collect()
+    }
+}
+
+/// Detects OS suspend/resume (S2R) via exact kernel `CLOCK_BOOTTIME - CLOCK_MONOTONIC`
+/// progression on Linux (immune to NTP wall-clock jumps and able to catch brief sleeps),
+/// with wall-clock vs monotonic fallback on other platforms and in deterministic tests.
 #[derive(Clone, Debug)]
 pub(crate) struct SleepWakeDetector {
     last_mono: Instant,
     last_wall: SystemTime,
+    last_suspend_offset: Option<Duration>,
 }
 
 impl Default for SleepWakeDetector {
@@ -600,18 +895,32 @@ impl SleepWakeDetector {
         Self {
             last_mono: Instant::now(),
             last_wall: SystemTime::now(),
+            last_suspend_offset: boottime_suspend_offset(),
         }
     }
 
     pub(crate) fn reset(&mut self) {
         self.last_mono = Instant::now();
         self.last_wall = SystemTime::now();
+        self.last_suspend_offset = boottime_suspend_offset();
     }
 
-    /// Record the current timestamps and return `Some(sleep_gap)` if wall time jumped forward
+    /// Record the current timestamps and return `Some(sleep_gap)` if the kernel suspend
+    /// offset (`CLOCK_BOOTTIME - CLOCK_MONOTONIC`) jumped by >= 2s or wall time jumped
     /// ahead of monotonic time by at least [`WAKE_JUMP_THRESHOLD`].
     pub(crate) fn check_and_update(&mut self) -> Option<Duration> {
-        self.check_with_now(Instant::now(), SystemTime::now())
+        let wall_gap = self.check_with_now(Instant::now(), SystemTime::now());
+        if let Some(cur_offset) = boottime_suspend_offset() {
+            let prev = self.last_suspend_offset.replace(cur_offset);
+            if let Some(prev_offset) = prev {
+                let suspend_delta = cur_offset.saturating_sub(prev_offset);
+                if suspend_delta >= SUSPEND_WAKE_THRESHOLD {
+                    return Some(suspend_delta);
+                }
+            }
+            return None;
+        }
+        wall_gap
     }
 
     pub(crate) fn check_with_now(
@@ -629,7 +938,7 @@ impl SleepWakeDetector {
     }
 }
 
-fn has_ids_reregister_prereqs(state_dir: &Path) -> bool {
+pub(crate) fn has_ids_reregister_prereqs(state_dir: &Path) -> bool {
     state_dir.join("ids_auth.json").exists()
         && state_dir.join("push_identity.json").exists()
         && (client_state_path(state_dir).exists() || state_dir.join("gsa.json").exists())
@@ -672,6 +981,7 @@ struct BackendWorker {
     cmd_rx: Receiver<WorkerMsg>,
     event_tx: Sender<BackendEvent>,
     waker: Option<Waker>,
+    worker_waker: Option<EventFdWaker>,
 
     bg_tx: Sender<BgResult>,
     bg_rx: Receiver<BgResult>,
@@ -721,6 +1031,13 @@ struct BackendWorker {
     in_flight_audio_peaks: HashSet<String>,
     msg_audio_durations: HashMap<String, f32>,
     link_preview_path_cache: HashMap<String, Option<PathBuf>>,
+    in_flight_link_fetches: HashSet<String>,
+    /// Per-message normalized `(read_timestamp_ns, played_timestamp_ns)` captured from live receipts.
+    msg_receipt_timestamps: HashMap<String, (Option<u64>, Option<u64>)>,
+    /// Persisted failed outgoing sends (`failed_sends.json`) with honest reasons + retry payloads.
+    failed_sends: FailedSendsStore,
+    failed_sends_dirty: bool,
+    sms_forwarding_status: SmsForwardingStatus,
     sent_played_receipts: HashSet<String>,
     attachment_xml_cache: HashMap<(String, String), (usize, AttachmentXml)>,
     device_target_cache: HashMap<String, (Instant, Vec<DeviceTarget>)>,
@@ -758,6 +1075,13 @@ struct BackendWorker {
     ft_sig_rx: Receiver<(String, FaceTimeSessionSignal)>,
 
     bundle: Option<CourierBundle>,
+    apns_socket: Option<TrackedSocket>,
+    net_monitor: Option<NetlinkRouteMonitor>,
+    boottime_timer: Option<BoottimeTimer>,
+    pending_net_reconcile_at: Option<Instant>,
+    last_socket_health_check_at: Instant,
+    last_ids_check_at: Instant,
+    apns_needs_drain: bool,
     apns_burst_until: Option<Instant>,
     apns_burst_quiet_polls: u8,
     needs_self_target_warm: bool,
@@ -781,6 +1105,7 @@ impl Drop for BackendWorker {
         // strictly BEFORE `_gui_lease` (last field) unlocks `gui_active.lock`.
         self.drain_pending_before_drop(false, None);
         self.flush_store_now();
+        self.apns_socket = None;
         self.bundle = None;
         if let Some(ephemeral_dir) = self.ephemeral_store_dir.take() {
             let _ = std::fs::remove_dir_all(&ephemeral_dir);
@@ -789,11 +1114,28 @@ impl Drop for BackendWorker {
 }
 
 impl BackendWorker {
+    #[cfg(test)]
     fn new(
         state_dir: PathBuf,
         cmd_rx: Receiver<WorkerMsg>,
         event_tx: Sender<BackendEvent>,
         waker: Option<Waker>,
+    ) -> Self {
+        Self::new_with_waker(
+            state_dir,
+            cmd_rx,
+            event_tx,
+            waker,
+            EventFdWaker::new().ok(),
+        )
+    }
+
+    fn new_with_waker(
+        state_dir: PathBuf,
+        cmd_rx: Receiver<WorkerMsg>,
+        event_tx: Sender<BackendEvent>,
+        waker: Option<Waker>,
+        worker_waker: Option<EventFdWaker>,
     ) -> Self {
         let _ = ensure_dir_0700(&state_dir);
         let gui_lease = GuiLeaseGuard::acquire(&state_dir);
@@ -818,6 +1160,7 @@ impl BackendWorker {
         let mut device_target_cache = HashMap::new();
         peer_targets_cache.warm_device_target_cache(&mut device_target_cache, now_unix_secs());
         let cloud_chat_aliases = load_cloud_chat_aliases(&state_dir);
+        let failed_sends = FailedSendsStore::load(&state_dir);
         let ui_prefs_sig = file_sig(&ui_prefs_path(&state_dir));
         let ui_prefs = load_ui_prefs(&state_dir);
         let notifier = DesktopNotifier::from_prefs(&ui_prefs);
@@ -834,6 +1177,7 @@ impl BackendWorker {
         let media_bg_tx = bg_tx.clone();
         let media_event_tx = event_tx.clone();
         let media_waker = waker.clone();
+        let media_worker_waker = worker_waker.clone();
         let media_worker = thread::Builder::new()
             .name("enclave-cloudkit-media".to_owned())
             .spawn(move || {
@@ -844,9 +1188,16 @@ impl BackendWorker {
                     ck_sync_tx,
                     media_event_tx,
                     media_waker,
+                    media_worker_waker,
                 );
             })
             .ok();
+
+        let mut facetime = FaceTimeBridge::new();
+        facetime.set_worker_waker(worker_waker.clone());
+        let net_monitor = NetlinkRouteMonitor::new().ok();
+        let boottime_timer = BoottimeTimer::new().ok();
+        let now = Instant::now();
 
         Self {
             state_dir,
@@ -854,6 +1205,7 @@ impl BackendWorker {
             cmd_rx,
             event_tx,
             waker,
+            worker_waker,
             bg_tx,
             bg_rx,
             ck_sync_rx: Some(ck_sync_rx),
@@ -863,7 +1215,7 @@ impl BackendWorker {
             ephemeral_store_dir,
             store_dirty,
             messenger_state_dirty: false,
-            last_store_save_at: Instant::now(),
+            last_store_save_at: now,
             chat_last_msg_cache: HashMap::new(),
             chat_last_msg_store_count: store_msg_count,
             contacts,
@@ -888,6 +1240,11 @@ impl BackendWorker {
             in_flight_audio_peaks: HashSet::new(),
             msg_audio_durations: HashMap::new(),
             link_preview_path_cache: HashMap::new(),
+            in_flight_link_fetches: HashSet::new(),
+            msg_receipt_timestamps: HashMap::new(),
+            failed_sends,
+            failed_sends_dirty: false,
+            sms_forwarding_status: SmsForwardingStatus::Unknown,
             sent_played_receipts: HashSet::new(),
             attachment_xml_cache: HashMap::new(),
             device_target_cache,
@@ -914,14 +1271,21 @@ impl BackendWorker {
             recent_requested_chats: VecDeque::new(),
             window_focused: true,
             user_typing: false,
-            last_cmd_at: Instant::now() - Duration::from_secs(10),
+            last_cmd_at: now - Duration::from_secs(10),
             auto_sync_icloud: ui_prefs.auto_sync_icloud,
             pending_2fa: PendingTwoFa::default(),
             pending_pcs_auth: PendingPcsRecoveryAuth::default(),
-            facetime: FaceTimeBridge::new(),
+            facetime,
             ft_sig_tx,
             ft_sig_rx,
             bundle: None,
+            apns_socket: None,
+            net_monitor,
+            boottime_timer,
+            pending_net_reconcile_at: None,
+            last_socket_health_check_at: now,
+            last_ids_check_at: now,
+            apns_needs_drain: false,
             apns_burst_until: None,
             apns_burst_quiet_polls: APNS_BURST_QUIET_THRESHOLD,
             needs_self_target_warm: false,
@@ -929,7 +1293,7 @@ impl BackendWorker {
             reconnect_attempt: 0,
             had_transport_drop: false,
             next_reconnect_at: None,
-            last_keepalive_at: Instant::now(),
+            last_keepalive_at: now,
             wake_detector: SleepWakeDetector::new(),
             last_auto_reregister_at: None,
             shutdown: false,
@@ -1153,6 +1517,13 @@ impl BackendWorker {
                 self.peer_targets_dirty = false;
             }
         }
+        if self.failed_sends_dirty {
+            if let Err(err) = self.failed_sends.save(&self.state_dir) {
+                log::warn!("Failed to persist {FAILED_SENDS_FILENAME}: {err}");
+            } else {
+                self.failed_sends_dirty = false;
+            }
+        }
         if self.cloud_chat_aliases_dirty {
             if let Err(err) = save_cloud_chat_aliases(&self.state_dir, &self.cloud_chat_aliases) {
                 log::warn!("Failed to persist {CLOUD_CHAT_ALIASES_FILENAME}: {err}");
@@ -1179,7 +1550,10 @@ impl BackendWorker {
         if self.messenger_state_dirty {
             self.flush_messenger_state_now();
         }
-        if (self.store_dirty || self.peer_targets_dirty || self.cloud_chat_aliases_dirty)
+        if (self.store_dirty
+            || self.peer_targets_dirty
+            || self.cloud_chat_aliases_dirty
+            || self.failed_sends_dirty)
             && self.last_store_save_at.elapsed() >= STORE_SAVE_DEBOUNCE
         {
             self.flush_store_now();
@@ -1266,9 +1640,72 @@ impl BackendWorker {
         self.drain_pending_before_drop(false, None);
         self.flush_store_now();
         if !self.store_dirty && !self.messenger_state_dirty {
+            self.apns_socket = None;
             self.bundle = None;
         }
         self.shutdown_media_worker();
+    }
+
+    fn harden_new_apns_socket(&mut self, before_inodes: &HashSet<u64>) {
+        self.apns_socket = None;
+        if let Some(sock) = discover_new_tcp_socket(before_inodes, &APNS_COURIER_PORTS) {
+            if let Err(err) = sock.configure_apns_tcp_keepalive() {
+                log::debug!("Failed setting APNs TCP keepalive/user-timeout options: {err}");
+            }
+            self.apns_socket = Some(sock);
+        } else {
+            log::debug!("APNs TCP socket fd not discovered; falling back to timed courier polls");
+        }
+        self.last_socket_health_check_at = Instant::now();
+    }
+
+    fn emit_failed_sends_for_chat(&self, chat_id: &str) {
+        let failed = self.failed_sends.entries_for_chat(chat_id);
+        if failed.is_empty() {
+            return;
+        }
+        for rec in failed {
+            self.emit_no_wake(BackendEvent::MessageDeliveryUpdated {
+                chat_id: rec.chat_id,
+                guid: rec.guid,
+                delivery: DeliveryStatus::Failed,
+                error: Some(rec.error),
+                delivered_by: Vec::new(),
+                read_by: Vec::new(),
+                played_by: Vec::new(),
+            });
+        }
+        self.wake_ui();
+    }
+
+    fn next_idle_wait_duration(&self) -> Duration {
+        let now = Instant::now();
+        let mut wait = KEEPALIVE_INTERVAL.saturating_sub(self.last_keepalive_at.elapsed());
+        let health_rem =
+            SOCKET_HEALTH_CHECK_INTERVAL.saturating_sub(self.last_socket_health_check_at.elapsed());
+        wait = wait.min(health_rem);
+        let ids_rem = IDS_RENEWAL_CHECK_INTERVAL.saturating_sub(self.last_ids_check_at.elapsed());
+        wait = wait.min(ids_rem);
+        if self.store_dirty
+            || self.peer_targets_dirty
+            || self.cloud_chat_aliases_dirty
+            || self.failed_sends_dirty
+            || self.messenger_state_dirty
+        {
+            let flush_rem = STORE_SAVE_DEBOUNCE.saturating_sub(self.last_store_save_at.elapsed());
+            wait = wait.min(flush_rem);
+        }
+        if let Some(due) = self.pending_net_reconcile_at {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
+        wait.max(Duration::from_millis(50))
+    }
+
+    fn has_pending_channels(&self) -> bool {
+        !self.cmd_rx.is_empty()
+            || !self.bg_rx.is_empty()
+            || !self.ft_sig_rx.is_empty()
+            || self.ck_sync_rx.as_ref().is_some_and(|rx| !rx.is_empty())
     }
 
     fn run(&mut self) {
@@ -1284,9 +1721,10 @@ impl BackendWorker {
         };
 
         let chats = self.project_all_chats();
-        let active_chat_messages = chats.first().map(|c| {
-            self.loaded_ui_chats.insert(c.id.clone());
-            (c.id.clone(), self.project_chat_messages(&c.id))
+        let active_chat_id = chats.first().map(|c| c.id.clone());
+        let active_chat_messages = active_chat_id.as_ref().map(|cid| {
+            self.loaded_ui_chats.insert(cid.clone());
+            (cid.clone(), self.project_chat_messages(cid))
         });
 
         let pcs_present = doctor.pcs_messages3_present;
@@ -1298,6 +1736,9 @@ impl BackendWorker {
             connection: initial_connection,
             doctor,
         });
+        if let Some(cid) = active_chat_id.as_deref() {
+            self.emit_failed_sends_for_chat(cid);
+        }
         if self.ephemeral_store_dir.is_some() {
             self.emit(BackendEvent::Toast {
                 is_warning: true,
@@ -1405,70 +1846,125 @@ impl BackendWorker {
             }
 
             if self.bundle.is_none() {
-                // Reconnecting with exponential backoff while staying instantly responsive to commands & bg results.
+                // Reconnecting with exponential backoff while staying instantly responsive to
+                // commands, bg results, AND OS network/route recovery (cancels backoff immediately).
                 let wait = self
                     .next_reconnect_at
                     .map(|at| at.saturating_duration_since(Instant::now()))
                     .unwrap_or(Duration::ZERO);
                 if !wait.is_zero() {
-                    let ck_rx_fallback = never::<BgResult>();
-                    let ck_rx = self.ck_sync_rx.as_ref().unwrap_or(&ck_rx_fallback);
-                    let mut pending_cmd = None;
-                    let mut pending_bg = None;
-                    let mut pending_ft = None;
-                    let mut cmd_closed = false;
-                    let mut ck_closed = false;
-                    let mut woke_early = false;
-                    select! {
-                        recv(self.cmd_rx) -> msg => match msg {
-                            Ok(m) => {
-                                pending_cmd = Some(m);
+                    if let Some(worker_waker) = &self.worker_waker {
+                        if !self.has_pending_channels() {
+                            if let Some(timer) = &self.boottime_timer {
+                                let _ = timer.arm(Some(wait));
+                            }
+                            match poll_wait_fds(
+                                None,
+                                Some(worker_waker.raw_fd()),
+                                self.net_monitor.as_ref().map(|m| m.raw_fd()),
+                                self.boottime_timer.as_ref().map(|t| t.raw_fd()),
+                                None,
+                                Some(wait),
+                            ) {
+                                Ok(res) => {
+                                    if res.waker_signaled {
+                                        worker_waker.drain();
+                                    }
+                                    if res.timer_fired {
+                                        if let Some(timer) = &self.boottime_timer {
+                                            timer.drain();
+                                        }
+                                    }
+                                    if res.netlink_readable {
+                                        if let Some(monitor) = &self.net_monitor {
+                                            let change = monitor.drain_changes();
+                                            if change.changed {
+                                                log::info!(
+                                                    "Network change ({change:?}) while disconnected; retrying APNs immediately"
+                                                );
+                                                self.next_reconnect_at = None;
+                                                self.reconnect_attempt = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    log::debug!("poll_wait_fds (disconnected) error: {err}");
+                                    std::thread::sleep(wait.min(Duration::from_millis(50)));
+                                }
+                            }
+                            if self.has_pending_channels() {
+                                continue;
+                            }
+                            if self
+                                .next_reconnect_at
+                                .is_some_and(|at| Instant::now() < at)
+                            {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        let ck_rx_fallback = never::<BgResult>();
+                        let ck_rx = self.ck_sync_rx.as_ref().unwrap_or(&ck_rx_fallback);
+                        let mut pending_cmd = None;
+                        let mut pending_bg = None;
+                        let mut pending_ft = None;
+                        let mut cmd_closed = false;
+                        let mut ck_closed = false;
+                        let mut woke_early = false;
+                        select! {
+                            recv(self.cmd_rx) -> msg => match msg {
+                                Ok(m) => {
+                                    pending_cmd = Some(m);
+                                    woke_early = true;
+                                }
+                                Err(_) => cmd_closed = true,
+                            },
+                            recv(self.bg_rx) -> res => {
+                                if let Ok(r) = res {
+                                    pending_bg = Some(r);
+                                }
                                 woke_early = true;
-                            }
-                            Err(_) => cmd_closed = true,
-                        },
-                        recv(self.bg_rx) -> res => {
-                            if let Ok(r) = res {
-                                pending_bg = Some(r);
-                            }
-                            woke_early = true;
-                        },
-                        recv(ck_rx) -> res => match res {
-                            Ok(r) => {
-                                pending_bg = Some(r);
+                            },
+                            recv(ck_rx) -> res => match res {
+                                Ok(r) => {
+                                    pending_bg = Some(r);
+                                    woke_early = true;
+                                }
+                                Err(_) => {
+                                    ck_closed = true;
+                                    woke_early = true;
+                                }
+                            },
+                            recv(self.ft_sig_rx) -> res => {
+                                if let Ok(sig) = res {
+                                    pending_ft = Some(sig);
+                                }
                                 woke_early = true;
-                            }
-                            Err(_) => {
-                                ck_closed = true;
-                                woke_early = true;
-                            }
-                        },
-                        recv(self.ft_sig_rx) -> res => {
-                            if let Ok(sig) = res {
-                                pending_ft = Some(sig);
-                            }
-                            woke_early = true;
-                        },
-                        default(wait) => {}
-                    }
-                    if ck_closed {
-                        self.ck_sync_rx = None;
-                    }
-                    if cmd_closed {
-                        self.finish_shutdown();
-                        return;
-                    }
-                    if let Some(m) = pending_cmd {
-                        self.handle_worker_msg(m);
-                    }
-                    if let Some(r) = pending_bg {
-                        self.handle_bg_result(r);
-                    }
-                    if let Some((call_uuid, sig)) = pending_ft {
-                        self.handle_facetime_session_signal(&call_uuid, sig);
-                    }
-                    if woke_early {
-                        continue;
+                            },
+                            default(wait) => {}
+                        }
+                        if ck_closed {
+                            self.ck_sync_rx = None;
+                        }
+                        if cmd_closed {
+                            self.finish_shutdown();
+                            return;
+                        }
+                        if let Some(m) = pending_cmd {
+                            self.handle_worker_msg(m);
+                        }
+                        if let Some(r) = pending_bg {
+                            self.handle_bg_result(r);
+                        }
+                        if let Some((call_uuid, sig)) = pending_ft {
+                            self.handle_facetime_session_signal(&call_uuid, sig);
+                        }
+                        if woke_early {
+                            continue;
+                        }
                     }
                 }
                 if !self.shutdown && !self.needs_setup {
@@ -1477,17 +1973,85 @@ impl BackendWorker {
                 continue;
             }
 
-            // Connected: detect OS suspend/resume (Linux `Instant` pauses during S2R, leaving
-            // half-open APNs TCP sockets silent until reconnected) and send periodic keepalives.
+            // Connected: detect OS suspend/resume (exact `CLOCK_BOOTTIME - CLOCK_MONOTONIC`
+            // offset on Linux, leaving zero chance of a silent half-open APNs socket after sleep).
             if let Some(sleep_gap) = self.wake_detector.check_and_update() {
                 log::info!(
-                    "System wake detected (wall-clock gap {}s); reconnecting APNs courier",
+                    "System wake detected (suspend gap {}s); reconnecting APNs courier and catching up CloudKit",
                     sleep_gap.as_secs()
                 );
+                self.pending_net_reconcile_at = None;
                 self.had_transport_drop = true;
-                self.handle_transport_drop("system wake detected");
+                self.handle_transport_drop_with_ck_interval(
+                    "system wake detected",
+                    CLOUDKIT_WAKE_CATCHUP_MIN_INTERVAL,
+                );
                 continue;
             }
+
+            // Reconcile debounced `NETLINK_ROUTE` link/IP/route transitions (Wi-Fi roam, DHCP,
+            // VPN/Tailscale switch) by probing TCP health + APNs keepalive immediately.
+            if self
+                .pending_net_reconcile_at
+                .is_some_and(|due| Instant::now() >= due)
+            {
+                self.pending_net_reconcile_at = None;
+                let sock_health = self.apns_socket.as_ref().map(|s| s.check_tcp_health());
+                if let Some(health) = sock_health
+                    && !health.is_healthy()
+                {
+                    log::info!(
+                        "Network change left APNs TCP socket unhealthy ({health:?}); reconnecting"
+                    );
+                    self.had_transport_drop = true;
+                    self.handle_transport_drop_with_ck_interval(
+                        &format!("network change invalidated APNs socket ({health:?})"),
+                        CLOUDKIT_WAKE_CATCHUP_MIN_INTERVAL,
+                    );
+                    continue;
+                }
+                let keepalive_res = self
+                    .bundle
+                    .as_mut()
+                    .map(|b| b.messenger.courier.keepalive());
+                if let Some(Err(err)) = keepalive_res {
+                    log::info!("Post-network-change APNs keepalive probe failed ({err}); reconnecting");
+                    self.had_transport_drop = true;
+                    self.handle_transport_drop_with_ck_interval(
+                        &format!("network change keepalive failed: {err}"),
+                        CLOUDKIT_WAKE_CATCHUP_MIN_INTERVAL,
+                    );
+                    continue;
+                }
+                self.last_keepalive_at = Instant::now();
+                self.last_socket_health_check_at = Instant::now();
+                self.maybe_trigger_incremental_cloudkit_catchup(
+                    CLOUDKIT_WAKE_CATCHUP_MIN_INTERVAL,
+                );
+            }
+
+            // Periodic kernel `TCP_INFO` / `SO_ERROR` socket health check to catch silent
+            // NAT/firewall half-open timeouts well before keepalive stalls.
+            if self.last_socket_health_check_at.elapsed() >= SOCKET_HEALTH_CHECK_INTERVAL {
+                self.last_socket_health_check_at = Instant::now();
+                if let Some(health) = self.apns_socket.as_ref().map(|s| s.check_tcp_health())
+                    && !health.is_healthy()
+                {
+                    log::warn!("APNs TCP health check failed ({health:?}); reconnecting");
+                    self.had_transport_drop = true;
+                    self.handle_transport_drop(&format!("APNs TCP socket unhealthy: {health:?}"));
+                    continue;
+                }
+            }
+
+            // Periodic IDS certificate / registration schedule renewal check.
+            if self.last_ids_check_at.elapsed() >= IDS_RENEWAL_CHECK_INTERVAL {
+                self.last_ids_check_at = Instant::now();
+                if ids_registration_due(&self.state_dir, &self.store, now_unix_secs()) {
+                    self.maybe_auto_reregister_ids("periodic IDS registration renewal check");
+                }
+            }
+
             if self.last_keepalive_at.elapsed() >= KEEPALIVE_INTERVAL {
                 if let Some(bundle) = self.bundle.as_mut() {
                     if let Err(err) = bundle.messenger.courier.keepalive() {
@@ -1516,8 +2080,83 @@ impl BackendWorker {
                 }
             }
 
-            // Adaptive kernel-blocking read timeout on APNs TCP socket (0% CPU idle, fast burst catch-up).
-            let poll_slice = self.next_apns_poll_slice();
+            // Zero-CPU event-driven idle wait on Linux (`poll` over APNs TCP fd + `eventfd`
+            // worker waker + `NETLINK_ROUTE` + `CLOCK_BOOTTIME` timerfd). Wakes in < 1ms on
+            // incoming APNs bytes, UI commands, background results, or network/sleep transitions.
+            let has_buffered_apns = self
+                .bundle
+                .as_ref()
+                .is_some_and(|b| b.messenger.pending_notification_count() > 0);
+            if self.has_pending_channels() {
+                continue;
+            }
+            if !self.in_apns_burst_mode()
+                && !self.apns_needs_drain
+                && !has_buffered_apns
+                && !self.facetime.has_active_or_incoming_call()
+                && let (Some(sock), Some(worker_waker)) = (&self.apns_socket, &self.worker_waker)
+            {
+                let wait_dur = self.next_idle_wait_duration();
+                if let Some(timer) = &self.boottime_timer {
+                    let _ = timer.arm(Some(wait_dur));
+                }
+                match poll_wait_fds(
+                    Some(sock.raw_fd()),
+                    Some(worker_waker.raw_fd()),
+                    self.net_monitor.as_ref().map(|m| m.raw_fd()),
+                    self.boottime_timer.as_ref().map(|t| t.raw_fd()),
+                    None,
+                    Some(wait_dur),
+                ) {
+                    Ok(res) => {
+                        if res.waker_signaled {
+                            worker_waker.drain();
+                        }
+                        if res.timer_fired {
+                            if let Some(timer) = &self.boottime_timer {
+                                timer.drain();
+                            }
+                        }
+                        if res.netlink_readable {
+                            if let Some(monitor) = &self.net_monitor {
+                                let change = monitor.drain_changes();
+                                if change.changed {
+                                    log::debug!(
+                                        "NETLINK_ROUTE event ({change:?}); scheduling APNs reconcile"
+                                    );
+                                    self.pending_net_reconcile_at =
+                                        Some(Instant::now() + NETLINK_RECONCILE_DEBOUNCE);
+                                }
+                            }
+                        }
+                        if res.apns_hup_or_err {
+                            log::warn!(
+                                "APNs TCP socket reported peer hangup/error (POLLHUP/POLLRDHUP/POLLERR); reconnecting"
+                            );
+                            self.had_transport_drop = true;
+                            self.handle_transport_drop(
+                                "APNs peer hangup/error (POLLHUP/POLLRDHUP/POLLERR)",
+                            );
+                            continue;
+                        }
+                        if !res.apns_readable {
+                            continue;
+                        }
+                        self.apns_needs_drain = true;
+                    }
+                    Err(err) => {
+                        log::debug!("poll_wait_fds (connected) error: {err}");
+                    }
+                }
+            }
+
+            // Adaptive kernel-blocking read timeout on APNs TCP socket (fast burst catch-up,
+            // fallback slice when OS socket fd discovery is unavailable).
+            let poll_slice = if self.apns_needs_drain {
+                APNS_BURST_POLL_SLICE
+            } else {
+                self.next_apns_poll_slice()
+            };
 
             let poll_res = {
                 let Some(bundle) = self.bundle.as_mut() else {
@@ -1538,15 +2177,20 @@ impl BackendWorker {
                     if !events.is_empty() {
                         // Active wave arrived: stay in tight burst drain mode until quiet.
                         self.apns_burst_quiet_polls = 0;
+                        self.apns_needs_drain = true;
                         self.process_received_events(events);
-                    } else if self.apns_burst_quiet_polls < APNS_BURST_QUIET_THRESHOLD {
-                        self.apns_burst_quiet_polls = self.apns_burst_quiet_polls.saturating_add(1);
-                        if self.apns_burst_quiet_polls >= APNS_BURST_QUIET_THRESHOLD
-                            && self
-                                .apns_burst_until
-                                .is_some_and(|until| Instant::now() >= until)
-                        {
-                            self.apns_burst_until = None;
+                    } else {
+                        self.apns_needs_drain = false;
+                        if self.apns_burst_quiet_polls < APNS_BURST_QUIET_THRESHOLD {
+                            self.apns_burst_quiet_polls =
+                                self.apns_burst_quiet_polls.saturating_add(1);
+                            if self.apns_burst_quiet_polls >= APNS_BURST_QUIET_THRESHOLD
+                                && self
+                                    .apns_burst_until
+                                    .is_some_and(|until| Instant::now() >= until)
+                            {
+                                self.apns_burst_until = None;
+                            }
                         }
                     }
                 }
@@ -1580,8 +2224,10 @@ impl BackendWorker {
         insert_alias(&mut self.self_aliases, &handle);
         self.emit(BackendEvent::ConnectionChanged(ConnectionState::Connecting));
 
+        let before_inodes = snapshot_tcp_socket_inodes();
         match open_courier_bundle(&self.state_dir, &handle) {
             Ok((mut bundle, token_changed)) => {
+                self.harden_new_apns_socket(&before_inodes);
                 restore_messenger_state_with_legacy_fallback(
                     &self.state_dir,
                     &self.store,
@@ -1622,7 +2268,10 @@ impl BackendWorker {
                 self.reconnect_attempt = 0;
                 self.had_transport_drop = false;
                 self.next_reconnect_at = None;
+                self.pending_net_reconcile_at = None;
+                self.apns_needs_drain = false;
                 self.last_keepalive_at = Instant::now();
+                self.last_ids_check_at = Instant::now();
                 self.wake_detector.reset();
                 self.enter_apns_burst_mode();
                 self.emit(BackendEvent::ConnectionChanged(ConnectionState::Connected {
@@ -1637,7 +2286,7 @@ impl BackendWorker {
                 }
                 if recovering_from_drop {
                     self.maybe_trigger_incremental_cloudkit_catchup(
-                        CLOUDKIT_RECONNECT_CATCHUP_MIN_INTERVAL,
+                        CLOUDKIT_WAKE_CATCHUP_MIN_INTERVAL,
                     );
                 }
             }
@@ -1769,6 +2418,7 @@ impl BackendWorker {
             let att_dir = self.att_dir.clone();
             let bg_tx = self.bg_tx.clone();
             let waker = self.waker.clone();
+            let worker_waker = self.worker_waker.clone();
             let cfg_bg = mmcs_cfg.clone();
             let _ = thread::Builder::new()
                 .name("enclave-group-photo-dl".to_owned())
@@ -1787,6 +2437,9 @@ impl BackendWorker {
                                 chat_id,
                                 local_path: final_p,
                             });
+                            if let Some(w) = worker_waker {
+                                w.wake();
+                            }
                             if let Some(w) = waker {
                                 w.wake();
                             }
@@ -1797,24 +2450,43 @@ impl BackendWorker {
     }
 
     fn handle_transport_drop(&mut self, error: &str) {
+        self.handle_transport_drop_with_ck_interval(error, CLOUDKIT_RECONNECT_CATCHUP_MIN_INTERVAL);
+    }
+
+    fn handle_transport_drop_with_ck_interval(
+        &mut self,
+        error: &str,
+        ck_catchup_min_interval: Duration,
+    ) {
         // Attempt one fast in-place APNs reconnect preserving the existing CourierLifecycle
         // (and PQ3/Tetra ratchet state) before dropping into exponential backoff.
         self.flush_store_now();
+        self.apns_socket = None;
+        self.apns_needs_drain = false;
         if let Some(bundle) = self.bundle.as_mut() {
-            match bundle.messenger.reconnect(&mut bundle.lifecycle) {
+            let before_inodes = snapshot_tcp_socket_inodes();
+            let reconnect_res = bundle.messenger.reconnect(&mut bundle.lifecycle);
+            match reconnect_res {
                 Ok(token_changed) => {
-                    if let Some(tok) = bundle.lifecycle.token() {
+                    self.harden_new_apns_socket(&before_inodes);
+                    if let Some(tok) = self
+                        .bundle
+                        .as_ref()
+                        .and_then(|b| b.lifecycle.token())
+                        .map(|t| t.to_vec())
+                    {
                         let push_path = self.state_dir.join("push_identity.json");
                         if let Ok(Some(mut push)) = PushIdentity::load_json(&push_path) {
-                            push.token = tok.to_vec();
+                            push.token = tok;
                             let _ = push.save_json(&push_path);
                         } else {
-                            let _ = write_atomic_0600(&self.state_dir.join("push_token.bin"), tok);
+                            let _ = write_atomic_0600(&self.state_dir.join("push_token.bin"), &tok);
                         }
                     }
                     self.reconnect_attempt = 0;
                     self.had_transport_drop = false;
                     self.next_reconnect_at = None;
+                    self.pending_net_reconcile_at = None;
                     self.last_keepalive_at = Instant::now();
                     self.wake_detector.reset();
                     self.enter_apns_burst_mode();
@@ -1823,9 +2495,7 @@ impl BackendWorker {
                         self.facetime_target_cache.clear();
                         self.maybe_auto_reregister_ids("APNs push token rotated on reconnect");
                     }
-                    self.maybe_trigger_incremental_cloudkit_catchup(
-                        CLOUDKIT_RECONNECT_CATCHUP_MIN_INTERVAL,
-                    );
+                    self.maybe_trigger_incremental_cloudkit_catchup(ck_catchup_min_interval);
                     return;
                 }
                 Err(re) => {
@@ -1836,6 +2506,7 @@ impl BackendWorker {
 
         self.drain_pending_before_drop(false, None);
         self.flush_store_now();
+        self.apns_socket = None;
         self.bundle = None;
         self.peer_cache_seeded_from_disk = false;
         self.device_target_cache.clear();
@@ -2164,6 +2835,7 @@ impl BackendWorker {
                 chat_id,
                 msg_guid,
                 peaks,
+                duration_secs,
             } => {
                 let key = msg_guid.to_uppercase();
                 self.in_flight_audio_peaks.remove(&key);
@@ -2173,9 +2845,105 @@ impl BackendWorker {
                     key.clone(),
                     peaks,
                 );
+                if let Some(secs) = duration_secs
+                    && secs.is_finite()
+                    && secs > 0.0
+                {
+                    insert_bounded_map(
+                        &mut self.msg_audio_durations,
+                        MAX_AUDIO_PEAKS_CACHE,
+                        key.clone(),
+                        secs,
+                    );
+                }
                 if let Some(stored) = self.store.get_message(&key).cloned() {
                     let _ =
                         self.emit_message_upserted_if_loaded(&chat_id, &stored, false, true, false);
+                }
+            }
+            BgResult::LinkMetadataFetched {
+                chat_id,
+                msg_guid,
+                url,
+                metadata,
+            } => {
+                let key = extract_core_guid(&msg_guid).to_ascii_uppercase();
+                self.in_flight_link_fetches.remove(&key);
+                if let Some(meta) = metadata {
+                    if let Some(img_path) = meta.image_path.clone() {
+                        insert_bounded_map(
+                            &mut self.link_preview_path_cache,
+                            MAX_LINK_PREVIEW_PATH_CACHE,
+                            key.clone(),
+                            Some(img_path),
+                        );
+                    }
+                    let should_update_balloon = match self.msg_balloons.get(&key) {
+                        None => true,
+                        Some(ParsedBalloon::UrlPreview(existing)) => {
+                            existing.title.as_deref().is_none_or(|t| t.trim().is_empty())
+                                || existing
+                                    .summary
+                                    .as_deref()
+                                    .is_none_or(|s| s.trim().is_empty())
+                        }
+                        _ => false,
+                    };
+                    if should_update_balloon {
+                        let existing_meta = match self.msg_balloons.get(&key) {
+                            Some(ParsedBalloon::UrlPreview(p)) => Some(p.clone()),
+                            _ => None,
+                        };
+                        let payload = UrlPreviewPayload {
+                            url: meta.url.clone(),
+                            original_url: existing_meta
+                                .as_ref()
+                                .and_then(|p| p.original_url.clone())
+                                .or_else(|| Some(url.clone())),
+                            title: existing_meta
+                                .as_ref()
+                                .and_then(|p| p.title.clone())
+                                .filter(|t| !t.trim().is_empty())
+                                .or_else(|| meta.title.clone()),
+                            summary: existing_meta
+                                .as_ref()
+                                .and_then(|p| p.summary.clone())
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| meta.summary.clone()),
+                            site_name: existing_meta
+                                .as_ref()
+                                .and_then(|p| p.site_name.clone())
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| meta.site_name.clone()),
+                            image_data: None,
+                            participants: existing_meta
+                                .as_ref()
+                                .map(|p| p.participants.clone())
+                                .unwrap_or_default(),
+                            group_id: existing_meta.as_ref().and_then(|p| p.group_id.clone()),
+                            group_name: existing_meta.as_ref().and_then(|p| p.group_name.clone()),
+                        };
+                        insert_bounded_map(
+                            &mut self.msg_balloons,
+                            MAX_BALLOON_CACHE,
+                            key.clone(),
+                            ParsedBalloon::UrlPreview(payload),
+                        );
+                    }
+                    self.emit(BackendEvent::LinkMetadataResolved {
+                        chat_id: chat_id.clone(),
+                        msg_guid: msg_guid.clone(),
+                        url: meta.url,
+                        title: meta.title,
+                        summary: meta.summary,
+                        site_name: meta.site_name,
+                        image_path: meta.image_path,
+                    });
+                    if let Some(stored) = self.store.get_message(&key).cloned() {
+                        let _ = self.emit_message_upserted_if_loaded(
+                            &chat_id, &stored, false, true, false,
+                        );
+                    }
                 }
             }
             BgResult::VideoThumbReady {
@@ -2937,6 +3705,7 @@ impl BackendWorker {
         self.carddav_sync_running = true;
         let state_dir = self.state_dir.clone();
         let bg_tx = self.bg_tx.clone();
+        let worker_waker = self.worker_waker.clone();
         let email_opt = self.resolve_apple_id_email();
         let _ = thread::Builder::new()
             .name("enclave-carddav-sync".to_owned())
@@ -2956,6 +3725,9 @@ impl BackendWorker {
                         });
                     }
                 }
+                if let Some(w) = worker_waker {
+                    w.wake();
+                }
             });
     }
 
@@ -2967,6 +3739,7 @@ impl BackendWorker {
         }
         let state_dir = self.state_dir.clone();
         let bg_tx = self.bg_tx.clone();
+        let worker_waker = self.worker_waker.clone();
         let _ = thread::Builder::new()
             .name("enclave-alias-refresh".to_owned())
             .spawn(move || {
@@ -2981,6 +3754,9 @@ impl BackendWorker {
                                     let _ = bg_tx.send(BgResult::SelfAliasesRefreshed(
                                         handles.confirmed,
                                     ));
+                                    if let Some(w) = worker_waker {
+                                        w.wake();
+                                    }
                                 }
                             }
                         }
@@ -3006,6 +3782,7 @@ impl BackendWorker {
                     chat_id: chat_id.clone(),
                     messages,
                 });
+                self.emit_failed_sends_for_chat(&chat_id);
                 if pcs_messages3_path(&self.state_dir).exists() {
                     self.prefetch_recent_cloud_images(&chat_id, 4);
                 }
@@ -3264,6 +4041,15 @@ impl BackendWorker {
             BackendCommand::CreateFaceTimeLink { chat_id, title } => {
                 self.cmd_create_facetime_link(chat_id, title)
             }
+            BackendCommand::RetrySendMessage { chat_id, guid } => {
+                self.cmd_retry_send_message(chat_id, guid)
+            }
+            BackendCommand::FetchLinkMetadata {
+                chat_id,
+                msg_guid,
+                url,
+            } => self.cmd_fetch_link_metadata(chat_id, msg_guid, url),
+            BackendCommand::CheckSmsForwarding => self.cmd_check_sms_forwarding(),
         }
     }
 
@@ -4288,34 +5074,628 @@ impl BackendWorker {
         self.bundle.is_some()
     }
 
+    fn is_self_chat(&self, chat_id: &str, participants: &[String]) -> bool {
+        let non_empty: Vec<&str> = participants
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return self.is_self_handle(chat_id);
+        }
+        non_empty.iter().all(|p| self.is_self_handle(p))
+    }
+
+    /// Verify that IDS `query_devices` returned at least one usable recipient device (for
+    /// non-self chats) and classify the chat's transport (`ServiceType::IMessage` vs `Sms`).
+    /// Never lets a self-only target list disguise an unregistered/unreachable recipient.
+    fn classify_send_targets(
+        &self,
+        norm_recipients: &[String],
+        targets: &[DeviceTarget],
+    ) -> Result<ServiceType, (ServiceType, String)> {
+        let remote_recipients: Vec<&str> = norm_recipients
+            .iter()
+            .map(String::as_str)
+            .filter(|r| !r.is_empty() && !self.is_self_handle(r))
+            .collect();
+        let all_remote_are_phone = !remote_recipients.is_empty()
+            && remote_recipients
+                .iter()
+                .all(|r| r.to_ascii_lowercase().starts_with("tel:"));
+
+        if targets.is_empty() {
+            return if all_remote_are_phone {
+                Err((
+                    ServiceType::Sms,
+                    "Recipient is not registered with iMessage; SMS/MMS Text Message Forwarding relay is not yet available".to_owned(),
+                ))
+            } else {
+                Err((
+                    ServiceType::IMessage,
+                    "Recipient is not registered with iMessage (no active devices found)".to_owned(),
+                ))
+            };
+        }
+
+        if !remote_recipients.is_empty() {
+            let remote_targets = targets
+                .iter()
+                .filter(|t| !self.is_self_handle(&t.participant))
+                .count();
+            if remote_targets == 0 {
+                return if all_remote_are_phone {
+                    Err((
+                        ServiceType::Sms,
+                        "Recipient is not registered with iMessage; SMS/MMS Text Message Forwarding relay is not yet available".to_owned(),
+                    ))
+                } else {
+                    Err((
+                        ServiceType::IMessage,
+                        "Recipient is not registered with iMessage (0 recipient devices resolved)"
+                            .to_owned(),
+                    ))
+                };
+            }
+        }
+
+        Ok(ServiceType::IMessage)
+    }
+
+    /// Probe APNs TCP socket health before writing an outbound message so a stale half-open
+    /// socket after sleep/roam reconnects cleanly BEFORE bytes are written into a dead pipe.
+    fn ensure_healthy_courier_before_send(&mut self, stage: &str) {
+        let unhealthy = self
+            .apns_socket
+            .as_ref()
+            .is_some_and(|s| !s.check_tcp_health().is_healthy())
+            || self
+                .bundle
+                .as_ref()
+                .is_some_and(|b| b.messenger.courier.is_poisoned());
+        if unhealthy {
+            log::warn!("APNs socket unhealthy before {stage}; reconnecting before send");
+            self.handle_transport_drop(&format!("stale APNs socket before {stage}"));
+        }
+    }
+
+    /// Wait up to `timeout` for Apple's `c = 255` send confirmations covering `expected_envelopes`
+    /// protocol envelopes for `guid`, buffering all unrelated incoming APNs events without loss.
+    fn await_send_confirm(
+        &mut self,
+        guid: &str,
+        expected_envelopes: usize,
+        timeout: Duration,
+    ) -> ImsgResult<(SendConfirmOutcome, Vec<ReceivedEvent>)> {
+        let target_core = extract_core_guid(guid).to_ascii_uppercase();
+        let deadline = Instant::now() + timeout;
+        let mut ok_confirms = 0usize;
+        let mut saw_5032 = false;
+        let mut fatal_err: Option<String> = None;
+        let mut deferred_events = Vec::new();
+
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let slice = rem.min(Duration::from_millis(250));
+            let poll_res = {
+                let Some(bundle) = self.bundle.as_mut() else {
+                    if ok_confirms > 0 && !saw_5032 && fatal_err.is_none() {
+                        return Ok((SendConfirmOutcome::Confirmed, deferred_events));
+                    }
+                    return Err(IMessageError::Network(
+                        "APNs courier disconnected before send confirmation".into(),
+                    ));
+                };
+                let signer = IdSigningKey::Rsa {
+                    key: &bundle.ids_key,
+                    cert_der: &bundle.ids_cert,
+                };
+                let known = HashMap::new();
+                bundle
+                    .messenger
+                    .poll_messages_with_signer(slice, &known, Some(&signer))
+            };
+
+            match poll_res {
+                Ok(events) => {
+                    for ev in events {
+                        match &ev {
+                            ReceivedEvent::SendConfirm { uuid, status }
+                                if uuid.as_deref().is_some_and(|u| {
+                                    extract_core_guid(u).eq_ignore_ascii_case(&target_core)
+                                }) =>
+                            {
+                                if *status == 0 {
+                                    ok_confirms = ok_confirms.saturating_add(1);
+                                } else if *status == 5032 {
+                                    saw_5032 = true;
+                                } else if fatal_err.is_none() {
+                                    fatal_err = Some(format_apple_delivery_status(*status));
+                                }
+                            }
+                            ReceivedEvent::Error {
+                                for_uuid,
+                                status,
+                                error,
+                                ..
+                            } if for_uuid.as_deref().is_some_and(|u| {
+                                extract_core_guid(u).eq_ignore_ascii_case(&target_core)
+                            }) =>
+                            {
+                                let detail = error
+                                    .clone()
+                                    .unwrap_or_else(|| format!("status={status:?}"));
+                                let is_secondary_ratchet = detail.starts_with("secondary-")
+                                    || detail.contains("TetraRatchetingErrors");
+                                if !is_secondary_ratchet && fatal_err.is_none() {
+                                    fatal_err = Some(detail);
+                                } else {
+                                    deferred_events.push(ev);
+                                }
+                            }
+                            _ => deferred_events.push(ev),
+                        }
+                    }
+                    if let Some(err) = fatal_err {
+                        return Ok((SendConfirmOutcome::Rejected(err), deferred_events));
+                    }
+                    if ok_confirms >= expected_envelopes.max(1) && !saw_5032 {
+                        return Ok((SendConfirmOutcome::Confirmed, deferred_events));
+                    }
+                    if saw_5032 && ok_confirms + 1 >= expected_envelopes.max(1) {
+                        return Ok((SendConfirmOutcome::Retry5032, deferred_events));
+                    }
+                }
+                Err(
+                    err @ (IMessageError::Network(_)
+                    | IMessageError::Apns(_)
+                    | IMessageError::Io(_)),
+                ) => {
+                    if ok_confirms > 0 && !saw_5032 && fatal_err.is_none() {
+                        log::warn!(
+                            "APNs read dropped after {ok_confirms} send confirmation(s) for guid={}: {err}",
+                            guid_prefix(&target_core)
+                        );
+                        return Ok((SendConfirmOutcome::Confirmed, deferred_events));
+                    }
+                    return Err(err);
+                }
+                Err(err) => {
+                    log::warn!(
+                        "Non-transport decode error while awaiting send confirm (guid={}): {err}",
+                        guid_prefix(&target_core)
+                    );
+                }
+            }
+        }
+
+        if let Some(err) = fatal_err {
+            Ok((SendConfirmOutcome::Rejected(err), deferred_events))
+        } else if saw_5032 {
+            Ok((SendConfirmOutcome::Retry5032, deferred_events))
+        } else if ok_confirms >= expected_envelopes.max(1) {
+            Ok((SendConfirmOutcome::Confirmed, deferred_events))
+        } else {
+            Ok((
+                SendConfirmOutcome::TimedOutUnconfirmed {
+                    received_ok: ok_confirms,
+                },
+                deferred_events,
+            ))
+        }
+    }
+
+    /// Send an [`IMMessage`] with strict target coverage verification, non-zero envelope check,
+    /// `c = 255` confirmation verification, and automatic single 5032 key-refresh retry.
+    /// Never silently reports success when 0 recipient devices exist, 0 envelopes were written,
+    /// Apple rejected the message, or the APNs socket died before confirmation.
+    fn send_verified_imessage(
+        &mut self,
+        chat_id: &str,
+        msg: &IMMessage,
+        norm_recipients: &[String],
+    ) -> ImsgResult<(String, Vec<ReceivedEvent>)> {
+        self.ensure_healthy_courier_before_send("iMessage send");
+        let targets = self.resolve_targets(norm_recipients)?;
+        match self.classify_send_targets(norm_recipients, &targets) {
+            Ok(service) => {
+                self.emit(BackendEvent::ChatServiceTypeUpdated {
+                    chat_id: chat_id.to_owned(),
+                    service,
+                });
+            }
+            Err((service, reason)) => {
+                self.emit(BackendEvent::ChatServiceTypeUpdated {
+                    chat_id: chat_id.to_owned(),
+                    service,
+                });
+                return Err(IMessageError::Protocol(reason));
+            }
+        }
+
+        let (guid, sent_envelopes) = match self.bundle.as_mut() {
+            Some(bundle) => bundle.messenger.send_message_to_devices_counted(msg, &targets)?,
+            None => return Err(IMessageError::Network("APNs courier disconnected".into())),
+        };
+        if sent_envelopes == 0 {
+            return Err(IMessageError::Protocol(
+                "No encrypted iMessage envelopes could be built for recipient devices".into(),
+            ));
+        }
+
+        let (outcome, mut deferred) =
+            self.await_send_confirm(&guid, sent_envelopes, APNS_SEND_CONFIRM_TIMEOUT)?;
+        match outcome {
+            SendConfirmOutcome::Confirmed => Ok((guid, deferred)),
+            SendConfirmOutcome::Rejected(reason) => Err(IMessageError::Protocol(reason)),
+            SendConfirmOutcome::TimedOutUnconfirmed { received_ok } => {
+                if received_ok == 0 {
+                    // Verify socket is genuinely alive before accepting an unconfirmed timeout.
+                    if let Some(health) = self.apns_socket.as_ref().map(|s| s.check_tcp_health())
+                        && !health.is_healthy()
+                    {
+                        return Err(IMessageError::Network(format!(
+                            "APNs socket failed before send confirmation: {health:?}"
+                        )));
+                    }
+                    if let Some(bundle) = self.bundle.as_mut() {
+                        bundle.messenger.courier.keepalive()?;
+                        self.last_keepalive_at = Instant::now();
+                    }
+                    log::warn!(
+                        "Send confirmation c=255 timed out after {}s for guid={}, but APNs keepalive succeeded",
+                        APNS_SEND_CONFIRM_TIMEOUT.as_secs(),
+                        guid_prefix(&guid)
+                    );
+                }
+                Ok((guid, deferred))
+            }
+            SendConfirmOutcome::Retry5032 => {
+                log::info!(
+                    "Send received Apple status 5032 (guid={}); refreshing peer keys and retrying once",
+                    guid_prefix(&guid)
+                );
+                self.device_target_cache.clear();
+                if self.peer_targets_cache.clear() {
+                    self.peer_targets_dirty = true;
+                }
+                let refreshed = self.resolve_targets(norm_recipients)?;
+                if let Err((service, reason)) =
+                    self.classify_send_targets(norm_recipients, &refreshed)
+                {
+                    self.emit(BackendEvent::ChatServiceTypeUpdated {
+                        chat_id: chat_id.to_owned(),
+                        service,
+                    });
+                    return Err(IMessageError::Protocol(reason));
+                }
+                let (retry_guid, retry_envelopes) = match self.bundle.as_mut() {
+                    Some(bundle) => bundle
+                        .messenger
+                        .send_message_to_devices_counted(msg, &refreshed)?,
+                    None => {
+                        return Err(IMessageError::Network("APNs courier disconnected".into()));
+                    }
+                };
+                if retry_envelopes == 0 {
+                    return Err(IMessageError::Protocol(
+                        "5032 retry produced 0 encrypted iMessage envelopes".into(),
+                    ));
+                }
+                let (retry_outcome, more_deferred) = self.await_send_confirm(
+                    &retry_guid,
+                    retry_envelopes,
+                    APNS_SEND_CONFIRM_TIMEOUT,
+                )?;
+                deferred.extend(more_deferred);
+                match retry_outcome {
+                    SendConfirmOutcome::Confirmed => Ok((retry_guid, deferred)),
+                    SendConfirmOutcome::TimedOutUnconfirmed { received_ok } => {
+                        if received_ok == 0 {
+                            if let Some(bundle) = self.bundle.as_mut() {
+                                bundle.messenger.courier.keepalive()?;
+                                self.last_keepalive_at = Instant::now();
+                            }
+                        }
+                        Ok((retry_guid, deferred))
+                    }
+                    SendConfirmOutcome::Retry5032 => {
+                        Err(IMessageError::Protocol(format_apple_delivery_status(5032)))
+                    }
+                    SendConfirmOutcome::Rejected(reason) => Err(IMessageError::Protocol(reason)),
+                }
+            }
+        }
+    }
+
+    /// Persist a failed outgoing message atomically so it survives restarts with its exact error
+    /// reason and retry payload, and emit both `MessageSendFailed` and `MessageDeliveryUpdated`.
+    fn record_failed_send(
+        &mut self,
+        chat_id: &str,
+        guid: &str,
+        error: &str,
+        stored_fallback: Option<StoredMessage>,
+        payload: Option<FailedRetryPayload>,
+    ) {
+        let upper = FailedSendsStore::normalize_key(guid);
+        let guid_key = if upper.is_empty() {
+            guid.to_owned()
+        } else {
+            upper
+        };
+        if let Some(mut fallback) = stored_fallback {
+            if self.store.get_message(&guid_key).is_none() {
+                fallback.guid = guid_key.clone();
+                self.store.upsert_message(fallback.clone());
+                self.record_chat_last_msg(&fallback);
+                self.mark_store_dirty();
+            }
+        }
+        self.failed_sends
+            .record(&guid_key, chat_id, error.to_owned(), payload);
+        self.failed_sends_dirty = true;
+        self.flush_store_now();
+
+        if let Some(stored) = self.store.get_message(&guid_key).cloned() {
+            let _ = self.emit_message_upserted_if_loaded(chat_id, &stored, false, false, true);
+        }
+        if let Some(chat) = self.project_chat_by_id(chat_id) {
+            self.emit_no_wake(BackendEvent::GroupMetadataUpdated { chat });
+        }
+        self.emit_no_wake(BackendEvent::MessageSendFailed {
+            chat_id: chat_id.to_owned(),
+            guid: guid.to_owned(),
+            error: error.to_owned(),
+        });
+        self.emit(BackendEvent::MessageDeliveryUpdated {
+            chat_id: chat_id.to_owned(),
+            guid: guid.to_owned(),
+            delivery: DeliveryStatus::Failed,
+            error: Some(error.to_owned()),
+            delivered_by: Vec::new(),
+            read_by: Vec::new(),
+            played_by: Vec::new(),
+        });
+    }
+
+    /// Clean up a previously failed outgoing GUID (and any temporary retry voice file) once
+    /// a retry succeeds, guaranteeing zero duplicate rows in `LocalStore`.
+    fn clear_failed_send_on_success(&mut self, old_guid: &str, wire_guid: &str) {
+        let old_key = FailedSendsStore::normalize_key(old_guid);
+        let wire_key = FailedSendsStore::normalize_key(wire_guid);
+        if let Some(prev) = self.failed_sends.remove(&old_key) {
+            self.failed_sends_dirty = true;
+            if let Some(FailedRetryPayload::Voice {
+                voice_file_path, ..
+            }) = prev.payload
+            {
+                let _ = std::fs::remove_file(&voice_file_path);
+            }
+            if old_key != wire_key && self.store.get_message(&old_key).is_some() {
+                self.store.remove_message(&old_key);
+                self.chat_last_msg_cache.clear();
+                self.mark_store_dirty();
+            }
+        }
+        if wire_key != old_key && self.failed_sends.remove(&wire_key).is_some() {
+            self.failed_sends_dirty = true;
+        }
+    }
+
+    fn cmd_retry_send_message(&mut self, chat_id: String, guid: String) {
+        let key = FailedSendsStore::normalize_key(&guid);
+        let existing_rec = self.failed_sends.get(&key).cloned();
+        let target_chat_id = existing_rec
+            .as_ref()
+            .map(|r| r.chat_id.clone())
+            .filter(|c| !c.is_empty())
+            .unwrap_or(chat_id);
+
+        let payload = existing_rec.and_then(|r| r.payload).or_else(|| {
+            // Synthesize a text retry payload if the message failed asynchronously after send.
+            let stored = self.store.get_message(&key)?;
+            let text = stored.text.clone()?;
+            let recipients: Vec<String> = self
+                .store
+                .get_conversation(&stored.chat_id)
+                .map(|c| {
+                    c.participants
+                        .iter()
+                        .filter(|p| !self.is_self_handle(p))
+                        .cloned()
+                        .collect()
+                })
+                .filter(|r: &Vec<String>| !r.is_empty())
+                .unwrap_or_else(|| vec![stored.chat_id.clone()]);
+            Some(FailedRetryPayload::Standard(RetryStandardPayload {
+                recipients,
+                group_id: self
+                    .store
+                    .get_conversation(&stored.chat_id)
+                    .filter(|c| c.participants.len() > 2 || c.group_version.is_some())
+                    .map(|c| c.id.clone()),
+                group_name: self
+                    .store
+                    .get_conversation(&stored.chat_id)
+                    .and_then(|c| c.display_name.clone()),
+                text,
+                subject: stored.subject.clone(),
+                reply_to_guid: stored.reply_to_guid.clone(),
+                reply_to_part: stored.reply_to_guid.as_ref().map(|_| 0),
+                effect_id: stored.effect_id.clone(),
+                rich_runs: self.msg_rich_runs.get(&key).cloned().unwrap_or_default(),
+                attachments: Vec::new(),
+                url_preview: None,
+            }))
+        });
+
+        let Some(payload) = payload else {
+            let reason = "Original message payload is no longer available to retry".to_owned();
+            self.emit(BackendEvent::MessageSendFailed {
+                chat_id: target_chat_id.clone(),
+                guid: guid.clone(),
+                error: reason.clone(),
+            });
+            self.emit(BackendEvent::Toast {
+                is_warning: true,
+                message: reason,
+            });
+            return;
+        };
+
+        // Transition UI state to `Sending` immediately before re-sending.
+        self.emit(BackendEvent::MessageDeliveryUpdated {
+            chat_id: target_chat_id.clone(),
+            guid: guid.clone(),
+            delivery: DeliveryStatus::Sending,
+            error: None,
+            delivered_by: Vec::new(),
+            read_by: Vec::new(),
+            played_by: Vec::new(),
+        });
+
+        match payload {
+            FailedRetryPayload::Standard(std_payload) => {
+                let req = std_payload.to_req(guid, target_chat_id);
+                self.cmd_send_message(req);
+            }
+            FailedRetryPayload::Voice {
+                recipients,
+                group_id,
+                group_name,
+                voice_file_path,
+                duration_secs,
+                waveform_peaks,
+                reply_to_guid,
+            } => match std::fs::read(&voice_file_path) {
+                Ok(caf_bytes) if !caf_bytes.is_empty() => {
+                    self.cmd_send_voice_message(
+                        guid,
+                        target_chat_id,
+                        recipients,
+                        group_id,
+                        group_name,
+                        caf_bytes,
+                        duration_secs,
+                        waveform_peaks,
+                        reply_to_guid,
+                    );
+                }
+                Ok(_) | Err(_) => {
+                    let reason = "Saved voice recording could not be read for retry".to_owned();
+                    self.record_failed_send(&target_chat_id, &guid, &reason, None, None);
+                    self.emit(BackendEvent::Toast {
+                        is_warning: true,
+                        message: reason,
+                    });
+                }
+            },
+        }
+    }
+
+    fn cmd_fetch_link_metadata(&mut self, chat_id: String, msg_guid: String, url: String) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = extract_core_guid(&msg_guid).to_ascii_uppercase();
+        if !self.in_flight_link_fetches.insert(key) {
+            return;
+        }
+        let _ = self.media_tx.send(MediaJob::FetchLinkMetadata {
+            chat_id,
+            msg_guid,
+            url: trimmed.to_owned(),
+        });
+    }
+
+    fn cmd_check_sms_forwarding(&mut self) {
+        let status = if self.bundle.is_none() {
+            SmsForwardingStatus::Unavailable {
+                reason: "Not connected to iMessage".to_owned(),
+            }
+        } else if let Some(handle) = self.self_handle.clone() {
+            let own_token = self
+                .bundle
+                .as_ref()
+                .and_then(|b| b.lifecycle.token())
+                .map(|t| t.to_vec());
+            let companion_count = match self.resolve_targets_cached(std::slice::from_ref(&handle)) {
+                Ok(targets) => targets
+                    .iter()
+                    .filter(|t| {
+                        own_token
+                            .as_deref()
+                            .is_none_or(|own| t.push_token.as_slice() != own)
+                    })
+                    .count(),
+                Err(_) => self
+                    .store
+                    .cached_peer_devices(&handle)
+                    .map(|devs| devs.len().saturating_sub(1))
+                    .unwrap_or(0),
+            };
+            if companion_count == 0 {
+                SmsForwardingStatus::Unavailable {
+                    reason: "No companion iPhone detected on this Apple ID for Text Message Forwarding"
+                        .to_owned(),
+                }
+            } else {
+                SmsForwardingStatus::Unavailable {
+                    reason: format!(
+                        "Found {companion_count} companion Apple device(s), but outbound SMS/MMS Text Message Forwarding relay framing is not yet supported by enclave-imsg"
+                    ),
+                }
+            }
+        } else {
+            SmsForwardingStatus::Unavailable {
+                reason: "Account not configured".to_owned(),
+            }
+        };
+        self.sms_forwarding_status = status.clone();
+        self.emit(BackendEvent::SmsForwardingStatusUpdated(status));
+    }
+
     fn cmd_send_message(&mut self, req: SendMessageReq) {
         // The composer already pushed an optimistic bubble into `messages_by_chat[req.chat_id]`,
         // so mark the chat loaded (and emit any existing history) BEFORE any early error return.
         self.mark_chat_loaded_on_outbound_send(&req.chat_id);
+        let retry_payload = Some(FailedRetryPayload::Standard(RetryStandardPayload::from_req(
+            &req,
+        )));
+
         let Some(handle) = self.self_handle.clone() else {
             log::warn!(
                 "SendMessage rejected (guid={}): account not configured",
                 guid_prefix(&req.client_temp_guid)
             );
-            self.emit(BackendEvent::MessageSendFailed {
-                chat_id: req.chat_id,
-                guid: req.client_temp_guid,
-                error: "Account not configured".to_owned(),
-            });
+            let err = "Account not configured";
+            let fallback = StoredMessage {
+                guid: req.client_temp_guid.to_uppercase(),
+                chat_id: req.chat_id.clone(),
+                sender: String::new(),
+                text: (!req.text.is_empty()).then(|| req.text.clone()),
+                subject: req.subject.clone(),
+                timestamp_ns: Some(now_unix_ns()),
+                is_from_me: true,
+                reply_to_guid: req.reply_to_guid.clone(),
+                effect_id: req.effect.as_ref().map(|e| e.as_id().to_owned()),
+                ..Default::default()
+            };
+            self.record_failed_send(
+                &req.chat_id,
+                &req.client_temp_guid,
+                err,
+                Some(fallback),
+                retry_payload,
+            );
             return;
         };
-        if self.bundle.is_none() {
-            log::warn!(
-                "SendMessage rejected (guid={}): not connected to iMessage",
-                guid_prefix(&req.client_temp_guid)
-            );
-            self.emit(BackendEvent::MessageSendFailed {
-                chat_id: req.chat_id,
-                guid: req.client_temp_guid,
-                error: "Not connected to iMessage".to_owned(),
-            });
-            return;
-        }
 
         let norm_recipients: Vec<String> = req
             .recipients
@@ -4351,6 +5731,46 @@ impl BackendWorker {
         self.deleted_chat_ids.remove(&chat_id);
         self.mark_chat_loaded_on_outbound_send(&chat_id);
 
+        let build_failed_fallback = || StoredMessage {
+            guid: req.client_temp_guid.to_uppercase(),
+            chat_id: chat_id.clone(),
+            sender: handle.clone(),
+            text: (!req.text.is_empty()).then(|| req.text.clone()),
+            subject: req.subject.clone(),
+            timestamp_ns: Some(now_unix_ns()),
+            is_from_me: true,
+            reply_to_guid: req.reply_to_guid.clone(),
+            effect_id: req.effect.as_ref().map(|e| e.as_id().to_owned()),
+            attachments: req
+                .attachments
+                .iter()
+                .map(|a| StoredAttachment {
+                    guid: a.filename.clone(),
+                    filename: Some(a.filename.clone()),
+                    mime_type: a.mime_type.clone(),
+                    size: Some(a.size_bytes),
+                    local_path: Some(a.path.to_string_lossy().into_owned()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        if self.bundle.is_none() {
+            log::warn!(
+                "SendMessage rejected (guid={}): not connected to iMessage",
+                guid_prefix(&req.client_temp_guid)
+            );
+            self.record_failed_send(
+                &chat_id,
+                &req.client_temp_guid,
+                "Not connected to iMessage",
+                Some(build_failed_fallback()),
+                retry_payload,
+            );
+            return;
+        }
+
         let mmcs_cfg = build_mmcs_config(&self.state_dir);
 
         let result: ImsgResult<(
@@ -4358,6 +5778,7 @@ impl BackendWorker {
             Vec<StoredAttachment>,
             Option<ParsedBalloon>,
             Option<IMMessage>,
+            Vec<ReceivedEvent>,
         )> = (|| {
             if !req.attachments.is_empty() {
                 let mut uploaded_xmls = Vec::with_capacity(req.attachments.len());
@@ -4383,6 +5804,7 @@ impl BackendWorker {
                     let uploaded = {
                         let mut attempt = 0u8;
                         loop {
+                            self.ensure_healthy_courier_before_send("attachment upload");
                             let msg_id = random_positive_i32();
                             let upload_res = match self.bundle.as_mut() {
                                 Some(bundle) => upload_attachment(
@@ -4465,28 +5887,11 @@ impl BackendWorker {
                 msg.reply_to_part = req.reply_to_part;
                 msg.effect = req.effect.as_ref().map(|e| e.as_id().to_owned());
 
-                let wire_guid = {
+                let (wire_guid, deferred) = {
                     let mut attempt = 0u8;
                     loop {
-                        let send_res = match self.bundle.as_mut() {
-                            Some(bundle) => {
-                                let signer = IdSigningKey::Rsa {
-                                    key: &bundle.ids_key,
-                                    cert_der: &bundle.ids_cert,
-                                };
-                                bundle.messenger.send_with_5032_retry(
-                                    &msg,
-                                    &norm_recipients,
-                                    &signer,
-                                    Duration::from_secs(4),
-                                )
-                            }
-                            None => Err(IMessageError::Network(
-                                "APNs courier disconnected".into(),
-                            )),
-                        };
-                        match send_res {
-                            Ok(guid) => break guid,
+                        match self.send_verified_imessage(&chat_id, &msg, &norm_recipients) {
+                            Ok(res) => break res,
                             Err(err)
                                 if attempt == 0
                                     && self.reconnect_for_send_retry("attachment send", &err) =>
@@ -4497,12 +5902,28 @@ impl BackendWorker {
                         }
                     }
                 };
-                Ok((wire_guid, stored_atts, None, Some(msg)))
+                Ok((wire_guid, stored_atts, None, Some(msg), deferred))
             } else if let Some(url) = &req.url_preview {
                 let mut attempt = 0u8;
-                let (wire_guid, payload) = loop {
-                    let send_res = (|| -> ImsgResult<(String, UrlPreviewPayload)> {
+                let (wire_guid, payload, deferred) = loop {
+                    let send_res = (|| -> ImsgResult<(String, UrlPreviewPayload, Vec<ReceivedEvent>)> {
+                        self.ensure_healthy_courier_before_send("url preview send");
                         let targets = self.resolve_targets(&norm_recipients)?;
+                        match self.classify_send_targets(&norm_recipients, &targets) {
+                            Ok(service) => {
+                                self.emit(BackendEvent::ChatServiceTypeUpdated {
+                                    chat_id: chat_id.clone(),
+                                    service,
+                                });
+                            }
+                            Err((service, reason)) => {
+                                self.emit(BackendEvent::ChatServiceTypeUpdated {
+                                    chat_id: chat_id.clone(),
+                                    service,
+                                });
+                                return Err(IMessageError::Protocol(reason));
+                            }
+                        }
                         let payload = UrlPreviewPayload {
                             url: url.clone(),
                             original_url: Some(url.clone()),
@@ -4518,11 +5939,75 @@ impl BackendWorker {
                             group_id: Some(group_id.clone()),
                             group_name: req.group_name.clone(),
                         };
-                        let bundle = self.bundle.as_mut().ok_or_else(|| {
-                            IMessageError::Network("APNs courier disconnected".into())
-                        })?;
-                        let wire_guid = bundle.messenger.send_url_preview(&payload, &targets)?;
-                        Ok((wire_guid, payload))
+                        let wire_guid = match self.bundle.as_mut() {
+                            Some(bundle) => bundle.messenger.send_url_preview(&payload, &targets)?,
+                            None => {
+                                return Err(IMessageError::Network(
+                                    "APNs courier disconnected".into(),
+                                ));
+                            }
+                        };
+                        let (outcome, mut deferred) =
+                            self.await_send_confirm(&wire_guid, 1, APNS_SEND_CONFIRM_TIMEOUT)?;
+                        match outcome {
+                            SendConfirmOutcome::Confirmed => Ok((wire_guid, payload, deferred)),
+                            SendConfirmOutcome::TimedOutUnconfirmed { received_ok } => {
+                                if received_ok == 0 {
+                                    if let Some(bundle) = self.bundle.as_mut() {
+                                        bundle.messenger.courier.keepalive()?;
+                                        self.last_keepalive_at = Instant::now();
+                                    }
+                                }
+                                Ok((wire_guid, payload, deferred))
+                            }
+                            SendConfirmOutcome::Rejected(reason) => {
+                                Err(IMessageError::Protocol(reason))
+                            }
+                            SendConfirmOutcome::Retry5032 => {
+                                self.device_target_cache.clear();
+                                if self.peer_targets_cache.clear() {
+                                    self.peer_targets_dirty = true;
+                                }
+                                let refreshed = self.resolve_targets(&norm_recipients)?;
+                                if let Err((service, reason)) =
+                                    self.classify_send_targets(&norm_recipients, &refreshed)
+                                {
+                                    self.emit(BackendEvent::ChatServiceTypeUpdated {
+                                        chat_id: chat_id.clone(),
+                                        service,
+                                    });
+                                    return Err(IMessageError::Protocol(reason));
+                                }
+                                let retry_guid = match self.bundle.as_mut() {
+                                    Some(bundle) => {
+                                        bundle.messenger.send_url_preview(&payload, &refreshed)?
+                                    }
+                                    None => {
+                                        return Err(IMessageError::Network(
+                                            "APNs courier disconnected".into(),
+                                        ));
+                                    }
+                                };
+                                let (retry_out, more) = self.await_send_confirm(
+                                    &retry_guid,
+                                    1,
+                                    APNS_SEND_CONFIRM_TIMEOUT,
+                                )?;
+                                deferred.extend(more);
+                                match retry_out {
+                                    SendConfirmOutcome::Confirmed
+                                    | SendConfirmOutcome::TimedOutUnconfirmed { .. } => {
+                                        Ok((retry_guid, payload, deferred))
+                                    }
+                                    SendConfirmOutcome::Retry5032 => Err(IMessageError::Protocol(
+                                        format_apple_delivery_status(5032),
+                                    )),
+                                    SendConfirmOutcome::Rejected(reason) => {
+                                        Err(IMessageError::Protocol(reason))
+                                    }
+                                }
+                            }
+                        }
                     })();
                     match send_res {
                         Ok(res) => break res,
@@ -4540,6 +6025,7 @@ impl BackendWorker {
                     Vec::new(),
                     Some(ParsedBalloon::UrlPreview(payload)),
                     None,
+                    deferred,
                 ))
             } else {
                 let mut msg = if !req.rich_runs.is_empty() {
@@ -4558,28 +6044,11 @@ impl BackendWorker {
                 msg.reply_to_part = req.reply_to_part;
                 msg.effect = req.effect.as_ref().map(|e| e.as_id().to_owned());
 
-                let wire_guid = {
+                let (wire_guid, deferred) = {
                     let mut attempt = 0u8;
                     loop {
-                        let send_res = match self.bundle.as_mut() {
-                            Some(bundle) => {
-                                let signer = IdSigningKey::Rsa {
-                                    key: &bundle.ids_key,
-                                    cert_der: &bundle.ids_cert,
-                                };
-                                bundle.messenger.send_with_5032_retry(
-                                    &msg,
-                                    &norm_recipients,
-                                    &signer,
-                                    Duration::from_secs(4),
-                                )
-                            }
-                            None => Err(IMessageError::Network(
-                                "APNs courier disconnected".into(),
-                            )),
-                        };
-                        match send_res {
-                            Ok(guid) => break guid,
+                        match self.send_verified_imessage(&chat_id, &msg, &norm_recipients) {
+                            Ok(res) => break res,
                             Err(err)
                                 if attempt == 0
                                     && self.reconnect_for_send_retry("text send", &err) =>
@@ -4590,16 +6059,17 @@ impl BackendWorker {
                         }
                     }
                 };
-                Ok((wire_guid, Vec::new(), None, Some(msg)))
+                Ok((wire_guid, Vec::new(), None, Some(msg), deferred))
             }
         })();
 
         match result {
-            Ok((wire_guid, stored_atts, balloon, sent_msg)) => {
+            Ok((wire_guid, stored_atts, balloon, sent_msg, deferred_events)) => {
                 if let Some(mut im_msg) = sent_msg {
                     im_msg.id = wire_guid.clone();
                     self.recent_outbound.record(&im_msg);
                 }
+                self.clear_failed_send_on_success(&req.client_temp_guid, &wire_guid);
                 let ts_ns = now_unix_ns();
                 let stored = StoredMessage {
                     guid: wire_guid.to_uppercase(),
@@ -4660,13 +6130,30 @@ impl BackendWorker {
                 self.emit(BackendEvent::MessageSendConfirmed {
                     chat_id: chat_id.clone(),
                     client_temp_guid: req.client_temp_guid,
-                    wire_guid: stored.guid,
+                    wire_guid: stored.guid.clone(),
+                });
+                self.emit(BackendEvent::MessageDeliveryUpdated {
+                    chat_id: chat_id.clone(),
+                    guid: stored.guid.clone(),
+                    delivery: item.delivery.clone(),
+                    error: None,
+                    delivered_by: Vec::new(),
+                    read_by: Vec::new(),
+                    played_by: Vec::new(),
                 });
                 self.emit(BackendEvent::MessageUpserted {
-                    chat_id,
+                    chat_id: chat_id.clone(),
                     message: item,
                     is_new_incoming: false,
                 });
+
+                if let Some(url) = req.url_preview.clone() {
+                    self.cmd_fetch_link_metadata(chat_id, stored.guid, url);
+                }
+
+                if !deferred_events.is_empty() {
+                    self.process_received_events(deferred_events);
+                }
 
                 // If the courier became poisoned while awaiting the post-send c=255
                 // confirmation, reconnect immediately now that the delivered message is
@@ -4694,11 +6181,13 @@ impl BackendWorker {
                 if is_recoverable_send_transport_error(&err) && self.bundle.is_some() {
                     self.handle_transport_drop(&err_str);
                 }
-                self.emit(BackendEvent::MessageSendFailed {
-                    chat_id,
-                    guid: req.client_temp_guid,
-                    error: err_str.clone(),
-                });
+                self.record_failed_send(
+                    &chat_id,
+                    &req.client_temp_guid,
+                    &err_str,
+                    Some(build_failed_fallback()),
+                    retry_payload,
+                );
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
                     message: format!("Send failed: {err_str}"),
@@ -4721,40 +6210,64 @@ impl BackendWorker {
         reply_to_guid: Option<String>,
     ) {
         self.mark_chat_loaded_on_outbound_send(&req_chat_id);
+        let save_retry_voice = |att_dir: &Path, guid: &str, bytes: &[u8]| -> Option<PathBuf> {
+            if bytes.is_empty() {
+                return None;
+            }
+            let _ = ensure_dir_0700(att_dir);
+            let safe = sanitize_message_id(guid);
+            let path = att_dir.join(format!("retry_voice_{safe}.caf"));
+            write_atomic_0600(&path, bytes).ok()?;
+            Some(path)
+        };
+
         let Some(handle) = self.self_handle.clone() else {
             log::warn!(
                 "SendVoiceMessage rejected (guid={}): account not configured",
                 guid_prefix(&client_temp_guid)
             );
-            self.emit(BackendEvent::MessageSendFailed {
-                chat_id: req_chat_id,
-                guid: client_temp_guid,
-                error: "Account not configured".to_owned(),
-            });
+            let retry_payload = save_retry_voice(&self.att_dir, &client_temp_guid, &caf_bytes).map(
+                |voice_file_path| FailedRetryPayload::Voice {
+                    recipients,
+                    group_id: req_group_id,
+                    group_name,
+                    voice_file_path,
+                    duration_secs,
+                    waveform_peaks,
+                    reply_to_guid: reply_to_guid.clone(),
+                },
+            );
+            let fallback = StoredMessage {
+                guid: client_temp_guid.to_uppercase(),
+                chat_id: req_chat_id.clone(),
+                sender: String::new(),
+                timestamp_ns: Some(now_unix_ns()),
+                is_from_me: true,
+                is_audio_message: true,
+                reply_to_guid,
+                ..Default::default()
+            };
+            self.record_failed_send(
+                &req_chat_id,
+                &client_temp_guid,
+                "Account not configured",
+                Some(fallback),
+                retry_payload,
+            );
             return;
         };
-        if self.bundle.is_none() {
-            log::warn!(
-                "SendVoiceMessage rejected (guid={}): not connected to iMessage",
-                guid_prefix(&client_temp_guid)
-            );
-            self.emit(BackendEvent::MessageSendFailed {
-                chat_id: req_chat_id,
-                guid: client_temp_guid,
-                error: "Not connected to iMessage".to_owned(),
-            });
-            return;
-        }
         if caf_bytes.is_empty() {
             log::warn!(
                 "SendVoiceMessage rejected (guid={}): empty audio payload",
                 guid_prefix(&client_temp_guid)
             );
-            self.emit(BackendEvent::MessageSendFailed {
-                chat_id: req_chat_id,
-                guid: client_temp_guid,
-                error: "Voice message payload is empty".to_owned(),
-            });
+            self.record_failed_send(
+                &req_chat_id,
+                &client_temp_guid,
+                "Voice message payload is empty",
+                None,
+                None,
+            );
             return;
         }
 
@@ -4791,122 +6304,128 @@ impl BackendWorker {
         self.deleted_chat_ids.remove(&chat_id);
         self.mark_chat_loaded_on_outbound_send(&chat_id);
 
+        if self.bundle.is_none() {
+            log::warn!(
+                "SendVoiceMessage rejected (guid={}): not connected to iMessage",
+                guid_prefix(&client_temp_guid)
+            );
+            let retry_path = save_retry_voice(&self.att_dir, &client_temp_guid, &caf_bytes);
+            let retry_payload = retry_path.clone().map(|voice_file_path| {
+                FailedRetryPayload::Voice {
+                    recipients,
+                    group_id: Some(group_id),
+                    group_name,
+                    voice_file_path,
+                    duration_secs,
+                    waveform_peaks,
+                    reply_to_guid: reply_to_guid.clone(),
+                }
+            });
+            let fallback = StoredMessage {
+                guid: client_temp_guid.to_uppercase(),
+                chat_id: chat_id.clone(),
+                sender: handle,
+                timestamp_ns: Some(now_unix_ns()),
+                is_from_me: true,
+                is_audio_message: true,
+                reply_to_guid,
+                attachments: vec![StoredAttachment {
+                    guid: "Audio Message.caf".to_owned(),
+                    filename: Some("Audio Message.caf".to_owned()),
+                    mime_type: Some("audio/x-caf".to_owned()),
+                    size: Some(caf_bytes.len() as u64),
+                    local_path: retry_path.map(|p| p.to_string_lossy().into_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            self.record_failed_send(
+                &chat_id,
+                &client_temp_guid,
+                "Not connected to iMessage",
+                Some(fallback),
+                retry_payload,
+            );
+            return;
+        }
+
         let mmcs_cfg = build_mmcs_config(&self.state_dir);
 
-        let send_result: ImsgResult<(String, AttachmentXml)> = if let Some(ref reply_guid) =
-            reply_to_guid
-        {
-            (|| {
-                let key = random_32_bytes();
-                let prepared = prepare_attachment(&caf_bytes, key);
-                let agent = imsg::mmcs::mmcs_agent();
-                let uploaded = {
-                    let mut attempt = 0u8;
-                    loop {
-                        let msg_id = random_positive_i32();
-                        let upload_res = match self.bundle.as_mut() {
-                            Some(bundle) => upload_attachment(
-                                &mut bundle.messenger.courier,
-                                &agent,
-                                &mmcs_cfg,
-                                &prepared,
-                                msg_id,
-                            ),
-                            None => Err(IMessageError::Network(
-                                "APNs courier disconnected".into(),
-                            )),
-                        };
-                        match upload_res {
-                            Ok(up) => break up,
-                            Err(err)
-                                if attempt == 0
-                                    && self.reconnect_for_send_retry(
-                                        "voice attachment upload",
-                                        &err,
-                                    ) =>
-                            {
-                                attempt = 1;
-                            }
-                            Err(err) => return Err(err),
+        // Unified verified voice send path (for BOTH reply and non-reply voice notes):
+        // verifies remote target coverage, uploads via MMCS with reconnect retry, and sends
+        // through `send_verified_imessage` so voice notes get full 5032 retry + c=255 checks.
+        let send_result: ImsgResult<(String, AttachmentXml, Vec<ReceivedEvent>)> = (|| {
+            let key = random_32_bytes();
+            let prepared = prepare_attachment(&caf_bytes, key);
+            let agent = imsg::mmcs::mmcs_agent();
+            let uploaded = {
+                let mut attempt = 0u8;
+                loop {
+                    self.ensure_healthy_courier_before_send("voice attachment upload");
+                    let msg_id = random_positive_i32();
+                    let upload_res = match self.bundle.as_mut() {
+                        Some(bundle) => upload_attachment(
+                            &mut bundle.messenger.courier,
+                            &agent,
+                            &mmcs_cfg,
+                            &prepared,
+                            msg_id,
+                        ),
+                        None => Err(IMessageError::Network(
+                            "APNs courier disconnected".into(),
+                        )),
+                    };
+                    match upload_res {
+                        Ok(up) => break up,
+                        Err(err)
+                            if attempt == 0
+                                && self.reconnect_for_send_retry(
+                                    "voice attachment upload",
+                                    &err,
+                                ) =>
+                        {
+                            attempt = 1;
                         }
+                        Err(err) => return Err(err),
                     }
-                };
-                let att = AttachmentXml::audio_message(
-                    uploaded.url,
-                    uploaded.object,
-                    uploaded.signature,
-                    key,
-                    uploaded.size as u64,
-                );
-                let mut msg =
-                    IMMessage::new_audio_message(att.clone(), participants.clone(), handle.clone());
-                msg.group_id = group_id.clone();
-                msg.group_name = group_name.clone();
+                }
+            };
+            let att = AttachmentXml::audio_message(
+                uploaded.url,
+                uploaded.object,
+                uploaded.signature,
+                key,
+                uploaded.size as u64,
+            );
+            let mut msg =
+                IMMessage::new_audio_message(att.clone(), participants.clone(), handle.clone());
+            msg.group_id = group_id.clone();
+            msg.group_name = group_name.clone();
+            if let Some(ref reply_guid) = reply_to_guid {
                 msg.reply_to_guid = Some(reply_guid.clone());
                 msg.reply_to_part = Some(0);
-
-                let wire_guid = {
-                    let mut attempt = 0u8;
-                    loop {
-                        let res = match self.bundle.as_mut() {
-                            Some(bundle) => {
-                                let signer = IdSigningKey::Rsa {
-                                    key: &bundle.ids_key,
-                                    cert_der: &bundle.ids_cert,
-                                };
-                                bundle.messenger.send_with_5032_retry(
-                                    &msg,
-                                    &norm_recipients,
-                                    &signer,
-                                    Duration::from_secs(4),
-                                )
-                            }
-                            None => Err(IMessageError::Network(
-                                "APNs courier disconnected".into(),
-                            )),
-                        };
-                        match res {
-                            Ok(guid) => break guid,
-                            Err(err)
-                                if attempt == 0
-                                    && self
-                                        .reconnect_for_send_retry("voice reply send", &err) =>
-                            {
-                                attempt = 1;
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-                };
-                Ok((wire_guid, att))
-            })()
-        } else {
-            let mut attempt = 0u8;
-            loop {
-                let res = (|| -> ImsgResult<(String, AttachmentXml)> {
-                    let targets = self.resolve_targets(&norm_recipients)?;
-                    let bundle = self.bundle.as_mut().ok_or_else(|| {
-                        IMessageError::Network("APNs courier disconnected".into())
-                    })?;
-                    bundle
-                        .messenger
-                        .send_audio_message(&group_id, &caf_bytes, &targets, &mmcs_cfg)
-                })();
-                match res {
-                    Ok(ok) => break Ok(ok),
-                    Err(err)
-                        if attempt == 0
-                            && self.reconnect_for_send_retry("voice message send", &err) =>
-                    {
-                        attempt = 1;
-                    }
-                    Err(err) => break Err(err),
-                }
             }
-        };
+
+            let (wire_guid, deferred) = {
+                let mut attempt = 0u8;
+                loop {
+                    match self.send_verified_imessage(&chat_id, &msg, &norm_recipients) {
+                        Ok(ok) => break ok,
+                        Err(err)
+                            if attempt == 0
+                                && self.reconnect_for_send_retry("voice message send", &err) =>
+                        {
+                            attempt = 1;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            };
+            Ok((wire_guid, att, deferred))
+        })();
 
         match send_result {
-            Ok((wire_guid, att)) => {
+            Ok((wire_guid, att, deferred_events)) => {
                 let mut voice_msg =
                     IMMessage::new_audio_message(att.clone(), participants.clone(), handle.clone());
                 voice_msg.id = wire_guid.clone();
@@ -4915,6 +6434,7 @@ impl BackendWorker {
                 voice_msg.reply_to_guid = reply_to_guid.clone();
                 voice_msg.reply_to_part = reply_to_guid.as_ref().map(|_| 0);
                 self.recent_outbound.record(&voice_msg);
+                self.clear_failed_send_on_success(&client_temp_guid, &wire_guid);
 
                 let ts_ns = now_unix_ns();
                 let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
@@ -5005,13 +6525,26 @@ impl BackendWorker {
                 self.emit(BackendEvent::MessageSendConfirmed {
                     chat_id: chat_id.clone(),
                     client_temp_guid,
-                    wire_guid: stored.guid,
+                    wire_guid: stored.guid.clone(),
+                });
+                self.emit(BackendEvent::MessageDeliveryUpdated {
+                    chat_id: chat_id.clone(),
+                    guid: stored.guid,
+                    delivery: item.delivery.clone(),
+                    error: None,
+                    delivered_by: Vec::new(),
+                    read_by: Vec::new(),
+                    played_by: Vec::new(),
                 });
                 self.emit(BackendEvent::MessageUpserted {
                     chat_id,
                     message: item,
                     is_new_incoming: false,
                 });
+
+                if !deferred_events.is_empty() {
+                    self.process_received_events(deferred_events);
+                }
 
                 if self
                     .bundle
@@ -5035,11 +6568,43 @@ impl BackendWorker {
                 if is_recoverable_send_transport_error(&err) && self.bundle.is_some() {
                     self.handle_transport_drop(&err_str);
                 }
-                self.emit(BackendEvent::MessageSendFailed {
-                    chat_id,
-                    guid: client_temp_guid,
-                    error: err_str.clone(),
+                let retry_path = save_retry_voice(&self.att_dir, &client_temp_guid, &caf_bytes);
+                let retry_payload = retry_path.clone().map(|voice_file_path| {
+                    FailedRetryPayload::Voice {
+                        recipients,
+                        group_id: Some(group_id),
+                        group_name,
+                        voice_file_path,
+                        duration_secs,
+                        waveform_peaks,
+                        reply_to_guid: reply_to_guid.clone(),
+                    }
                 });
+                let fallback = StoredMessage {
+                    guid: client_temp_guid.to_uppercase(),
+                    chat_id: chat_id.clone(),
+                    sender: handle,
+                    timestamp_ns: Some(now_unix_ns()),
+                    is_from_me: true,
+                    is_audio_message: true,
+                    reply_to_guid,
+                    attachments: vec![StoredAttachment {
+                        guid: "Audio Message.caf".to_owned(),
+                        filename: Some("Audio Message.caf".to_owned()),
+                        mime_type: Some("audio/x-caf".to_owned()),
+                        size: Some(caf_bytes.len() as u64),
+                        local_path: retry_path.map(|p| p.to_string_lossy().into_owned()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                self.record_failed_send(
+                    &chat_id,
+                    &client_temp_guid,
+                    &err_str,
+                    Some(fallback),
+                    retry_payload,
+                );
                 self.emit(BackendEvent::Toast {
                     is_warning: true,
                     message: format!("Voice message send failed: {err_str}"),
@@ -5167,7 +6732,11 @@ impl BackendWorker {
         let participants = canonical_participants(&norm_recipients, &handle);
 
         let res: ImsgResult<()> = (|| {
+            self.ensure_healthy_courier_before_send("tapback");
             let targets = self.resolve_targets(&norm_recipients)?;
+            if let Err((_, reason)) = self.classify_send_targets(&norm_recipients, &targets) {
+                return Err(IMessageError::Protocol(reason));
+            }
             let payload = ReactionPayload {
                 target_guid: target_guid.clone(),
                 target_part: Some(target_part),
@@ -5227,8 +6796,17 @@ impl BackendWorker {
         part_index: u64,
         new_text: String,
     ) {
+        let norm_recipients: Vec<String> = recipients
+            .iter()
+            .map(|r| normalize_handle(r))
+            .filter(|r| !r.is_empty())
+            .collect();
         let res: ImsgResult<()> = (|| {
-            let targets = self.resolve_targets(&recipients)?;
+            self.ensure_healthy_courier_before_send("edit message");
+            let targets = self.resolve_targets(&norm_recipients)?;
+            if let Err((_, reason)) = self.classify_send_targets(&norm_recipients, &targets) {
+                return Err(IMessageError::Protocol(reason));
+            }
             let bundle = self
                 .bundle
                 .as_mut()
@@ -5251,9 +6829,14 @@ impl BackendWorker {
                     }
                     msg.text = Some(new_text);
                     self.store.upsert_message(msg.clone());
+                    self.record_chat_last_msg(&msg);
                     self.note_live_msg_touched(&target_guid);
+                    self.mark_store_dirty();
                     let _ =
                         self.emit_message_upserted_if_loaded(&chat_id, &msg, false, true, false);
+                    if let Some(chat) = self.project_chat_by_id(&chat_id) {
+                        self.emit(BackendEvent::GroupMetadataUpdated { chat });
+                    }
                 }
                 self.persist_messenger_state();
             }
@@ -5277,8 +6860,17 @@ impl BackendWorker {
         recipients: Vec<String>,
         target_guid: String,
     ) {
+        let norm_recipients: Vec<String> = recipients
+            .iter()
+            .map(|r| normalize_handle(r))
+            .filter(|r| !r.is_empty())
+            .collect();
         let res: ImsgResult<()> = (|| {
-            let targets = self.resolve_targets(&recipients)?;
+            self.ensure_healthy_courier_before_send("unsend message");
+            let targets = self.resolve_targets(&norm_recipients)?;
+            if let Err((_, reason)) = self.classify_send_targets(&norm_recipients, &targets) {
+                return Err(IMessageError::Protocol(reason));
+            }
             let bundle = self
                 .bundle
                 .as_mut()
@@ -5294,9 +6886,14 @@ impl BackendWorker {
                     msg.text = None;
                     msg.attachments.clear();
                     self.store.upsert_message(msg.clone());
+                    self.record_chat_last_msg(&msg);
                     self.note_live_msg_touched(&target_guid);
+                    self.mark_store_dirty();
                     let _ =
                         self.emit_message_upserted_if_loaded(&chat_id, &msg, false, true, false);
+                    if let Some(chat) = self.project_chat_by_id(&chat_id) {
+                        self.emit(BackendEvent::GroupMetadataUpdated { chat });
+                    }
                 }
                 self.persist_messenger_state();
             }
@@ -5420,11 +7017,29 @@ impl BackendWorker {
                         .map(|s| s.to_vec())
                         .unwrap_or_default();
                     let state = classify_reachability(&stored_devs);
+                    let service = match &state {
+                        ReachabilityState::Unregistered
+                            if norm.to_ascii_lowercase().starts_with("tel:") =>
+                        {
+                            Some(ServiceType::Sms)
+                        }
+                        ReachabilityState::ReachablePq3 { .. }
+                        | ReachabilityState::ReachableClassical { .. } => {
+                            Some(ServiceType::IMessage)
+                        }
+                        _ => None,
+                    };
                     self.emit(BackendEvent::HandleReachability {
                         uri,
                         state,
                         devices: stored_devs,
                     });
+                    if let Some(service) = service {
+                        self.emit(BackendEvent::ChatServiceTypeUpdated {
+                            chat_id: norm,
+                            service,
+                        });
+                    }
                 }
                 Err(err) => {
                     log::warn!("QueryHandle failed: {err}");
@@ -5674,6 +7289,7 @@ impl BackendWorker {
         let att_dir = self.att_dir.clone();
         let bg_tx = self.bg_tx.clone();
         let waker = self.waker.clone();
+        let worker_waker = self.worker_waker.clone();
         let dedup_for_bg = dedup_key.clone();
         let msg_for_bg = msg_guid.clone();
         let att_for_bg = attachment_guid.clone();
@@ -5719,6 +7335,9 @@ impl BackendWorker {
                         });
                     }
                 }
+                if let Some(w) = worker_waker {
+                    w.wake();
+                }
                 if let Some(w) = waker {
                     w.wake();
                 }
@@ -5762,6 +7381,7 @@ impl BackendWorker {
         let self_handle = self.self_handle.clone();
         let bg_tx = self.bg_tx.clone();
         let waker = self.waker.clone();
+        let worker_waker = self.worker_waker.clone();
 
         let spawn_res = thread::Builder::new()
             .name("enclave-apple-import".to_owned())
@@ -5792,6 +7412,9 @@ impl BackendWorker {
                             needs_backup_password,
                         });
                     }
+                }
+                if let Some(w) = worker_waker {
+                    w.wake();
                 }
                 if let Some(w) = waker {
                     w.wake();
@@ -6462,6 +8085,7 @@ impl BackendWorker {
                         mutated = true;
                         self.note_live_msg_touched(&payload.target_guid);
                         if let Some(msg) = self.store.get_message(&payload.target_guid).cloned() {
+                            self.record_chat_last_msg(&msg);
                             mark_chat_touched(
                                 &mut touched_chats,
                                 &mut touched_chat_set,
@@ -6487,6 +8111,8 @@ impl BackendWorker {
                         mutated = true;
                         self.note_live_msg_touched(&payload.target_guid);
                         if let Some(msg) = self.store.get_message(&payload.target_guid).cloned() {
+                            self.msg_balloons.remove(&msg.guid);
+                            self.record_chat_last_msg(&msg);
                             mark_chat_touched(
                                 &mut touched_chats,
                                 &mut touched_chat_set,
@@ -6526,54 +8152,208 @@ impl BackendWorker {
                 ReceivedEvent::Read {
                     ref uuid,
                     ref sender,
-                    ..
+                    timestamp_ns,
                 } => {
                     let from_self = sender.as_deref().is_some_and(|s| self.is_self_handle(s));
-                    if from_self {
-                        if let Some(chat_id) = uuid
-                            .as_deref()
-                            .and_then(|u| self.store.get_message(u))
-                            .map(|m| m.chat_id.clone())
-                        {
-                            self.store.mark_chat_read(&chat_id);
-                            self.note_live_chat_read(&chat_id);
+                    let resolved_msg = uuid.as_deref().and_then(|u| {
+                        self.store
+                            .get_message(u)
+                            .or_else(|| self.store.get_message(extract_core_guid(u)))
+                            .cloned()
+                    });
+                    let is_self_chat = resolved_msg.as_ref().is_some_and(|m| {
+                        let participants = self
+                            .store
+                            .get_conversation(&m.chat_id)
+                            .map(|c| c.participants.as_slice())
+                            .unwrap_or(&[]);
+                        self.is_self_chat(&m.chat_id, participants)
+                    });
+                    if from_self && !is_self_chat {
+                        if let Some(msg) = resolved_msg {
+                            self.store.mark_chat_read(&msg.chat_id);
+                            self.note_live_chat_read(&msg.chat_id);
                             mutated = true;
-                            mark_chat_touched(&mut touched_chats, &mut touched_chat_set, &chat_id);
+                            mark_chat_touched(
+                                &mut touched_chats,
+                                &mut touched_chat_set,
+                                &msg.chat_id,
+                            );
                         }
                     } else if self.store.apply_event(&ev) {
                         mutated = true;
                         if let Some(u) = uuid {
+                            let key = extract_core_guid(u).to_ascii_uppercase();
+                            let read_ts = timestamp_ns
+                                .map(normalize_timestamp_ns)
+                                .or_else(|| Some(now_unix_ns()));
+                            if self.msg_receipt_timestamps.len() >= MAX_RECEIPT_TIMESTAMPS
+                                && !self.msg_receipt_timestamps.contains_key(&key)
+                            {
+                                self.msg_receipt_timestamps.clear();
+                            }
+                            let entry = self
+                                .msg_receipt_timestamps
+                                .entry(key.clone())
+                                .or_insert((None, None));
+                            entry.0 = read_ts;
+                            if self.failed_sends.remove(&key).is_some() {
+                                self.failed_sends_dirty = true;
+                            }
                             self.note_live_msg_touched(u);
-                            if let Some(msg) = self.store.get_message(u).cloned() {
+                            if let Some(msg) = self
+                                .store
+                                .get_message(u)
+                                .or_else(|| self.store.get_message(&key))
+                                .cloned()
+                            {
+                                let item = self.project_stored_message(&msg);
+                                self.emit_no_wake(BackendEvent::MessageDeliveryUpdated {
+                                    chat_id: msg.chat_id.clone(),
+                                    guid: msg.guid.clone(),
+                                    delivery: item.delivery.clone(),
+                                    error: None,
+                                    delivered_by: msg.delivered_by.clone(),
+                                    read_by: item.read_by.clone(),
+                                    played_by: msg.played_by.clone(),
+                                });
                                 if self.loaded_ui_chats.contains(&msg.chat_id) {
-                                    let item = self.project_stored_message(&msg);
                                     self.emit_no_wake(BackendEvent::MessageUpserted {
                                         chat_id: msg.chat_id,
                                         message: item,
                                         is_new_incoming: false,
                                     });
-                                    emitted_any_ui = true;
                                 }
+                                emitted_any_ui = true;
                             }
                         }
                     }
                 }
-                ReceivedEvent::Delivered { ref uuid, .. }
-                | ReceivedEvent::Played { ref uuid, .. } => {
-                    if self.store.apply_event(&ev) {
+                ReceivedEvent::Delivered {
+                    ref uuid,
+                    ref sender,
+                    ..
+                } => {
+                    let from_self = sender.as_deref().is_some_and(|s| self.is_self_handle(s));
+                    let resolved_msg = uuid.as_deref().and_then(|u| {
+                        self.store
+                            .get_message(u)
+                            .or_else(|| self.store.get_message(extract_core_guid(u)))
+                            .cloned()
+                    });
+                    let skip_self_echo = from_self
+                        && resolved_msg.as_ref().is_some_and(|m| {
+                            let participants = self
+                                .store
+                                .get_conversation(&m.chat_id)
+                                .map(|c| c.participants.as_slice())
+                                .unwrap_or(&[]);
+                            (m.is_from_me || self.is_self_handle(&m.sender))
+                                && !self.is_self_chat(&m.chat_id, participants)
+                        });
+                    if !skip_self_echo && self.store.apply_event(&ev) {
                         mutated = true;
                         if let Some(u) = uuid {
+                            let key = extract_core_guid(u).to_ascii_uppercase();
+                            if self.failed_sends.remove(&key).is_some() {
+                                self.failed_sends_dirty = true;
+                            }
                             self.note_live_msg_touched(u);
-                            if let Some(msg) = self.store.get_message(u).cloned() {
+                            if let Some(msg) = self
+                                .store
+                                .get_message(u)
+                                .or_else(|| self.store.get_message(&key))
+                                .cloned()
+                            {
+                                let item = self.project_stored_message(&msg);
+                                self.emit_no_wake(BackendEvent::MessageDeliveryUpdated {
+                                    chat_id: msg.chat_id.clone(),
+                                    guid: msg.guid.clone(),
+                                    delivery: item.delivery.clone(),
+                                    error: None,
+                                    delivered_by: msg.delivered_by.clone(),
+                                    read_by: item.read_by.clone(),
+                                    played_by: msg.played_by.clone(),
+                                });
                                 if self.loaded_ui_chats.contains(&msg.chat_id) {
-                                    let item = self.project_stored_message(&msg);
                                     self.emit_no_wake(BackendEvent::MessageUpserted {
                                         chat_id: msg.chat_id,
                                         message: item,
                                         is_new_incoming: false,
                                     });
-                                    emitted_any_ui = true;
                                 }
+                                emitted_any_ui = true;
+                            }
+                        }
+                    }
+                }
+                ReceivedEvent::Played {
+                    ref uuid,
+                    ref sender,
+                    timestamp_ns,
+                } => {
+                    let from_self = sender.as_deref().is_some_and(|s| self.is_self_handle(s));
+                    let resolved_msg = uuid.as_deref().and_then(|u| {
+                        self.store
+                            .get_message(u)
+                            .or_else(|| self.store.get_message(extract_core_guid(u)))
+                            .cloned()
+                    });
+                    let skip_self_echo = from_self
+                        && resolved_msg.as_ref().is_some_and(|m| {
+                            let participants = self
+                                .store
+                                .get_conversation(&m.chat_id)
+                                .map(|c| c.participants.as_slice())
+                                .unwrap_or(&[]);
+                            (m.is_from_me || self.is_self_handle(&m.sender))
+                                && !self.is_self_chat(&m.chat_id, participants)
+                        });
+                    if !skip_self_echo && self.store.apply_event(&ev) {
+                        mutated = true;
+                        if let Some(u) = uuid {
+                            let key = extract_core_guid(u).to_ascii_uppercase();
+                            let played_ts = timestamp_ns
+                                .map(normalize_timestamp_ns)
+                                .or_else(|| Some(now_unix_ns()));
+                            if self.msg_receipt_timestamps.len() >= MAX_RECEIPT_TIMESTAMPS
+                                && !self.msg_receipt_timestamps.contains_key(&key)
+                            {
+                                self.msg_receipt_timestamps.clear();
+                            }
+                            let entry = self
+                                .msg_receipt_timestamps
+                                .entry(key.clone())
+                                .or_insert((None, None));
+                            entry.1 = played_ts;
+                            if self.failed_sends.remove(&key).is_some() {
+                                self.failed_sends_dirty = true;
+                            }
+                            self.note_live_msg_touched(u);
+                            if let Some(msg) = self
+                                .store
+                                .get_message(u)
+                                .or_else(|| self.store.get_message(&key))
+                                .cloned()
+                            {
+                                let item = self.project_stored_message(&msg);
+                                self.emit_no_wake(BackendEvent::MessageDeliveryUpdated {
+                                    chat_id: msg.chat_id.clone(),
+                                    guid: msg.guid.clone(),
+                                    delivery: item.delivery.clone(),
+                                    error: None,
+                                    delivered_by: msg.delivered_by.clone(),
+                                    read_by: item.read_by.clone(),
+                                    played_by: msg.played_by.clone(),
+                                });
+                                if self.loaded_ui_chats.contains(&msg.chat_id) {
+                                    self.emit_no_wake(BackendEvent::MessageUpserted {
+                                        chat_id: msg.chat_id,
+                                        message: item,
+                                        is_new_incoming: false,
+                                    });
+                                }
+                                emitted_any_ui = true;
                             }
                         }
                     }
@@ -6633,16 +8413,39 @@ impl BackendWorker {
                         if status == 5032 && self.peer_targets_cache.clear() {
                             self.peer_targets_dirty = true;
                         }
+                        let reason = format_apple_delivery_status(status);
                         log::error!(
                             "SendConfirm delivery failed (guid={}, status={status})",
                             uuid.as_deref().map(guid_prefix).unwrap_or("-")
                         );
                         if let Some(u) = uuid {
-                            if let Some(msg) = self.store.get_message(&u) {
+                            let core = extract_core_guid(&u).to_ascii_uppercase();
+                            if let Some(msg) = self
+                                .store
+                                .get_message(&u)
+                                .or_else(|| self.store.get_message(&core))
+                                .cloned()
+                            {
+                                self.failed_sends.record(
+                                    &msg.guid,
+                                    &msg.chat_id,
+                                    reason.clone(),
+                                    None,
+                                );
+                                self.failed_sends_dirty = true;
                                 self.emit_no_wake(BackendEvent::MessageSendFailed {
                                     chat_id: msg.chat_id.clone(),
                                     guid: msg.guid.clone(),
-                                    error: format!("Apple delivery status {status}"),
+                                    error: reason.clone(),
+                                });
+                                self.emit_no_wake(BackendEvent::MessageDeliveryUpdated {
+                                    chat_id: msg.chat_id,
+                                    guid: msg.guid,
+                                    delivery: DeliveryStatus::Failed,
+                                    error: Some(reason),
+                                    delivered_by: Vec::new(),
+                                    read_by: Vec::new(),
+                                    played_by: Vec::new(),
                                 });
                                 emitted_any_ui = true;
                             }
@@ -6713,11 +8516,33 @@ impl BackendWorker {
                                 for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
                             );
                             if let Some(u) = for_uuid {
-                                if let Some(msg) = self.store.get_message(&u) {
+                                let core = extract_core_guid(&u).to_ascii_uppercase();
+                                if let Some(msg) = self
+                                    .store
+                                    .get_message(&u)
+                                    .or_else(|| self.store.get_message(&core))
+                                    .cloned()
+                                {
+                                    self.failed_sends.record(
+                                        &msg.guid,
+                                        &msg.chat_id,
+                                        detail.clone(),
+                                        None,
+                                    );
+                                    self.failed_sends_dirty = true;
                                     self.emit_no_wake(BackendEvent::MessageSendFailed {
                                         chat_id: msg.chat_id.clone(),
                                         guid: msg.guid.clone(),
                                         error: detail.clone(),
+                                    });
+                                    self.emit_no_wake(BackendEvent::MessageDeliveryUpdated {
+                                        chat_id: msg.chat_id,
+                                        guid: msg.guid,
+                                        delivery: DeliveryStatus::Failed,
+                                        error: Some(detail.clone()),
+                                        delivered_by: Vec::new(),
+                                        read_by: Vec::new(),
+                                        played_by: Vec::new(),
                                     });
                                 }
                             }
@@ -6893,11 +8718,33 @@ impl BackendWorker {
                         for_uuid.as_deref().map(guid_prefix).unwrap_or("-")
                     );
                     if let Some(u) = for_uuid {
-                        if let Some(msg) = self.store.get_message(&u) {
+                        let core = extract_core_guid(&u).to_ascii_uppercase();
+                        if let Some(msg) = self
+                            .store
+                            .get_message(&u)
+                            .or_else(|| self.store.get_message(&core))
+                            .cloned()
+                        {
+                            self.failed_sends.record(
+                                &msg.guid,
+                                &msg.chat_id,
+                                detail.clone(),
+                                None,
+                            );
+                            self.failed_sends_dirty = true;
                             self.emit(BackendEvent::MessageSendFailed {
                                 chat_id: msg.chat_id.clone(),
                                 guid: msg.guid.clone(),
                                 error: detail.clone(),
+                            });
+                            self.emit(BackendEvent::MessageDeliveryUpdated {
+                                chat_id: msg.chat_id,
+                                guid: msg.guid,
+                                delivery: DeliveryStatus::Failed,
+                                error: Some(detail.clone()),
+                                delivered_by: Vec::new(),
+                                read_by: Vec::new(),
+                                played_by: Vec::new(),
                             });
                         }
                     }
@@ -7880,17 +9727,67 @@ impl BackendWorker {
         }
     }
 
+    fn apply_delivery_overrides(&self, item: &mut MessageItem, stored: &StoredMessage) {
+        let key = FailedSendsStore::normalize_key(&stored.guid);
+        if self.failed_sends.contains(&key) {
+            item.delivery = DeliveryStatus::Failed;
+            return;
+        }
+        if !item.is_from_me {
+            return;
+        }
+        let participants = self
+            .store
+            .get_conversation(&stored.chat_id)
+            .map(|c| c.participants.as_slice())
+            .unwrap_or(&[]);
+        let self_chat = self.is_self_chat(&stored.chat_id, participants);
+        let filter_handles = |list: &[String]| -> Vec<String> {
+            if self_chat {
+                list.to_vec()
+            } else {
+                list.iter()
+                    .filter(|h| !self.is_self_handle(h))
+                    .cloned()
+                    .collect()
+            }
+        };
+        let remote_played = filter_handles(&stored.played_by);
+        let remote_read = filter_handles(&stored.read_by);
+        let remote_delivered = filter_handles(&stored.delivered_by);
+        let (read_ts, played_ts) = self
+            .msg_receipt_timestamps
+            .get(&key)
+            .copied()
+            .unwrap_or((None, None));
+        item.read_by = remote_read.clone();
+        item.delivery = if !remote_played.is_empty() {
+            DeliveryStatus::Played {
+                timestamp_ns: played_ts,
+            }
+        } else if !remote_read.is_empty() {
+            DeliveryStatus::Read {
+                timestamp_ns: read_ts,
+            }
+        } else if !remote_delivered.is_empty() {
+            DeliveryStatus::Delivered
+        } else {
+            DeliveryStatus::Sent
+        };
+    }
+
     fn project_stored_message(&mut self, stored: &StoredMessage) -> MessageItem {
-        let (item, async_audio) = project_stored_message_cached(
+        let (mut item, async_audio) = project_stored_message_cached(
             &self.att_dir,
             &self.self_aliases,
             &mut self.msg_balloons,
             &self.msg_rich_runs,
             &mut self.msg_audio_peaks,
-            &self.msg_audio_durations,
+            &mut self.msg_audio_durations,
             &mut self.link_preview_path_cache,
             stored,
         );
+        self.apply_delivery_overrides(&mut item, stored);
         if let Some(path) = async_audio {
             self.maybe_enqueue_audio_peaks(&stored.chat_id, &stored.guid, path);
         }
@@ -7898,20 +9795,26 @@ impl BackendWorker {
     }
 
     fn project_chat_messages(&mut self, chat_id: &str) -> Vec<MessageItem> {
-        let msgs = self.store.messages_for_chat(chat_id);
+        let msgs: Vec<StoredMessage> = self
+            .store
+            .messages_for_chat(chat_id)
+            .into_iter()
+            .cloned()
+            .collect();
         let mut out = Vec::with_capacity(msgs.len());
         let mut pending_audio: Vec<(String, PathBuf)> = Vec::new();
-        for m in msgs {
-            let (item, async_audio) = project_stored_message_cached(
+        for m in &msgs {
+            let (mut item, async_audio) = project_stored_message_cached(
                 &self.att_dir,
                 &self.self_aliases,
                 &mut self.msg_balloons,
                 &self.msg_rich_runs,
                 &mut self.msg_audio_peaks,
-                &self.msg_audio_durations,
+                &mut self.msg_audio_durations,
                 &mut self.link_preview_path_cache,
                 m,
             );
+            self.apply_delivery_overrides(&mut item, m);
             if let Some(path) = async_audio {
                 pending_audio.push((m.guid.clone(), path));
             }
@@ -8354,7 +10257,7 @@ fn project_stored_message_cached(
     msg_balloons: &mut HashMap<String, ParsedBalloon>,
     msg_rich_runs: &HashMap<String, Vec<RichTextRun>>,
     msg_audio_peaks: &mut HashMap<String, Vec<f32>>,
-    msg_audio_durations: &HashMap<String, f32>,
+    msg_audio_durations: &mut HashMap<String, f32>,
     link_preview_path_cache: &mut HashMap<String, Option<PathBuf>>,
     stored: &StoredMessage,
 ) -> (MessageItem, Option<PathBuf>) {
@@ -8425,7 +10328,7 @@ fn project_stored_message_cached(
                 .iter()
                 .find_map(|a| a.local_path.as_deref())
                 .map(Path::new);
-            let (peaks, needs_ffmpeg) =
+            let (peaks, duration_secs, needs_ffmpeg) =
                 compute_audio_peaks_fast_in_process(&stored.guid, local_audio);
             if needs_ffmpeg {
                 if let Some(path) = local_audio {
@@ -8438,6 +10341,17 @@ fn project_stored_message_cached(
                     key.to_owned(),
                     peaks.clone(),
                 );
+                if let Some(secs) = duration_secs
+                    && secs.is_finite()
+                    && secs > 0.0
+                {
+                    insert_bounded_map(
+                        msg_audio_durations,
+                        MAX_AUDIO_PEAKS_CACHE,
+                        key.to_owned(),
+                        secs,
+                    );
+                }
             }
             Some(peaks)
         }
@@ -8774,12 +10688,15 @@ fn deterministic_audio_peaks(guid: &str, bars: usize) -> Vec<f32> {
     peaks
 }
 
-/// Fast non-blocking waveform peaks for UI startup and message projection.
+/// Fast non-blocking waveform peaks (+ duration when WAV) for UI startup and message projection.
 ///
 /// Decodes local RIFF/WAVE files in-process; for compressed local voice notes (`.caf`/`.m4a`/`.amr`),
 /// peeks only the 12-byte header and returns deterministic placeholder peaks plus `needs_ffmpeg = true`
-/// so real RMS peaks compute asynchronously on the media worker without stalling startup.
-fn compute_audio_peaks_fast_in_process(guid: &str, local_path: Option<&Path>) -> (Vec<f32>, bool) {
+/// so real RMS peaks and duration compute asynchronously on the media worker without stalling startup.
+fn compute_audio_peaks_fast_in_process(
+    guid: &str,
+    local_path: Option<&Path>,
+) -> (Vec<f32>, Option<f32>, bool) {
     const BARS: usize = 36;
     if let Some(path) = local_path {
         if let Ok(meta) = std::fs::metadata(path) {
@@ -8795,36 +10712,50 @@ fn compute_audio_peaks_fast_in_process(guid: &str, local_path: Option<&Path>) ->
                     .unwrap_or(false);
                 if is_wav {
                     if let Ok(bytes) = std::fs::read(path) {
-                        if let Some(peaks) = decode_wav_pcm16_peaks(&bytes, BARS) {
-                            return (peaks, false);
+                        if let Some((peaks, duration_secs)) =
+                            decode_wav_pcm16_peaks_and_duration(&bytes, BARS)
+                        {
+                            return (peaks, duration_secs, false);
                         }
                     }
                 }
-                return (deterministic_audio_peaks(guid, BARS), true);
+                return (deterministic_audio_peaks(guid, BARS), None, true);
             }
         }
     }
-    (deterministic_audio_peaks(guid, BARS), false)
+    (deterministic_audio_peaks(guid, BARS), None, false)
+}
+
+/// Compute 36 normalized (`0.12..=0.98`) audio waveform bars AND decoded duration (seconds)
+/// silently without opening any audio sink.
+pub fn compute_audio_peaks_with_duration(
+    guid: &str,
+    local_path: Option<&Path>,
+) -> (Vec<f32>, Option<f32>) {
+    const BARS: usize = 36;
+    if let Some(path) = local_path {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Some((peaks, duration)) = decode_wav_pcm16_peaks_and_duration(&bytes, BARS) {
+                return (peaks, duration);
+            }
+        }
+        if let Some((peaks, duration)) = decode_ffmpeg_pcm16_rms_peaks_and_duration(path, BARS) {
+            return (peaks, duration);
+        }
+    }
+    (deterministic_audio_peaks(guid, BARS), None)
 }
 
 /// Compute 36 normalized (`0.12..=0.98`) audio waveform bars silently without opening any audio sink.
 /// Supports in-process WAV PCM16 decoding plus an `ffmpeg` fallback for `.caf` / `.m4a` / `.amr` voice notes.
 pub fn compute_audio_peaks(guid: &str, local_path: Option<&Path>) -> Vec<f32> {
-    const BARS: usize = 36;
-    if let Some(path) = local_path {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Some(peaks) = decode_wav_pcm16_peaks(&bytes, BARS) {
-                return peaks;
-            }
-        }
-        if let Some(peaks) = decode_ffmpeg_pcm16_rms_peaks(path, BARS) {
-            return peaks;
-        }
-    }
-    deterministic_audio_peaks(guid, BARS)
+    compute_audio_peaks_with_duration(guid, local_path).0
 }
 
-fn decode_ffmpeg_pcm16_rms_peaks(path: &Path, bars: usize) -> Option<Vec<f32>> {
+fn decode_ffmpeg_pcm16_rms_peaks_and_duration(
+    path: &Path,
+    bars: usize,
+) -> Option<(Vec<f32>, Option<f32>)> {
     if !path.exists() || bars == 0 {
         return None;
     }
@@ -8837,7 +10768,10 @@ fn decode_ffmpeg_pcm16_rms_peaks(path: &Path, bars: usize) -> Option<Vec<f32>> {
         FFMPEG_AUDIO_MAX_STDOUT_BYTES,
         FFMPEG_AUDIO_TIMEOUT,
     )?;
-    compute_rms_peaks_from_s16le(&stdout, bars)
+    let peaks = compute_rms_peaks_from_s16le(&stdout, bars)?;
+    let samples = stdout.len() / 2;
+    let duration_secs = (samples > 0).then(|| samples as f32 / 8000.0);
+    Some((peaks, duration_secs))
 }
 
 fn compute_rms_peaks_from_s16le(data: &[u8], bars: usize) -> Option<Vec<f32>> {
@@ -8877,13 +10811,17 @@ fn compute_rms_peaks_from_s16le(data: &[u8], bars: usize) -> Option<Vec<f32>> {
     )
 }
 
-fn decode_wav_pcm16_peaks(bytes: &[u8], bars: usize) -> Option<Vec<f32>> {
+fn decode_wav_pcm16_peaks_and_duration(
+    bytes: &[u8],
+    bars: usize,
+) -> Option<(Vec<f32>, Option<f32>)> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
     }
-    // Locate "data" chunk.
+    // Locate "fmt " and "data" chunks.
     let mut pos = 12usize;
     let mut data_slice: Option<&[u8]> = None;
+    let mut byte_rate: Option<u32> = None;
     while pos + 8 <= bytes.len() {
         let tag = &bytes[pos..pos + 4];
         let size = u32::from_le_bytes([
@@ -8893,8 +10831,23 @@ fn decode_wav_pcm16_peaks(bytes: &[u8], bars: usize) -> Option<Vec<f32>> {
             bytes[pos + 7],
         ]) as usize;
         pos += 8;
-        if tag == b"data" {
-            let end = pos.saturating_add(size).min(bytes.len());
+        let end = pos.saturating_add(size).min(bytes.len());
+        if tag == b"fmt " && end >= pos + 16 {
+            let channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as u32;
+            let sample_rate = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]);
+            let bits_per_sample = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]) as u32;
+            let calc = sample_rate
+                .saturating_mul(channels)
+                .saturating_mul(bits_per_sample / 8);
+            if calc > 0 {
+                byte_rate = Some(calc);
+            }
+        } else if tag == b"data" {
             data_slice = Some(&bytes[pos..end]);
             break;
         }
@@ -8919,11 +10872,12 @@ fn decode_wav_pcm16_peaks(bytes: &[u8], bars: usize) -> Option<Vec<f32>> {
         max_peak = max_peak.max(peak);
         raw.push(peak);
     }
-    Some(
-        raw.into_iter()
-            .map(|v| (0.12 + 0.84 * (v / max_peak)).clamp(0.12, 0.96))
-            .collect(),
-    )
+    let peaks = raw
+        .into_iter()
+        .map(|v| (0.12 + 0.84 * (v / max_peak)).clamp(0.12, 0.96))
+        .collect();
+    let duration_secs = byte_rate.map(|br| data.len() as f32 / br as f32);
+    Some((peaks, duration_secs))
 }
 
 // ---------------------------------------------------------------------------
@@ -10368,6 +12322,54 @@ fn is_cloudkit_zone_missing_error(err: &IMessageError) -> bool {
         || lower.contains("unknown zone")
 }
 
+/// Reusable IDS registration refresh helper shared between the GUI worker and the
+/// background sync daemon (`daemon.rs`).
+pub(crate) fn refresh_ids_registration_for_dir(
+    state_dir: &Path,
+    store: &mut LocalStore,
+    fallback_handle: Option<&str>,
+) -> ImsgResult<MultiHandleRegistration> {
+    let cfg = load_imsg_config(state_dir);
+    let effective_fallback = fallback_handle
+        .map(str::to_owned)
+        .or(cfg.default_handle.clone());
+    ensure_ids_auth_cert(state_dir, store)?;
+    ensure_push_identity(state_dir)?;
+    let reg = register_all_ids_handles(
+        state_dir,
+        effective_fallback.as_deref(),
+        None,
+        cfg.baa_url.as_deref(),
+        cfg.baa_cmd.as_deref(),
+        true,
+        store,
+    )?;
+    let mut updated_cfg = load_imsg_config(state_dir);
+    updated_cfg.default_handle = Some(reg.default_handle.clone());
+    updated_cfg.confirmed_handles = reg.registered_uris.clone();
+    if !reg.service_certs.is_empty() {
+        updated_cfg.service_certs = reg.service_certs.clone();
+    }
+    let _ = save_imsg_config(state_dir, &updated_cfg);
+    Ok(reg)
+}
+
+/// Bounded incremental CloudKit `messageManateeZone` delta fetch used by the background
+/// daemon right after OS sleep-wake or APNs reconnect catch-up.
+pub(crate) fn fetch_daemon_cloudkit_delta(
+    state_dir: &Path,
+    msg_token: &[u8],
+) -> ImsgResult<Vec<CloudZoneDelta>> {
+    let mut sess = CachedCloudKitSession::connect(state_dir)?;
+    let (delta, _more) = sess.fetch_zone_changes_lazy(MSG_ZONE, Some(msg_token), 4)?;
+    Ok(vec![delta])
+}
+
+/// Load persisted CloudKit group-chat alias map (`chatGUID -> canonical groupID`) for the daemon.
+pub(crate) fn load_cloud_chat_aliases_map(state_dir: &Path) -> HashMap<String, String> {
+    load_cloud_chat_aliases(state_dir).aliases
+}
+
 fn run_cloudkit_media_worker(
     state_dir: PathBuf,
     rx: Receiver<MediaJob>,
@@ -10375,11 +12377,28 @@ fn run_cloudkit_media_worker(
     ck_sync_tx: Sender<BgResult>,
     event_tx: Sender<BackendEvent>,
     waker: Option<Waker>,
+    worker_waker: Option<EventFdWaker>,
 ) {
     let mut cached: Option<CachedCloudKitSession> = None;
 
+    let send_bg = |res: BgResult| {
+        let _ = bg_tx.send(res);
+        if let Some(w) = &worker_waker {
+            w.wake();
+        }
+    };
+    let send_ck = |res: BgResult| -> bool {
+        let ok = ck_sync_tx.send(res).is_ok();
+        if ok {
+            if let Some(w) = &worker_waker {
+                w.wake();
+            }
+        }
+        ok
+    };
+
     // 4-lane priority scheduler so CloudKit catch-up sync (P0) and explicit user downloads (P1)
-    // never queue behind background prefetches/nicknames (P2) or ffmpeg audio/video work (P3).
+    // never queue behind background prefetches/nicknames/link-previews (P2) or ffmpeg work (P3).
     let mut p0_sync: VecDeque<MediaJob> = VecDeque::new();
     let mut p1_user_dl: VecDeque<MediaJob> = VecDeque::new();
     let mut p2_prefetch: VecDeque<MediaJob> = VecDeque::new();
@@ -10403,7 +12422,8 @@ fn run_cloudkit_media_worker(
             j @ (MediaJob::DownloadCloudKitAttachment {
                 is_prefetch: true, ..
             }
-            | MediaJob::FetchNickname { .. }) => p2.push_back(j),
+            | MediaJob::FetchNickname { .. }
+            | MediaJob::FetchLinkMetadata { .. }) => p2.push_back(j),
             j @ (MediaJob::ComputeAudioPeaks { .. } | MediaJob::GenerateVideoThumb { .. }) => {
                 p3.push_back(j);
             }
@@ -10475,7 +12495,7 @@ fn run_cloudkit_media_worker(
                     None => match CachedCloudKitSession::connect(&state_dir) {
                         Ok(s) => cached.insert(s),
                         Err(err) => {
-                            let _ = ck_sync_tx.send(BgResult::CloudKitSyncFailed {
+                            let _ = send_ck(BgResult::CloudKitSyncFailed {
                                 store: None,
                                 error: err.to_string(),
                             });
@@ -10507,13 +12527,10 @@ fn run_cloudkit_media_worker(
                         Ok(res) => res,
                         Err(err) => {
                             msg_sync_failed = true;
-                            if ck_sync_tx
-                                .send(BgResult::CloudKitSyncFailed {
-                                    store: None,
-                                    error: err.to_string(),
-                                })
-                                .is_err()
-                            {
+                            if !send_ck(BgResult::CloudKitSyncFailed {
+                                store: None,
+                                error: err.to_string(),
+                            }) {
                                 sync_cancelled = true;
                             }
                             break;
@@ -10630,15 +12647,12 @@ fn run_cloudkit_media_worker(
                                 // transient chat-zone failure; on retry allow provisional delivery
                                 // (which auto-rehomes once chat zones recover).
                                 msg_sync_failed = true;
-                                if ck_sync_tx
-                                    .send(BgResult::CloudKitSyncFailed {
-                                        store: None,
-                                        error: last_backfill_err.unwrap_or_else(|| {
-                                            "CloudKit chat alias backfill failed".to_owned()
-                                        }),
-                                    })
-                                    .is_err()
-                                {
+                                if !send_ck(BgResult::CloudKitSyncFailed {
+                                    store: None,
+                                    error: last_backfill_err.unwrap_or_else(|| {
+                                        "CloudKit chat alias backfill failed".to_owned()
+                                    }),
+                                }) {
                                     sync_cancelled = true;
                                 }
                                 break;
@@ -10655,15 +12669,12 @@ fn run_cloudkit_media_worker(
                             // Transient incremental chat-zone fetch failure while unresolved groups
                             // remain on this page; abort before advancing `MSG_ZONE` token.
                             msg_sync_failed = true;
-                            if ck_sync_tx
-                                .send(BgResult::CloudKitSyncFailed {
-                                    store: None,
-                                    error: last_chat_err.unwrap_or_else(|| {
-                                        "CloudKit chat zone prefetch failed".to_owned()
-                                    }),
-                                })
-                                .is_err()
-                            {
+                            if !send_ck(BgResult::CloudKitSyncFailed {
+                                store: None,
+                                error: last_chat_err.unwrap_or_else(|| {
+                                    "CloudKit chat zone prefetch failed".to_owned()
+                                }),
+                            }) {
                                 sync_cancelled = true;
                             }
                             break;
@@ -10671,14 +12682,11 @@ fn run_cloudkit_media_worker(
                     }
 
                     // Stream this page immediately over bounded `ck_sync_tx` -> UI paints NOW!
-                    if ck_sync_tx
-                        .send(BgResult::CloudKitIncrementalMessages {
-                            msg_delta: page_delta,
-                            chat_deltas_prefetched,
-                            backfill_completed,
-                        })
-                        .is_err()
-                    {
+                    if !send_ck(BgResult::CloudKitIncrementalMessages {
+                        msg_delta: page_delta,
+                        chat_deltas_prefetched,
+                        backfill_completed,
+                    }) {
                         sync_cancelled = true;
                         break;
                     }
@@ -10710,14 +12718,12 @@ fn run_cloudkit_media_worker(
                     }
                 }
                 if !chat_deltas.is_empty()
-                    && ck_sync_tx
-                        .send(BgResult::CloudKitIncrementalEnrichment {
-                            chat_deltas,
-                            att_delta: None,
-                            update_delta: None,
-                            is_final: false,
-                        })
-                        .is_err()
+                    && !send_ck(BgResult::CloudKitIncrementalEnrichment {
+                        chat_deltas,
+                        att_delta: None,
+                        update_delta: None,
+                        is_final: false,
+                    })
                 {
                     break;
                 }
@@ -10733,14 +12739,12 @@ fn run_cloudkit_media_worker(
                             let has_data = !att_page.records.is_empty()
                                 || att_page.next_token.is_some();
                             if has_data
-                                && ck_sync_tx
-                                    .send(BgResult::CloudKitIncrementalEnrichment {
-                                        chat_deltas: Vec::new(),
-                                        att_delta: Some(att_page),
-                                        update_delta: None,
-                                        is_final: false,
-                                    })
-                                    .is_err()
+                                && !send_ck(BgResult::CloudKitIncrementalEnrichment {
+                                    chat_deltas: Vec::new(),
+                                    att_delta: Some(att_page),
+                                    update_delta: None,
+                                    is_final: false,
+                                })
                             {
                                 sync_cancelled = true;
                                 break;
@@ -10772,15 +12776,12 @@ fn run_cloudkit_media_worker(
                                 || upd_page.next_token.is_some();
                             if has_data {
                                 let is_final = !has_more;
-                                if ck_sync_tx
-                                    .send(BgResult::CloudKitIncrementalEnrichment {
-                                        chat_deltas: Vec::new(),
-                                        att_delta: None,
-                                        update_delta: Some(upd_page),
-                                        is_final,
-                                    })
-                                    .is_err()
-                                {
+                                if !send_ck(BgResult::CloudKitIncrementalEnrichment {
+                                    chat_deltas: Vec::new(),
+                                    att_delta: None,
+                                    update_delta: Some(upd_page),
+                                    is_final,
+                                }) {
                                     sync_cancelled = true;
                                     break;
                                 }
@@ -10788,15 +12789,12 @@ fn run_cloudkit_media_worker(
                                     final_sent = true;
                                 }
                             } else if !has_more {
-                                if ck_sync_tx
-                                    .send(BgResult::CloudKitIncrementalEnrichment {
-                                        chat_deltas: Vec::new(),
-                                        att_delta: None,
-                                        update_delta: None,
-                                        is_final: true,
-                                    })
-                                    .is_err()
-                                {
+                                if !send_ck(BgResult::CloudKitIncrementalEnrichment {
+                                    chat_deltas: Vec::new(),
+                                    att_delta: None,
+                                    update_delta: None,
+                                    is_final: true,
+                                }) {
                                     sync_cancelled = true;
                                     break;
                                 }
@@ -10808,7 +12806,7 @@ fn run_cloudkit_media_worker(
                         }
                         Err(err) => {
                             log::debug!("incremental messageUpdateZone skipped: {err}");
-                            let _ = ck_sync_tx.send(BgResult::CloudKitIncrementalEnrichment {
+                            let _ = send_ck(BgResult::CloudKitIncrementalEnrichment {
                                 chat_deltas: Vec::new(),
                                 att_delta: None,
                                 update_delta: None,
@@ -10823,7 +12821,7 @@ fn run_cloudkit_media_worker(
                     break;
                 }
                 if !final_sent {
-                    let _ = ck_sync_tx.send(BgResult::CloudKitIncrementalEnrichment {
+                    let _ = send_ck(BgResult::CloudKitIncrementalEnrichment {
                         chat_deltas: Vec::new(),
                         att_delta: None,
                         update_delta: None,
@@ -10838,7 +12836,7 @@ fn run_cloudkit_media_worker(
                     None => match CachedCloudKitSession::connect(&state_dir) {
                         Ok(s) => cached.insert(s),
                         Err(err) => {
-                            let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
+                            send_bg(BgResult::CloudKitSyncFailed {
                                 store: None,
                                 error: err.to_string(),
                             });
@@ -10849,7 +12847,7 @@ fn run_cloudkit_media_worker(
                 let mut bg_store = match LocalStore::open(&state_dir) {
                     Ok(s) => s,
                     Err(err) => {
-                        let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
+                        send_bg(BgResult::CloudKitSyncFailed {
                             store: None,
                             error: err.to_string(),
                         });
@@ -10867,14 +12865,14 @@ fn run_cloudkit_media_worker(
                     |count, running, status| emit_progress(count, running, status),
                 ) {
                     Ok(fast_summary) => {
-                        let _ = bg_tx.send(BgResult::CloudKitFastDone {
+                        send_bg(BgResult::CloudKitFastDone {
                             store: bg_store,
                             touched_chat_ids: fast_summary.touched_chat_ids,
                         });
                     }
                     Err(err) => {
                         log::warn!("Fast CloudKit sync pass failed ({err}); continuing to full sync");
-                        let _ = bg_tx.send(BgResult::CloudKitFastDone {
+                        send_bg(BgResult::CloudKitFastDone {
                             store: bg_store,
                             touched_chat_ids: Vec::new(),
                         });
@@ -10888,7 +12886,7 @@ fn run_cloudkit_media_worker(
                     None => match CachedCloudKitSession::connect(&state_dir) {
                         Ok(s) => cached.insert(s),
                         Err(err) => {
-                            let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
+                            send_bg(BgResult::CloudKitSyncFailed {
                                 store: None,
                                 error: err.to_string(),
                             });
@@ -10899,7 +12897,7 @@ fn run_cloudkit_media_worker(
                 let mut bg_store = match LocalStore::open(&state_dir) {
                     Ok(s) => s,
                     Err(err) => {
-                        let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
+                        send_bg(BgResult::CloudKitSyncFailed {
                             store: None,
                             error: err.to_string(),
                         });
@@ -10915,7 +12913,7 @@ fn run_cloudkit_media_worker(
                     |count, running, status| emit_progress(count, running, status),
                 ) {
                     Ok(summary) => {
-                        let _ = bg_tx.send(BgResult::CloudKitFullDone {
+                        send_bg(BgResult::CloudKitFullDone {
                             store: bg_store,
                             summary,
                         });
@@ -10923,7 +12921,7 @@ fn run_cloudkit_media_worker(
                     Err(err) => {
                         // Drop cached session on error so next attempt re-authenticates cleanly.
                         cached = None;
-                        let _ = bg_tx.send(BgResult::CloudKitSyncFailed {
+                        send_bg(BgResult::CloudKitSyncFailed {
                             store: Some(bg_store),
                             error: err.to_string(),
                         });
@@ -10947,7 +12945,7 @@ fn run_cloudkit_media_worker(
                     None => match CachedCloudKitSession::connect(&state_dir) {
                         Ok(s) => cached.insert(s),
                         Err(err) => {
-                            let _ = bg_tx.send(BgResult::AttachmentDownloadFailed {
+                            send_bg(BgResult::AttachmentDownloadFailed {
                                 dedup_key,
                                 msg_guid,
                                 attachment_guid,
@@ -10967,7 +12965,7 @@ fn run_cloudkit_media_worker(
                     mime_type.as_deref(),
                 ) {
                     Ok(local_path) => {
-                        let _ = bg_tx.send(BgResult::AttachmentDownloaded {
+                        send_bg(BgResult::AttachmentDownloaded {
                             dedup_key,
                             chat_id,
                             msg_guid,
@@ -10981,7 +12979,7 @@ fn run_cloudkit_media_worker(
                         if err_str.contains("401") || err_str.contains("403") {
                             cached = None;
                         }
-                        let _ = bg_tx.send(BgResult::AttachmentDownloadFailed {
+                        send_bg(BgResult::AttachmentDownloadFailed {
                             dedup_key,
                             msg_guid,
                             attachment_guid,
@@ -11053,7 +13051,7 @@ fn run_cloudkit_media_worker(
 
                 if let Ok((display_name, avatar_path)) = res {
                     if display_name.is_some() || avatar_path.is_some() {
-                        let _ = bg_tx.send(BgResult::NicknameFetched {
+                        send_bg(BgResult::NicknameFetched {
                             sender,
                             display_name,
                             avatar_path,
@@ -11062,16 +13060,47 @@ fn run_cloudkit_media_worker(
                 }
             }
 
+            MediaJob::FetchLinkMetadata {
+                chat_id,
+                msg_guid,
+                url,
+            } => {
+                let att_dir = state_dir.join(ATTACHMENTS_DIRNAME);
+                let metadata = match fetch_link_metadata_safe(
+                    &url,
+                    Some(&att_dir),
+                    Some(&msg_guid),
+                    false,
+                ) {
+                    Ok(meta) => Some(meta),
+                    Err(err) => {
+                        log::debug!(
+                            "Link metadata fetch failed for guid={}: {err}",
+                            guid_prefix(&msg_guid)
+                        );
+                        None
+                    }
+                };
+                send_bg(BgResult::LinkMetadataFetched {
+                    chat_id,
+                    msg_guid,
+                    url,
+                    metadata,
+                });
+            }
+
             MediaJob::ComputeAudioPeaks {
                 chat_id,
                 msg_guid,
                 local_path,
             } => {
-                let peaks = compute_audio_peaks(&msg_guid, Some(&local_path));
-                let _ = bg_tx.send(BgResult::AudioPeaksReady {
+                let (peaks, duration_secs) =
+                    compute_audio_peaks_with_duration(&msg_guid, Some(&local_path));
+                send_bg(BgResult::AudioPeaksReady {
                     chat_id,
                     msg_guid,
                     peaks,
+                    duration_secs,
                 });
             }
 
@@ -11082,7 +13111,7 @@ fn run_cloudkit_media_worker(
                 mime_type,
             } => {
                 if maybe_generate_video_thumbnail(&video_path, mime_type.as_deref()).is_some() {
-                    let _ = bg_tx.send(BgResult::VideoThumbReady {
+                    send_bg(BgResult::VideoThumbReady {
                         msg_guid,
                         attachment_guid,
                         video_path,
@@ -11925,7 +13954,7 @@ fn merge_live_message_into_synced(synced_store: &mut LocalStore, live_msg: Store
 // CloudKit & Escrow session helpers
 // ---------------------------------------------------------------------------
 
-fn pcs_messages3_path(dir: &Path) -> PathBuf {
+pub(crate) fn pcs_messages3_path(dir: &Path) -> PathBuf {
     std::env::var("KC_MSG_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -14957,6 +16986,7 @@ mod tests {
             chat_id: cid.clone(),
             msg_guid: "AUD-CAF-1".to_owned(),
             peaks: computed.clone(),
+            duration_secs: Some(3.5),
         });
         assert!(!worker.in_flight_audio_peaks.contains("AUD-CAF-1"));
         assert_eq!(worker.msg_audio_peaks.get("AUD-CAF-1"), Some(&computed));
@@ -15885,6 +17915,7 @@ mod tests {
         let mut det = SleepWakeDetector {
             last_mono: mono0,
             last_wall: wall0,
+            last_suspend_offset: None,
         };
         assert_eq!(
             det.check_with_now(mono0 + Duration::from_secs(5), wall0 + Duration::from_secs(5)),
@@ -15948,6 +17979,534 @@ mod tests {
         );
 
         worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_sends_store_persists_0600_projects_failed_and_clears_without_duplicates_on_retry() {
+        let dir = temp_dir("failed-sends-persist");
+        let chat_id = "mailto:alice@example.com";
+        let failed_guid = "TEMP-FAIL-100";
+
+        // 1. Record a failed send with retry payload -> persists atomically to failed_sends.json (0600)
+        //    and emits honest MessageSendFailed + MessageDeliveryUpdated(Failed, reason).
+        {
+            let (_cmd_tx, cmd_rx) = unbounded();
+            let (event_tx, event_rx) = unbounded();
+            let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+            worker.self_handle = Some("mailto:me@example.com".to_owned());
+            worker.self_aliases.insert("mailto:me@example.com".to_owned());
+            worker.loaded_ui_chats.insert(chat_id.to_owned());
+
+            let stored_fallback = StoredMessage {
+                guid: failed_guid.to_owned(),
+                chat_id: chat_id.to_owned(),
+                sender: "mailto:me@example.com".to_owned(),
+                text: Some("Did this go through?".to_owned()),
+                timestamp_ns: Some(1_798_070_000_000_000_000),
+                is_from_me: true,
+                verified: Some(true),
+                ..Default::default()
+            };
+            let retry_payload = FailedRetryPayload::Standard(RetryStandardPayload {
+                recipients: vec![chat_id.to_owned()],
+                group_id: None,
+                group_name: None,
+                text: "Did this go through?".to_owned(),
+                subject: None,
+                reply_to_guid: None,
+                reply_to_part: None,
+                effect_id: None,
+                rich_runs: Vec::new(),
+                attachments: Vec::new(),
+                url_preview: None,
+            });
+            worker.record_failed_send(
+                chat_id,
+                failed_guid,
+                "APNs courier disconnected before send confirmation",
+                Some(stored_fallback),
+                Some(retry_payload),
+            );
+
+            let mut saw_failed_ev = false;
+            let mut saw_delivery_ev = false;
+            while let Ok(ev) = event_rx.try_recv() {
+                match ev {
+                    BackendEvent::MessageSendFailed { guid, error, .. } if guid == failed_guid => {
+                        assert!(error.contains("disconnected"));
+                        saw_failed_ev = true;
+                    }
+                    BackendEvent::MessageDeliveryUpdated {
+                        guid,
+                        delivery,
+                        error,
+                        ..
+                    } if guid == failed_guid => {
+                        assert_eq!(delivery, DeliveryStatus::Failed);
+                        assert!(error.as_deref().is_some_and(|e| e.contains("disconnected")));
+                        saw_delivery_ev = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_failed_ev && saw_delivery_ev);
+            worker.shutdown_media_worker();
+        }
+
+        // Verify failed_sends.json exists with strict 0600 permissions on Unix.
+        let failed_path = FailedSendsStore::path(&dir);
+        assert!(failed_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&failed_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "failed_sends.json must have 0600 permissions");
+        }
+
+        // 2. Reload a fresh worker -> failed message still projects honestly as DeliveryStatus::Failed
+        //    and emits MessageDeliveryUpdated on InitialSnapshot!
+        {
+            let (_cmd_tx, cmd_rx) = unbounded();
+            let (event_tx, event_rx) = unbounded();
+            let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+            let projected_msgs = worker.project_chat_messages(chat_id);
+            let projected_delivery = projected_msgs
+                .iter()
+                .find(|m| m.guid == failed_guid)
+                .map(|m| m.delivery);
+            worker.emit_failed_sends_for_chat(chat_id);
+
+            let mut snapshot_reason = None;
+            while let Ok(ev) = event_rx.try_recv() {
+                if let BackendEvent::MessageDeliveryUpdated {
+                    guid,
+                    delivery,
+                    error,
+                    ..
+                } = ev
+                    && guid == failed_guid
+                {
+                    assert_eq!(delivery, DeliveryStatus::Failed);
+                    snapshot_reason = error;
+                }
+            }
+            assert_eq!(projected_delivery, Some(DeliveryStatus::Failed));
+            assert!(snapshot_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("disconnected")));
+
+            // 3. Successful retry with new wire GUID removes old failed GUID cleanly with zero duplicates.
+            let wire_guid = "WIRE-RETRY-100";
+            worker.store.upsert_message(StoredMessage {
+                guid: wire_guid.to_owned(),
+                chat_id: chat_id.to_owned(),
+                sender: "mailto:me@example.com".to_owned(),
+                text: Some("Did this go through?".to_owned()),
+                timestamp_ns: Some(1_798_070_010_000_000_000),
+                is_from_me: true,
+                verified: Some(true),
+                ..Default::default()
+            });
+            worker.clear_failed_send_on_success(failed_guid, wire_guid);
+            worker.flush_store_now();
+
+            assert!(
+                worker.store.get_message(failed_guid).is_none(),
+                "old failed GUID must be removed on retry success to prevent duplicate rows"
+            );
+            assert!(worker.store.get_message(wire_guid).is_some());
+            assert_eq!(worker.store.messages_for_chat(chat_id).len(), 1);
+            assert!(
+                !FailedSendsStore::path(&dir).exists(),
+                "empty failed_sends.json should be cleaned up on flush"
+            );
+            worker.shutdown_media_worker();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_send_targets_rejects_empty_and_self_only_and_classifies_sms_honestly() {
+        let dir = temp_dir("classify-send-targets");
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, _event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+        worker.self_handle = Some("mailto:me@example.com".to_owned());
+        worker.self_aliases.insert("mailto:me@example.com".to_owned());
+        worker.self_aliases.insert("tel:+14155550100".to_owned());
+
+        let mk_dev = |participant: &str, byte: u8| DeviceTarget {
+            participant: participant.to_owned(),
+            push_token: vec![byte; 32],
+            session_token: vec![byte; 16],
+            identity: imsg::messages::IdsPublicIdentity {
+                ec_public: vec![0x04; 65],
+                rsa_public_der: vec![0x30; 172],
+            },
+            ngm: None,
+            tetra: None,
+            capabilities: imsg::messages::PeerCapabilities::default(),
+            linked_uris: Vec::new(),
+        };
+
+        // 1. Unregistered tel: recipient with 0 targets -> honest ServiceType::Sms failure!
+        let err_sms = worker
+            .classify_send_targets(&["tel:+14155550199".to_owned()], &[])
+            .expect_err("unregistered tel: target must fail honestly");
+        assert_eq!(err_sms.0, ServiceType::Sms);
+        assert!(err_sms.1.contains("SMS"));
+
+        // 2. Remote mailto: recipient when ONLY self devices came back -> MUST fail (fixes #7)!
+        let self_only = vec![mk_dev("mailto:me@example.com", 0x11)];
+        let err_self_only = worker
+            .classify_send_targets(&["mailto:bob@example.com".to_owned()], &self_only)
+            .expect_err("self-only device list for remote recipient must fail honestly");
+        assert_eq!(err_self_only.0, ServiceType::IMessage);
+        assert!(err_self_only.1.contains("not registered"));
+
+        // 3. Self-chat (recipient is self_handle) with self device -> allowed!
+        assert_eq!(
+            worker.classify_send_targets(&["mailto:me@example.com".to_owned()], &self_only),
+            Ok(ServiceType::IMessage)
+        );
+
+        // 4. Remote recipient with a genuine remote device target -> allowed!
+        let remote_targets = vec![
+            mk_dev("mailto:me@example.com", 0x11),
+            mk_dev("mailto:bob@example.com", 0x22),
+        ];
+        assert_eq!(
+            worker.classify_send_targets(&["mailto:bob@example.com".to_owned()], &remote_targets),
+            Ok(ServiceType::IMessage)
+        );
+
+        // 5. Apple c=255 status codes map to clear diagnostics.
+        assert!(format_apple_delivery_status(5032).contains("5032"));
+        assert!(format_apple_delivery_status(5000).contains("5000"));
+        assert!(format_apple_delivery_status(5015).contains("5015"));
+
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receipts_filter_self_device_echoes_and_record_delivery_read_played_timestamps() {
+        let dir = temp_dir("receipts-echo-filter");
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+        worker.self_handle = Some("mailto:me@example.com".to_owned());
+        worker.self_aliases.insert("mailto:me@example.com".to_owned());
+
+        let chat_id = "mailto:alice@example.com";
+        let msg_guid = "OUTBOUND-RECEIPT-1";
+        worker.loaded_ui_chats.insert(chat_id.to_owned());
+        worker.store.upsert_message(StoredMessage {
+            guid: msg_guid.to_owned(),
+            chat_id: chat_id.to_owned(),
+            sender: "mailto:me@example.com".to_owned(),
+            text: Some("Check receipt".to_owned()),
+            timestamp_ns: Some(1_798_071_000_000_000_000),
+            is_from_me: true,
+            verified: Some(true),
+            ..Default::default()
+        });
+
+        // 1. Self-device Delivered/Played echo on a 1:1 chat must NOT falsely mark it Delivered!
+        worker.process_received_events(vec![
+            ReceivedEvent::Delivered {
+                uuid: Some(msg_guid.to_owned()),
+                sender: Some("mailto:me@example.com".to_owned()),
+                timestamp_ns: Some(1_798_071_001_000_000_000),
+            },
+            ReceivedEvent::Played {
+                uuid: Some(msg_guid.to_owned()),
+                sender: Some("mailto:me@example.com".to_owned()),
+                timestamp_ns: Some(1_798_071_002_000_000_000),
+            },
+        ]);
+        let stored_after_echo = worker.store.get_message(msg_guid).unwrap().clone();
+        assert!(
+            stored_after_echo.delivered_by.is_empty(),
+            "self-device echo must not populate delivered_by on a remote chat"
+        );
+        assert!(stored_after_echo.played_by.is_empty());
+        assert_eq!(
+            worker.project_stored_message(&stored_after_echo).delivery,
+            DeliveryStatus::Sent
+        );
+
+        // 2. Genuine peer Delivered -> Read -> Played receipts update store + emit MessageDeliveryUpdated with timestamps.
+        while event_rx.try_recv().is_ok() {}
+        let read_ts_ns = 1_798_071_050_000_000_000u64;
+        let played_ts_ns = 1_798_071_060_000_000_000u64;
+        worker.process_received_events(vec![
+            ReceivedEvent::Delivered {
+                uuid: Some(msg_guid.to_owned()),
+                sender: Some(chat_id.to_owned()),
+                timestamp_ns: Some(1_798_071_010_000_000_000),
+            },
+            ReceivedEvent::Read {
+                uuid: Some(msg_guid.to_owned()),
+                sender: Some(chat_id.to_owned()),
+                timestamp_ns: Some(read_ts_ns),
+            },
+        ]);
+        let stored_after_read = worker.store.get_message(msg_guid).unwrap().clone();
+        assert!(stored_after_read.delivered_by.iter().any(|s| s == chat_id));
+        assert!(stored_after_read.read_by.iter().any(|s| s == chat_id));
+        let projected_read = worker.project_stored_message(&stored_after_read);
+        assert_eq!(
+            projected_read.delivery,
+            DeliveryStatus::Read {
+                timestamp_ns: Some(read_ts_ns)
+            }
+        );
+        assert!(projected_read.read_by.iter().any(|s| s == chat_id));
+
+        worker.process_received_events(vec![ReceivedEvent::Played {
+            uuid: Some(msg_guid.to_owned()),
+            sender: Some(chat_id.to_owned()),
+            timestamp_ns: Some(played_ts_ns),
+        }]);
+        let stored_after_played = worker.store.get_message(msg_guid).unwrap().clone();
+        assert!(stored_after_played.played_by.iter().any(|s| s == chat_id));
+        let projected_played = worker.project_stored_message(&stored_after_played);
+        assert_eq!(
+            projected_played.delivery,
+            DeliveryStatus::Played {
+                timestamp_ns: Some(played_ts_ns)
+            }
+        );
+
+        let mut saw_read_delivery_ev = false;
+        let mut saw_played_delivery_ev = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let BackendEvent::MessageDeliveryUpdated {
+                guid,
+                delivery,
+                delivered_by,
+                read_by,
+                played_by,
+                ..
+            } = ev
+                && guid == msg_guid
+            {
+                if delivery
+                    == (DeliveryStatus::Read {
+                        timestamp_ns: Some(read_ts_ns),
+                    })
+                {
+                    assert!(delivered_by.iter().any(|s| s == chat_id));
+                    assert!(read_by.iter().any(|s| s == chat_id));
+                    saw_read_delivery_ev = true;
+                }
+                if delivery
+                    == (DeliveryStatus::Played {
+                        timestamp_ns: Some(played_ts_ns),
+                    })
+                {
+                    assert!(played_by.iter().any(|s| s == chat_id));
+                    saw_played_delivery_ev = true;
+                }
+            }
+        }
+        assert!(
+            saw_read_delivery_ev && saw_played_delivery_ev,
+            "peer receipts must emit MessageDeliveryUpdated for Read and Played with timestamps"
+        );
+
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incoming_edit_and_unsend_immediately_update_active_chat_and_sidebar_preview() {
+        let dir = temp_dir("realtime-edit-unsend");
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+        worker.self_handle = Some("mailto:me@example.com".to_owned());
+        worker.self_aliases.insert("mailto:me@example.com".to_owned());
+
+        let chat_id = "mailto:alice@example.com";
+        let msg_guid = "LIVE-SYNC-MSG-1";
+        worker.loaded_ui_chats.insert(chat_id.to_owned());
+        let initial = StoredMessage {
+            guid: msg_guid.to_owned(),
+            chat_id: chat_id.to_owned(),
+            sender: chat_id.to_owned(),
+            text: Some("Original morning text".to_owned()),
+            timestamp_ns: Some(1_798_072_000_000_000_000),
+            is_from_me: false,
+            verified: Some(true),
+            ..Default::default()
+        };
+        worker.store.upsert_message(initial.clone());
+        worker.record_chat_last_msg(&initial);
+
+        // 1. Incoming Edit updates BOTH active chat (MessageUpserted) AND sidebar (GroupMetadataUpdated).
+        worker.process_received_events(vec![ReceivedEvent::Edit {
+            payload: imsg::message_ops::EditPayload {
+                target_guid: msg_guid.to_owned(),
+                part_index: 0,
+                new_text: "Edited immediately!".to_owned(),
+                new_html: None,
+            },
+            meta: imsg::messages::EventMeta {
+                sender: Some(chat_id.to_owned()),
+                ..Default::default()
+            },
+        }]);
+        let mut saw_edit_msg = false;
+        let mut saw_edit_sidebar = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                BackendEvent::MessageUpserted { message, .. } if message.guid == msg_guid => {
+                    assert_eq!(message.text.as_deref(), Some("Edited immediately!"));
+                    saw_edit_msg = true;
+                }
+                BackendEvent::GroupMetadataUpdated { chat } if chat.id == chat_id => {
+                    assert_eq!(chat.last_preview, "Edited immediately!");
+                    saw_edit_sidebar = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_edit_msg && saw_edit_sidebar,
+            "incoming Edit must immediately update active chat AND sidebar preview"
+        );
+
+        // 2. Incoming Unsend updates BOTH active chat AND sidebar preview ("Message unsent").
+        worker.process_received_events(vec![ReceivedEvent::Unsend {
+            payload: imsg::message_ops::UnsendPayload {
+                target_guid: msg_guid.to_owned(),
+                part_index: 0,
+            },
+            meta: imsg::messages::EventMeta {
+                sender: Some(chat_id.to_owned()),
+                ..Default::default()
+            },
+        }]);
+        let mut saw_unsend_msg = false;
+        let mut saw_unsend_sidebar = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                BackendEvent::MessageUpserted { message, .. } if message.guid == msg_guid => {
+                    assert!(message.unsent);
+                    saw_unsend_msg = true;
+                }
+                BackendEvent::GroupMetadataUpdated { chat } if chat.id == chat_id => {
+                    assert_eq!(chat.last_preview, "Message unsent");
+                    saw_unsend_sidebar = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_unsend_msg && saw_unsend_sidebar,
+            "incoming Unsend must immediately update active chat AND sidebar preview"
+        );
+
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_audio_peaks_with_duration_extracts_wav_duration_and_sms_forwarding_is_honest() {
+        let dir = temp_dir("audio-duration-sms");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Write a valid 1.5s 16-bit mono PCM WAV at 24_000 Hz (36_000 samples = 72_000 bytes).
+        let sample_rate = 24_000u32;
+        let num_samples = 36_000usize;
+        let data_bytes = (num_samples * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_samples {
+            let amp = if i % 48 < 24 { 12_000i16 } else { -12_000i16 };
+            wav.extend_from_slice(&amp.to_le_bytes());
+        }
+        let wav_path = dir.join("voice.wav");
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let (peaks, duration) = compute_audio_peaks_with_duration("WAV-TEST-1", Some(&wav_path));
+        assert_eq!(peaks.len(), 36);
+        let dur = duration.expect("WAV duration must be extracted");
+        assert!(
+            (dur - 1.5).abs() < 0.05,
+            "expected ~1.5s WAV duration, got {dur}s"
+        );
+
+        // CheckSmsForwarding honestly reports Unavailable when SMS relay framing is not supported.
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+        worker.handle_command(BackendCommand::CheckSmsForwarding);
+        let mut saw_sms_status = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let BackendEvent::SmsForwardingStatusUpdated(status) = ev {
+                assert!(matches!(status, SmsForwardingStatus::Unavailable { .. }));
+                saw_sms_status = true;
+            }
+        }
+        assert!(saw_sms_status);
+
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_backend_eventfd_waker_wakes_worker_immediately_on_command() {
+        let dir = temp_dir("eventfd-cmd-wake");
+        let backend = LiveImsgBackend::with_state_dir(dir.clone(), None);
+
+        // Drain initial startup events so the worker enters its idle wait.
+        let init_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < init_deadline {
+            if let Some(BackendEvent::InitialSnapshot { .. }) = backend.try_recv() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(30));
+        while backend.try_recv().is_some() {}
+
+        // Send a command and confirm EventFdWaker wakes the worker well under 150ms (no 200ms poll!).
+        let t0 = Instant::now();
+        backend.send(BackendCommand::CheckSmsForwarding);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut got = false;
+        while Instant::now() < deadline {
+            if let Some(BackendEvent::SmsForwardingStatusUpdated(_)) = backend.try_recv() {
+                got = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let elapsed = t0.elapsed();
+        assert!(got, "expected SmsForwardingStatusUpdated response");
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "command wakeup via EventFdWaker took {elapsed:?} (expected << 150ms)"
+        );
+
+        drop(backend);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

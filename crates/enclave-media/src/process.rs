@@ -9,7 +9,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,28 @@ impl ManagedChild {
     /// Takes the child's stdout pipe if piped and not yet taken.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.as_mut().and_then(|c| c.stdout.take())
+    }
+
+    /// Takes the child's stderr pipe if piped and not yet taken.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.as_mut().and_then(|c| c.stderr.take())
+    }
+
+    /// Non-blocking exit check; if exited, marks reaped and returns `Some(ExitStatus)`.
+    pub fn try_wait_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        if self.reaped {
+            return Ok(None);
+        }
+        let Some(child) = self.child.as_mut() else {
+            self.reaped = true;
+            return Ok(None);
+        };
+        if let Some(status) = child.try_wait()? {
+            self.reaped = true;
+            self.child = None;
+            return Ok(Some(status));
+        }
+        Ok(None)
     }
 
     /// Returns `true` if the child has already exited (and reaps it if so).

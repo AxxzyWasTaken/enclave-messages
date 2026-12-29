@@ -52,6 +52,7 @@ use rust_glass::Waker;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::diagnostics::guid_prefix;
+use crate::net_watch::EventFdWaker;
 
 /// NIST P-256 `(p - 1) / 2` in big-endian bytes, used to select Apple's canonical `y <= p - y`
 /// point when decompressing a 32-byte compact-X NGM public key to SEC1.
@@ -1373,6 +1374,7 @@ pub struct FaceTimeBridge {
     created_links: HashMap<String, FaceTimeLink>,
     hardware_media_enabled: bool,
     metrics: Arc<FaceTimeBridgeMetrics>,
+    worker_waker: Option<EventFdWaker>,
 }
 
 impl FaceTimeBridge {
@@ -1386,6 +1388,7 @@ impl FaceTimeBridge {
             created_links: HashMap::new(),
             hardware_media_enabled: true,
             metrics: Arc::new(FaceTimeBridgeMetrics::default()),
+            worker_waker: None,
         }
     }
 
@@ -1397,7 +1400,12 @@ impl FaceTimeBridge {
             created_links: HashMap::new(),
             hardware_media_enabled: false,
             metrics: Arc::new(FaceTimeBridgeMetrics::default()),
+            worker_waker: None,
         }
+    }
+
+    pub(crate) fn set_worker_waker(&mut self, waker: Option<EventFdWaker>) {
+        self.worker_waker = waker;
     }
 
     pub fn has_active_or_incoming_call(&self) -> bool {
@@ -2039,6 +2047,7 @@ impl FaceTimeBridge {
             call.event_tx.clone(),
             call.waker.clone(),
             signal_tx,
+            self.worker_waker.clone(),
         );
         call.session = Some(session);
         call.event_router_thread = router;
@@ -3072,6 +3081,7 @@ impl FaceTimeBridge {
             call.event_tx.clone(),
             call.waker.clone(),
             signal_tx,
+            self.worker_waker.clone(),
         );
         call.session = Some(session);
         call.event_router_thread = router;
@@ -3105,10 +3115,17 @@ fn spawn_session_event_router(
     event_tx: Sender<BackendEvent>,
     waker: Option<Waker>,
     signal_tx: Sender<(String, FaceTimeSessionSignal)>,
+    worker_waker: Option<EventFdWaker>,
 ) -> Option<JoinHandle<()>> {
     thread::Builder::new()
         .name("enclave-ft-events".to_owned())
         .spawn(move || {
+            let emit_signal = |sig: FaceTimeSessionSignal| {
+                let _ = signal_tx.send((call_uuid.clone(), sig));
+                if let Some(w) = &worker_waker {
+                    w.wake();
+                }
+            };
             while !stop_flag.load(Ordering::Acquire) {
                 let ev = match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(ev) => ev,
@@ -3120,12 +3137,9 @@ fn spawn_session_event_router(
                                 .unwrap_or_else(|e| e.into_inner())
                                 .begin_teardown();
                             rv.stop();
-                            let _ = signal_tx.send((
-                                call_uuid.clone(),
-                                FaceTimeSessionSignal::Disconnected {
-                                    reason: "Media session closed".to_owned(),
-                                },
-                            ));
+                            emit_signal(FaceTimeSessionSignal::Disconnected {
+                                reason: "Media session closed".to_owned(),
+                            });
                         }
                         break;
                     }
@@ -3182,10 +3196,7 @@ fn spawn_session_event_router(
                             }
                         };
                         if announce_video {
-                            let _ = signal_tx.send((
-                                call_uuid.clone(),
-                                FaceTimeSessionSignal::RemoteVideoStarted,
-                            ));
+                            emit_signal(FaceTimeSessionSignal::RemoteVideoStarted);
                         }
                     }
                     MediaEvent::KeyFrameRequested { .. } => {
@@ -3206,57 +3217,44 @@ fn spawn_session_event_router(
                         channel_id,
                         link_id,
                     } => {
-                        let _ = signal_tx.send((
-                            call_uuid.clone(),
-                            FaceTimeSessionSignal::Connected {
-                                channel_id,
-                                link_id,
-                            },
-                        ));
+                        emit_signal(FaceTimeSessionSignal::Connected {
+                            channel_id,
+                            link_id,
+                        });
                     }
                     MediaEvent::WrappedPeerKeysReady {
                         peer_participant_id,
                         wrapped_mkm,
                         wrapped_skm,
                     } => {
-                        let _ = signal_tx.send((
-                            call_uuid.clone(),
-                            FaceTimeSessionSignal::WrappedPeerKeysReady {
-                                peer_participant_id,
-                                wrapped_mkm,
-                                wrapped_skm,
-                            },
-                        ));
+                        emit_signal(FaceTimeSessionSignal::WrappedPeerKeysReady {
+                            peer_participant_id,
+                            wrapped_mkm,
+                            wrapped_skm,
+                        });
                     }
                     MediaEvent::PeerMaterialReceived {
                         sender_participant_id,
                         material_type,
                         content,
                     } => {
-                        let _ = signal_tx.send((
-                            call_uuid.clone(),
-                            FaceTimeSessionSignal::PeerMaterialReceived {
-                                sender_participant_id,
-                                material_type,
-                                content,
-                            },
-                        ));
+                        emit_signal(FaceTimeSessionSignal::PeerMaterialReceived {
+                            sender_participant_id,
+                            material_type,
+                            content,
+                        });
                     }
                     MediaEvent::ControlMessage {
                         participant_id,
                         message,
                     } => {
-                        let _ = signal_tx.send((
-                            call_uuid.clone(),
-                            FaceTimeSessionSignal::ControlMessage {
-                                participant_id,
-                                message,
-                            },
-                        ));
+                        emit_signal(FaceTimeSessionSignal::ControlMessage {
+                            participant_id,
+                            message,
+                        });
                     }
                     MediaEvent::Error(msg) => {
-                        let _ = signal_tx
-                            .send((call_uuid.clone(), FaceTimeSessionSignal::Error(msg)));
+                        emit_signal(FaceTimeSessionSignal::Error(msg));
                     }
                     MediaEvent::Disconnected { reason } => {
                         let mut rv = sinks
@@ -3264,10 +3262,7 @@ fn spawn_session_event_router(
                             .unwrap_or_else(|e| e.into_inner())
                             .begin_teardown();
                         rv.stop();
-                        let _ = signal_tx.send((
-                            call_uuid.clone(),
-                            FaceTimeSessionSignal::Disconnected { reason },
-                        ));
+                        emit_signal(FaceTimeSessionSignal::Disconnected { reason });
                         break;
                     }
                     MediaEvent::Stats(_) => {}
@@ -4256,5 +4251,79 @@ mod tests {
             let _ = bridge.register_created_link(link, None, None);
         }
         assert_eq!(bridge.created_link_count(), 64);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_event_router_wakes_eventfd_immediately_on_media_event() {
+        use crate::net_watch::poll_wait_fds;
+
+        let (media_tx, media_rx) = unbounded();
+        let (event_tx, _event_rx) = unbounded();
+        let (sig_tx, sig_rx) = unbounded();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let sinks = Arc::new(Mutex::new(LiveMediaSinks::new(false)));
+        let metrics = Arc::new(FaceTimeBridgeMetrics::default());
+        let waker = EventFdWaker::new().expect("create eventfd waker");
+
+        let router = spawn_session_event_router(
+            "CALL-WAKE-1".to_owned(),
+            media_rx,
+            stop_flag.clone(),
+            sinks,
+            metrics,
+            event_tx,
+            None,
+            sig_tx,
+            Some(waker.clone()),
+        )
+        .expect("spawn session event router");
+
+        // Send a MediaEvent from another thread while the caller is blocked in `poll_wait_fds`.
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            media_tx
+                .send(MediaEvent::Connected {
+                    channel_id: 7,
+                    link_id: 42,
+                })
+                .unwrap();
+            media_tx
+        });
+
+        let t0 = Instant::now();
+        let wake = poll_wait_fds(
+            None,
+            Some(waker.raw_fd()),
+            None,
+            None,
+            None,
+            Some(Duration::from_secs(3)),
+        )
+        .expect("poll_wait_fds");
+        let elapsed = t0.elapsed();
+        assert!(wake.waker_signaled, "EventFdWaker must wake poll_wait_fds immediately");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "FaceTime router wake took {elapsed:?} (expected immediate << 250ms)"
+        );
+        waker.drain();
+
+        let (call_uuid, sig) = sig_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("signal forwarded");
+        assert_eq!(call_uuid, "CALL-WAKE-1");
+        assert!(matches!(
+            sig,
+            FaceTimeSessionSignal::Connected {
+                channel_id: 7,
+                link_id: 42
+            }
+        ));
+
+        let media_tx = sender.join().unwrap();
+        stop_flag.store(true, Ordering::Release);
+        drop(media_tx);
+        router.join().unwrap();
     }
 }

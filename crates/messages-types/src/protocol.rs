@@ -7,7 +7,57 @@ use imsg::message_ops::{MessageEffect, Reaction, RichTextRun};
 use imsg::store::{StoredCapabilities, StoredPeerDevice};
 
 use crate::facetime::{FaceTimeCallInfo, FaceTimeCallKind, FaceTimeVideoFrame};
-use crate::state::{ChatSummary, ContactEntry, DoctorReport, MessageItem};
+use crate::state::{ChatSummary, ContactEntry, DeliveryStatus, DoctorReport, MessageItem};
+
+/// Messaging transport service for a conversation or message (blue iMessage vs green SMS).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum ServiceType {
+    #[default]
+    IMessage,
+    Sms,
+}
+
+impl ServiceType {
+    /// True when the conversation routes over SMS / Text Message Forwarding.
+    pub fn is_sms(self) -> bool {
+        matches!(self, Self::Sms)
+    }
+
+    /// True when the conversation routes over end-to-end encrypted iMessage.
+    pub fn is_imessage(self) -> bool {
+        matches!(self, Self::IMessage)
+    }
+
+    /// Human-readable service label for badges, composer placeholders, and headers.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IMessage => "iMessage",
+            Self::Sms => "Text Message · SMS",
+        }
+    }
+}
+
+/// Availability of Apple Text Message Forwarding (SMS relay via a paired iPhone).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SmsForwardingStatus {
+    #[default]
+    Unknown,
+    Available {
+        relay_devices: usize,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+impl SmsForwardingStatus {
+    /// True when at least one SMS relay device is registered on the active Apple ID.
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available { relay_devices } if *relay_devices > 0)
+    }
+}
 
 /// Safe, secret-free summary of an iCloud Keychain Escrow device record.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -210,6 +260,19 @@ pub enum BackendCommand {
         chat_id: Option<String>,
         title: Option<String>,
     },
+    /// Retry a previously failed outgoing message (`guid`) in-place without duplicating rows.
+    RetrySendMessage {
+        chat_id: String,
+        guid: String,
+    },
+    /// Fetch rich OpenGraph / HTML link metadata and optional thumbnail for a URL message.
+    FetchLinkMetadata {
+        chat_id: String,
+        msg_guid: String,
+        url: String,
+    },
+    /// Probe IDS for Text Message Forwarding (SMS relay) device availability.
+    CheckSmsForwarding,
     Shutdown,
 }
 
@@ -396,6 +459,33 @@ pub enum BackendEvent {
     FaceTimeLocalVideoFrame {
         call_uuid: String,
         frame: FaceTimeVideoFrame,
+    },
+    /// Granular delivery, failure reason, and 1:1 / group receipt update for an outgoing message.
+    MessageDeliveryUpdated {
+        chat_id: String,
+        guid: String,
+        delivery: DeliveryStatus,
+        error: Option<String>,
+        delivered_by: Vec<String>,
+        read_by: Vec<String>,
+        played_by: Vec<String>,
+    },
+    /// Updated messaging service classification (`IMessage` vs `Sms`) for a chat.
+    ChatServiceTypeUpdated {
+        chat_id: String,
+        service: ServiceType,
+    },
+    /// Updated Text Message Forwarding (SMS relay) availability for the active Apple ID.
+    SmsForwardingStatusUpdated(SmsForwardingStatus),
+    /// Resolved rich link preview metadata and optional cached thumbnail path.
+    LinkMetadataResolved {
+        chat_id: String,
+        msg_guid: String,
+        url: String,
+        title: Option<String>,
+        summary: Option<String>,
+        site_name: Option<String>,
+        image_path: Option<PathBuf>,
     },
 }
 
