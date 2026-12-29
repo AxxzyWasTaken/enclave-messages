@@ -38,6 +38,7 @@ pub enum MsgIcon {
     VideoOff,
     MicOff,
     Link,
+    AlertCircle,
 }
 
 impl MsgIcon {
@@ -69,6 +70,7 @@ impl MsgIcon {
         MsgIcon::VideoOff,
         MsgIcon::MicOff,
         MsgIcon::Link,
+        MsgIcon::AlertCircle,
     ];
 }
 
@@ -419,6 +421,14 @@ fn icon_spec(icon: MsgIcon) -> VectorSpec {
                      C 9.0 19.4, 7.0 19.4, 5.8 18.2 C 4.6 17.0, 4.6 15.0, 5.8 13.8 L 7.7 11.9",
                     2.05,
                 ),
+            ],
+            flip_y: false,
+        },
+        MsgIcon::AlertCircle => VectorSpec {
+            parts: &[
+                Line("M 21.0 12.0 A 9.0 9.0 0 1 1 3.0 12.0 A 9.0 9.0 0 1 1 21.0 12.0 Z", 2.0),
+                Line("M 12.0 7.4 L 12.0 13.2", 2.2),
+                Fill("M 13.4 16.8 A 1.4 1.4 0 1 1 10.6 16.8 A 1.4 1.4 0 1 1 13.4 16.8 Z"),
             ],
             flip_y: false,
         },
