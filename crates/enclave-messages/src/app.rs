@@ -14,7 +14,7 @@ use messages_sidebar_modals::{
     paint_group_info_sheet, paint_header_capsule, paint_icloud_unlock_modal, paint_lightbox,
     paint_settings_modal, paint_setup_wizard, paint_sidebar,
 };
-use messages_theme::{BubblePainter, FontBootstrap, ScreenEffectsEngine, TextureCache};
+use messages_theme::{BubblePainter, FontBootstrap, ScreenEffectsEngine, TextureCache, VisualStyle};
 use messages_timeline_composer::{
     ComposerState, TapbackOverlayState, TimelineState, is_screen_effect, paint_composer_capsule,
     paint_tapback_overlay, paint_timeline,
@@ -29,10 +29,36 @@ use rust_glass::input::Key;
 use rust_glass::prelude::{Context, Icon, Id, Order, Quality, Ui, rect, vec2};
 
 const COMPACT_BREAKPOINT_PT: f32 = 740.0;
-const SIDEBAR_INSET_PT: f32 = 10.0;
-const STAGE_GAP_PT: f32 = 12.0;
 const PREFS_DEBOUNCE_S: f64 = 0.75;
 const MAX_SEEN_EFFECT_GUIDS: usize = 4096;
+const VISUAL_STYLE_FILE: &str = "visual_style.json";
+
+/// Load the persisted visual chrome preset (`TahoeGlass` or `NativeFlat`) from `<dir>/visual_style.json`.
+pub fn load_visual_style(dir: &Path) -> VisualStyle {
+    let path = dir.join(VISUAL_STYLE_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return VisualStyle::default();
+    };
+    let trimmed = raw.trim();
+    if trimmed.contains("native_flat") || trimmed.contains("NativeFlat") {
+        VisualStyle::NativeFlat
+    } else {
+        VisualStyle::TahoeGlass
+    }
+}
+
+/// Atomically persist the selected visual chrome preset to `<dir>/visual_style.json`.
+pub fn save_visual_style(dir: &Path, style: VisualStyle) -> std::io::Result<()> {
+    let _ = std::fs::create_dir_all(dir);
+    let payload = match style {
+        VisualStyle::TahoeGlass => "{\"visual_style\":\"tahoe_glass\"}\n",
+        VisualStyle::NativeFlat => "{\"visual_style\":\"native_flat\"}\n",
+    };
+    let tmp = dir.join(".visual_style.json.tmp");
+    let dst = dir.join(VISUAL_STYLE_FILE);
+    std::fs::write(&tmp, payload)?;
+    std::fs::rename(&tmp, &dst)
+}
 
 enum BackendSlot {
     PendingLive(Option<PathBuf>),
@@ -102,7 +128,7 @@ impl EnclaveApp {
         is_headless: bool,
     ) -> Self {
         let state = UiState::new();
-        let fp = prefs_fingerprint(&state);
+        let fp = prefs_fingerprint(&state, VisualStyle::default());
         Self {
             backend,
             state,
@@ -352,7 +378,7 @@ impl EnclaveApp {
         drained
     }
 
-    /// Flush `ui_state.json` synchronously when in live mode with a valid `state_dir`.
+    /// Flush `ui_state.json` and `visual_style.json` synchronously when in live mode with a valid `state_dir`.
     pub fn flush_prefs_now(&mut self) {
         if self.is_mock {
             return;
@@ -364,15 +390,19 @@ impl EnclaveApp {
         if let Err(err) = save_ui_prefs(dir, &prefs) {
             log::warn!("Failed to save ui_state.json to {}: {err}", dir.display());
         }
+        if let Err(err) = save_visual_style(dir, self.sidebar_modals.settings.visual_style) {
+            log::warn!("Failed to save {VISUAL_STYLE_FILE} to {}: {err}", dir.display());
+        }
         self.prefs_dirty_since = None;
-        self.last_prefs_fingerprint = prefs_fingerprint(&self.state);
+        self.last_prefs_fingerprint =
+            prefs_fingerprint(&self.state, self.sidebar_modals.settings.visual_style);
     }
 
     fn check_and_debounce_prefs(&mut self, ctx: &mut Context) {
         if self.is_mock || self.state_dir.is_none() {
             return;
         }
-        let fp = prefs_fingerprint(&self.state);
+        let fp = prefs_fingerprint(&self.state, self.sidebar_modals.settings.visual_style);
         if fp != self.last_prefs_fingerprint {
             self.last_prefs_fingerprint = fp;
             self.prefs_dirty_since = Some(ctx.time);
@@ -552,28 +582,42 @@ impl EnclaveApp {
             AppearanceMode::Dark => true,
             AppearanceMode::Auto => self.system_dark,
         };
-        let tokens = messages_theme::tokens(dark);
-        let glass =
-            messages_theme::glass_presets(dark, self.state.quality_preset, self.state.glass_tint);
+        let style = self.sidebar_modals.settings.visual_style;
+        let tokens = messages_theme::tokens_for(dark, style);
+        let glass = messages_theme::glass_presets_for(
+            dark,
+            self.state.quality_preset,
+            self.state.glass_tint,
+            style,
+        );
 
         ctx.clear_color = tokens.canvas_backdrop;
         ctx.theme.dark = dark;
         ctx.theme.accent = tokens.imessage_blue_solid;
-        ctx.theme.glass_tint = self.state.glass_tint;
+        ctx.theme.glass_tint = if tokens.is_flat() {
+            0.0
+        } else {
+            self.state.glass_tint
+        };
         ctx.theme.reduce_transparency =
-            matches!(self.state.quality_preset, QualityPreset::ReducedTransparency);
+            matches!(self.state.quality_preset, QualityPreset::ReducedTransparency)
+                || tokens.is_flat();
         ctx.theme.regular = glass.header_capsule;
         ctx.theme.thick = glass.modal_sheet;
-        ctx.quality = match self.state.quality_preset {
-            QualityPreset::Ultra => Quality::Full,
-            QualityPreset::Balanced => {
-                if self.is_headless {
-                    Quality::Full
-                } else {
-                    Quality::Auto
+        ctx.quality = if tokens.is_flat() {
+            Quality::Low
+        } else {
+            match self.state.quality_preset {
+                QualityPreset::Ultra => Quality::Full,
+                QualityPreset::Balanced => {
+                    if self.is_headless {
+                        Quality::Full
+                    } else {
+                        Quality::Auto
+                    }
                 }
+                QualityPreset::ReducedTransparency => Quality::Low,
             }
-            QualityPreset::ReducedTransparency => Quality::Low,
         };
 
         (dark, tokens, glass)
@@ -620,6 +664,7 @@ impl App for EnclaveApp {
                 let dir = live.state_dir().to_path_buf();
                 let prefs = load_ui_prefs(&dir);
                 prefs.apply_to_ui_state(&mut self.state);
+                self.sidebar_modals.settings.visual_style = load_visual_style(&dir);
                 self.state.diagnostic_log_path = Some(messages_backend::enclave_log_path(&dir));
                 self.state_dir = Some(dir);
                 self.backend = BackendSlot::Ready(Box::new(live));
@@ -627,6 +672,7 @@ impl App for EnclaveApp {
         } else if let Some(dir) = self.state_dir.clone() {
             let prefs = load_ui_prefs(&dir);
             prefs.apply_to_ui_state(&mut self.state);
+            self.sidebar_modals.settings.visual_style = load_visual_style(&dir);
         }
 
         if self.is_mock && self.state.pinned_chat_ids.is_empty() {
@@ -634,7 +680,8 @@ impl App for EnclaveApp {
         }
 
         self.drain_backend_events(ctx);
-        self.last_prefs_fingerprint = prefs_fingerprint(&self.state);
+        self.last_prefs_fingerprint =
+            prefs_fingerprint(&self.state, self.sidebar_modals.settings.visual_style);
         self.last_selected_chat = self.state.selected_chat_id.clone();
     }
 
@@ -705,25 +752,27 @@ impl App for EnclaveApp {
             );
         }
 
-        // 5. Compute Tahoe split / compact geometry.
+        // 5. Compute Tahoe floating split / NativeFlat docked split / compact geometry.
         let sidebar_w = self.state.sidebar_width.clamp(240.0, 380.0);
+        let inset = tokens.panel_inset;
+        let gap = tokens.stage_gap;
         let (sidebar_rect, stage_rect) = if compact {
-            let drawer_w = (viewport.width() - SIDEBAR_INSET_PT * 2.0).clamp(240.0, 320.0);
+            let drawer_w = (viewport.width() - inset * 2.0).clamp(240.0, 320.0);
             let srect = rect(
-                SIDEBAR_INSET_PT,
-                SIDEBAR_INSET_PT,
+                inset,
+                inset,
                 drawer_w,
-                (viewport.height() - SIDEBAR_INSET_PT * 2.0).max(160.0),
+                (viewport.height() - inset * 2.0).max(160.0),
             );
             (srect, viewport)
         } else {
             let srect = rect(
-                SIDEBAR_INSET_PT,
-                SIDEBAR_INSET_PT,
+                inset,
+                inset,
                 sidebar_w,
-                (viewport.height() - SIDEBAR_INSET_PT * 2.0).max(160.0),
+                (viewport.height() - inset * 2.0).max(160.0),
             );
-            let stage_x = srect.max.x + STAGE_GAP_PT;
+            let stage_x = srect.max.x + gap;
             let st_rect = rect(
                 stage_x,
                 0.0,
@@ -783,7 +832,11 @@ impl App for EnclaveApp {
             self.compact_sidebar_open = true;
             ctx.request_repaint();
         }
-        let header_inset = (header_rect.max.y - stage_rect.min.y + 12.0).max(80.0);
+        let header_inset = if tokens.is_flat() {
+            (header_rect.max.y - stage_rect.min.y).max(54.0)
+        } else {
+            (header_rect.max.y - stage_rect.min.y + 12.0).max(80.0)
+        };
         self.last_header_inset = header_inset;
 
         // 8. Conversation Stage: Composer (`Order::Bar`), Virtualized Timeline + Screen Effects (`Order::Content`),
@@ -803,6 +856,12 @@ impl App for EnclaveApp {
                 stage_rect,
             );
 
+            let compose_inset = if tokens.is_flat() {
+                compose_h
+            } else {
+                compose_h + 24.0
+            };
+
             paint_timeline(
                 &mut ui,
                 &mut self.timeline,
@@ -815,7 +874,7 @@ impl App for EnclaveApp {
                 &glass,
                 stage_rect,
                 header_inset,
-                compose_h + 24.0,
+                compose_inset,
             );
 
             paint_tapback_overlay(
@@ -1052,7 +1111,7 @@ impl App for EnclaveApp {
 }
 
 /// Fast zero-allocation fingerprint of persisted UI preferences to debounce `ui_state.json` writes.
-fn prefs_fingerprint(state: &UiState) -> u64 {
+fn prefs_fingerprint(state: &UiState, visual_style: VisualStyle) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     state.sidebar_width.to_bits().hash(&mut h);
     state.pinned_chat_ids.hash(&mut h);
@@ -1071,6 +1130,7 @@ fn prefs_fingerprint(state: &UiState) -> u64 {
     muted_sum.hash(&mut h);
 
     (state.appearance as u8).hash(&mut h);
+    (visual_style as u8).hash(&mut h);
     (state.quality_preset as u8).hash(&mut h);
     state.glass_tint.to_bits().hash(&mut h);
     state.send_read_receipts.hash(&mut h);
@@ -1775,16 +1835,17 @@ mod tests {
         // Empty draft must not affect fingerprint
         b.drafts.entry("chat-empty".to_owned()).or_default();
 
-        let fp_a = prefs_fingerprint(&a);
-        assert_eq!(fp_a, prefs_fingerprint(&b));
+        let fp_a = prefs_fingerprint(&a, VisualStyle::TahoeGlass);
+        assert_eq!(fp_a, prefs_fingerprint(&b, VisualStyle::TahoeGlass));
+        assert_ne!(fp_a, prefs_fingerprint(&a, VisualStyle::NativeFlat));
 
         a.muted_chat_ids.insert("chat-d".to_owned());
-        assert_ne!(fp_a, prefs_fingerprint(&a));
+        assert_ne!(fp_a, prefs_fingerprint(&a, VisualStyle::TahoeGlass));
         a.muted_chat_ids.remove("chat-d");
-        assert_eq!(fp_a, prefs_fingerprint(&a));
+        assert_eq!(fp_a, prefs_fingerprint(&a, VisualStyle::TahoeGlass));
 
         a.drafts.entry("chat-1".to_owned()).or_default().text.push('!');
-        assert_ne!(fp_a, prefs_fingerprint(&a));
+        assert_ne!(fp_a, prefs_fingerprint(&a, VisualStyle::TahoeGlass));
     }
 
     #[test]
@@ -2429,6 +2490,55 @@ mod tests {
         // Second frame while waiting for ChatMessagesLoaded must not spam duplicate requests.
         run_frame(&mut app, &mut ctx, (1180.0, 780.0), 0.032, &[]);
         assert_eq!(history_reqs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn visual_style_persistence_roundtrip_and_native_flat_idle_quiescence() {
+        let dir = std::env::temp_dir().join(format!(
+            "enclave-visual-style-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_visual_style(&dir), VisualStyle::TahoeGlass);
+
+        save_visual_style(&dir, VisualStyle::NativeFlat).expect("save NativeFlat");
+        assert_eq!(load_visual_style(&dir), VisualStyle::NativeFlat);
+
+        save_visual_style(&dir, VisualStyle::TahoeGlass).expect("save TahoeGlass");
+        assert_eq!(load_visual_style(&dir), VisualStyle::TahoeGlass);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Full EnclaveApp smoke in NativeFlat (Light & Dark, wide & compact) -> zero idle repaints.
+        let mock = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut app = EnclaveApp::with_backend(Box::new(mock), None, true, true);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+        app.sidebar_modals.settings.visual_style = VisualStyle::NativeFlat;
+
+        let mut t = 0.016;
+        for (appearance, size) in [
+            (AppearanceMode::Light, (1180.0_f32, 780.0_f32)),
+            (AppearanceMode::Dark, (1180.0_f32, 780.0_f32)),
+            (AppearanceMode::Dark, (520.0_f32, 680.0_f32)),
+        ] {
+            app.state.appearance = appearance;
+            for _ in 0..16 {
+                t += 0.05;
+                run_frame(&mut app, &mut ctx, size, t, &[]);
+            }
+            assert!(
+                app.state.marks.get("header_identity_btn").is_some(),
+                "header_identity_btn mark missing for {appearance:?} @ {size:?}"
+            );
+            assert!(
+                app.state.marks.get("composer_capsule").is_some(),
+                "composer_capsule mark missing for {appearance:?} @ {size:?}"
+            );
+            assert!(
+                !ctx.wants_repaint(),
+                "NativeFlat {appearance:?} @ {size:?} must settle to 0% idle repaints"
+            );
+        }
     }
 }
 

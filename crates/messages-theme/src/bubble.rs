@@ -14,25 +14,34 @@ const TAIL_EDGE_X_PT: f32 = 14.0;
 /// (leaving `0.5 pt` bottom anti-aliasing clearance inside the `20 pt` texture).
 const TAIL_BOTTOM_Y_PT: f32 = 19.5;
 
-/// Primary outer corner radius of iMessage bubbles (`18.0 pt`).
+/// Visual fill style distinguishing outgoing iMessage blue, SMS/MMS green, and incoming bubbles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BubbleStyle {
+    IMessage,
+    Sms,
+    Incoming,
+}
+
+/// Primary outer corner radius of Tahoe iMessage bubbles (`18.0 pt`).
 pub const BUBBLE_RADIUS_OUTER: f32 = 18.0;
 
 /// Tightened inner-spine corner radius on consecutive clustered bubbles (`5.0 pt`).
 pub const BUBBLE_RADIUS_INNER: f32 = 5.0;
 
-/// Authentic macOS/iOS Messages right-facing cubic-Bezier tail on a `20 × 20 pt` local grid.
+/// Continuous-curvature right-facing cubic-Bezier message tail on a `20 × 20 pt` local grid.
 ///
 /// The bubble's right wall sits at `x = 14.0` and its bottom baseline sits at `y = 19.5`.
-/// The tail descends tangentially from the right wall, flares outward to `(19.4, 19.1)`,
-/// and sweeps smoothly underneath into the bottom edge with zero clipping against `[0, 20]`.
-pub const TAIL_RIGHT_SVG: &str = "M 4.0 4.5 \
-     L 13.8 4.5 \
-     C 14.0 6.5, 14.0 9.0, 14.0 11.0 \
-     C 14.0 15.0, 16.0 17.9, 19.4 19.1 \
-     C 19.7 19.2, 19.6 19.6, 19.2 19.65 \
-     C 15.8 19.8, 12.4 19.0, 9.8 16.9 \
-     C 8.2 18.6, 5.8 19.5, 3.0 19.5 \
-     L 3.0 13.0 \
+/// The tail descends smoothly tangentially from the right wall, sweeps outward to a softly
+/// rounded tip at `(19.4, 19.2)`, and curves gracefully back underneath into the bottom edge
+/// with zero clipping against `[0, 20]`.
+pub const TAIL_RIGHT_SVG: &str = "M 3.5 4.0 \
+     L 14.0 4.0 \
+     L 14.0 10.6 \
+     C 14.0 14.7, 15.7 17.6, 19.3 18.9 \
+     C 19.75 19.08, 19.65 19.55, 19.15 19.60 \
+     C 15.5 19.85, 12.1 18.95, 9.5 16.55 \
+     C 7.8 18.45, 5.4 19.5, 2.5 19.5 \
+     L 2.5 13.0 \
      Z";
 
 /// Rasterize the cubic-Bezier iMessage tail into a white + coverage RGBA8 buffer of `px × px`.
@@ -107,6 +116,16 @@ impl BubblePainter {
         }
     }
 
+    /// Build the outgoing SMS/MMS green [`ViewportGradient`] for the visible timeline viewport.
+    pub fn viewport_green_gradient(tokens: &ThemeTokens, viewport: Rect) -> ViewportGradient {
+        ViewportGradient {
+            top: tokens.sms_green_grad_top,
+            bottom: tokens.sms_green_grad_bottom,
+            viewport_min_y: viewport.min.y,
+            viewport_height: viewport.height().max(1.0),
+        }
+    }
+
     /// Ensure the HiDPI `zeno` Bezier tail GPU sprites match the current `pixels_per_point`.
     fn ensure_tail_sprites(&mut self, ui: &mut Ui) -> (ImageId, ImageId) {
         let ppp = ui.ctx.pixels_per_point.clamp(0.5, 4.0);
@@ -160,7 +179,8 @@ impl BubblePainter {
             .image(tail_rect, 0.0, tail_id, rect(0.0, 0.0, 1.0, 1.0), tint);
     }
 
-    /// Paint a `5.0 pt` asymmetric inner-spine corner patch sampled from the exact same fill/gradient.
+    /// Paint an asymmetric inner-spine corner patch sampled from the exact same fill/gradient.
+    #[allow(clippy::too_many_arguments)]
     fn paint_inner_corner_patch(
         ui: &mut Ui,
         bubble_rect: Rect,
@@ -168,6 +188,7 @@ impl BubblePainter {
         bottom_edge: bool,
         is_from_me: bool,
         hovered: bool,
+        inner_radius: f32,
         incoming_fill: Color,
         gradient: &ViewportGradient,
     ) {
@@ -195,18 +216,47 @@ impl BubblePainter {
             }
             ui.painter().gradient(
                 patch,
-                Corner::Radius(BUBBLE_RADIUS_INNER),
+                Corner::Radius(inner_radius),
                 top,
                 bot,
                 vec2(0.0, 1.0),
             );
         } else {
             ui.painter()
-                .fill(patch, Corner::Radius(BUBBLE_RADIUS_INNER), incoming_fill);
+                .fill(patch, Corner::Radius(inner_radius), incoming_fill);
         }
     }
 
-    /// Paint a single outgoing or incoming iMessage bubble with asymmetric cluster radii and optional tail.
+    /// Paint an asymmetric outer contour fill used to draw a seamless 1px outline around
+    /// clustered flat incoming bubbles without any interior corner seams.
+    fn paint_solid_clustered_contour(
+        ui: &mut Ui,
+        rect: Rect,
+        outer_radius: f32,
+        inner_radius: f32,
+        is_from_me: bool,
+        tight_top: bool,
+        tight_bottom: bool,
+        color: Color,
+    ) {
+        ui.painter().fill(rect, Corner::Radius(outer_radius), color);
+        let pw = (rect.width() * 0.5).min(25.0);
+        let ph = (rect.height() * 0.5).min(25.0);
+        if pw < 4.0 || ph < 4.0 {
+            return;
+        }
+        let min_x = if is_from_me { rect.max.x - pw } else { rect.min.x };
+        if tight_top {
+            let patch = Rect::from_min_size(vec2(min_x, rect.min.y), vec2(pw, ph));
+            ui.painter().fill(patch, Corner::Radius(inner_radius), color);
+        }
+        if tight_bottom {
+            let patch = Rect::from_min_size(vec2(min_x, rect.max.y - ph), vec2(pw, ph));
+            ui.painter().fill(patch, Corner::Radius(inner_radius), color);
+        }
+    }
+
+    /// Paint a single outgoing or incoming bubble using the default iMessage blue / incoming gray style.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_bubble(
         &mut self,
@@ -218,9 +268,43 @@ impl BubblePainter {
         tokens: &ThemeTokens,
         gradient: &ViewportGradient,
     ) {
-        let has_tail = matches!(cluster, ClusterPos::Solo | ClusterPos::Last);
+        let style = if is_from_me {
+            BubbleStyle::IMessage
+        } else {
+            BubbleStyle::Incoming
+        };
+        self.paint_bubble_styled(ui, bubble_rect, style, cluster, hovered, tokens, gradient);
+    }
+
+    /// Paint a single bubble with explicit [`BubbleStyle`] (iMessage blue, SMS green, or incoming),
+    /// asymmetric cluster radii, theme-driven corner geometry, and optional Bezier tail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_bubble_styled(
+        &mut self,
+        ui: &mut Ui,
+        bubble_rect: Rect,
+        style: BubbleStyle,
+        cluster: ClusterPos,
+        hovered: bool,
+        tokens: &ThemeTokens,
+        gradient: &ViewportGradient,
+    ) {
+        let is_from_me = !matches!(style, BubbleStyle::Incoming);
+        let has_tail = tokens.bubble_has_tail && matches!(cluster, ClusterPos::Solo | ClusterPos::Last);
         let tight_top = matches!(cluster, ClusterPos::Middle | ClusterPos::Last);
         let tight_bottom = matches!(cluster, ClusterPos::First | ClusterPos::Middle);
+        let outer_r = tokens.bubble_radius_outer;
+        let inner_r = tokens.bubble_radius_inner;
+
+        let active_gradient = match style {
+            BubbleStyle::Sms => ViewportGradient {
+                top: tokens.sms_green_grad_top,
+                bottom: tokens.sms_green_grad_bottom,
+                viewport_min_y: gradient.viewport_min_y,
+                viewport_height: gradient.viewport_height,
+            },
+            BubbleStyle::IMessage | BubbleStyle::Incoming => *gradient,
+        };
 
         let incoming_fill = if hovered {
             tokens.incoming_bubble_hover
@@ -228,11 +312,13 @@ impl BubblePainter {
             tokens.incoming_bubble_fill
         };
 
+        let opaque_fill = ui.opacity >= 0.99;
+
         // Paint the Bezier tail underneath the primary body so the interior overlap is covered
         // cleanly by the bubble's exact gradient squircle (zero seam or double-alpha edge).
-        if has_tail {
+        if has_tail && opaque_fill {
             let tail_tint = if is_from_me {
-                let c = gradient.sample_y(bubble_rect.max.y - 5.0);
+                let c = active_gradient.sample_y(bubble_rect.max.y - 5.0);
                 if hovered {
                     c.lerp(Color::WHITE, 0.055)
                 } else {
@@ -244,30 +330,52 @@ impl BubblePainter {
             self.paint_tail(ui, bubble_rect, is_from_me, tail_tint);
         }
 
-        // Paint primary rounded bubble body (`18.0 pt` continuous squircle).
+        // In Native Flat mode, render a crisp 1px outer contour behind incoming bubbles so they
+        // stay cleanly delineated on light and dark flat backgrounds with zero corner seams.
+        if !is_from_me && tokens.incoming_bubble_stroke.a > 0.005 && opaque_fill {
+            Self::paint_solid_clustered_contour(
+                ui,
+                bubble_rect.expand(0.75),
+                outer_r + 0.75,
+                inner_r + 0.75,
+                false,
+                tight_top,
+                tight_bottom,
+                tokens.incoming_bubble_stroke,
+            );
+        }
+
+        // Paint primary rounded bubble body.
         if is_from_me {
-            let (mut top, mut bot) = gradient.bubble_stops(bubble_rect);
+            let (mut top, mut bot) = active_gradient.bubble_stops(bubble_rect);
             if hovered {
                 top = top.lerp(Color::WHITE, 0.055);
                 bot = bot.lerp(Color::WHITE, 0.055);
             }
             ui.painter().gradient(
                 bubble_rect,
-                Corner::Radius(BUBBLE_RADIUS_OUTER),
+                Corner::Radius(outer_r),
                 top,
                 bot,
                 vec2(0.0, 1.0),
             );
         } else {
-            ui.painter().fill(
-                bubble_rect,
-                Corner::Radius(BUBBLE_RADIUS_OUTER),
-                incoming_fill,
-            );
+            ui.painter()
+                .fill(bubble_rect, Corner::Radius(outer_r), incoming_fill);
+            if tokens.incoming_bubble_stroke.a > 0.005 && !opaque_fill {
+                ui.painter().stroke(
+                    bubble_rect,
+                    Corner::Radius(outer_r),
+                    0.75,
+                    tokens.incoming_bubble_stroke,
+                );
+            }
         }
 
-        // Patch clustered spine corners to `5.0 pt` using the exact same vertical gradient function.
-        if tight_top {
+        // Patch clustered spine corners using the exact same vertical gradient function.
+        // Skip overlapping corner patches on translucent bubbles (e.g. expanded edit history)
+        // so alpha-over-alpha compositing never creates a darker rectangular seam.
+        if opaque_fill && tight_top {
             Self::paint_inner_corner_patch(
                 ui,
                 bubble_rect,
@@ -275,11 +383,12 @@ impl BubblePainter {
                 false,
                 is_from_me,
                 hovered,
+                inner_r,
                 incoming_fill,
-                gradient,
+                &active_gradient,
             );
         }
-        if tight_bottom {
+        if opaque_fill && tight_bottom {
             Self::paint_inner_corner_patch(
                 ui,
                 bubble_rect,
@@ -287,13 +396,15 @@ impl BubblePainter {
                 true,
                 is_from_me,
                 hovered,
+                inner_r,
                 incoming_fill,
-                gradient,
+                &active_gradient,
             );
         }
     }
 
-    /// Paint an animated 3-dot incoming Liquid Glass typing indicator bubble with curved tail.
+    /// Paint an animated 3-dot incoming typing indicator bubble (with curved tail in Tahoe Glass
+    /// or crisp flat bordered pill in Native Flat).
     pub fn paint_typing_bubble(
         &mut self,
         ui: &mut Ui,
@@ -310,12 +421,21 @@ impl BubblePainter {
             1.0 + 0.014 * (t * 3.1).sin()
         };
         let animated_rect = bubble_rect.scale_from_center(pulse, pulse);
+        let radius = tokens.bubble_radius_outer.min(17.0);
 
-        // Curved bottom-left incoming tail + crisp pill body.
-        self.paint_tail(ui, animated_rect, false, tokens.incoming_bubble_fill);
+        if tokens.bubble_has_tail {
+            self.paint_tail(ui, animated_rect, false, tokens.incoming_bubble_fill);
+        }
+        if tokens.incoming_bubble_stroke.a > 0.005 {
+            ui.painter().fill(
+                animated_rect.expand(0.75),
+                Corner::Radius(radius + 0.75),
+                tokens.incoming_bubble_stroke,
+            );
+        }
         ui.painter().fill(
             animated_rect,
-            Corner::Radius(17.0),
+            Corner::Radius(radius),
             tokens.incoming_bubble_fill,
         );
 

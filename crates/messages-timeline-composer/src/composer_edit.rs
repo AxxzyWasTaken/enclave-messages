@@ -542,9 +542,11 @@ impl ComposerEditState {
         }
         self.last_caret = self.cursor;
 
-        // Paint input well (subtle translucent pill on top of the Compose Capsule glass).
+        // Paint input well (translucent pill on Tahoe Glass, crisp flat rounded input on NativeFlat).
         let focus_t = ui.ctx.animate_bool(id.with("focus"), resp.focused, Tuning::SNAP);
-        let corner = if rect.height() <= 38.0 {
+        let corner = if tokens.is_flat() {
+            Corner::Radius(6.0)
+        } else if rect.height() <= 38.0 {
             Corner::Capsule
         } else {
             Corner::Radius(17.0)

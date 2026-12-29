@@ -12,12 +12,13 @@ use std::f32::consts::FRAC_PI_2;
 use std::time::Duration;
 
 use messages_theme::{
-    AvatarPainter, BubblePainter, ImageRole, MsgIcon, RichTextPainter, ScreenEffectsEngine,
-    TextureCache, TextureState, ViewportGradient, is_jumbo_emoji, paint_icon,
+    AvatarPainter, BubblePainter, BubbleStyle, ImageRole, MsgIcon, RichTextPainter,
+    ScreenEffectsEngine, TextureCache, TextureState, ViewportGradient, is_jumbo_emoji, paint_icon,
 };
 use messages_types::{
-    BackendCommand, BackendHandle, ClusterPos, DeliveryStatus, MessageEffect, MessageItem,
-    ParsedBalloon, SendMessageReq, ThemeTokens, TimelineRow, UiState, extract_core_guid,
+    BackendCommand, BackendHandle, ClusterPos, DeliveryStatus, EncryptionTier, MessageEffect,
+    MessageItem, ParsedBalloon, ReachabilityState, SendMessageReq, ThemeTokens, TimelineRow,
+    UiState, extract_core_guid,
 };
 use rust_glass::context::Cursor;
 use rust_glass::prelude::{Color, Corner, Rect, Sense, TextStyle, Ui, Vec2, Weight, vec2};
@@ -53,6 +54,7 @@ pub struct MessageRowContext<'a> {
     pub effects: &'a mut ScreenEffectsEngine,
     pub tokens: &'a ThemeTokens,
     pub viewport_grad: ViewportGradient,
+    pub viewport_sms_grad: ViewportGradient,
     pub is_group: bool,
     pub rows: &'a [TimelineRow],
     pub index: &'a HeightIndex,
@@ -117,10 +119,18 @@ fn paint_date_divider(ui: &mut Ui, label_bold: &str, label_time: &str, tokens: &
     };
     let time_l = ui.layout_text(label_time, &TextStyle::new(11.5).weight(Weight::Regular));
     let total_w = bold_l.size.x + space_w + time_l.size.x;
+    let pill_w = total_w + 18.0;
+    let pill_h = 21.0_f32;
+    let pill_rect = Rect::from_center_size(r.center(), vec2(pill_w, pill_h));
+    let pill_corner = tokens.pill_corner();
     let x0 = r.center().x - total_w * 0.5;
     let y_bold = r.center().y - bold_l.size.y * 0.5;
     let y_time = r.center().y - time_l.size.y * 0.5;
     let mut p = ui.painter();
+    p.fill(pill_rect, pill_corner, tokens.timestamp_pill_bg);
+    if tokens.is_flat() {
+        p.stroke(pill_rect, pill_corner, 0.5, tokens.card_stroke);
+    }
     p.text(vec2(x0, y_bold), &bold_l, tokens.incoming_text_secondary);
     if !label_time.is_empty() {
         p.text(
@@ -129,6 +139,55 @@ fn paint_date_divider(ui: &mut Ui, label_bold: &str, label_time: &str, tokens: &
             tokens.incoming_text_secondary,
         );
     }
+}
+
+fn resolve_bubble_style(item: &MessageItem, state: &UiState) -> BubbleStyle {
+    if !item.is_from_me {
+        return BubbleStyle::Incoming;
+    }
+    if !item.verified_pq3
+        && let Some(chat) = state.active_chat()
+        && !chat.is_group
+        && matches!(chat.encryption, EncryptionTier::Unknown)
+        && chat.participants.first().is_some_and(|uri| {
+            matches!(
+                state.reachability_cache.get(uri),
+                Some(ReachabilityState::Unregistered)
+            )
+        })
+    {
+        return BubbleStyle::Sms;
+    }
+    BubbleStyle::IMessage
+}
+
+fn dispatch_retry_send(item: &MessageItem, ctx: &MessageRowContext<'_>) {
+    let (recipients, group_id, group_name) = ctx
+        .state
+        .active_chat()
+        .map(|c| {
+            (
+                c.participants.clone(),
+                c.group_id.clone(),
+                c.is_group.then(|| c.display_title.clone()),
+            )
+        })
+        .unwrap_or_else(|| (vec![item.chat_id.clone()], None, None));
+    ctx.backend.send(BackendCommand::SendMessage(SendMessageReq {
+        client_temp_guid: item.guid.clone(),
+        chat_id: item.chat_id.clone(),
+        recipients,
+        group_id,
+        group_name,
+        text: item.text.clone().unwrap_or_default(),
+        subject: item.subject.clone(),
+        reply_to_guid: item.reply_to_guid.clone(),
+        reply_to_part: item.reply_to_guid.as_ref().map(|_| 0),
+        effect: item.effect.clone(),
+        rich_runs: item.rich_runs.clone(),
+        attachments: Vec::new(),
+        url_preview: None,
+    }));
 }
 
 fn paint_system_event(ui: &mut Ui, text: &str, tokens: &ThemeTokens) {
@@ -257,10 +316,15 @@ fn paint_message_item(
                 row_rect.min.x + row_left
             };
             let brect = Rect::from_min_size(vec2(bx, row_rect.min.y), vec2(bw, bh));
-            ctx.bubbles.paint_bubble(
+            let edit_style = resolve_bubble_style(item, ctx.state);
+            let edit_grad = match edit_style {
+                BubbleStyle::Sms => &ctx.viewport_sms_grad,
+                BubbleStyle::IMessage | BubbleStyle::Incoming => &ctx.viewport_grad,
+            };
+            ctx.bubbles.paint_bubble_styled(
                 ui,
                 brect,
-                item.is_from_me,
+                edit_style,
                 if edit_idx == 0 {
                     ClusterPos::First
                 } else {
@@ -268,7 +332,7 @@ fn paint_message_item(
                 },
                 false,
                 ctx.tokens,
-                &ctx.viewport_grad,
+                edit_grad,
             );
             let fg = if item.is_from_me {
                 ctx.tokens.outgoing_text_primary
@@ -623,14 +687,19 @@ fn paint_message_item(
             bubble_pressed |= resp.pressed;
             secondary_clicked |= resp.secondary_clicked || resp.double_clicked;
 
-            ctx.bubbles.paint_bubble(
+            let bubble_style = resolve_bubble_style(item, ctx.state);
+            let active_grad = match bubble_style {
+                BubbleStyle::Sms => &ctx.viewport_sms_grad,
+                BubbleStyle::IMessage | BubbleStyle::Incoming => &ctx.viewport_grad,
+            };
+            ctx.bubbles.paint_bubble_styled(
                 ui,
                 brect,
-                item.is_from_me,
+                bubble_style,
                 cluster,
                 resp.hovered,
                 ctx.tokens,
-                &ctx.viewport_grad,
+                active_grad,
             );
 
             let fg = if is_unavailable_placeholder {
@@ -763,10 +832,43 @@ fn paint_message_item(
             let halo_alpha = (0.35 + 0.45 * pulse) * fade;
             ui.painter().stroke(
                 brect.expand(3.5),
-                Corner::Radius(21.0),
+                Corner::Radius(ctx.tokens.bubble_radius_outer + 3.0),
                 2.5,
                 ctx.tokens.selection_highlight.fade(halo_alpha * 2.2),
             );
+        }
+
+        // Crisp clickable red `!` badge directly beside failed outgoing messages.
+        let show_failed_badge = item.is_from_me && item.delivery == DeliveryStatus::Failed;
+        if show_failed_badge {
+            let badge_r = Rect::from_center_size(
+                vec2((brect.min.x - 16.0).max(ui.max_rect.min.x + 12.0), brect.center().y),
+                vec2(20.0, 20.0),
+            );
+            ctx.state
+                .marks
+                .set(format!("failed_retry_badge_{}", item.guid), badge_r);
+            let bid = ui.make_id(("failed_retry_badge", &item.guid));
+            let bresp = ui.interact(bid, badge_r, Sense::Click);
+            if bresp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+                ui.painter().fill(
+                    badge_r.expand(2.5),
+                    Corner::Capsule,
+                    ctx.tokens.destructive_red.alpha(0.18),
+                );
+            }
+            paint_icon(
+                ui,
+                badge_r.center(),
+                18.0,
+                MsgIcon::AlertCircle,
+                ctx.tokens.destructive_red,
+            );
+            if bresp.clicked {
+                dispatch_retry_send(item, ctx);
+                ui.ctx.request_repaint();
+            }
         }
 
         // Sculpted bubble-corner Tapback badges anchored to the top rendered media/bubble rect.
@@ -811,7 +913,11 @@ fn paint_message_item(
 
         // Hover reaction trigger pill beside the bubble (`>= 0.20s` hover or pointer on pill).
         let trigger_cx = if item.is_from_me {
-            brect.min.x - 18.0
+            if show_failed_badge {
+                brect.min.x - 42.0
+            } else {
+                brect.min.x - 18.0
+            }
         } else {
             brect.max.x + 18.0
         };
@@ -1071,10 +1177,11 @@ fn paint_reply_quote_card(
     } else {
         ctx.tokens.reply_quote_in_bg
     };
-    ui.painter().fill(qrect, Corner::Radius(13.0), bg);
+    let quote_corner = Corner::Radius(ctx.tokens.card_radius.min(13.0));
+    ui.painter().fill(qrect, quote_corner, bg);
     ui.painter().stroke(
         qrect,
-        Corner::Radius(13.0),
+        quote_corner,
         1.0,
         ctx.tokens.reply_thread_line.fade(if resp.hovered { 1.4 } else { 0.8 }),
     );
@@ -1097,7 +1204,8 @@ fn paint_reply_quote_card(
     qrect
 }
 
-/// Draw Apple's subtle `1.5 pt` curved thread connector linking the inline quote card to the reply bubble.
+/// Draw a clean `1.5 pt` tangent-continuous curved thread connector linking the inline quote card
+/// down to the reply bubble shoulder.
 fn paint_reply_connector_arc(
     ui: &mut Ui,
     quote_rect: Rect,
@@ -1105,16 +1213,18 @@ fn paint_reply_connector_arc(
     is_from_me: bool,
     tokens: &ThemeTokens,
 ) {
-    let r = 9.0f32;
+    let r = 8.0_f32;
     let col = tokens.reply_thread_line;
     let mut p = ui.painter();
     if is_from_me {
-        // Right spine: drop vertically from quote right edge, curve inward into bubble top-right shoulder.
-        let spine_x = (quote_rect.max.x + 8.0).min(bubble_rect.max.x - 4.0);
+        // Right spine: leave quote right edge horizontally, bend smoothly downward with exact
+        // quarter-circle tangent into vertical spine terminating at the bubble top-right shoulder.
+        let spine_x = (quote_rect.max.x + r + 2.0).min(bubble_rect.max.x - 6.0);
         let y0 = quote_rect.center().y;
-        let y_elbow = (bubble_rect.min.y - 2.0).max(y0 + r);
-        p.line(vec2(quote_rect.max.x, y0), vec2(spine_x - r * 0.4, y0), 1.5, col);
-        p.line(vec2(spine_x, y0 + r * 0.4), vec2(spine_x, y_elbow), 1.5, col);
+        let y_end = (bubble_rect.min.y + 4.0).max(y0 + r + 2.0);
+        if spine_x - r > quote_rect.max.x + 0.5 {
+            p.line(vec2(quote_rect.max.x, y0), vec2(spine_x - r, y0), 1.5, col);
+        }
         p.arc(
             vec2(spine_x - r, y0 + r),
             r,
@@ -1124,13 +1234,17 @@ fn paint_reply_connector_arc(
             col,
             col,
         );
+        if y_end > y0 + r + 0.5 {
+            p.line(vec2(spine_x, y0 + r), vec2(spine_x, y_end), 1.5, col);
+        }
     } else {
-        // Left spine: drop vertically along left edge of quote card and curve into bubble shoulder.
-        let spine_x = (quote_rect.min.x - 8.0).max(bubble_rect.min.x + 4.0);
+        // Left spine: leave quote left edge horizontally, bend smoothly downward into bubble shoulder.
+        let spine_x = (quote_rect.min.x - r - 2.0).max(bubble_rect.min.x + 6.0);
         let y0 = quote_rect.center().y;
-        let y_elbow = (bubble_rect.min.y - 2.0).max(y0 + r);
-        p.line(vec2(spine_x + r * 0.4, y0), vec2(quote_rect.min.x, y0), 1.5, col);
-        p.line(vec2(spine_x, y0 + r * 0.4), vec2(spine_x, y_elbow), 1.5, col);
+        let y_end = (bubble_rect.min.y + 4.0).max(y0 + r + 2.0);
+        if quote_rect.min.x > spine_x + r + 0.5 {
+            p.line(vec2(spine_x + r, y0), vec2(quote_rect.min.x, y0), 1.5, col);
+        }
         p.arc(
             vec2(spine_x + r, y0 + r),
             r,
@@ -1140,6 +1254,9 @@ fn paint_reply_connector_arc(
             col,
             col,
         );
+        if y_end > y0 + r + 0.5 {
+            p.line(vec2(spine_x, y0 + r), vec2(spine_x, y_end), 1.5, col);
+        }
     }
 }
 
@@ -1198,7 +1315,7 @@ fn paint_metadata_footer(
                 false,
             ),
             DeliveryStatus::Failed => (
-                Cow::Borrowed("! Not Delivered — Retry"),
+                Cow::Borrowed("Not Delivered — Click to Retry"),
                 ctx.tokens.destructive_red,
                 true,
             ),
@@ -1321,38 +1438,17 @@ fn paint_metadata_footer(
                 }
             }
             FooterKind::Retry => {
+                ctx.state
+                    .marks
+                    .set(format!("failed_retry_footer_{}", item.guid), prect);
                 let rid = ui.make_id(("retry_send", &item.guid));
                 let resp = ui.interact(rid, prect, Sense::Click);
                 if resp.hovered {
                     ui.ctx.cursor = Cursor::Pointer;
                 }
                 if resp.clicked {
-                    let (recipients, group_id, group_name) = ctx
-                        .state
-                        .active_chat()
-                        .map(|c| {
-                            (
-                                c.participants.clone(),
-                                c.group_id.clone(),
-                                c.is_group.then(|| c.display_title.clone()),
-                            )
-                        })
-                        .unwrap_or_else(|| (vec![item.chat_id.clone()], None, None));
-                    ctx.backend.send(BackendCommand::SendMessage(SendMessageReq {
-                        client_temp_guid: item.guid.clone(),
-                        chat_id: item.chat_id.clone(),
-                        recipients,
-                        group_id,
-                        group_name,
-                        text: item.text.clone().unwrap_or_default(),
-                        subject: item.subject.clone(),
-                        reply_to_guid: item.reply_to_guid.clone(),
-                        reply_to_part: item.reply_to_guid.as_ref().map(|_| 0),
-                        effect: item.effect.clone(),
-                        rich_runs: item.rich_runs.clone(),
-                        attachments: Vec::new(),
-                        url_preview: None,
-                    }));
+                    dispatch_retry_send(item, ctx);
+                    ui.ctx.request_repaint();
                 }
             }
         }

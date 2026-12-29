@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use messages_theme::{AvatarPainter, ImageRole, MsgIcon, TextureCache, paint_icon};
+use messages_theme::{AvatarPainter, ImageRole, MsgIcon, TextureCache, VisualStyle, paint_icon};
 use messages_types::{
     AppearanceMode, BackendCommand, BackendHandle, ContactEntry, GlassPresets, QualityPreset,
     ThemeTokens, UiState, normalize_handle, pretty_handle,
@@ -26,6 +26,8 @@ use crate::helpers::{
 pub struct SettingsModalState {
     /// Active tab index (`0 = General`, `1 = Contacts`, `2 = iCloud & Sync`, `3 = Account & Doctor`).
     pub active_tab: usize,
+    /// Selected visual chrome preset (`TahoeGlass` default vs KDE/Adwaita-friendly `NativeFlat`).
+    pub visual_style: VisualStyle,
     /// Filter query on the Contacts tab.
     pub contact_search: String,
     /// Whether the inline Add/Edit Contact form is expanded.
@@ -105,20 +107,27 @@ pub fn paint_settings_modal(
 
     let id = Id::new("messages_settings_modal");
     let layer = ctx.layer(id, Order::Modal);
-    let modal_w = 590.0_f32.min((viewport.width() - 32.0).max(380.0));
-    let modal_h = 560.0_f32.min((viewport.height() - 48.0).max(360.0));
+    let modal_w = 590.0_f32.min((viewport.width() - 32.0).max(320.0));
+    let modal_h = 560.0_f32.min((viewport.height() - 40.0).max(320.0));
     let modal_rect = Rect::from_center_size(viewport.center(), vec2(modal_w, modal_h))
         .snap(ctx.pixels_per_point);
 
     let dim_resp = ctx.interact(id.with("dim"), viewport, Rect::EVERYTHING, layer, Sense::Click);
     ctx.interact(id.with("block"), modal_rect, Rect::EVERYTHING, layer, Sense::Hover);
 
-    let mut g = Glass::new(modal_rect, Corner::Radius(30.0), glass.modal_sheet);
+    let modal_corner = tokens.modal_corner();
+    let pill_corner = tokens.pill_corner();
+    let is_flat = tokens.is_flat();
+
+    let mut g = Glass::new(modal_rect, modal_corner, glass.modal_sheet);
     let backdrop = ctx.prepare_glass(id, &mut g, false);
     {
         let mut p = ctx.painter(layer, viewport.expand(64.0));
         p.fill(viewport.expand(64.0), 0.0, Color::black(0.32));
         p.glass(&g);
+        if is_flat {
+            p.stroke(modal_rect, modal_corner, 1.0, tokens.card_stroke);
+        }
     }
 
     state.marks.set("settings_modal", modal_rect);
@@ -164,17 +173,21 @@ pub fn paint_settings_modal(
         .fill_color()
         .fade(if close_resp.hovered { 1.1 } else { 0.7 });
     let close_fg = ui.surface.text_color();
-    ui.painter().fill(close_r, Corner::Capsule, close_bg);
+    ui.painter().fill(close_r, pill_corner, close_bg);
     ui.painter().icon(close_r.center(), 13.0, Icon::Close, close_fg);
     if close_resp.clicked {
         close_now = true;
     }
 
-    // ---- Tahoe Pill Tab Bar (surface fill on glass, avoiding Glass-on-Glass extra GPU pass) ----
+    // ---- Surface-Filled Tab Bar (avoiding Glass-on-Glass extra GPU pass) ----
     let tab_w = ui.available_width();
     let tab_bar_r = ui.allocate(vec2(tab_w, 34.0));
     let track_bg = ui.surface.fill_color();
-    ui.painter().fill(tab_bar_r, Corner::Capsule, track_bg);
+    ui.painter().fill(tab_bar_r, pill_corner, track_bg);
+    if is_flat {
+        ui.painter()
+            .stroke(tab_bar_r, pill_corner, 0.75, tokens.card_stroke);
+    }
     let tab_labels = ["General", "Contacts", "iCloud & Sync", "Account & Doctor"];
     let seg_w = (tab_w - 6.0) / tab_labels.len() as f32;
     for (idx, label) in tab_labels.iter().enumerate() {
@@ -188,15 +201,25 @@ pub fn paint_settings_modal(
         }
         let active = modal_state.active_tab == idx;
         if active {
-            let pill_bg = if tokens.dark {
+            let pill_bg = if is_flat {
+                if tokens.dark {
+                    Color::hex(0x31363B)
+                } else {
+                    Color::WHITE
+                }
+            } else if tokens.dark {
                 Color::white(0.22)
             } else {
                 Color::WHITE
             };
-            ui.painter().fill(seg_r, Corner::Capsule, pill_bg);
+            ui.painter().fill(seg_r, pill_corner, pill_bg);
+            if is_flat {
+                ui.painter()
+                    .stroke(seg_r, pill_corner, 0.75, tokens.card_stroke);
+            }
         } else if seg_resp.hovered {
             let hover_bg = ui.surface.fill_color().fade(0.65);
-            ui.painter().fill(seg_r, Corner::Capsule, hover_bg);
+            ui.painter().fill(seg_r, pill_corner, hover_bg);
         }
         let fg = if active {
             ui.surface.text_color()
@@ -222,7 +245,7 @@ pub fn paint_settings_modal(
         .show(&mut ui, |ui| {
             ui.spacing = 12.0;
             match modal_state.active_tab {
-                0 => paint_general_tab(ui, state, tokens),
+                0 => paint_general_tab(ui, modal_state, state, tokens),
                 1 => paint_contacts_tab(
                     ui,
                     modal_state,
@@ -424,24 +447,25 @@ fn paint_inline_pill_segmented(
     labels: &[&str],
     width: f32,
     tokens: &ThemeTokens,
+    marks: Option<(&mut messages_types::Marks, &[&str])>,
 ) -> bool {
     let height = 28.0;
     let bar_rect = ui.allocate(vec2(width, height));
-    let track_fill = if tokens.dark {
+    let pill_corner = tokens.pill_corner();
+    let is_flat = tokens.is_flat();
+    let track_fill = if is_flat {
+        tokens.card_fill
+    } else if tokens.dark {
         Color::white(0.08)
     } else {
         Color::black(0.06)
     };
-    ui.painter().fill(bar_rect, Corner::Capsule, track_fill);
+    ui.painter().fill(bar_rect, pill_corner, track_fill);
     ui.painter().stroke(
         bar_rect,
-        Corner::Capsule,
-        0.5,
-        if tokens.dark {
-            Color::white(0.10)
-        } else {
-            Color::black(0.08)
-        },
+        pill_corner,
+        if is_flat { 0.75 } else { 0.5 },
+        tokens.card_stroke,
     );
 
     let pad = 2.0;
@@ -450,12 +474,21 @@ fn paint_inline_pill_segmented(
     let seg_w = inner_w / count as f32;
     let seg_h = (height - pad * 2.0).max(1.0);
     let mut changed = false;
+    let mut marks = marks;
+    if let Some((ref mut wm, _)) = marks {
+        wm.set(id_salt, bar_rect);
+    }
 
     for (idx, label) in labels.iter().enumerate() {
         let seg_rect = Rect::from_min_size(
             vec2(bar_rect.min.x + pad + idx as f32 * seg_w, bar_rect.min.y + pad),
             vec2(seg_w, seg_h),
         );
+        if let Some((ref mut wm, item_marks)) = marks
+            && let Some(key) = item_marks.get(idx)
+        {
+            wm.set(*key, seg_rect);
+        }
         let id = ui.make_id((id_salt, idx));
         let resp = ui.interact(id, seg_rect, Sense::Click);
         if resp.hovered {
@@ -463,17 +496,25 @@ fn paint_inline_pill_segmented(
         }
         let active = *selected == idx;
         if active {
-            let thumb_fill = if tokens.dark {
+            let thumb_fill = if is_flat {
+                if tokens.dark {
+                    Color::hex(0x31363B)
+                } else {
+                    Color::WHITE
+                }
+            } else if tokens.dark {
                 Color::white(0.22)
             } else {
                 Color::WHITE.fade(0.92)
             };
-            ui.painter().fill(seg_rect, Corner::Capsule, thumb_fill);
+            ui.painter().fill(seg_rect, pill_corner, thumb_fill);
             ui.painter().stroke(
                 seg_rect,
-                Corner::Capsule,
-                0.5,
-                if tokens.dark {
+                pill_corner,
+                if is_flat { 0.75 } else { 0.5 },
+                if is_flat {
+                    tokens.card_stroke
+                } else if tokens.dark {
                     Color::white(0.18)
                 } else {
                     Color::black(0.08)
@@ -482,7 +523,7 @@ fn paint_inline_pill_segmented(
         } else if resp.hovered {
             ui.painter().fill(
                 seg_rect,
-                Corner::Capsule,
+                pill_corner,
                 if tokens.dark {
                     Color::white(0.06)
                 } else {
@@ -505,14 +546,25 @@ fn paint_inline_pill_segmented(
         if resp.clicked && !active {
             *selected = idx;
             changed = true;
+            ui.ctx.request_repaint();
         }
     }
     changed
 }
 
-fn paint_general_tab(ui: &mut Ui, state: &mut UiState, tokens: &ThemeTokens) {
-    // Appearance & Liquid Glass Card
-    settings_card(ui, tokens, "Appearance & Liquid Glass", |ui| {
+fn paint_general_tab(
+    ui: &mut Ui,
+    modal_state: &mut SettingsModalState,
+    state: &mut UiState,
+    tokens: &ThemeTokens,
+) {
+    // Appearance & Theme Card
+    let card_title = if tokens.is_flat() {
+        "Appearance & Theme"
+    } else {
+        "Appearance & Liquid Glass"
+    };
+    settings_card(ui, tokens, card_title, |ui| {
         let mut app_idx = match state.appearance {
             AppearanceMode::Auto => 0,
             AppearanceMode::Light => 1,
@@ -528,6 +580,7 @@ fn paint_general_tab(ui: &mut Ui, state: &mut UiState, tokens: &ThemeTokens) {
                     &["Auto", "Light", "Dark"],
                     216.0,
                     tokens,
+                    None,
                 ) {
                     state.appearance = match app_idx {
                         1 => AppearanceMode::Light,
@@ -537,40 +590,80 @@ fn paint_general_tab(ui: &mut Ui, state: &mut UiState, tokens: &ThemeTokens) {
                 }
             });
 
-        let mut qual_idx = match state.quality_preset {
-            QualityPreset::Ultra => 0,
-            QualityPreset::Balanced => 1,
-            QualityPreset::ReducedTransparency => 2,
+        let mut style_idx = match modal_state.visual_style {
+            VisualStyle::TahoeGlass => 0,
+            VisualStyle::NativeFlat => 1,
         };
-        SettingsRow::new("Glass Quality")
-            .icon(Icon::Layers, Color::PURPLE)
+        SettingsRow::new("Visual Style")
+            .icon(Icon::Layers, Color::INDIGO)
             .show(ui, |ui| {
                 if paint_inline_pill_segmented(
                     ui,
-                    "settings_quality_seg",
-                    &mut qual_idx,
-                    &["Ultra", "Balanced", "Reduced"],
-                    246.0,
+                    "settings_style_seg",
+                    &mut style_idx,
+                    &["Tahoe Glass", "Native Flat"],
+                    216.0,
                     tokens,
+                    Some((
+                        &mut state.marks,
+                        &["settings_style_tahoe", "settings_style_flat"],
+                    )),
                 ) {
-                    state.quality_preset = match qual_idx {
-                        0 => QualityPreset::Ultra,
-                        2 => QualityPreset::ReducedTransparency,
-                        _ => QualityPreset::Balanced,
+                    modal_state.visual_style = match style_idx {
+                        1 => VisualStyle::NativeFlat,
+                        _ => VisualStyle::TahoeGlass,
                     };
                 }
             });
 
-        let tint_pct = (state.glass_tint * 100.0).round() as u32;
-        SettingsRow::new(&format!("Glass Frost Tint ({tint_pct}%)"))
-            .icon(Icon::Drop, Color::TEAL)
-            .show(ui, |ui| {
-                ui.add(
-                    Slider::new(&mut state.glass_tint, 0.0..=1.0)
-                        .width(180.0)
-                        .tint(tokens.imessage_blue_solid),
-                );
-            });
+        let glass_enabled = !tokens.is_flat();
+        ui.add_enabled(glass_enabled, |ui| {
+            let mut qual_idx = match state.quality_preset {
+                QualityPreset::Ultra => 0,
+                QualityPreset::Balanced => 1,
+                QualityPreset::ReducedTransparency => 2,
+            };
+            SettingsRow::new("Glass Quality")
+                .icon(Icon::Star, Color::PURPLE)
+                .show(ui, |ui| {
+                    if paint_inline_pill_segmented(
+                        ui,
+                        "settings_quality_seg",
+                        &mut qual_idx,
+                        &["Ultra", "Balanced", "Reduced"],
+                        246.0,
+                        tokens,
+                        None,
+                    ) {
+                        state.quality_preset = match qual_idx {
+                            0 => QualityPreset::Ultra,
+                            2 => QualityPreset::ReducedTransparency,
+                            _ => QualityPreset::Balanced,
+                        };
+                    }
+                });
+
+            let tint_pct = (state.glass_tint * 100.0).round() as u32;
+            SettingsRow::new(&format!("Glass Frost Tint ({tint_pct}%)"))
+                .icon(Icon::Drop, Color::TEAL)
+                .show(ui, |ui| {
+                    ui.add(
+                        Slider::new(&mut state.glass_tint, 0.0..=1.0)
+                            .width(180.0)
+                            .tint(tokens.imessage_blue_solid),
+                    );
+                });
+        });
+
+        if !glass_enabled {
+            let note = ui.layout_text(
+                "Native Flat uses docked solid panels, 1px dividers, and tailless rounded cards.",
+                &TextStyle::new(11.5),
+            );
+            let nr = ui.allocate(vec2(ui.available_width(), note.size.y + 2.0));
+            ui.painter()
+                .text(nr.min, &note, tokens.incoming_text_secondary);
+        }
     });
 
     // Messaging & Notifications Card
@@ -1278,10 +1371,10 @@ fn settings_card(ui: &mut Ui, tokens: &ThemeTokens, title: &str, f: impl FnOnce(
         .unwrap_or(140.0);
     let start = ui.next_pos();
     let bg_rect = Rect::from_min_size(start, vec2(w, est_h));
+    let card_corner = tokens.card_corner();
+    ui.painter().fill(bg_rect, card_corner, modal_card_fill(tokens));
     ui.painter()
-        .fill(bg_rect, Corner::Radius(18.0), modal_card_fill(tokens));
-    ui.painter()
-        .stroke(bg_rect, Corner::Radius(18.0), 1.0, modal_card_stroke(tokens));
+        .stroke(bg_rect, card_corner, 1.0, modal_card_stroke(tokens));
 
     let inner = Rect::from_min_size(start + vec2(14.0, 12.0), vec2((w - 28.0).max(80.0), 2000.0));
     let (_, used) = ui.in_rect_sized(("settings_card_inner", card_id), inner, |ui| {

@@ -9,15 +9,16 @@ pub mod tokens;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-pub use bubble::{AvatarPainter, BubblePainter, ViewportGradient};
+pub use bubble::{AvatarPainter, BubblePainter, BubbleStyle, ViewportGradient};
 pub use effects::ScreenEffectsEngine;
 pub use icons::{FontBootstrap, MsgIcon, paint_icon, paint_tapback_glyph};
+pub use messages_types::theme::VisualStyle;
 pub use rich_text::{PreparedMessageText, RichTextPainter};
 pub use texture_cache::{
     DEFAULT_CACHE_BUDGET_BYTES, ImageRole, TextureCache, TextureCacheStats, TextureEntry,
     TextureState,
 };
-pub use tokens::{glass_presets, tokens};
+pub use tokens::{glass_presets, glass_presets_for, tokens, tokens_for};
 
 /// Return `Some(count)` when `text` consists exclusively of `1..=3` emoji grapheme clusters
 /// (eligible for borderless jumbo-emoji rendering).
@@ -1078,5 +1079,128 @@ mod tests {
             "tall stitched screenshot (>16384px) must decode and downscale cleanly instead of failing"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn native_flat_tokens_and_presets_disable_glass_and_tails() {
+        for dark in [false, true] {
+            let tahoe = tokens_for(dark, VisualStyle::TahoeGlass);
+            let flat = tokens_for(dark, VisualStyle::NativeFlat);
+
+            assert!(!tahoe.is_flat());
+            assert!(tahoe.bubble_has_tail);
+            assert!(tahoe.panel_inset > 0.0);
+            assert!(tahoe.panel_radius > 0.0);
+            assert!(tahoe.imessage_grad_top != tahoe.imessage_grad_bottom);
+            assert!(tahoe.sms_green_grad_top != tahoe.sms_green_grad_bottom);
+
+            assert!(flat.is_flat());
+            assert!(!flat.bubble_has_tail);
+            assert_eq!(flat.panel_inset, 0.0);
+            assert_eq!(flat.panel_radius, 0.0);
+            assert_eq!(flat.stage_gap, 0.0);
+            assert_eq!(flat.header_margin, 0.0);
+            assert_eq!(flat.composer_margin, 0.0);
+            assert_eq!(flat.imessage_grad_top, flat.imessage_grad_bottom);
+            assert_eq!(flat.sms_green_grad_top, flat.sms_green_grad_bottom);
+            assert!(flat.incoming_bubble_stroke.a > 0.5);
+
+            for quality in [
+                QualityPreset::Ultra,
+                QualityPreset::Balanced,
+                QualityPreset::ReducedTransparency,
+            ] {
+                let presets = glass_presets_for(dark, quality, 0.5, VisualStyle::NativeFlat);
+                for mat in [
+                    presets.sidebar,
+                    presets.header_capsule,
+                    presets.compose_capsule,
+                    presets.tapback_bar,
+                    presets.modal_sheet,
+                ] {
+                    assert_eq!(mat.blur, 0.0);
+                    assert_eq!(mat.refraction, 0.0);
+                    assert_eq!(mat.outer_refraction, 0.0);
+                    assert_eq!(mat.dispersion, 0.0);
+                    assert_eq!(mat.corner_dispersion, 0.0);
+                    assert_eq!(mat.rim, 0.0);
+                    assert_eq!(mat.light_spill, 0.0);
+                    assert_eq!(mat.magnify, 1.0);
+                    assert_eq!(mat.tint.expect("flat material has opaque tint").a, 1.0);
+                }
+                assert_eq!(presets.sidebar.shadow, 0.0);
+                assert_eq!(presets.header_capsule.shadow, 0.0);
+                assert_eq!(presets.compose_capsule.shadow, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn sms_green_and_native_flat_tailless_bubbles_paint_cleanly() {
+        use messages_types::ClusterPos;
+        use rust_glass::prelude::{Context, Id, Order, Ui, vec2};
+
+        let mut ctx = Context::new();
+        let mut painter = BubblePainter::new();
+        let stage = rect(0.0, 0.0, 800.0, 600.0);
+
+        for (dark, style) in [
+            (false, VisualStyle::TahoeGlass),
+            (true, VisualStyle::TahoeGlass),
+            (false, VisualStyle::NativeFlat),
+            (true, VisualStyle::NativeFlat),
+        ] {
+            let t = tokens_for(dark, style);
+            let blue_grad = BubblePainter::viewport_blue_gradient(&t, stage);
+            let green_grad = BubblePainter::viewport_green_gradient(&t, stage);
+            assert_eq!(green_grad.top, t.sms_green_grad_top);
+            assert_eq!(green_grad.bottom, t.sms_green_grad_bottom);
+
+            ctx.begin_frame(vec2(800.0, 600.0), 2.0, 0.5, &[]);
+            let layer = ctx.layer(Id::new("bubble_styles"), Order::Content);
+            {
+                let mut ui = Ui::new(&mut ctx, layer, Id::new("bubble_styles_ui"), stage);
+                for (i, pos) in [
+                    ClusterPos::Solo,
+                    ClusterPos::First,
+                    ClusterPos::Middle,
+                    ClusterPos::Last,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let y = 20.0 + i as f32 * 52.0;
+                    painter.paint_bubble_styled(
+                        &mut ui,
+                        rect(420.0, y, 200.0, 40.0),
+                        BubbleStyle::IMessage,
+                        pos,
+                        false,
+                        &t,
+                        &blue_grad,
+                    );
+                    painter.paint_bubble_styled(
+                        &mut ui,
+                        rect(420.0, y + 220.0, 200.0, 40.0),
+                        BubbleStyle::Sms,
+                        pos,
+                        true,
+                        &t,
+                        &blue_grad,
+                    );
+                    painter.paint_bubble_styled(
+                        &mut ui,
+                        rect(40.0, y, 200.0, 40.0),
+                        BubbleStyle::Incoming,
+                        pos,
+                        false,
+                        &t,
+                        &blue_grad,
+                    );
+                }
+                painter.paint_typing_bubble(&mut ui, rect(40.0, 460.0, 62.0, 34.0), 0.5, &t);
+            }
+            ctx.end_frame();
+        }
     }
 }

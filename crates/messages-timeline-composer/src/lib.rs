@@ -1682,4 +1682,253 @@ mod integration_tests {
             "unfocused Slam bubble must not spin or freeze with pending repaints"
         );
     }
+
+    #[test]
+    fn failed_delivery_alert_badge_and_footer_retry_dispatch_send_and_native_flat_settles_quietly()
+    {
+        use messages_theme::{VisualStyle, glass_presets_for, tokens_for};
+        use messages_types::{BackendCommand, DeliveryStatus, MOCK_ALICE_CHAT, MessageItem};
+        use rust_glass::input::Event;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingBackend {
+            sent: Arc<Mutex<Vec<BackendCommand>>>,
+        }
+        impl messages_types::BackendHandle for RecordingBackend {
+            fn send(&self, cmd: BackendCommand) {
+                self.sent.lock().unwrap().push(cmd);
+            }
+            fn try_recv(&self) -> Option<messages_types::BackendEvent> {
+                None
+            }
+            fn request_chat_history(&self, _chat_id: &str) {}
+        }
+
+        let mock = MockBackend::with_base_unix_s(1_798_062_120);
+        let mut state = UiState::new();
+        drain(&mock, &mut state);
+        state.selected_chat_id = Some(MOCK_ALICE_CHAT.to_owned());
+
+        let fail_guid = "MSG-FAILED-RETRY-1".to_owned();
+        let failed_msg = MessageItem {
+            guid: fail_guid.clone(),
+            chat_id: MOCK_ALICE_CHAT.to_owned(),
+            sender: "mailto:me@icloud.com".to_owned(),
+            is_from_me: true,
+            text: Some("Check failed delivery retry affordance".to_owned()),
+            subject: None,
+            rich_runs: Vec::new(),
+            timestamp_ns: Some(1_798_062_999_000_000_000),
+            verified_pq3: true,
+            reply_to_guid: None,
+            effect: None,
+            is_audio_message: false,
+            audio_peaks: None,
+            attachments: Vec::new(),
+            balloon: None,
+            link_preview_image_path: None,
+            active_reactions: Vec::new(),
+            edits: Vec::new(),
+            unsent: false,
+            delivery: DeliveryStatus::Failed,
+            read_by: Vec::new(),
+        };
+        state
+            .messages_by_chat
+            .entry(MOCK_ALICE_CHAT.to_owned())
+            .or_default()
+            .push(failed_msg);
+        *state
+            .chat_revisions
+            .entry(MOCK_ALICE_CHAT.to_owned())
+            .or_insert(0) += 1;
+        state.data_revision = state.data_revision.wrapping_add(1);
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let backend = RecordingBackend {
+            sent: Arc::clone(&sent),
+        };
+
+        let mut ctx = Context::new();
+        let mut timeline = TimelineState::new();
+        let mut composer = ComposerState::new();
+        let mut textures = TextureCache::new(None);
+        let mut bubbles = BubblePainter::new();
+        let mut effects = ScreenEffectsEngine::new();
+        let stage = rect(0.0, 0.0, 760.0, 680.0);
+
+        // Render in NativeFlat mode (dark) and verify failed `!` badge + footer marks appear.
+        let tok_flat = tokens_for(true, VisualStyle::NativeFlat);
+        let gl_flat = glass_presets_for(true, QualityPreset::Balanced, 0.0, VisualStyle::NativeFlat);
+
+        let mut t = 0.016;
+        for _ in 0..8 {
+            state.marks.0.clear();
+            ctx.begin_frame(stage.size(), 2.0, t, &[]);
+            let layer = ctx.layer(rust_glass::Id::new("fail_stage"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, rust_glass::Id::new("fail_ui"), stage);
+            let ch = paint_composer_capsule(
+                &mut ui,
+                &mut composer,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok_flat,
+                &gl_flat,
+                stage,
+            );
+            paint_timeline(
+                &mut ui,
+                &mut timeline,
+                &mut state,
+                &backend,
+                &mut textures,
+                &mut bubbles,
+                &mut effects,
+                &tok_flat,
+                &gl_flat,
+                stage,
+                54.0,
+                ch,
+            );
+            ctx.end_frame();
+            t += 0.05;
+        }
+
+        let badge = state
+            .marks
+            .get(&format!("failed_retry_badge_{fail_guid}"))
+            .expect("failed_retry_badge mark must be painted beside failed outgoing bubble");
+        let footer = state
+            .marks
+            .get(&format!("failed_retry_footer_{fail_guid}"))
+            .expect("failed_retry_footer mark must be painted under failed outgoing bubble");
+        assert!(badge.width() >= 18.0 && footer.width() >= 40.0);
+
+        // Clicking the red `!` badge dispatches BackendCommand::SendMessage immediately.
+        for evs in [
+            vec![Event::PointerMoved(badge.center())],
+            vec![Event::PointerDown],
+            vec![Event::PointerUp],
+        ] {
+            t += 0.016;
+            ctx.begin_frame(stage.size(), 2.0, t, &evs);
+            let layer = ctx.layer(rust_glass::Id::new("fail_stage"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, rust_glass::Id::new("fail_ui"), stage);
+            let ch = paint_composer_capsule(
+                &mut ui,
+                &mut composer,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok_flat,
+                &gl_flat,
+                stage,
+            );
+            paint_timeline(
+                &mut ui,
+                &mut timeline,
+                &mut state,
+                &backend,
+                &mut textures,
+                &mut bubbles,
+                &mut effects,
+                &tok_flat,
+                &gl_flat,
+                stage,
+                54.0,
+                ch,
+            );
+            ctx.end_frame();
+        }
+
+        let dispatched = sent.lock().unwrap();
+        assert!(
+            dispatched.iter().any(|c| matches!(c, BackendCommand::SendMessage(req) if req.client_temp_guid == fail_guid)),
+            "clicking red `!` alert badge must dispatch SendMessage retry, got: {:?}",
+            *dispatched
+        );
+        let after_badge_count = dispatched.len();
+        drop(dispatched);
+
+        // Clicking the `"Not Delivered — Click to Retry"` footer also dispatches retry.
+        for evs in [
+            vec![Event::PointerMoved(footer.center())],
+            vec![Event::PointerDown],
+            vec![Event::PointerUp],
+            vec![Event::PointerMoved(vec2(10.0, 10.0))],
+        ] {
+            t += 1.0 / 60.0;
+            ctx.begin_frame(stage.size(), 2.0, t, &evs);
+            let layer = ctx.layer(rust_glass::Id::new("fail_stage"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, rust_glass::Id::new("fail_ui"), stage);
+            let ch = paint_composer_capsule(
+                &mut ui,
+                &mut composer,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok_flat,
+                &gl_flat,
+                stage,
+            );
+            paint_timeline(
+                &mut ui,
+                &mut timeline,
+                &mut state,
+                &backend,
+                &mut textures,
+                &mut bubbles,
+                &mut effects,
+                &tok_flat,
+                &gl_flat,
+                stage,
+                54.0,
+                ch,
+            );
+            ctx.end_frame();
+        }
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            after_badge_count + 1,
+            "clicking failed footer must also dispatch SendMessage retry"
+        );
+
+        // Settle in NativeFlat and confirm 0 idle repaints.
+        for _ in 0..90 {
+            t += 1.0 / 60.0;
+            ctx.begin_frame(stage.size(), 2.0, t, &[]);
+            let layer = ctx.layer(rust_glass::Id::new("fail_stage"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, rust_glass::Id::new("fail_ui"), stage);
+            let ch = paint_composer_capsule(
+                &mut ui,
+                &mut composer,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok_flat,
+                &gl_flat,
+                stage,
+            );
+            paint_timeline(
+                &mut ui,
+                &mut timeline,
+                &mut state,
+                &backend,
+                &mut textures,
+                &mut bubbles,
+                &mut effects,
+                &tok_flat,
+                &gl_flat,
+                stage,
+                54.0,
+                ch,
+            );
+            ctx.end_frame();
+        }
+        assert!(
+            !ctx.wants_repaint(),
+            "settled NativeFlat timeline & composer must keep 0% idle repaints"
+        );
+    }
 }

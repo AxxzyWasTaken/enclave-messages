@@ -149,7 +149,11 @@ pub fn paint_lightbox(
     }
 
     // Paint dimmed backdrop + lifted photo
-    let corner_r = if lightbox.zoom <= 1.05 { 16.0 } else { 6.0 };
+    let corner_r = if lightbox.zoom <= 1.05 {
+        tokens.card_radius
+    } else {
+        6.0
+    };
     {
         let mut p = ctx.painter(layer, viewport.expand(64.0));
         p.fill(viewport.expand(64.0), 0.0, Color::black(0.74 * dim_k.max(0.55)));
@@ -168,26 +172,37 @@ pub fn paint_lightbox(
         }
     }
 
-    // ---- Floating `Material::CLEAR` Top Toolbar Capsule ----
+    // ---- Floating Top Toolbar ----
     let filename = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("Attachment");
-    let toolbar_w = (viewport.width() - 48.0).clamp(360.0, 620.0);
+    let toolbar_w = (viewport.width() - 32.0).clamp(280.0, 620.0);
     let toolbar_rect = Rect::from_min_size(
         vec2(viewport.center().x - toolbar_w * 0.5, viewport.min.y + 18.0),
         vec2(toolbar_w, 46.0),
     )
     .snap(ctx.pixels_per_point);
 
+    let toolbar_corner = tokens.pill_corner();
     ctx.interact(id.with("toolbar_block"), toolbar_rect, Rect::EVERYTHING, layer, Sense::Hover);
-    let mut tg = Glass::new(toolbar_rect, Corner::Capsule, Material::CLEAR);
-    let ta = ctx.prepare_glass(id.with("toolbar_glass"), &mut tg, true);
-    ctx.painter(layer, viewport.expand(32.0)).glass(&tg);
+    let ta = if tokens.is_flat() {
+        let mut p = ctx.painter(layer, viewport.expand(32.0));
+        p.fill(toolbar_rect, toolbar_corner, Color::rgba(0.14, 0.16, 0.18, 0.96));
+        p.stroke(toolbar_rect, toolbar_corner, 1.0, Color::white(0.16));
+        None
+    } else {
+        let mut tg = Glass::new(toolbar_rect, toolbar_corner, Material::CLEAR);
+        let backdrop = ctx.prepare_glass(id.with("toolbar_glass"), &mut tg, true);
+        ctx.painter(layer, viewport.expand(32.0)).glass(&tg);
+        Some(backdrop)
+    };
 
     let mut save_as_clicked = false;
     let mut ui = Ui::new(ctx, layer, id.with("toolbar_ui"), toolbar_rect.shrink2(vec2(14.0, 6.0)));
-    ui.surface = ta.surface();
+    if let Some(backdrop) = ta {
+        ui.surface = backdrop.surface();
+    }
 
     let bar = ui.available();
     let title_str = truncate_chars(filename, 28);

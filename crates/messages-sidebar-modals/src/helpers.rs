@@ -63,11 +63,11 @@ pub fn compute_pinned_grid_layout(pinned_count: usize, avail_width: f32) -> Pinn
     let item_count = pinned_count.min(9);
     let columns = 3usize;
     let col_gap = 10.0_f32;
-    let row_gap = 10.0_f32;
+    let row_gap = 14.0_f32;
     let width = avail_width.max(120.0);
     let cell_width = ((width - col_gap * (columns as f32 - 1.0)) / columns as f32).max(48.0);
-    let avatar_size = 54.0_f32.min((cell_width - 6.0).max(36.0));
-    let cell_height = avatar_size + 26.0;
+    let avatar_size = 54.0_f32.min((cell_width - 8.0).max(36.0));
+    let cell_height = avatar_size + 28.0;
     let rows = if item_count == 0 {
         0
     } else {
@@ -515,22 +515,14 @@ pub fn color_seed_for(uri: &str) -> u8 {
     (h % 7) as u8
 }
 
-/// Subtle translucent card fill appropriate inside a Liquid Glass sheet/modal (never nested glass).
+/// Subtle card fill appropriate inside a sheet/modal (never nested glass).
 pub fn modal_card_fill(tokens: &ThemeTokens) -> Color {
-    if tokens.dark {
-        Color::rgba(1.0, 1.0, 1.0, 0.065)
-    } else {
-        Color::rgba(0.0, 0.0, 0.0, 0.042)
-    }
+    tokens.card_fill
 }
 
-/// Subtle hairline stroke for cards and pills inside a Liquid Glass sheet/modal.
+/// Subtle hairline stroke for cards and pills inside a sheet/modal.
 pub fn modal_card_stroke(tokens: &ThemeTokens) -> Color {
-    if tokens.dark {
-        Color::rgba(1.0, 1.0, 1.0, 0.11)
-    } else {
-        Color::rgba(0.0, 0.0, 0.0, 0.08)
-    }
+    tokens.card_stroke
 }
 
 /// Open a locally cached attachment file with the system default handler
