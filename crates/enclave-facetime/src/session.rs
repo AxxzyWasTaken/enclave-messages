@@ -700,7 +700,13 @@ struct SessionRuntimeState {
     rtp_scratch: Vec<u8>,
     /// Reusable SRTP encrypt/decrypt scratch buffer (eliminates per-packet heap allocations on TX/RX).
     srtp_scratch: Vec<u8>,
+    /// Bounded queue of early `VCControlChannelV2` SFrame control packets received before the
+    /// peer's media keys finished arriving over APNs / QuickRelay material exchange.
+    pending_sframe_packets: VecDeque<(Option<u64>, Vec<u8>)>,
 }
+
+const MAX_PENDING_SFRAME_PACKETS: usize = 16;
+const MAX_PENDING_SFRAME_BYTES: usize = 4096;
 
 impl SessionRuntimeState {
     fn new(
@@ -757,6 +763,7 @@ impl SessionRuntimeState {
             generation_counter: 1,
             rtp_scratch: Vec::with_capacity(1500),
             srtp_scratch: Vec::with_capacity(1500),
+            pending_sframe_packets: VecDeque::new(),
         })
     }
 
@@ -1031,24 +1038,76 @@ impl SessionRuntimeState {
         };
 
         if let Some((pid, vccc)) = matched {
-            self.stats.control_messages_received += 1;
-            if let Some(vccc_message_wrapper::Message::GenerateKeyFrame(ref kf)) = vccc.message {
-                let _ = event_tx.send(MediaEvent::KeyFrameRequested {
-                    participant_id: pid,
-                    ssrc: kf.ssrc,
-                    stream_id: kf.stream_id,
-                });
+            self.emit_decrypted_vccc(pid, vccc, event_tx);
+            return;
+        }
+
+        // In live calls (and loopback handshakes), a peer's initial `StreamGroupState` or
+        // `OneToOneEnabledState` SFrame packet can arrive slightly before `InstallPeerMediaKey`
+        // completes. Buffer a strictly bounded number of early packets until the peer's key is
+        // installed rather than dropping the state transition with a spurious decrypt error.
+        let awaiting_peer_key = match hinted_id {
+            Some(id) => !self.peers.contains_key(&id),
+            None => self.peers.is_empty(),
+        };
+        if awaiting_peer_key {
+            if packet.len() <= MAX_PENDING_SFRAME_BYTES {
+                if self.pending_sframe_packets.len() >= MAX_PENDING_SFRAME_PACKETS {
+                    self.pending_sframe_packets.pop_front();
+                }
+                self.pending_sframe_packets
+                    .push_back((sender_hint, packet.to_vec()));
             }
-            let _ = event_tx.send(MediaEvent::ControlMessage {
-                participant_id: pid,
-                message: vccc,
-            });
             return;
         }
 
         let _ = event_tx.send(MediaEvent::Error(
             "failed to decrypt inbound VCControlChannelV2 SFrame packet".into(),
         ));
+    }
+
+    fn emit_decrypted_vccc(&mut self, pid: i64, vccc: VcccMessageWrapper, event_tx: &EventSink) {
+        self.stats.control_messages_received += 1;
+        if let Some(vccc_message_wrapper::Message::GenerateKeyFrame(ref kf)) = vccc.message {
+            let _ = event_tx.send(MediaEvent::KeyFrameRequested {
+                participant_id: pid,
+                ssrc: kf.ssrc,
+                stream_id: kf.stream_id,
+            });
+        }
+        let _ = event_tx.send(MediaEvent::ControlMessage {
+            participant_id: pid,
+            message: vccc,
+        });
+    }
+
+    fn replay_pending_sframe_for_peer(&mut self, participant_id: i64, event_tx: &EventSink) {
+        if self.pending_sframe_packets.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.pending_sframe_packets);
+        let mut remaining = VecDeque::new();
+        for (sender_hint, packet) in queued {
+            let hinted_id = sender_hint.map(|pid| self.resolve_participant(pid) as i64);
+            if hinted_id.is_some_and(|id| id != participant_id) {
+                remaining.push_back((sender_hint, packet));
+                continue;
+            }
+            let decrypted = self
+                .peers
+                .get_mut(&participant_id)
+                .and_then(|peer| peer.sframe_rx.decrypt_vccc_message(&packet).ok());
+            if let Some(vccc) = decrypted {
+                self.emit_decrypted_vccc(participant_id, vccc, event_tx);
+            } else if hinted_id == Some(participant_id) {
+                let _ = event_tx.send(MediaEvent::Error(
+                    "failed to decrypt inbound VCControlChannelV2 SFrame packet".into(),
+                ));
+            } else {
+                remaining.push_back((sender_hint, packet));
+            }
+        }
+        self.pending_sframe_packets = remaining;
     }
 
     fn handle_inbound_srtp(&mut self, packet: &[u8], event_tx: &EventSink) {
@@ -1742,6 +1801,8 @@ async fn run_session_loop(
                             let _ = event_tx.send(MediaEvent::Error(format!(
                                 "failed to install peer media keys: {e}"
                             )));
+                        } else {
+                            state.replay_pending_sframe_for_peer(participant_id, &event_tx);
                         }
                     }
                     MediaCommand::SetCallMode(mode) => {

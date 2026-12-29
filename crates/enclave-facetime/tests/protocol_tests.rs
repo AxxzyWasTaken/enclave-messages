@@ -1768,3 +1768,80 @@ fn parsers_reject_malformed_and_truncated_inputs_without_panicking() {
     assert!(Gf16RsFec::new(0, 4).is_err());
     assert!(Gf16RsFec::new(10, 6).is_err()); // k + m = 16 > 15
 }
+
+#[test]
+fn session_buffers_early_sframe_control_packet_until_peer_key_installed() {
+    let group_id = "33333333-4444-4555-8666-777777777777";
+    let session_id = b"early-sframe-session".to_vec();
+    let uuid_a = [0x31; 16];
+    let uuid_b = [0x42; 16];
+
+    let cfg_a = FaceTimeSessionConfig::new(group_id, session_id.clone(), uuid_a, 101);
+    let cfg_b = FaceTimeSessionConfig::new(group_id, session_id, uuid_b, 202);
+    let (sess_a, sess_b) = FaceTimeMediaSession::start_loopback_pair(cfg_a, cfg_b).unwrap();
+    let _ = sess_a.event_receiver().recv_timeout(Duration::from_secs(2)).unwrap();
+    let _ = sess_b.event_receiver().recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Install ONLY peer B's key on A; intentionally do NOT install peer A's key on B yet!
+    sess_a
+        .send(MediaCommand::InstallPeerMediaKey {
+            participant_id: 202,
+            audio_ssrc: sess_b.audio_ssrc(),
+            video_ssrc: sess_b.video_ssrc(),
+            mkm: sess_b.local_mkm().mkm,
+            mks: sess_b.local_mkm().mks,
+            mki: sess_b.local_mkm().short_mki(),
+            peer_avc_uuid: uuid_b,
+        })
+        .unwrap();
+
+    // Send a mute SFrame control packet from A -> B BEFORE B has A's media keys.
+    sess_a.send(MediaCommand::SetAudioMuted(true)).unwrap();
+    // B must NOT emit a spurious decryption error while awaiting A's key.
+    assert!(
+        sess_b
+            .event_receiver()
+            .recv_timeout(Duration::from_millis(60))
+            .is_err(),
+        "early SFrame packet arriving before peer key install must be buffered, not errored"
+    );
+
+    // Now install A's key on B -> B must immediately replay and emit the buffered ControlMessage.
+    sess_b
+        .send(MediaCommand::InstallPeerMediaKey {
+            participant_id: 101,
+            audio_ssrc: sess_a.audio_ssrc(),
+            video_ssrc: sess_a.video_ssrc(),
+            mkm: sess_a.local_mkm().mkm,
+            mks: sess_a.local_mkm().mks,
+            mki: sess_a.local_mkm().short_mki(),
+            peer_avc_uuid: uuid_a,
+        })
+        .unwrap();
+    let replayed = sess_b
+        .event_receiver()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("replayed ControlMessage after InstallPeerMediaKey");
+    match replayed {
+        MediaEvent::ControlMessage {
+            participant_id,
+            message,
+        } => {
+            assert_eq!(participant_id, 101);
+            match message.message {
+                Some(vccc_message_wrapper::Message::StreamGroupState(s)) => {
+                    assert_eq!(
+                        s.stream_group_id,
+                        StreamGroupKind::StreamGroupMicrophone as u32
+                    );
+                    assert!(s.is_muted);
+                }
+                other => panic!("expected StreamGroupState, got {other:?}"),
+            }
+        }
+        other => panic!("expected replayed ControlMessage, got {other:?}"),
+    }
+
+    sess_a.shutdown();
+    sess_b.shutdown();
+}

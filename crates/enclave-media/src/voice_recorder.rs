@@ -763,6 +763,71 @@ fn encode_pcm_file_to_voice_message(
     Ok((m4a_path, VoiceFormat::M4aAac))
 }
 
+/// Maximum time allowed for an `ffmpeg` voice-message encode subprocess before killing it.
+const FFMPEG_ENCODE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum bytes captured from `ffmpeg` stderr for error diagnostics.
+const FFMPEG_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Runs an external command with a hard wall-clock timeout and bounded stderr capture,
+/// using [`ManagedChild`] so any timeout or panic kills and reaps the child cleanly.
+fn run_bounded_encode_command(
+    mut cmd: Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<()> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut managed = ManagedChild::spawn(cmd, label)?;
+    let stderr_handle = managed.take_stderr().map(|mut err_pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err_pipe
+                .by_ref()
+                .take(FFMPEG_MAX_STDERR_BYTES as u64)
+                .read_to_end(&mut buf);
+            // Drain any remaining stderr so the child never blocks on a full pipe.
+            let _ = std::io::copy(&mut err_pipe, &mut std::io::sink());
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_ms = 2u64;
+    let status = loop {
+        if let Some(status) = managed.try_wait_status()? {
+            break Some(status);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            managed.kill_and_reap();
+            break None;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(Duration::from_millis(poll_ms).min(remaining));
+        poll_ms = (poll_ms * 2).min(20);
+    };
+
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let Some(status) = status else {
+        return Err(MediaError::ProcessFailed(format!(
+            "{label} timed out after {}s",
+            timeout.as_secs()
+        )));
+    };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(MediaError::ProcessFailed(format!(
+            "{label} failed ({status}): {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
 fn run_ffmpeg_caf_opus(
     pcm_path: &Path,
     caf_path: &Path,
@@ -771,90 +836,76 @@ fn run_ffmpeg_caf_opus(
 ) -> Result<()> {
     let sr = sample_rate.to_string();
     let bitrate = format!("{}k", (bitrate_bps / 1000).max(12));
-    let output = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "s16le",
-            "-ar",
-            &sr,
-            "-ac",
-            "1",
-            "-i",
-        ])
-        .arg(pcm_path)
-        .args([
-            "-c:a",
-            "libopus",
-            "-ar",
-            "24000",
-            "-ac",
-            "1",
-            "-b:a",
-            &bitrate,
-            "-f",
-            "caf",
-        ])
-        .arg(caf_path)
-        .output()?;
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "s16le",
+        "-ar",
+        &sr,
+        "-ac",
+        "1",
+        "-i",
+    ])
+    .arg(pcm_path)
+    .args([
+        "-c:a",
+        "libopus",
+        "-ar",
+        "24000",
+        "-ac",
+        "1",
+        "-b:a",
+        &bitrate,
+        "-f",
+        "caf",
+    ])
+    .arg(caf_path);
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(MediaError::ProcessFailed(format!(
-            "ffmpeg CAF/Opus encode failed ({}): {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-    Ok(())
+    run_bounded_encode_command(cmd, "ffmpeg CAF/Opus encode", FFMPEG_ENCODE_TIMEOUT)
 }
 
 fn run_ffmpeg_m4a_aac(pcm_path: &Path, m4a_path: &Path, sample_rate: u32) -> Result<()> {
     let sr = sample_rate.to_string();
-    let output = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "s16le",
-            "-ar",
-            &sr,
-            "-ac",
-            "1",
-            "-i",
-        ])
-        .arg(pcm_path)
-        .args([
-            "-c:a",
-            "aac",
-            "-ar",
-            "24000",
-            "-ac",
-            "1",
-            "-b:a",
-            "32k",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "ipod",
-        ])
-        .arg(m4a_path)
-        .output()?;
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "s16le",
+        "-ar",
+        &sr,
+        "-ac",
+        "1",
+        "-i",
+    ])
+    .arg(pcm_path)
+    .args([
+        "-c:a",
+        "aac",
+        "-ar",
+        "24000",
+        "-ac",
+        "1",
+        "-b:a",
+        "32k",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "ipod",
+    ])
+    .arg(m4a_path);
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(MediaError::ProcessFailed(format!(
-            "ffmpeg M4A/AAC fallback encode failed ({}): {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-    Ok(())
+    run_bounded_encode_command(
+        cmd,
+        "ffmpeg M4A/AAC fallback encode",
+        FFMPEG_ENCODE_TIMEOUT,
+    )
 }
 
 #[cfg(test)]
@@ -1039,5 +1090,44 @@ mod tests {
             assert!((got - exp).abs() < 1e-6, "bar {i} mismatch: got={got} exp={exp}");
         }
         assert_eq!(acc.elapsed(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn bounded_encode_command_kills_hung_subprocess_and_bounds_stderr() {
+        // 1. A hung subprocess is killed and reaped promptly at timeout without blocking forever.
+        let mut hung = Command::new("sleep");
+        hung.arg("30");
+        let t0 = Instant::now();
+        let err = run_bounded_encode_command(hung, "synthetic hung encode", Duration::from_millis(120))
+            .expect_err("hung encode subprocess must time out");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "bounded encode timeout should kill promptly (took {elapsed:?})"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("timed out"),
+            "timeout error should mention timed out: {msg}"
+        );
+
+        // 2. Non-zero exit with > 64 KiB of stderr does not deadlock the pipe and bounds stderr capture.
+        let mut noisy = Command::new("sh");
+        noisy.args([
+            "-c",
+            "head -c 131072 /dev/zero | tr '\\0' 'e' >&2; exit 3",
+        ]);
+        let err_noisy = run_bounded_encode_command(noisy, "noisy encode", Duration::from_secs(5))
+            .expect_err("non-zero exit must fail");
+        let noisy_msg = err_noisy.to_string();
+        assert!(
+            noisy_msg.contains("noisy encode failed"),
+            "unexpected failure message: {noisy_msg}"
+        );
+        assert!(
+            noisy_msg.len() <= FFMPEG_MAX_STDERR_BYTES + 256,
+            "captured stderr error message must stay bounded (len={})",
+            noisy_msg.len()
+        );
     }
 }
