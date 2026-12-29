@@ -312,9 +312,11 @@ impl BubblePainter {
             tokens.incoming_bubble_fill
         };
 
+        let opaque_fill = ui.opacity >= 0.99;
+
         // Paint the Bezier tail underneath the primary body so the interior overlap is covered
         // cleanly by the bubble's exact gradient squircle (zero seam or double-alpha edge).
-        if has_tail {
+        if has_tail && opaque_fill {
             let tail_tint = if is_from_me {
                 let c = active_gradient.sample_y(bubble_rect.max.y - 5.0);
                 if hovered {
@@ -330,7 +332,7 @@ impl BubblePainter {
 
         // In Native Flat mode, render a crisp 1px outer contour behind incoming bubbles so they
         // stay cleanly delineated on light and dark flat backgrounds with zero corner seams.
-        if !is_from_me && tokens.incoming_bubble_stroke.a > 0.005 {
+        if !is_from_me && tokens.incoming_bubble_stroke.a > 0.005 && opaque_fill {
             Self::paint_solid_clustered_contour(
                 ui,
                 bubble_rect.expand(0.75),
@@ -360,10 +362,20 @@ impl BubblePainter {
         } else {
             ui.painter()
                 .fill(bubble_rect, Corner::Radius(outer_r), incoming_fill);
+            if tokens.incoming_bubble_stroke.a > 0.005 && !opaque_fill {
+                ui.painter().stroke(
+                    bubble_rect,
+                    Corner::Radius(outer_r),
+                    0.75,
+                    tokens.incoming_bubble_stroke,
+                );
+            }
         }
 
         // Patch clustered spine corners using the exact same vertical gradient function.
-        if tight_top {
+        // Skip overlapping corner patches on translucent bubbles (e.g. expanded edit history)
+        // so alpha-over-alpha compositing never creates a darker rectangular seam.
+        if opaque_fill && tight_top {
             Self::paint_inner_corner_patch(
                 ui,
                 bubble_rect,
@@ -376,7 +388,7 @@ impl BubblePainter {
                 &active_gradient,
             );
         }
-        if tight_bottom {
+        if opaque_fill && tight_bottom {
             Self::paint_inner_corner_patch(
                 ui,
                 bubble_rect,

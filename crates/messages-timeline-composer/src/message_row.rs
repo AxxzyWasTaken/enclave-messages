@@ -316,10 +316,15 @@ fn paint_message_item(
                 row_rect.min.x + row_left
             };
             let brect = Rect::from_min_size(vec2(bx, row_rect.min.y), vec2(bw, bh));
-            ctx.bubbles.paint_bubble(
+            let edit_style = resolve_bubble_style(item, ctx.state);
+            let edit_grad = match edit_style {
+                BubbleStyle::Sms => &ctx.viewport_sms_grad,
+                BubbleStyle::IMessage | BubbleStyle::Incoming => &ctx.viewport_grad,
+            };
+            ctx.bubbles.paint_bubble_styled(
                 ui,
                 brect,
-                item.is_from_me,
+                edit_style,
                 if edit_idx == 0 {
                     ClusterPos::First
                 } else {
@@ -327,7 +332,7 @@ fn paint_message_item(
                 },
                 false,
                 ctx.tokens,
-                &ctx.viewport_grad,
+                edit_grad,
             );
             let fg = if item.is_from_me {
                 ctx.tokens.outgoing_text_primary
