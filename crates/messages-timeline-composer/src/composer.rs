@@ -510,7 +510,14 @@ pub fn paint_composer_capsule(
     let _ = state.active_draft_mut();
     let voice_phase = composer.voice_phase();
     let in_voice_bar = voice_phase != VoiceRecorderPhase::Idle;
-    let capsule_w = (stage_rect.width() - 28.0).max(260.0);
+    let is_flat = tokens.is_flat();
+    let pill_corner = tokens.pill_corner();
+    let capsule_margin = tokens.composer_margin;
+    let capsule_w = if is_flat {
+        stage_rect.width().max(260.0)
+    } else {
+        (stage_rect.width() - (capsule_margin * 2.0 + 4.0)).max(260.0)
+    };
     let capsule_pad_x = 10.0f32;
     let capsule_pad_y = 9.0f32;
     let inner_w = (capsule_w - capsule_pad_x * 2.0).max(200.0);
@@ -579,10 +586,20 @@ pub fn paint_composer_capsule(
     }
     let anim_h = composer.capsule_height.value.max(52.0);
 
-    let capsule_rect = Rect::from_min_size(
-        vec2(stage_rect.min.x + 12.0, stage_rect.max.y - 12.0 - anim_h),
-        vec2(capsule_w, anim_h),
-    );
+    let capsule_rect = if is_flat {
+        Rect::from_min_size(
+            vec2(stage_rect.min.x, stage_rect.max.y - anim_h),
+            vec2(capsule_w, anim_h),
+        )
+    } else {
+        Rect::from_min_size(
+            vec2(
+                stage_rect.min.x + capsule_margin,
+                stage_rect.max.y - capsule_margin - anim_h,
+            ),
+            vec2(capsule_w, anim_h),
+        )
+    };
     state.marks.set("composer_capsule", capsule_rect);
 
     let mut plus_rect = Rect::NOTHING;
@@ -643,9 +660,16 @@ pub fn paint_composer_capsule(
     Panel::new("compose_capsule", capsule_rect)
         .order(Order::Bar)
         .material(glass.compose_capsule)
-        .corner(Corner::Radius(26.0))
+        .corner(tokens.composer_corner())
         .padding(0.0)
         .show(ui.ctx, |ui| {
+            if is_flat {
+                ui.painter().fill(
+                    Rect::from_min_size(capsule_rect.min, vec2(capsule_rect.width(), 1.0)),
+                    0.0,
+                    tokens.chrome_divider,
+                );
+            }
             let content = Rect {
                 min: capsule_rect.min + vec2(capsule_pad_x, capsule_pad_y),
                 max: capsule_rect.max - vec2(capsule_pad_x, capsule_pad_y),
@@ -660,7 +684,7 @@ pub fn paint_composer_capsule(
                 } else {
                     tokens.compose_well_fill
                 };
-                ui.painter().fill(brect, Corner::Radius(12.0), banner_bg);
+                ui.painter().fill(brect, tokens.row_corner(), banner_bg);
 
                 let (icon, title_str) = if is_edit {
                     (MsgIcon::ComposeSquarePencil, "Editing message".to_owned())
@@ -1084,7 +1108,7 @@ pub fn paint_composer_capsule(
                 } else {
                     ui.surface.text_color()
                 };
-                ui.painter().fill(plus_rect, Corner::Capsule, plus_bg);
+                ui.painter().fill(plus_rect, pill_corner, plus_bg);
                 // Draw crisp rotating `+` -> `×` cross lines.
                 let c = plus_rect.center();
                 let base_angle = plus_rot * std::f32::consts::FRAC_PI_4;
@@ -1226,14 +1250,14 @@ pub fn paint_composer_capsule(
                     } else {
                         ui.surface.secondary_color()
                     };
-                    ui.painter().fill(mic_rect, Corner::Capsule, mic_bg);
+                    ui.painter().fill(mic_rect, pill_corner, mic_bg);
                     paint_icon(ui, mic_rect.center(), 16.5, MsgIcon::Microphone, mic_fg);
                     if mic_resp.clicked {
                         trigger_start_voice = true;
                     }
                 }
 
-                // Right circular Send button (click sends; right-click or >= 0.38s long-press opens Effect Picker).
+                // Right Send button (click sends; right-click or >= 0.38s long-press opens Effect Picker).
                 send_rect =
                     Rect::from_min_size(vec2(content.max.x - 34.0, btn_y), vec2(34.0, 34.0));
                 state.marks.set("send_button", send_rect);
@@ -1256,7 +1280,7 @@ pub fn paint_composer_capsule(
                     .surface
                     .tertiary_color()
                     .lerp(Color::WHITE, ready_t.clamp(0.0, 1.0));
-                ui.painter().fill(draw_send, Corner::Capsule, send_bg);
+                ui.painter().fill(draw_send, pill_corner, send_bg);
                 if is_edit {
                     ui.painter()
                         .icon(draw_send.center(), 16.0, Icon::Check, send_fg);
@@ -1498,9 +1522,18 @@ fn paint_plus_popover(
     ui.ctx
         .interact(pop_id.with("block"), pop_rect, Rect::EVERYTHING, layer, Sense::Hover);
 
-    let mut g = Glass::new(pop_rect, Corner::Radius(20.0), glass.modal_sheet);
+    let card_corner = tokens.card_corner();
+    let row_corner = tokens.row_corner();
+    let mut g = Glass::new(pop_rect, card_corner, glass.modal_sheet);
     let surf = ui.ctx.prepare_glass(pop_id.with("glass"), &mut g, false);
-    ui.ctx.painter(layer, Rect::EVERYTHING).glass(&g);
+    {
+        let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
+        p.glass(&g);
+        if tokens.is_flat() {
+            p.fill(pop_rect, card_corner, tokens.elevated_scrim);
+            p.stroke(pop_rect, card_corner, 1.0, tokens.card_stroke);
+        }
+    }
 
     let mut close = false;
     {
@@ -1518,7 +1551,7 @@ fn paint_plus_popover(
             if resp.hovered {
                 pui.ctx.cursor = Cursor::Pointer;
                 let fill = pui.surface.fill_color();
-                pui.painter().fill(r, Corner::Radius(12.0), fill);
+                pui.painter().fill(r, row_corner, fill);
             }
             let fg = pui.surface.text_color();
             pui.painter()
@@ -1617,9 +1650,18 @@ fn paint_effect_picker_popover(
     ui.ctx
         .interact(pop_id.with("block"), pop_rect, Rect::EVERYTHING, layer, Sense::Hover);
 
-    let mut g = Glass::new(pop_rect, Corner::Radius(22.0), glass.modal_sheet);
+    let card_corner = tokens.card_corner();
+    let pill_corner = tokens.pill_corner();
+    let mut g = Glass::new(pop_rect, card_corner, glass.modal_sheet);
     let surf = ui.ctx.prepare_glass(pop_id.with("glass"), &mut g, false);
-    ui.ctx.painter(layer, Rect::EVERYTHING).glass(&g);
+    {
+        let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
+        p.glass(&g);
+        if tokens.is_flat() {
+            p.fill(pop_rect, card_corner, tokens.elevated_scrim);
+            p.stroke(pop_rect, card_corner, 1.0, tokens.card_stroke);
+        }
+    }
 
     let mut chosen: Option<MessageEffect> = None;
     {
@@ -1635,7 +1677,7 @@ fn paint_effect_picker_popover(
 
         let seg_r = pui.allocate(vec2(pui.available_width(), 28.0));
         pui.painter()
-            .fill(seg_r, Corner::Capsule, tokens.compose_well_fill);
+            .fill(seg_r, pill_corner, tokens.compose_well_fill);
         let half_w = seg_r.width() * 0.5;
         for (idx, label) in ["Bubble", "Screen"].iter().enumerate() {
             let tab_r = Rect::from_min_size(

@@ -551,32 +551,25 @@ pub fn paint_inline_photo(
         ui.ctx.morph(morph_key, Id::new("timeline"), photo_rect)
     };
 
+    let card_corner = tokens.card_corner();
     match tex_state {
         TextureState::Ready(entry) => {
             if !lightbox_owns_this {
                 ui.painter().image(
                     drawn_rect,
-                    Corner::Radius(16.0),
+                    card_corner,
                     entry.image_id,
                     rect(0.0, 0.0, 1.0, 1.0),
                     Color::WHITE,
                 );
-                // Crisp subtle border around inline media for dark/light contrast.
-                ui.painter().stroke(
-                    drawn_rect,
-                    Corner::Radius(16.0),
-                    0.75,
-                    if tokens.dark {
-                        Color::white(0.10)
-                    } else {
-                        Color::black(0.07)
-                    },
-                );
+                // Crisp subtle 1pt hairline border around inline media for light/dark edge separation.
+                ui.painter()
+                    .stroke(drawn_rect, card_corner, 1.0, tokens.card_stroke);
             } else {
                 // Soft resting placeholder while the image is lifted into the Lightbox.
                 ui.painter().fill(
                     photo_rect,
-                    Corner::Radius(16.0),
+                    card_corner,
                     tokens.incoming_bubble_fill.fade(0.45),
                 );
             }
@@ -588,7 +581,9 @@ pub fn paint_inline_photo(
             } else {
                 Color::hex(0xE2E4EC)
             };
-            ui.painter().fill(photo_rect, Corner::Radius(16.0), bg);
+            ui.painter().fill(photo_rect, card_corner, bg);
+            ui.painter()
+                .stroke(photo_rect, card_corner, 0.75, tokens.card_stroke);
             ui.painter().icon(
                 photo_rect.center() - vec2(0.0, 10.0),
                 28.0,
@@ -611,11 +606,10 @@ pub fn paint_inline_photo(
             );
         }
         TextureState::Failed => {
-            ui.painter().fill(
-                photo_rect,
-                Corner::Radius(16.0),
-                tokens.incoming_bubble_fill,
-            );
+            ui.painter()
+                .fill(photo_rect, card_corner, tokens.incoming_bubble_fill);
+            ui.painter()
+                .stroke(photo_rect, card_corner, 0.75, tokens.card_stroke);
             let cl = ui.layout_text("Unable to decode image", &TextStyle::new(12.0));
             ui.painter()
                 .text_centered(photo_rect, &cl, tokens.incoming_text_secondary, 1.0);
@@ -844,11 +838,12 @@ fn paint_video_card_inner(
     }
 
     // Paint video frame (live inline texture -> poster fallback during first ~100ms -> gradient).
+    let card_corner = tokens.card_corner();
     let live_image = is_playing.then(|| video.current_image_for(&att.guid)).flatten();
     if let Some(frame_img) = live_image {
         ui.painter().image(
             card_rect,
-            Corner::Radius(16.0),
+            card_corner,
             frame_img,
             rect(0.0, 0.0, 1.0, 1.0),
             Color::WHITE,
@@ -858,7 +853,7 @@ fn paint_video_card_inner(
             TextureState::Ready(entry) => {
                 ui.painter().image(
                     card_rect,
-                    Corner::Radius(16.0),
+                    card_corner,
                     entry.image_id,
                     rect(0.0, 0.0, 1.0, 1.0),
                     Color::WHITE,
@@ -866,7 +861,7 @@ fn paint_video_card_inner(
                 if !is_playing {
                     // Subtle dark vignette for Play glyph contrast while idle/paused.
                     ui.painter()
-                        .fill(card_rect, Corner::Radius(16.0), Color::black(0.18));
+                        .fill(card_rect, card_corner, Color::black(0.18));
                 }
             }
             _ => {
@@ -882,15 +877,19 @@ fn paint_video_card_inner(
                     (Color::hex(0x2C2E38), Color::hex(0x1B1D24))
                 };
                 ui.painter()
-                    .gradient(card_rect, Corner::Radius(16.0), top_c, bot_c, vec2(0.0, 1.0));
+                    .gradient(card_rect, card_corner, top_c, bot_c, vec2(0.0, 1.0));
             }
         }
     }
     ui.painter().stroke(
         card_rect,
-        Corner::Radius(16.0),
-        0.75,
-        Color::white(if is_unavailable { 0.08 } else { 0.14 }),
+        card_corner,
+        1.0,
+        if is_unavailable {
+            tokens.card_stroke.fade(0.6)
+        } else {
+            tokens.card_stroke
+        },
     );
 
     if is_playing {
@@ -1310,14 +1309,21 @@ fn paint_file_card_inner(
         ui.ctx.cursor = Cursor::Pointer;
     }
 
+    let file_corner = Corner::Radius((tokens.card_radius - 1.0).max(6.0));
     let bg = if msg.is_from_me {
-        Color::white(if interactive_hover { 0.20 } else { 0.14 })
+        Color::white(if interactive_hover { 0.24 } else { 0.18 })
     } else if tokens.dark {
         Color::hex(if interactive_hover { 0x323338 } else { 0x2B2C30 })
     } else {
         Color::hex(if interactive_hover { 0xDCDCE3 } else { 0xE6E6EC })
     };
-    ui.painter().fill(card_rect, Corner::Radius(15.0), bg);
+    let card_border = if msg.is_from_me {
+        Color::white(if interactive_hover { 0.34 } else { 0.24 })
+    } else {
+        tokens.card_stroke
+    };
+    ui.painter().fill(card_rect, file_corner, bg);
+    ui.painter().stroke(card_rect, file_corner, 0.75, card_border);
 
     // Extension badge (`PDF` red, `ZIP` amber, `DOC` blue, `BIN` slate).
     let filename = att.filename.as_deref().unwrap_or("Attachment");
@@ -1571,12 +1577,21 @@ fn paint_audio_waveform_pill_inner(
     let card_resp = ui.interact(card_id, pill_rect, Sense::Hover);
 
     // Bubble shell.
+    let audio_corner = if tokens.is_flat() {
+        Corner::Radius(tokens.bubble_radius_outer)
+    } else {
+        Corner::Capsule
+    };
     let fill = if msg.is_from_me {
         tokens.imessage_blue_solid
     } else {
         tokens.incoming_bubble_fill
     };
-    ui.painter().fill(pill_rect, Corner::Capsule, fill);
+    ui.painter().fill(pill_rect, audio_corner, fill);
+    if !msg.is_from_me && tokens.incoming_bubble_stroke.a > 0.001 {
+        ui.painter()
+            .stroke(pill_rect, audio_corner, 0.75, tokens.incoming_bubble_stroke);
+    }
 
     // Leading 32×32 circular Play/Pause/Download button.
     let play_rect = Rect::from_center_size(
@@ -1836,9 +1851,11 @@ pub fn paint_balloon_card(
                 (entry.image_id, hero_w, hero_h, uv)
             });
 
-            let top_h = hero_layout.map_or(34.0, |(_, _, h, _)| h + 6.0);
+            let card_corner = tokens.card_corner();
+            let inner_hero_corner = Corner::Radius((tokens.card_radius - 4.0).max(4.0));
+            let top_h = hero_layout.map_or(28.0, |(_, _, h, _)| h + 6.0);
             let sum_h = sum_l.as_ref().map_or(0.0, |l| l.size.y + 4.0);
-            let total_h = top_h + 10.0 + title_l.size.y + 4.0 + sum_h + dom_l.size.y + 12.0;
+            let total_h = top_h + 10.0 + title_l.size.y + 4.0 + sum_h + 10.0 + dom_l.size.y + 12.0;
             let card_rect = Rect::from_min_size(origin, vec2(card_w, total_h));
 
             let id = ui.make_id(("url_card", &msg.guid));
@@ -1847,43 +1864,35 @@ pub fn paint_balloon_card(
                 ui.ctx.cursor = Cursor::Pointer;
             }
 
-            ui.painter().fill(card_rect, Corner::Radius(16.0), card_bg);
+            ui.painter().fill(card_rect, card_corner, card_bg);
             let mut y = if let Some((image_id, hero_w, hero_h, uv)) = hero_layout {
-                // Concentric inset hero strip (`outer 16 - inset 4 = inner 12`).
+                // Concentric inset hero strip (`outer - inset 4`).
                 let hero_rect =
                     Rect::from_min_size(card_rect.min + vec2(4.0, 4.0), vec2(hero_w, hero_h));
                 ui.painter()
-                    .image(hero_rect, Corner::Radius(12.0), image_id, uv, Color::WHITE);
-                ui.painter().stroke(
-                    hero_rect,
-                    Corner::Radius(12.0),
-                    0.5,
-                    if tokens.dark {
-                        Color::white(0.08)
-                    } else {
-                        Color::black(0.06)
-                    },
-                );
+                    .image(hero_rect, inner_hero_corner, image_id, uv, Color::WHITE);
+                ui.painter()
+                    .stroke(hero_rect, inner_hero_corner, 0.5, tokens.card_stroke);
                 hero_rect.max.y + 10.0
             } else {
-                // Subtle tinted header strip at top of URL card when no embedded hero thumbnail exists.
-                let banner = Rect::from_min_size(card_rect.min, vec2(card_w, 34.0));
+                // Clean top link-preview accent strip (domain appears once cleanly in footer).
+                let banner = Rect::from_min_size(card_rect.min, vec2(card_w, 28.0));
                 ui.painter().gradient(
                     banner,
-                    Corner::Radius(16.0),
-                    tokens.imessage_blue_solid.alpha(0.22),
-                    tokens.imessage_blue_solid.alpha(0.08),
+                    card_corner,
+                    tokens.imessage_blue_solid.alpha(0.18),
+                    tokens.imessage_blue_solid.alpha(0.05),
                     vec2(1.0, 0.0),
                 );
                 ui.painter().icon(
-                    vec2(banner.min.x + 18.0, banner.center().y),
-                    14.0,
+                    vec2(banner.min.x + 17.0, banner.center().y),
+                    13.0,
                     Icon::Link,
                     tokens.imessage_blue_solid,
                 );
-                let hdr_l = ui.layout_text(domain, &TextStyle::new(11.5).weight(Weight::Semibold));
+                let hdr_l = ui.layout_text("LINK", &TextStyle::new(10.0).weight(Weight::Bold));
                 ui.painter().text(
-                    vec2(banner.min.x + 32.0, banner.center().y - hdr_l.size.y * 0.5),
+                    vec2(banner.min.x + 29.0, banner.center().y - hdr_l.size.y * 0.5),
                     &hdr_l,
                     tokens.imessage_blue_solid,
                 );
@@ -1898,10 +1907,17 @@ pub fn paint_balloon_card(
                     .text(vec2(card_rect.min.x + 12.0, y), &sl, tokens.incoming_text_secondary);
                 y += sl.size.y + 4.0;
             }
+            // Crisp hairline divider separating preview body from the destination domain footer.
+            ui.painter().line(
+                vec2(card_rect.min.x + 12.0, y + 3.0),
+                vec2(card_rect.max.x - 12.0, y + 3.0),
+                0.5,
+                tokens.card_stroke,
+            );
+            y += 9.0;
             ui.painter()
                 .text(vec2(card_rect.min.x + 12.0, y), &dom_l, tokens.imessage_blue_solid);
-            ui.painter()
-                .stroke(card_rect, Corner::Radius(16.0), 0.75, border);
+            ui.painter().stroke(card_rect, card_corner, 0.75, border);
 
             if resp.clicked {
                 ui.ctx
@@ -1923,9 +1939,9 @@ pub fn paint_balloon_card(
             let total_h = 32.0 + q_l.size.y + 10.0 + opts_h + 12.0;
             let card_rect = Rect::from_min_size(origin, vec2(card_w, total_h));
 
-            ui.painter().fill(card_rect, Corner::Radius(16.0), card_bg);
-            ui.painter()
-                .stroke(card_rect, Corner::Radius(16.0), 0.75, border);
+            let card_corner = tokens.card_corner();
+            ui.painter().fill(card_rect, card_corner, card_bg);
+            ui.painter().stroke(card_rect, card_corner, 0.75, border);
 
             // Header badge ("POLL").
             paint_icon(
@@ -2202,9 +2218,9 @@ fn paint_generic_balloon(
         ui.ctx.cursor = Cursor::Pointer;
     }
 
-    ui.painter().fill(card_rect, Corner::Radius(16.0), bg);
-    ui.painter()
-        .stroke(card_rect, Corner::Radius(16.0), 0.75, border);
+    let card_corner = tokens.card_corner();
+    ui.painter().fill(card_rect, card_corner, bg);
+    ui.painter().stroke(card_rect, card_corner, 0.75, border);
 
     let title_fg = if bg == Color::hex(0x1C1C1E) {
         Color::WHITE

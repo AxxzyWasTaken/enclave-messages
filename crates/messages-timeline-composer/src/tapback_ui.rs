@@ -183,8 +183,14 @@ pub fn paint_bubble_tapback_badges(
     }
 
     let canvas_cutout = tokens.stage_ambient_top;
+    let is_flat = tokens.is_flat();
+    let badge_corner = if is_flat {
+        tokens.pill_corner()
+    } else {
+        Corner::Capsule
+    };
 
-    // Draw overlapping circular sculpted Tapback badges back-to-front so the primary badge (`i == 0`)
+    // Draw overlapping Tapback badges back-to-front so the primary badge (`i == 0`)
     // sits on top nearest the bubble corner.
     for i in (0..visible_groups).rev() {
         let g = &groups[i];
@@ -195,8 +201,8 @@ pub fn paint_bubble_tapback_badges(
         };
         let brect = Rect::from_min_size(vec2(bx, cluster_y), vec2(badge_d, badge_d));
 
-        // Subtle teardrop pointer nib on the primary badge pointing toward the bubble corner.
-        if i == 0 {
+        // Subtle teardrop pointer nib on the primary badge in Tahoe Glass mode (omitted in NativeFlat).
+        if i == 0 && !is_flat {
             let nib_cx = if msg.is_from_me {
                 brect.max.x - 4.0
             } else {
@@ -214,24 +220,16 @@ pub fn paint_bubble_tapback_badges(
 
         // 2pt canvas cutout halo separates overlapping badges cleanly.
         ui.painter()
-            .fill(brect.expand(2.0), Corner::Capsule, canvas_cutout);
+            .fill(brect.expand(2.0), badge_corner, canvas_cutout);
         let fill = if g.includes_me {
             tokens.tapback_badge_mine_bg
         } else {
             tokens.tapback_badge_peer_bg
         };
-        ui.painter().fill(brect, Corner::Capsule, fill);
+        ui.painter().fill(brect, badge_corner, fill);
         if !g.includes_me {
-            ui.painter().stroke(
-                brect,
-                Corner::Capsule,
-                0.75,
-                if tokens.dark {
-                    Color::white(0.12)
-                } else {
-                    Color::black(0.08)
-                },
-            );
+            ui.painter()
+                .stroke(brect, badge_corner, 0.75, tokens.card_stroke);
         }
         paint_tapback_glyph(ui, brect.center(), 13.5, &g.reaction, g.includes_me, tokens);
     }
@@ -245,9 +243,11 @@ pub fn paint_bubble_tapback_badges(
         };
         let crect = Rect::from_min_size(vec2(cx, cluster_y + 2.0), vec2(count_w + 3.0, badge_d - 4.0));
         ui.painter()
-            .fill(crect.expand(1.5), Corner::Capsule, canvas_cutout);
+            .fill(crect.expand(1.5), badge_corner, canvas_cutout);
         ui.painter()
-            .fill(crect, Corner::Capsule, tokens.tapback_badge_peer_bg);
+            .fill(crect, badge_corner, tokens.tapback_badge_peer_bg);
+        ui.painter()
+            .stroke(crect, badge_corner, 0.75, tokens.card_stroke);
         ui.painter()
             .text_centered(crect, &cl, tokens.incoming_text_secondary, 1.0);
     }
@@ -432,11 +432,21 @@ pub fn paint_tapback_overlay(
         Sense::Hover,
     );
 
-    let mut pill_glass = Glass::new(pill_rect, Corner::Capsule, glass.tapback_bar).presence(appear);
+    let pill_corner = tokens.pill_corner();
+    let card_corner = tokens.card_corner();
+    let row_corner = tokens.row_corner();
+    let is_flat = tokens.is_flat();
+
+    let mut pill_glass = Glass::new(pill_rect, pill_corner, glass.tapback_bar).presence(appear);
     let pill_surface = ui.ctx.prepare_glass(overlay_id.with("pill_glass"), &mut pill_glass, true);
-    ui.ctx
-        .painter(layer, Rect::EVERYTHING)
-        .glass(&pill_glass);
+    {
+        let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
+        p.glass(&pill_glass);
+        if is_flat {
+            p.fill(pill_rect, pill_corner, tokens.elevated_scrim);
+            p.stroke(pill_rect, pill_corner, 1.0, tokens.card_stroke);
+        }
+    }
 
     // Paint the 6 classic Apple Tapbacks + trailing `+` custom emoji button.
     let slot_count = 7usize;
@@ -562,9 +572,16 @@ pub fn paint_tapback_overlay(
             layer,
             Sense::Hover,
         );
-        let mut eg = Glass::new(grid_rect, Corner::Radius(20.0), glass.tapback_bar).presence(appear);
+        let mut eg = Glass::new(grid_rect, card_corner, glass.tapback_bar).presence(appear);
         let esurf = ui.ctx.prepare_glass(overlay_id.with("emoji_grid_glass"), &mut eg, true);
-        ui.ctx.painter(layer, Rect::EVERYTHING).glass(&eg);
+        {
+            let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
+            p.glass(&eg);
+            if is_flat {
+                p.fill(grid_rect, card_corner, tokens.elevated_scrim);
+                p.stroke(grid_rect, card_corner, 1.0, tokens.card_stroke);
+            }
+        }
 
         let mut eui = Ui::new(ui.ctx, layer, overlay_id.with("emoji_grid_ui"), grid_rect.shrink(10.0));
         eui.surface = esurf.surface();
@@ -641,9 +658,16 @@ pub fn paint_tapback_overlay(
         layer,
         Sense::Hover,
     );
-    let mut mg = Glass::new(menu_rect, Corner::Radius(20.0), glass.modal_sheet).presence(appear);
+    let mut mg = Glass::new(menu_rect, card_corner, glass.modal_sheet).presence(appear);
     let msurf = ui.ctx.prepare_glass(overlay_id.with("menu_glass"), &mut mg, false);
-    ui.ctx.painter(layer, Rect::EVERYTHING).glass(&mg);
+    {
+        let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
+        p.glass(&mg);
+        if is_flat {
+            p.fill(menu_rect, card_corner, tokens.elevated_scrim);
+            p.stroke(menu_rect, card_corner, 1.0, tokens.card_stroke);
+        }
+    }
 
     {
         let mut mui = Ui::new(ui.ctx, layer, overlay_id.with("menu_ui"), menu_rect.shrink(7.0));
@@ -693,7 +717,7 @@ pub fn paint_tapback_overlay(
             if resp.hovered {
                 mui.ctx.cursor = Cursor::Pointer;
                 let hover_fill = mui.surface.fill_color();
-                mui.painter().fill(rrect, Corner::Radius(12.0), hover_fill);
+                mui.painter().fill(rrect, row_corner, hover_fill);
             }
 
             let (label, shortcut, destructive) = match action {
@@ -876,9 +900,17 @@ fn paint_tapback_details_popover(
         Sense::Hover,
     );
 
-    let mut g = Glass::new(pop_rect, Corner::Radius(20.0), glass.tapback_bar).presence(appear);
+    let card_corner = tokens.card_corner();
+    let mut g = Glass::new(pop_rect, card_corner, glass.tapback_bar).presence(appear);
     let surf = ui.ctx.prepare_glass(pop_id.with("glass"), &mut g, true);
-    ui.ctx.painter(layer, Rect::EVERYTHING).glass(&g);
+    {
+        let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
+        p.glass(&g);
+        if tokens.is_flat() {
+            p.fill(pop_rect, card_corner, tokens.elevated_scrim);
+            p.stroke(pop_rect, card_corner, 1.0, tokens.card_stroke);
+        }
+    }
 
     let mut should_close = false;
     let mut remove_reaction: Option<Reaction> = None;

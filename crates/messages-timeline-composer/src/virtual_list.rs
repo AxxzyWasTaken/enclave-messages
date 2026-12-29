@@ -1629,6 +1629,7 @@ pub fn paint_timeline(
     // Paint the scrollable stage inside `stage_rect`.
     let stage_shifted = stage_rect.translate(vec2(0.0, shake_y));
     let viewport_grad = BubblePainter::viewport_blue_gradient(tokens, stage_rect);
+    let viewport_sms_grad = BubblePainter::viewport_green_gradient(tokens, stage_rect);
 
     let mut scroll_delta_adjust = 0.0f32;
     let mut current_scroll_y = 0.0f32;
@@ -1740,11 +1741,12 @@ pub fn paint_timeline(
         let mut effective_scroll_y = cur_y;
         let mut last_raw_leading = 0.0f32;
         let mut fold_near_top = false;
+        let scroll_fade = if tokens.is_flat() { 0.0 } else { 22.0 };
         ScrollArea::new()
             .id(TIMELINE_SCROLL_ID)
             .content_width(TIMELINE_MAX_COLUMN_W)
             .insets(header_inset, compose_inset)
-            .fade(22.0, 22.0)
+            .fade(scroll_fade, scroll_fade)
             .bar_inset(4.0)
             .show(ui, |ui| {
                 ui.spacing = 0.0;
@@ -1808,6 +1810,7 @@ pub fn paint_timeline(
                         effects,
                         tokens,
                         viewport_grad,
+                        viewport_sms_grad,
                         is_group,
                         rows: rows_slice,
                         index: height_index,
@@ -1989,6 +1992,38 @@ pub fn paint_timeline(
                 }
             }
         }
+
+        // Progressive top/bottom edge scrims in Tahoe Glass mode so scrolled bubbles dissolve
+        // cleanly above the floating header capsule and below the floating composer without
+        // leaving clipped bubble slivers at the top edge, while keeping content visible behind
+        // the glass capsule itself for live backdrop refraction.
+        if !tokens.is_flat() {
+            let top_fade_h = (header_inset * 0.36).clamp(16.0, 28.0);
+            let top_fade_rect = Rect::from_min_size(
+                stage_shifted.min,
+                vec2(stage_shifted.width(), top_fade_h),
+            );
+            let bot_fade_h = 18.0_f32;
+            let bot_fade_rect = Rect::from_min_size(
+                vec2(stage_shifted.min.x, stage_shifted.max.y - bot_fade_h),
+                vec2(stage_shifted.width(), bot_fade_h),
+            );
+            let mut p = ui.painter();
+            p.gradient(
+                top_fade_rect,
+                0.0,
+                tokens.stage_ambient_top,
+                tokens.stage_ambient_top.alpha(0.0),
+                vec2(0.0, 1.0),
+            );
+            p.gradient(
+                bot_fade_rect,
+                0.0,
+                tokens.stage_ambient_bottom.alpha(0.0),
+                tokens.stage_ambient_bottom,
+                vec2(0.0, 1.0),
+            );
+        }
     });
 
     // Paint foreground full-screen effects on `Order::Content` ABOVE bubbles and BELOW `Order::Bar`
@@ -2104,12 +2139,13 @@ fn paint_scroll_to_bottom_pill(
         ui.ctx.cursor = Cursor::Pointer;
     }
 
+    let pill_corner = tokens.pill_corner();
     let mut mat = glass.header_capsule;
     if unseen > 0 {
-        mat.tint = Some(tokens.imessage_blue_solid.alpha(0.84));
-        mat.rim = 0.85;
+        mat.tint = Some(tokens.imessage_blue_solid.alpha(if tokens.is_flat() { 0.98 } else { 0.84 }));
+        mat.rim = if tokens.is_flat() { 0.0 } else { 0.85 };
     }
-    let mut g = Glass::new(pill_rect, Corner::Capsule, mat).presence(presence);
+    let mut g = Glass::new(pill_rect, pill_corner, mat).presence(presence);
     let backdrop = ui.ctx.prepare_glass(id, &mut g, true);
     let fg = if unseen > 0 {
         Color::WHITE
@@ -2120,6 +2156,9 @@ fn paint_scroll_to_bottom_pill(
     let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
     p.opacity = presence;
     p.glass(&g);
+    if tokens.is_flat() && unseen == 0 {
+        p.stroke(pill_rect, pill_corner, 0.75, tokens.card_stroke);
+    }
     p.icon(
         vec2(pill_rect.min.x + 17.0, pill_rect.center().y),
         13.0,
@@ -2168,9 +2207,14 @@ fn paint_empty_icloud_sync_card(
     state.marks.set("empty_icloud_sync_card", card_rect);
 
     let id = Id::new("empty_icloud_sync_card");
-    let mut g = Glass::new(card_rect, Corner::Radius(28.0), glass.modal_sheet);
+    let modal_corner = tokens.modal_corner();
+    let mut g = Glass::new(card_rect, modal_corner, glass.modal_sheet);
     let backdrop = ui.ctx.prepare_glass(id, &mut g, false);
     ui.painter().glass(&g);
+    if tokens.is_flat() {
+        ui.painter()
+            .stroke(card_rect, modal_corner, 1.0, tokens.card_stroke);
+    }
 
     let mut open_unlock = false;
     let mut start_new_msg = false;
