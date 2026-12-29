@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use messages_theme::{AvatarPainter, ImageRole, MsgIcon, TextureCache, paint_icon};
+use messages_theme::{AvatarPainter, ImageRole, MsgIcon, TextureCache, VisualStyle, paint_icon};
 use messages_types::{
     AppearanceMode, BackendCommand, BackendHandle, ContactEntry, GlassPresets, QualityPreset,
     ThemeTokens, UiState, normalize_handle, pretty_handle,
@@ -26,6 +26,8 @@ use crate::helpers::{
 pub struct SettingsModalState {
     /// Active tab index (`0 = General`, `1 = Contacts`, `2 = iCloud & Sync`, `3 = Account & Doctor`).
     pub active_tab: usize,
+    /// Selected visual chrome preset (`TahoeGlass` default vs KDE/Adwaita-friendly `NativeFlat`).
+    pub visual_style: VisualStyle,
     /// Filter query on the Contacts tab.
     pub contact_search: String,
     /// Whether the inline Add/Edit Contact form is expanded.

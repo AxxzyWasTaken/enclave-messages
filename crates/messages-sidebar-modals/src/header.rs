@@ -151,8 +151,9 @@ pub fn build_autocomplete_candidates(
     out
 }
 
-/// Paint the floating macOS 26 Tahoe Liquid Glass Header Capsule (or `"To:"` New Message Bar)
-/// in `Order::Bar`. Returns the rendered capsule [`Rect`] so timeline insets can clear it cleanly.
+/// Paint the floating macOS 26 Tahoe Liquid Glass Header Capsule (or docked flat header bar /
+/// `"To:"` New Message Bar) in `Order::Bar`. Returns the rendered capsule [`Rect`] so timeline
+/// insets can clear it cleanly.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_header_capsule(
     ctx: &mut Context,
@@ -165,11 +166,22 @@ pub fn paint_header_capsule(
     stage_rect: Rect,
 ) -> Rect {
     header.compact_back_clicked = false;
-    let margin_left = 12.0_f32;
-    let margin_right = 16.0_f32;
-    let cap_w = (stage_rect.width() - margin_left - margin_right).max(240.0);
-    let cap_x = stage_rect.min.x + margin_left;
-    let cap_y = stage_rect.min.y + 12.0;
+    let (cap_x, cap_y, cap_w) = if tokens.is_flat() {
+        (
+            stage_rect.min.x,
+            stage_rect.min.y,
+            stage_rect.width().max(240.0),
+        )
+    } else {
+        let margin_left = tokens.header_margin;
+        let margin_right = tokens.header_margin + 4.0;
+        let cap_w = (stage_rect.width() - margin_left - margin_right).max(240.0);
+        (
+            stage_rect.min.x + margin_left,
+            stage_rect.min.y + tokens.header_margin,
+            cap_w,
+        )
+    };
 
     if state.composing_new_chat {
         paint_new_chat_to_bar(ctx, header, state, backend, tokens, glass, cap_x, cap_y, cap_w)
@@ -199,13 +211,17 @@ fn paint_conversation_header(
         state.in_chat_search_query = Some(String::new());
     }
     let search_open = state.in_chat_search_query.is_some();
-    let cap_h = if search_open { 102.0 } else { 56.0 };
-    let cap_rect = Rect::from_min_size(vec2(cap_x, cap_y), vec2(cap_w, cap_h));
-    let corner = if search_open {
-        Corner::Radius(26.0)
+    let is_flat = tokens.is_flat();
+    let cap_h = if search_open {
+        104.0
+    } else if is_flat {
+        54.0
     } else {
-        Corner::Capsule
+        58.0
     };
+    let cap_rect = Rect::from_min_size(vec2(cap_x, cap_y), vec2(cap_w, cap_h));
+    let corner = tokens.header_corner(search_open);
+    let pill_corner = tokens.pill_corner();
 
     // Index into `state.chats` rather than cloning `ChatSummary` (and its peer devices/participants)
     // every scroll frame.
@@ -230,7 +246,7 @@ fn paint_conversation_header(
         .order(Order::Bar)
         .material(glass.header_capsule)
         .corner(corner)
-        .padding(10.0)
+        .padding(if is_flat { 9.0 } else { 10.0 })
         .show(ctx, |ui| {
             ui.spacing = 6.0;
             let row_w = ui.available_width();
@@ -247,7 +263,7 @@ fn paint_conversation_header(
                 if br.hovered {
                     ui.ctx.cursor = Cursor::Pointer;
                     let bg = ui.surface.fill_color();
-                    ui.painter().fill(back_r, Corner::Capsule, bg);
+                    ui.painter().fill(back_r, pill_corner, bg);
                 }
                 ui.painter()
                     .icon(back_r.center(), 16.0, Icon::ChevronLeft, tokens.imessage_blue_solid);
@@ -258,24 +274,28 @@ fn paint_conversation_header(
             }
 
             // Right-aligned action buttons: [Video] [Audio] [Link] | [Search] [Info (i)]
-            let btn_d = 34.0_f32;
+            // Tighten slightly on narrow viewports (< 540pt) so identity never clips or overlaps.
+            let tight = top_row.width() < 540.0;
+            let btn_d = if tight { 30.0_f32 } else { 34.0_f32 };
+            let btn_gap = if tight { 4.0_f32 } else { 6.0_f32 };
             let info_rect = Rect::from_min_size(
                 vec2(top_row.max.x - btn_d, top_row.center().y - btn_d * 0.5),
                 Vec2::splat(btn_d),
             );
             let search_rect = Rect::from_min_size(
-                vec2(info_rect.min.x - 6.0 - btn_d, top_row.center().y - btn_d * 0.5),
+                vec2(info_rect.min.x - btn_gap - btn_d, top_row.center().y - btn_d * 0.5),
                 Vec2::splat(btn_d),
             );
             state.marks.set("header_info_btn", info_rect);
             state.marks.set("header_search_btn", search_rect);
 
-            let ft_btn_d = 32.0_f32;
-            let ft_gap = 4.0_f32;
-            let ft_pill_pad = 3.0_f32;
+            let ft_btn_d = if tight { 28.0_f32 } else { 32.0_f32 };
+            let ft_gap = if tight { 2.0_f32 } else { 4.0_f32 };
+            let ft_pill_pad = if tight { 2.0_f32 } else { 3.0_f32 };
+            let ft_sep_gap = if tight { 10.0_f32 } else { 14.0_f32 };
             let ft_link_rect = Rect::from_min_size(
                 vec2(
-                    search_rect.min.x - 14.0 - ft_pill_pad - ft_btn_d,
+                    search_rect.min.x - ft_sep_gap - ft_pill_pad - ft_btn_d,
                     top_row.center().y - ft_btn_d * 0.5,
                 ),
                 Vec2::splat(ft_btn_d),
@@ -295,8 +315,14 @@ fn paint_conversation_header(
                 Vec2::splat(ft_btn_d),
             );
             let ft_group_rect = Rect {
-                min: vec2(ft_video_rect.min.x - ft_pill_pad, top_row.center().y - 18.0),
-                max: vec2(ft_link_rect.max.x + ft_pill_pad, top_row.center().y + 18.0),
+                min: vec2(
+                    ft_video_rect.min.x - ft_pill_pad,
+                    top_row.center().y - (ft_btn_d * 0.5 + 2.0),
+                ),
+                max: vec2(
+                    ft_link_rect.max.x + ft_pill_pad,
+                    top_row.center().y + (ft_btn_d * 0.5 + 2.0),
+                ),
             };
             if has_active_chat {
                 state.marks.set("header_facetime_video_btn", ft_video_rect);
@@ -304,45 +330,16 @@ fn paint_conversation_header(
                 state.marks.set("header_facetime_link_btn", ft_link_rect);
             }
 
-            // Avatar + Title + PQ3 Status stack (clickable to toggle Group/Contact Info)
+            // Avatar + Title + Subtle Chevron + PQ3 Status stack (clickable to toggle Contact/Group Info).
+            // In macOS 26 Tahoe Glass mode, center the contact identity when symmetric room allows;
+            // fall back smoothly to left-aligned layout on narrow/compact viewports and in NativeFlat.
             let identity_max_x = if has_active_chat {
                 ft_group_rect.min.x - 10.0
             } else {
                 search_rect.min.x - 10.0
             };
-            let identity_rect = Rect {
-                min: vec2(left_x, top_row.min.y),
-                max: vec2(identity_max_x.max(left_x + 40.0), top_row.max.y),
-            };
-            let id_resp = ui.interact(Id::new("header_identity_btn"), identity_rect, Sense::Click);
-            if id_resp.hovered {
-                ui.ctx.cursor = Cursor::Pointer;
-            }
-            if id_resp.clicked && has_active_chat {
-                toggle_info = true;
-            }
 
             if let Some(chat) = active_chat_idx.and_then(|i| state.chats.get(i)) {
-                let av_rect = Rect::from_min_size(
-                    vec2(left_x, top_row.center().y - 17.0),
-                    Vec2::splat(34.0),
-                );
-                paint_chat_avatar(ui, textures, state, chat, av_rect, tokens);
-
-                let text_x = av_rect.max.x + 10.0;
-                let text_avail = (identity_max_x - text_x).max(40.0);
-                let title_chars = ((text_avail / 8.0).floor() as usize).max(6);
-                let title_str = truncate_chars(&chat.display_title, title_chars);
-                let title_l = ui.layout_text(
-                    &title_str,
-                    &TextStyle::new(15.0).weight(Weight::Semibold),
-                );
-                let tc = ui.surface.text_color();
-                ui.painter().text(vec2(text_x, top_row.min.y + 1.0), &title_l, tc);
-
-                // Subtitle + PQ3 Verified badge
-                let sub_y = top_row.min.y + 19.5;
-                let mut cur_x = text_x;
                 let group_people_count = {
                     let self_in_list = state.self_handle.as_deref().is_some_and(|me| {
                         let me_norm = normalize_handle(me);
@@ -356,10 +353,34 @@ fn paint_conversation_header(
                         chat.participants.len() + 1
                     }
                 };
-                match chat.encryption {
+
+                let symmetric_half =
+                    (identity_max_x - top_row.center().x).min(top_row.center().x - left_x);
+                let use_centered = !is_flat && symmetric_half >= 112.0;
+
+                let av_size = if use_centered { 35.0_f32 } else { 34.0_f32 };
+                let av_gap = 10.0_f32;
+                let chev_w = 13.0_f32;
+
+                let corridor_w = if use_centered {
+                    (symmetric_half * 2.0).max(120.0)
+                } else {
+                    (identity_max_x - left_x).max(80.0)
+                };
+                let max_text_w = (corridor_w - av_size - av_gap - 12.0).max(40.0);
+
+                let title_chars = (((max_text_w - chev_w).max(24.0) / 8.0).floor() as usize).max(5);
+                let title_str = truncate_chars(&chat.display_title, title_chars);
+                let title_l = ui.layout_text(
+                    &title_str,
+                    &TextStyle::new(15.0).weight(Weight::Semibold),
+                );
+
+                // Pre-layout subtitle / PQ3 badge so centered mode sizes the pill symmetrically.
+                let (pq3_pill_opt, plain_sub_opt, plain_sub_color) = match chat.encryption {
                     EncryptionTier::Pq3Tetra => {
                         let badge_label = if chat.is_group {
-                            format!("iMessage · PQ3 Verified · {group_people_count} people")
+                            format!("iMessage · PQ3 · {group_people_count} people")
                         } else {
                             "iMessage · PQ3 Verified".to_owned()
                         };
@@ -367,26 +388,7 @@ fn paint_conversation_header(
                             &badge_label,
                             &TextStyle::new(11.0).weight(Weight::Medium),
                         );
-                        let pill_w = (bl.size.x + 24.0).min(text_avail);
-                        let pill_r = Rect::from_min_size(vec2(cur_x, sub_y - 1.5), vec2(pill_w, 17.5));
-                        ui.painter()
-                            .fill(pill_r, Corner::Capsule, tokens.pq3_verified_pill_bg);
-                        paint_icon(
-                            ui,
-                            vec2(pill_r.min.x + 10.0, pill_r.center().y),
-                            11.0,
-                            MsgIcon::ShieldCheckPq3,
-                            tokens.pq3_verified_pill_fg,
-                        );
-                        let old_clip = ui.clip;
-                        ui.clip = old_clip.intersect(pill_r);
-                        ui.painter().text(
-                            vec2(pill_r.min.x + 18.0, pill_r.center().y - bl.size.y * 0.5),
-                            &bl,
-                            tokens.pq3_verified_pill_fg,
-                        );
-                        ui.clip = old_clip;
-                        cur_x = pill_r.max.x + 6.0;
+                        (Some(bl), None, tokens.pq3_verified_pill_fg)
                     }
                     EncryptionTier::NgmEc => {
                         let sub = if chat.is_group {
@@ -395,15 +397,14 @@ fn paint_conversation_header(
                             "iMessage · NGM-EC".to_owned()
                         };
                         let sl = ui.layout_text(&sub, &TextStyle::new(11.0).weight(Weight::Medium));
-                        let sc = ui.surface.secondary_color();
-                        ui.painter().text(vec2(cur_x, sub_y), &sl, sc);
+                        (None, Some(sl), ui.surface.secondary_color())
                     }
                     EncryptionTier::LegacyPair => {
                         let sl = ui.layout_text(
                             "iMessage · Legacy Pair",
                             &TextStyle::new(11.0).weight(Weight::Medium),
                         );
-                        ui.painter().text(vec2(cur_x, sub_y), &sl, tokens.status_warning);
+                        (None, Some(sl), tokens.status_warning)
                     }
                     EncryptionTier::Unknown => {
                         let sub = if chat.is_group {
@@ -415,12 +416,114 @@ fn paint_conversation_header(
                                 .unwrap_or_else(|| "iMessage".to_owned())
                         };
                         let sl = ui.layout_text(&sub, &TextStyle::new(11.0).weight(Weight::Medium));
-                        let sc = ui.surface.secondary_color();
-                        ui.painter().text(vec2(cur_x, sub_y), &sl, sc);
+                        (None, Some(sl), ui.surface.secondary_color())
                     }
+                };
+
+                let sub_natural_w = if let Some(ref bl) = pq3_pill_opt {
+                    (bl.size.x + 24.0).min(max_text_w)
+                } else if let Some(ref sl) = plain_sub_opt {
+                    sl.size.x.min(max_text_w)
+                } else {
+                    0.0
+                };
+                let title_with_chev_w = (title_l.size.x + chev_w).min(max_text_w);
+                let text_block_w = title_with_chev_w.max(sub_natural_w).min(max_text_w);
+
+                let (identity_rect, av_rect, text_x, text_avail) = if use_centered {
+                    let cluster_w = av_size + av_gap + text_block_w;
+                    let pad_x = 8.0_f32;
+                    let start_x = (top_row.center().x - cluster_w * 0.5)
+                        .clamp(left_x + pad_x, (identity_max_x - cluster_w - pad_x).max(left_x));
+                    let av_r = Rect::from_min_size(
+                        vec2(start_x, top_row.center().y - av_size * 0.5),
+                        Vec2::splat(av_size),
+                    );
+                    let id_r = Rect {
+                        min: vec2((start_x - pad_x).max(left_x), top_row.min.y - 1.0),
+                        max: vec2(
+                            (start_x + cluster_w + pad_x).min(identity_max_x),
+                            top_row.max.y + 1.0,
+                        ),
+                    };
+                    (id_r, av_r, av_r.max.x + av_gap, text_block_w)
+                } else {
+                    let av_r = Rect::from_min_size(
+                        vec2(left_x, top_row.center().y - av_size * 0.5),
+                        Vec2::splat(av_size),
+                    );
+                    let tx = av_r.max.x + av_gap;
+                    let avail = (identity_max_x - tx).max(40.0);
+                    let id_r = Rect {
+                        min: vec2(left_x, top_row.min.y),
+                        max: vec2(identity_max_x.max(left_x + 40.0), top_row.max.y),
+                    };
+                    (id_r, av_r, tx, avail)
+                };
+
+                state.marks.set("header_identity_btn", identity_rect);
+                let id_resp =
+                    ui.interact(Id::new("header_identity_btn"), identity_rect, Sense::Click);
+                if id_resp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                    ui.painter()
+                        .fill(identity_rect, pill_corner, tokens.sidebar_row_hover);
                 }
-                let _ = cur_x;
+                if id_resp.clicked {
+                    toggle_info = true;
+                }
+
+                paint_chat_avatar(ui, textures, state, chat, av_rect, tokens);
+
+                let tc = ui.surface.text_color();
+                let sc = ui.surface.secondary_color();
+                let old_clip = ui.clip;
+                let text_clip = Rect::from_min_size(
+                    vec2(text_x, top_row.min.y - 1.0),
+                    vec2(text_avail, top_row.height() + 2.0),
+                );
+                ui.clip = old_clip.intersect(text_clip);
+                ui.painter().text(vec2(text_x, top_row.min.y + 0.5), &title_l, tc);
+                let chev_x = (text_x + title_l.size.x + 6.5).min(text_x + text_avail - 4.0);
+                ui.painter().icon(
+                    vec2(chev_x, top_row.min.y + 0.5 + title_l.size.y * 0.52),
+                    10.5,
+                    Icon::ChevronRight,
+                    if id_resp.hovered { tc } else { sc.fade(0.75) },
+                );
+
+                // Subtitle / PQ3 Verified pill
+                let sub_y = top_row.min.y + 19.5;
+                if let Some(bl) = pq3_pill_opt {
+                    let pill_w = (bl.size.x + 24.0).min(text_avail);
+                    let pill_r =
+                        Rect::from_min_size(vec2(text_x, sub_y - 1.5), vec2(pill_w, 17.5));
+                    ui.painter()
+                        .fill(pill_r, pill_corner, tokens.pq3_verified_pill_bg);
+                    paint_icon(
+                        ui,
+                        vec2(pill_r.min.x + 10.0, pill_r.center().y),
+                        11.0,
+                        MsgIcon::ShieldCheckPq3,
+                        tokens.pq3_verified_pill_fg,
+                    );
+                    ui.clip = ui.clip.intersect(pill_r);
+                    ui.painter().text(
+                        vec2(pill_r.min.x + 18.0, pill_r.center().y - bl.size.y * 0.5),
+                        &bl,
+                        tokens.pq3_verified_pill_fg,
+                    );
+                } else if let Some(sl) = plain_sub_opt {
+                    ui.painter().text(vec2(text_x, sub_y), &sl, plain_sub_color);
+                }
+                ui.clip = old_clip;
             } else {
+                let identity_rect = Rect {
+                    min: vec2(left_x, top_row.min.y),
+                    max: vec2(identity_max_x.max(left_x + 40.0), top_row.max.y),
+                };
+                state.marks.set("header_identity_btn", identity_rect);
+                let _ = ui.interact(Id::new("header_identity_btn"), identity_rect, Sense::Click);
                 let l = ui.layout_text(
                     "Select a Conversation",
                     &TextStyle::new(15.0).weight(Weight::Semibold),
@@ -430,7 +533,7 @@ fn paint_conversation_header(
                     .text(vec2(left_x + 4.0, top_row.center().y - l.size.y * 0.5), &l, sc);
             }
 
-            // FaceTime Video / Audio / Link grouped Liquid Glass pill
+            // FaceTime Video / Audio / Link grouped pill
             if let Some(chat) = active_chat_idx.and_then(|i| state.chats.get(i)) {
                 let ft_green = if tokens.dark {
                     Color::hex(0x30D158)
@@ -448,16 +551,14 @@ fn paint_conversation_header(
                 let active_is_audio = active_call_matches && !active_is_video;
 
                 let group_fill = ui.surface.fill_color().fade(0.45);
-                ui.painter().fill(
-                    ft_group_rect,
-                    Corner::Capsule,
-                    group_fill,
-                );
+                ui.painter().fill(ft_group_rect, pill_corner, group_fill);
                 ui.painter().stroke(
                     ft_group_rect,
-                    Corner::Capsule,
+                    pill_corner,
                     0.75,
-                    if tokens.dark {
+                    if is_flat {
+                        tokens.card_stroke
+                    } else if tokens.dark {
                         Color::white(0.10)
                     } else {
                         Color::black(0.07)
@@ -486,7 +587,7 @@ fn paint_conversation_header(
                 } else {
                     ui.surface.text_color()
                 };
-                ui.painter().fill(ft_video_rect, Corner::Capsule, v_bg);
+                ui.painter().fill(ft_video_rect, pill_corner, v_bg);
                 paint_icon(ui, ft_video_rect.center(), 16.5, MsgIcon::Video, v_fg);
                 if v_resp.clicked {
                     start_ft_call = Some(FaceTimeCallKind::Video);
@@ -515,7 +616,7 @@ fn paint_conversation_header(
                 } else {
                     ui.surface.text_color()
                 };
-                ui.painter().fill(ft_audio_rect, Corner::Capsule, a_bg);
+                ui.painter().fill(ft_audio_rect, pill_corner, a_bg);
                 paint_icon(ui, ft_audio_rect.center(), 15.5, MsgIcon::Phone, a_fg);
                 if a_resp.clicked {
                     start_ft_call = Some(FaceTimeCallKind::Audio);
@@ -538,7 +639,7 @@ fn paint_conversation_header(
                 } else {
                     ui.surface.text_color()
                 };
-                ui.painter().fill(ft_link_rect, Corner::Capsule, l_bg);
+                ui.painter().fill(ft_link_rect, pill_corner, l_bg);
                 paint_icon(ui, ft_link_rect.center(), 15.0, MsgIcon::Link, l_fg);
                 if l_resp.clicked {
                     create_ft_link = true;
@@ -546,12 +647,14 @@ fn paint_conversation_header(
                 l_resp.on_hover_text(ui, "Create FaceTime Link");
 
                 // Hairline separator between FaceTime pill and Search/Info
-                let sep_x = search_rect.min.x - 7.0;
+                let sep_x = search_rect.min.x - (ft_sep_gap * 0.5);
                 ui.painter().line(
                     vec2(sep_x, top_row.center().y - 10.0),
                     vec2(sep_x, top_row.center().y + 10.0),
                     1.0,
-                    if tokens.dark {
+                    if is_flat {
+                        tokens.chrome_divider
+                    } else if tokens.dark {
                         Color::white(0.12)
                     } else {
                         Color::black(0.10)
@@ -575,7 +678,7 @@ fn paint_conversation_header(
             } else {
                 ui.surface.text_color()
             };
-            ui.painter().fill(search_rect, Corner::Capsule, s_bg);
+            ui.painter().fill(search_rect, pill_corner, s_bg);
             ui.painter().icon(search_rect.center(), 16.0, Icon::Search, s_fg);
             if s_resp.clicked {
                 toggle_search = true;
@@ -598,7 +701,7 @@ fn paint_conversation_header(
             } else {
                 tokens.imessage_blue_solid
             };
-            ui.painter().fill(info_rect, Corner::Capsule, i_bg);
+            ui.painter().fill(info_rect, pill_corner, i_bg);
             ui.painter().icon(info_rect.center(), 17.5, Icon::Info, i_fg);
             if i_resp.clicked && has_active_chat {
                 toggle_info = true;
@@ -718,6 +821,16 @@ fn paint_conversation_header(
             }
         });
 
+    if is_flat {
+        let div_layer = ctx.layer(Id::new("header_flat_divider"), Order::Bar);
+        let mut p = ctx.painter(div_layer, cap_rect.expand(2.0));
+        p.fill(
+            Rect::from_min_size(vec2(cap_rect.min.x, cap_rect.max.y - 1.0), vec2(cap_rect.width(), 1.0)),
+            0.0,
+            tokens.chrome_divider,
+        );
+    }
+
     if let Some(kind) = start_ft_call
         && let Some(chat) = active_chat_idx.and_then(|i| state.chats.get(i))
     {
@@ -814,10 +927,15 @@ fn paint_new_chat_to_bar(
     let mut commit_raw: Option<String> = None;
     let mut input_focused = false;
 
+    let is_flat = tokens.is_flat();
+    let pill_corner = tokens.pill_corner();
+    let row_corner = tokens.row_corner();
+    let card_corner = tokens.card_corner();
+
     Panel::new("messages_new_chat_to_bar", cap_rect)
         .order(Order::Bar)
         .material(glass.header_capsule)
-        .corner(Corner::Radius(28.0))
+        .corner(tokens.header_corner(true))
         .padding(12.0)
         .show(ctx, |ui| {
             let area = ui.available();
@@ -831,7 +949,7 @@ fn paint_new_chat_to_bar(
             }
             let c_bg = ui.surface.fill_color().fade(if cancel_resp.hovered { 1.1 } else { 0.65 });
             let c_fg = ui.surface.secondary_color();
-            ui.painter().fill(cancel_rect, Corner::Capsule, c_bg);
+            ui.painter().fill(cancel_rect, pill_corner, c_bg);
             ui.painter().icon(cancel_rect.center(), 13.0, Icon::Close, c_fg);
             if cancel_resp.clicked {
                 cancel_new_chat = true;
@@ -906,10 +1024,10 @@ fn paint_new_chat_to_bar(
 
                 let chip_resp =
                     ui.interact(Id::new(("to_chip", uri)), chip_rect, Sense::Hover);
-                ui.painter().fill(chip_rect, Corner::Capsule, bg);
+                ui.painter().fill(chip_rect, pill_corner, bg);
                 if matches!(badge_kind, ChipBadge::Warning) {
                     ui.painter()
-                        .stroke(chip_rect, Corner::Capsule, 1.0, fg.alpha(0.42));
+                        .stroke(chip_rect, pill_corner, 1.0, fg.alpha(0.42));
                 }
 
                 let mut lx = chip_rect.min.x + 10.0;
@@ -1094,7 +1212,20 @@ fn paint_new_chat_to_bar(
         state.new_chat_input.clear();
     }
 
-    // ---- Floating Liquid Glass Autocomplete Dropdown (`Order::Popup`) ----
+    if is_flat {
+        let div_layer = ctx.layer(Id::new("new_chat_to_flat_divider"), Order::Bar);
+        let mut p = ctx.painter(div_layer, cap_rect.expand(2.0));
+        p.fill(
+            Rect::from_min_size(
+                vec2(cap_rect.min.x, cap_rect.max.y - 1.0),
+                vec2(cap_rect.width(), 1.0),
+            ),
+            0.0,
+            tokens.chrome_divider,
+        );
+    }
+
+    // ---- Floating Autocomplete Dropdown (`Order::Popup`) ----
     if state.composing_new_chat && !autocomplete.is_empty() {
         let drop_w = cap_w.clamp(260.0, 420.0);
         let row_h = 44.0_f32;
@@ -1105,9 +1236,13 @@ fn paint_new_chat_to_bar(
         Panel::new("new_chat_autocomplete", drop_rect)
             .order(Order::Popup)
             .material(glass.modal_sheet)
-            .corner(Corner::Radius(20.0))
+            .corner(card_corner)
             .padding(8.0)
             .show(ctx, |ui| {
+                // Legible frosted scrim backing inside dropdown so entries stay crisp over vibrant photos.
+                ui.painter().fill(drop_rect, card_corner, tokens.elevated_scrim);
+                ui.painter()
+                    .stroke(drop_rect, card_corner, 0.75, tokens.card_stroke);
                 ui.spacing = 2.0;
                 for cand in autocomplete {
                     let rw = ui.available_width();
@@ -1120,7 +1255,7 @@ fn paint_new_chat_to_bar(
                     if resp.hovered {
                         ui.ctx.cursor = Cursor::Pointer;
                         ui.painter()
-                            .fill(r, Corner::Radius(12.0), tokens.sidebar_row_hover);
+                            .fill(r, row_corner, tokens.sidebar_row_hover);
                     }
                     let tc = ui.surface.text_color();
                     let sc = ui.surface.secondary_color();
@@ -1142,7 +1277,7 @@ fn paint_new_chat_to_bar(
                             vec2(pq.size.x + 14.0, 18.0),
                         );
                         ui.painter()
-                            .fill(badge_r, Corner::Capsule, tokens.pq3_verified_pill_bg);
+                            .fill(badge_r, pill_corner, tokens.pq3_verified_pill_bg);
                         ui.painter()
                             .text_centered(badge_r, &pq, tokens.pq3_verified_pill_fg, 1.0);
                     }

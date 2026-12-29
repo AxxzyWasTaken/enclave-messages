@@ -174,11 +174,18 @@ pub fn paint_sidebar(
     let (unread_total, chats_order_hash, newest_chat_unix_s) = chat_list_summary(&state.chats);
     let now_unix_s = sidebar.resolve_now_unix_s(newest_chat_unix_s);
 
-    // Invisible 8pt right-edge resize handle (`240..=380 pt`).
-    let handle_rect = Rect::from_min_size(
-        vec2(rect.max.x + 2.0, rect.min.y + 12.0),
-        vec2(8.0, (rect.height() - 24.0).max(20.0)),
-    );
+    // Invisible right-edge resize handle (`240..=380 pt`).
+    let handle_rect = if tokens.is_flat() {
+        Rect::from_min_size(
+            vec2(rect.max.x - 3.0, rect.min.y),
+            vec2(6.0, rect.height().max(20.0)),
+        )
+    } else {
+        Rect::from_min_size(
+            vec2(rect.max.x + 2.0, rect.min.y + 12.0),
+            vec2(8.0, (rect.height() - 24.0).max(20.0)),
+        )
+    };
     let resize_layer = ctx.layer(Id::new("sidebar_resize_handle"), Order::Bar);
     let resize_resp = ctx.interact(
         Id::new("sidebar_resize_drag"),
@@ -206,10 +213,15 @@ pub fn paint_sidebar(
     let mut start_new_chat = false;
     let mut open_setup = false;
 
+    let panel_corner = tokens.panel_corner();
+    let pill_corner = tokens.pill_corner();
+    let row_corner = tokens.row_corner();
+    let is_flat = tokens.is_flat();
+
     Panel::new("messages_sidebar", rect)
         .order(Order::Bar)
         .material(glass.sidebar)
-        .corner(Corner::Radius(26.0))
+        .corner(panel_corner)
         .padding(12.0)
         .show(ctx, |ui| {
             ui.spacing = 8.0;
@@ -271,7 +283,7 @@ pub fn paint_sidebar(
             }
             dot_resp.on_hover_text(ui, &dot_tooltip);
 
-            // Settings circular icon button
+            // Settings icon button
             let set_resp = ui.interact(Id::new("sidebar_settings_btn"), settings_rect, Sense::Click);
             if set_resp.hovered {
                 ui.ctx.cursor = Cursor::Pointer;
@@ -279,14 +291,14 @@ pub fn paint_sidebar(
             let set_hov = ui.ctx.animate_bool(set_resp.id.with("h"), set_resp.hovered, Tuning::SNAP);
             let set_bg = ui.surface.fill_color().fade(0.70 + 0.55 * set_hov);
             let set_fg = ui.surface.text_color();
-            ui.painter().fill(settings_rect, Corner::Capsule, set_bg);
+            ui.painter().fill(settings_rect, pill_corner, set_bg);
             ui.painter().icon(settings_rect.center(), 15.5, Icon::Gear, set_fg);
             if set_resp.clicked {
                 open_settings_general = true;
             }
             set_resp.on_hover_text(ui, "Settings (Ctrl+,)");
 
-            // Compose circular icon button (MsgIcon::ComposeSquarePencil)
+            // Compose icon button (MsgIcon::ComposeSquarePencil)
             let comp_resp = ui.interact(Id::new("sidebar_compose_btn"), compose_rect, Sense::Click);
             if comp_resp.hovered {
                 ui.ctx.cursor = Cursor::Pointer;
@@ -302,7 +314,7 @@ pub fn paint_sidebar(
             } else {
                 tokens.imessage_blue_solid
             };
-            ui.painter().fill(compose_rect, Corner::Capsule, comp_bg);
+            ui.painter().fill(compose_rect, pill_corner, comp_bg);
             paint_icon(ui, compose_rect.center(), 15.5, MsgIcon::ComposeSquarePencil, comp_fg);
             if comp_resp.clicked {
                 start_new_chat = true;
@@ -372,7 +384,10 @@ pub fn paint_sidebar(
                 ScrollArea::new()
                     .id("sidebar_search_scroll")
                     .height(body_height)
-                    .fade(8.0, 14.0)
+                    .fade(
+                        if is_flat { 0.0 } else { 8.0 },
+                        if is_flat { 0.0 } else { 14.0 },
+                    )
                     .show(ui, |ui| {
                         ui.spacing = 4.0;
                         if results.matching_chat_ids.is_empty() && results.message_hits.is_empty() {
@@ -402,7 +417,7 @@ pub fn paint_sidebar(
                                         ui.ctx.cursor = Cursor::Pointer;
                                         ui.painter().fill(
                                             row_rect,
-                                            Corner::Radius(12.0),
+                                            row_corner,
                                             tokens.sidebar_row_hover,
                                         );
                                     }
@@ -462,7 +477,7 @@ pub fn paint_sidebar(
                                     ui.ctx.cursor = Cursor::Pointer;
                                     ui.painter().fill(
                                         row_rect,
-                                        Corner::Radius(12.0),
+                                        row_corner,
                                         tokens.sidebar_row_hover,
                                     );
                                 }
@@ -510,11 +525,15 @@ pub fn paint_sidebar(
                         }
                     });
             } else {
-                // ---- Normal Mode: Compact All / Unread Tahoe Filter Pill ----
+                // ---- Normal Mode: Compact All / Unread Filter Switcher ----
                 let filter_w = ui.available_width();
                 let filter_r = ui.allocate(vec2(filter_w, 28.0));
                 let track_bg = ui.surface.fill_color();
-                ui.painter().fill(filter_r, Corner::Capsule, track_bg);
+                ui.painter().fill(filter_r, pill_corner, track_bg);
+                if is_flat {
+                    ui.painter()
+                        .stroke(filter_r, pill_corner, 0.75, tokens.card_stroke);
+                }
 
                 let unread_label = if unread_total > 0 {
                     format!("Unread ({unread_total})")
@@ -539,15 +558,25 @@ pub fn paint_sidebar(
                     }
                     let active = sidebar.filter == *mode;
                     if active {
-                        let pill_bg = if tokens.dark {
+                        let pill_bg = if is_flat {
+                            if tokens.dark {
+                                Color::hex(0x31363B)
+                            } else {
+                                Color::WHITE
+                            }
+                        } else if tokens.dark {
                             Color::white(0.22)
                         } else {
                             Color::WHITE
                         };
-                        ui.painter().fill(seg_r, Corner::Capsule, pill_bg);
+                        ui.painter().fill(seg_r, pill_corner, pill_bg);
+                        if is_flat {
+                            ui.painter()
+                                .stroke(seg_r, pill_corner, 0.75, tokens.card_stroke);
+                        }
                     } else if seg_resp.hovered {
                         let hover_bg = ui.surface.fill_color().fade(0.65);
-                        ui.painter().fill(seg_r, Corner::Capsule, hover_bg);
+                        ui.painter().fill(seg_r, pill_corner, hover_bg);
                     }
                     let fg = if active {
                         ui.surface.text_color()
@@ -638,26 +667,32 @@ pub fn paint_sidebar(
                             hovered_drop_slot = Some(pin_idx);
                         }
 
-                        // Avatar center at top of tile (extra 5pt top headroom for floating mini-bubble)
+                        // Avatar center at top of tile (extra 7pt top headroom for floating mini-bubble)
                         let av_center =
-                            vec2(cell.center().x, cell.min.y + layout.avatar_size * 0.5 + 5.0);
+                            vec2(cell.center().x, cell.min.y + layout.avatar_size * 0.5 + 7.0);
                         let av_rect =
                             Rect::from_center_size(av_center, Vec2::splat(layout.avatar_size));
 
-                        // Hover/drag highlight halo
+                        // Hover/drag highlight halo with crisp inner separation ring
                         let is_drop_target = hovered_drop_slot == Some(pin_idx)
                             && sidebar.dragging_pin_index.is_some_and(|src| src != pin_idx);
                         if is_selected || is_drop_target {
                             ui.painter().stroke(
-                                av_rect.expand(3.0),
+                                av_rect.expand(1.4),
                                 Corner::Capsule,
-                                2.4,
+                                1.6,
+                                tokens.canvas_backdrop,
+                            );
+                            ui.painter().stroke(
+                                av_rect.expand(3.4),
+                                Corner::Capsule,
+                                2.2,
                                 tokens.imessage_blue_solid,
                             );
                         } else if resp.hovered {
                             ui.painter().fill(
                                 cell,
-                                Corner::Radius(14.0),
+                                row_corner,
                                 tokens.sidebar_row_hover,
                             );
                         }
@@ -686,12 +721,16 @@ pub fn paint_sidebar(
                                     vec2(
                                         (av_rect.max.x - bw * 0.72)
                                             .clamp(cell.min.x, cell.max.x - bw),
-                                        av_rect.min.y - 9.0,
+                                        (av_rect.min.y - 7.0).max(cell.min.y - 2.0),
                                     ),
                                     vec2(bw, bh),
                                 );
                                 let pill_bg = if tokens.dark {
-                                    Color::hex(0x3A3A3C)
+                                    if is_flat {
+                                        Color::hex(0x31363B)
+                                    } else {
+                                        Color::hex(0x3A3A3C)
+                                    }
                                 } else {
                                     Color::WHITE
                                 };
@@ -703,24 +742,37 @@ pub fn paint_sidebar(
                                     Color::BLACK
                                 };
                                 let mut p = ui.painter();
-                                p.shadow(br, Corner::Capsule, 6.0, Color::black(0.18));
-                                p.fill(br, Corner::Capsule, pill_bg);
+                                if !is_flat {
+                                    p.shadow(br, Corner::Capsule, 6.0, Color::black(0.18));
+                                }
+                                p.fill(br, pill_corner, pill_bg);
+                                if is_flat || !tokens.dark {
+                                    p.stroke(br, pill_corner, 0.65, tokens.card_stroke);
+                                }
                                 p.text_centered(br, &bl, pill_fg, 1.0);
                             }
                         }
 
-                        // Contact first name + optional unread blue dot below avatar
-                        let label_text = first_name_label(&chat.display_title);
+                        // Contact first name + optional unread blue dot below avatar (strictly clipped to tile)
+                        let dot_space = if chat.unread_count > 0 { 10.0 } else { 0.0 };
+                        let max_lbl_w = (cell.width() - 4.0 - dot_space).max(24.0);
+                        let max_lbl_chars = ((max_lbl_w / 6.6).floor() as usize).max(3);
+                        let label_text =
+                            truncate_chars(&first_name_label(&chat.display_title), max_lbl_chars);
                         let lbl_style = TextStyle::new(11.5).weight(if is_selected {
                             Weight::Semibold
                         } else {
                             Weight::Medium
                         });
                         let ll = ui.layout_text(&label_text, &lbl_style);
-                        let lbl_y = av_rect.max.y + 4.0;
-                        let dot_space = if chat.unread_count > 0 { 10.0 } else { 0.0 };
-                        let total_w = ll.size.x + dot_space;
+                        let lbl_y = av_rect.max.y + 5.0;
+                        let total_w = (ll.size.x + dot_space).min(cell.width() - 2.0);
                         let start_x = cell.center().x - total_w * 0.5;
+                        let old_clip = ui.clip;
+                        ui.clip = old_clip.intersect(Rect::from_min_size(
+                            vec2(cell.min.x, lbl_y - 2.0),
+                            vec2(cell.width(), 19.0),
+                        ));
                         if chat.unread_count > 0 {
                             let dot_r = Rect::from_center_size(
                                 vec2(start_x + 3.5, lbl_y + ll.size.y * 0.5),
@@ -734,6 +786,7 @@ pub fn paint_sidebar(
                             ui.surface.text_color()
                         };
                         ui.painter().text(vec2(start_x + dot_space, lbl_y), &ll, lbl_color);
+                        ui.clip = old_clip;
 
                         // Select on click (if not dragging)
                         if resp.clicked && sidebar.dragging_pin_index.is_none() {
@@ -859,12 +912,21 @@ pub fn paint_sidebar(
                 ScrollArea::new()
                     .id("sidebar_chats")
                     .height(list_h)
-                    .fade(10.0, 14.0)
+                    .fade(
+                        if is_flat { 0.0 } else { 10.0 },
+                        if is_flat { 0.0 } else { 14.0 },
+                    )
                     .show_rows(ui, row_h, sorted_indices.len(), |ui, range| {
                         for pos in range {
                             let chat = &state.chats[sorted_indices[pos]];
                             let is_selected = !state.composing_new_chat
                                 && state.selected_chat_id.as_deref() == Some(chat.id.as_str());
+                            let next_is_selected = pos + 1 < sorted_indices.len() && {
+                                let next_chat = &state.chats[sorted_indices[pos + 1]];
+                                !state.composing_new_chat
+                                    && state.selected_chat_id.as_deref()
+                                        == Some(next_chat.id.as_str())
+                            };
                             let is_muted = state.is_muted(&chat.id);
                             let is_pinned = state.is_pinned(&chat.id);
                             let is_typing = state
@@ -895,22 +957,22 @@ pub fn paint_sidebar(
                             if is_selected {
                                 ui.painter().fill(
                                     row_rect,
-                                    Corner::Radius(14.0),
+                                    row_corner,
                                     tokens.sidebar_row_selected,
                                 );
                             } else if resp.hovered {
                                 ui.painter().fill(
                                     row_rect,
-                                    Corner::Radius(14.0),
+                                    row_corner,
                                     tokens.sidebar_row_hover,
                                 );
                             }
 
-                            // Left 8pt unread indicator dot
+                            // Left 8pt unread indicator dot (balanced gutter)
                             if chat.unread_count > 0 {
                                 let dot_r = Rect::from_center_size(
-                                    vec2(row_rect.min.x + 8.0, row_rect.center().y),
-                                    Vec2::splat(8.0),
+                                    vec2(row_rect.min.x + 8.5, row_rect.center().y),
+                                    Vec2::splat(7.5),
                                 );
                                 let dot_c = if is_selected {
                                     Color::WHITE
@@ -922,7 +984,7 @@ pub fn paint_sidebar(
 
                             // 44pt circular avatar or 2×2 group collage
                             let av_rect = Rect::from_min_size(
-                                vec2(row_rect.min.x + 16.0, row_rect.center().y - 22.0),
+                                vec2(row_rect.min.x + 17.5, row_rect.center().y - 22.0),
                                 Vec2::splat(44.0),
                             );
                             paint_chat_avatar(ui, textures, state, chat, av_rect, tokens);
@@ -943,14 +1005,21 @@ pub fn paint_sidebar(
                                 ui.surface.secondary_color()
                             };
 
-                            // Top row: Display name + muted bell-slash + relative timestamp
+                            // Top row: Display name + muted bell-slash + relative timestamp + subtle disclosure chevron
+                            let chev_reserve = 11.0_f32;
                             let time_str = format_relative_time(chat.last_message_ns, now_unix_s);
                             let time_l = ui.layout_text(&time_str, &TextStyle::new(11.5));
-                            let time_x = text_max_x - time_l.size.x;
+                            let time_x = text_max_x - chev_reserve - time_l.size.x;
                             ui.painter().text(
                                 vec2(time_x, row_rect.min.y + 10.0),
                                 &time_l,
                                 secondary_c,
+                            );
+                            ui.painter().icon(
+                                vec2(text_max_x - 3.5, row_rect.min.y + 10.0 + time_l.size.y * 0.5),
+                                9.5,
+                                Icon::ChevronRight,
+                                secondary_c.fade(if is_selected { 0.85 } else { 0.55 }),
                             );
 
                             let mut title_limit_x = time_x - 6.0;
@@ -1059,9 +1128,13 @@ pub fn paint_sidebar(
                             }
                             ui.clip = old_clip;
 
-                            // Subtle row divider below unselected rows
-                            if !is_selected {
-                                let sep = ui.surface.separator_color().fade(0.45);
+                            // Subtle inset row divider (hidden above & below selected row and after last row)
+                            if !is_selected && !next_is_selected && pos + 1 < sorted_indices.len() {
+                                let sep = if is_flat {
+                                    tokens.chrome_divider
+                                } else {
+                                    ui.surface.separator_color().fade(0.45)
+                                };
                                 ui.painter().fill(
                                     Rect::from_min_size(
                                         vec2(text_x, row_rect.max.y - 0.5),
@@ -1153,7 +1226,7 @@ pub fn paint_sidebar(
             );
             if footer_resp.hovered {
                 ui.ctx.cursor = Cursor::Pointer;
-                ui.painter().fill(footer_rect, Corner::Capsule, tokens.sidebar_row_hover);
+                ui.painter().fill(footer_rect, pill_corner, tokens.sidebar_row_hover);
             }
             let (status_color, status_text) = connection_footer_summary(&state.connection, tokens);
             let s_dot = Rect::from_center_size(
@@ -1176,6 +1249,17 @@ pub fn paint_sidebar(
                 }
             }
         });
+
+    // Crisp 1px vertical structural split divider in NativeFlat mode.
+    if is_flat {
+        let div_layer = ctx.layer(Id::new("sidebar_flat_divider"), Order::Bar);
+        let mut p = ctx.painter(div_layer, rect.expand(2.0));
+        p.fill(
+            Rect::from_min_size(vec2(rect.max.x - 1.0, rect.min.y), vec2(1.0, rect.height())),
+            0.0,
+            tokens.chrome_divider,
+        );
+    }
 
     // Apply top-bar triggers cleanly outside Panel borrow
     if open_setup {
