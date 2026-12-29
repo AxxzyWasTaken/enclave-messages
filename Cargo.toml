@@ -19,7 +19,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 rust-glass = { git = "https://github.com/AxxzyWasTaken/rust-glass.git", rev = "e4fe04a57cd4d4d744bc42f44138f8eafe9e9054" }
-imsg = { git = "https://github.com/AxxzyWasTaken/enclave-imsg.git", rev = "98d4f940dade1e17a08bee266f043bb63a90cd8c" }
+imsg = { git = "https://github.com/AxxzyWasTaken/enclave-imsg.git", rev = "ee04d9ccb8cf13cc38aaf74d8308f7f3939274a9" }
 enclave-media = { path = "crates/enclave-media" }
 enclave-facetime = { path = "crates/enclave-facetime" }
 messages-types = { path = "crates/messages-types" }
@@ -43,11 +43,6 @@ env_logger = "0.11"
 quinn = { path = "crates/enclave-facetime/vendor/quinn/quinn" }
 quinn-proto = { path = "crates/enclave-facetime/vendor/quinn/quinn-proto" }
 quinn-udp = { path = "crates/enclave-facetime/vendor/quinn/quinn-udp" }
-
-# Temporary local patch for cross-crate integration against the unified enclave-imsg
-# branch; switch [workspace.dependencies].imsg rev to the pushed commit on push.
-[patch."https://github.com/AxxzyWasTaken/enclave-imsg.git"]
-imsg = { path = "/home/gast/aurora/wt/enclave-imsg-integrated" }
 
 [profile.release]
 lto = "thin"
