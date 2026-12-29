@@ -16,14 +16,16 @@ use std::time::{Duration, Instant, SystemTime};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use imsg::apns::PushIdentity;
-use imsg::balloons::classify_balloon;
+use imsg::balloons::classify_balloon_graceful;
 use imsg::error::{IMessageError, Result as ImsgResult};
 use imsg::message_ops::RenamePayload;
 use imsg::messages::{DeviceTarget, IdSigningKey, ReceivedEvent, random_uuid};
+use imsg::mmcs::resolve_media_type;
+use imsg::sms_reg::SmsRelayEvent;
 use imsg::store::{LocalStore, StoredAttachment, StoredMessage};
 use messages_types::normalize_handle;
 
-use crate::contacts::ContactsStore;
+use crate::contacts::{ContactsStore, maybe_convert_heic_to_png};
 use crate::desktop::{
     DesktopNotifier, ensure_dir_0700, load_ui_prefs, ui_prefs_path, write_atomic_0600,
 };
@@ -41,7 +43,8 @@ use crate::live_backend::{
     open_local_store_resilient, pcs_messages3_path, preview_for_stored_message,
     project_message_record_into_store, refresh_ids_registration_for_dir, resolve_handle_opt,
     resolve_incoming_chat_id_for_store, resolve_state_dir,
-    restore_messenger_state_with_legacy_fallback, save_messenger_state_if_changed,
+    restore_messenger_state_with_legacy_fallback, save_downloaded_attachment,
+    save_messenger_state_if_changed,
 };
 #[cfg(target_os = "linux")]
 use crate::net_watch::{
@@ -1239,6 +1242,7 @@ impl ActiveDaemonState {
                         bundle.ids_key = key;
                     }
                 }
+                self.sync_messenger_self_aliases();
                 self.mark_dirty();
                 self.flush_now();
                 log::info!(
@@ -1615,6 +1619,14 @@ impl ActiveDaemonState {
         wait.min(rem_quiet.min(rem_max))
     }
 
+    fn sync_messenger_self_aliases(&mut self) {
+        if let Some(bundle) = self.bundle.as_mut() {
+            let mut aliases: Vec<String> = self.self_aliases.iter().cloned().collect();
+            aliases.sort();
+            bundle.messenger.set_self_aliases(aliases);
+        }
+    }
+
     fn attempt_connect(&mut self, waker: &Arc<DaemonWaker>) -> bool {
         let Some(handle) = self
             .self_handle
@@ -1658,6 +1670,7 @@ impl ActiveDaemonState {
                 }
                 let recovering_from_drop = self.had_transport_drop || self.reconnect_attempt > 0;
                 self.bundle = Some(bundle);
+                self.sync_messenger_self_aliases();
                 #[cfg(target_os = "linux")]
                 {
                     self.apns_socket =
@@ -2073,7 +2086,7 @@ impl ActiveDaemonState {
                         self.refresh_ui_prefs_if_changed();
                         if !self.muted_chat_ids.contains(&chat_id) {
                             let title = self.contacts.display_name_for(&sender);
-                            let parsed = classify_balloon(&payload).ok();
+                            let parsed = Some(classify_balloon_graceful(&payload));
                             let preview = preview_for_stored_message(&stored, parsed.as_ref());
                             self.notifier.notify_message(&title, &preview);
                         }
@@ -2198,6 +2211,154 @@ impl ActiveDaemonState {
                     );
                     registration_refresh_requested = true;
                 }
+                ReceivedEvent::SmsRelay(sms_ev) => match sms_ev {
+                    SmsRelayEvent::IncomingMessage(incoming) => {
+                        let sender = normalize_handle(&incoming.sender);
+                        let is_from_me = is_handle_in_set(&sender, &self.self_aliases);
+                        let participants: Vec<String> = incoming
+                            .participants
+                            .iter()
+                            .map(|p| normalize_handle(p))
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                        let receiver = incoming
+                            .receiver
+                            .as_deref()
+                            .map(normalize_handle)
+                            .filter(|r| !r.is_empty());
+                        let chat_id = resolve_incoming_chat_id_for_store(
+                            &self.store,
+                            "",
+                            &participants,
+                            &sender,
+                            receiver.as_deref(),
+                            &self.self_aliases,
+                        );
+                        let msg_guid = if incoming.guid.trim().is_empty() {
+                            random_uuid().1.to_uppercase()
+                        } else {
+                            incoming.guid.to_uppercase()
+                        };
+                        let att_dir = self.state_dir.join("attachments");
+                        let mut stored_attachments = Vec::with_capacity(incoming.parts.len());
+                        for (idx, part) in incoming.parts.iter().enumerate() {
+                            let resolved = resolve_media_type(
+                                (!part.data.is_empty()).then_some(part.data.as_slice()),
+                                part.filename.as_deref(),
+                                (!part.mime_type.is_empty()).then_some(part.mime_type.as_str()),
+                                None,
+                            );
+                            let ext = resolved.map(|m| m.extension).unwrap_or("bin");
+                            let mime = resolved
+                                .map(|m| m.mime_type.to_owned())
+                                .or_else(|| {
+                                    (!part.mime_type.is_empty()).then(|| part.mime_type.clone())
+                                });
+                            let uti = resolved.map(|m| m.uti.to_owned());
+                            let raw_name = part
+                                .filename
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("mms_{idx}.{ext}"));
+                            let local_path = if !part.data.is_empty() {
+                                save_downloaded_attachment(
+                                    &att_dir, &msg_guid, idx, &raw_name, &part.data,
+                                )
+                                .ok()
+                                .map(|p| {
+                                    maybe_convert_heic_to_png(&p, mime.as_deref(), &part.data)
+                                        .to_string_lossy()
+                                        .into_owned()
+                                })
+                            } else {
+                                None
+                            };
+                            stored_attachments.push(StoredAttachment {
+                                guid: format!("{msg_guid}-mms-{idx}"),
+                                filename: Some(raw_name),
+                                mime_type: mime,
+                                uti,
+                                size: Some(part.data.len() as u64),
+                                local_path,
+                                ..Default::default()
+                            });
+                        }
+                        let msg_ts_ns = incoming
+                            .timestamp_ns
+                            .map(normalize_timestamp_ns)
+                            .unwrap_or_else(now_unix_ns);
+                        let stored = StoredMessage {
+                            guid: msg_guid.clone(),
+                            chat_id: chat_id.clone(),
+                            sender: sender.clone(),
+                            text: (!incoming.text.is_empty()).then(|| incoming.text.clone()),
+                            subject: incoming.subject.clone(),
+                            timestamp_ns: Some(msg_ts_ns),
+                            is_from_me,
+                            verified: incoming.verified,
+                            attachments: stored_attachments,
+                            ..Default::default()
+                        };
+                        let is_new = self.store.upsert_message(stored.clone());
+                        mutated = true;
+                        if is_new {
+                            new_msgs = new_msgs.saturating_add(1);
+                        }
+                        if is_new && !is_from_me {
+                            self.refresh_ui_prefs_if_changed();
+                            if !self.muted_chat_ids.contains(&chat_id) {
+                                let title = self.contacts.display_name_for(&sender);
+                                let preview = preview_for_stored_message(&stored, None);
+                                self.notifier.notify_message(&title, &preview);
+                            }
+                        }
+                    }
+                    SmsRelayEvent::ReadReceipt { guid, sender, .. } => {
+                        let from_self = sender
+                            .as_deref()
+                            .is_some_and(|s| is_handle_in_set(s, &self.self_aliases));
+                        if from_self {
+                            if let Some(chat_id) = guid
+                                .as_deref()
+                                .and_then(|g| self.store.get_message(&g.to_uppercase()))
+                                .map(|m| m.chat_id.clone())
+                            {
+                                self.store.mark_chat_read(&chat_id);
+                                mutated = true;
+                            }
+                        }
+                    }
+                    SmsRelayEvent::SendConfirmed { guid, status } => {
+                        if status != 0 {
+                            log::warn!(
+                                "Daemon SMS relay send rejected (guid={}, status={status})",
+                                guid.as_deref().map(guid_prefix).unwrap_or("-")
+                            );
+                        }
+                    }
+                    SmsRelayEvent::SendFailed {
+                        guid,
+                        status,
+                        error,
+                    } => {
+                        log::warn!(
+                            "Daemon SMS relay send failed (guid={}, status={status:?}): {}",
+                            guid.as_deref().map(guid_prefix).unwrap_or("-"),
+                            error.as_deref().unwrap_or("unknown error")
+                        );
+                    }
+                    SmsRelayEvent::EnableResponse(resp) => {
+                        log::info!(
+                            "Daemon received SMS relay enable response (accepted={}, disabled={})",
+                            resp.accepted,
+                            resp.disabled
+                        );
+                    }
+                    SmsRelayEvent::Unknown { command, .. } => {
+                        log::debug!("Daemon ignoring unknown SMS relay command={command}");
+                    }
+                },
                 _ => {}
             }
         }

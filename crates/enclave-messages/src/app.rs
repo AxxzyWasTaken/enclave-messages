@@ -20,8 +20,8 @@ use messages_timeline_composer::{
     paint_tapback_overlay, paint_timeline,
 };
 use messages_types::{
-    AppearanceMode, BackendCommand, BackendEvent, BackendHandle, ConnectionState, MockBackend,
-    QualityPreset, UiState,
+    AppearanceMode, BackendCommand, BackendEvent, BackendHandle, ConnectionState, MessageItem,
+    MockBackend, ParsedBalloon, QualityPreset, UiState, extract_core_guid,
 };
 use rust_glass::App;
 use rust_glass::app::FrameInfo;
@@ -31,6 +31,8 @@ use rust_glass::prelude::{Context, Icon, Id, Order, Quality, Ui, rect, vec2};
 const COMPACT_BREAKPOINT_PT: f32 = 740.0;
 const PREFS_DEBOUNCE_S: f64 = 0.75;
 const MAX_SEEN_EFFECT_GUIDS: usize = 4096;
+const MAX_REQUESTED_LINK_METADATA_GUIDS: usize = 512;
+const MAX_LINK_FETCHES_PER_CHAT_LOAD: usize = 8;
 const VISUAL_STYLE_FILE: &str = "visual_style.json";
 
 /// Load the persisted visual chrome preset (`TahoeGlass` or `NativeFlat`) from `<dir>/visual_style.json`.
@@ -85,6 +87,9 @@ pub struct EnclaveApp {
     setup_wizard_dismissed: bool,
     seen_effect_guids: HashSet<String>,
     seen_effect_order: VecDeque<String>,
+    requested_link_metadata_guids: HashSet<String>,
+    requested_link_metadata_order: VecDeque<String>,
+    checked_sms_forwarding_on_connect: bool,
     last_window_size: Option<(f32, f32)>,
     last_prefs_fingerprint: u64,
     prefs_dirty_since: Option<f64>,
@@ -148,6 +153,9 @@ impl EnclaveApp {
             setup_wizard_dismissed: false,
             seen_effect_guids: HashSet::new(),
             seen_effect_order: VecDeque::new(),
+            requested_link_metadata_guids: HashSet::new(),
+            requested_link_metadata_order: VecDeque::new(),
+            checked_sms_forwarding_on_connect: false,
             last_window_size: None,
             last_prefs_fingerprint: fp,
             prefs_dirty_since: None,
@@ -202,6 +210,68 @@ impl EnclaveApp {
         true
     }
 
+    /// Record a message GUID whose bare URL link metadata was already requested in a bounded
+    /// FIFO set so chat reloads or redraws never spam `BackendCommand::FetchLinkMetadata`.
+    fn record_requested_link_metadata_guid(&mut self, guid_key: String) -> bool {
+        if !self.requested_link_metadata_guids.insert(guid_key.clone()) {
+            return false;
+        }
+        self.requested_link_metadata_order.push_back(guid_key);
+        while self.requested_link_metadata_order.len() > MAX_REQUESTED_LINK_METADATA_GUIDS {
+            if let Some(evicted) = self.requested_link_metadata_order.pop_front() {
+                self.requested_link_metadata_guids.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    /// Queue a single bounded `FetchLinkMetadata` request for a bare HTTP(S) URL message that
+    /// lacks resolved preview metadata (skipped in headless QA captures so fixtures stay stable).
+    fn maybe_queue_link_metadata(
+        &mut self,
+        chat_id: &str,
+        msg: &MessageItem,
+        out: &mut Vec<(String, String, String)>,
+    ) {
+        if self.is_headless || msg.unsent {
+            return;
+        }
+        let candidate_url = match &msg.balloon {
+            None => {
+                if !msg.attachments.is_empty() {
+                    return;
+                }
+                msg.text.as_deref().and_then(extract_bare_http_url)
+            }
+            Some(ParsedBalloon::UrlPreview(lp)) => {
+                let has_real_title = lp
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case(lp.url.trim()));
+                let has_summary = lp
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if has_real_title || has_summary || msg.link_preview_image_path.is_some() {
+                    return;
+                }
+                let u = lp.url.trim();
+                (u.starts_with("https://") || u.starts_with("http://")).then(|| u.to_owned())
+            }
+            Some(_) => return,
+        };
+        let Some(url) = candidate_url else {
+            return;
+        };
+        let key = extract_core_guid(&msg.guid).to_ascii_uppercase();
+        if key.is_empty() || !self.record_requested_link_metadata_guid(key) {
+            return;
+        }
+        out.push((chat_id.to_owned(), msg.guid.clone(), url));
+    }
+
     /// Commit recipient tokens into `state.new_chat_recipients` and trigger IDS reachability queries.
     pub fn commit_new_chat_recipients(&mut self, raw: &str) -> usize {
         let BackendSlot::Ready(backend) = &self.backend else {
@@ -224,6 +294,8 @@ impl EnclaveApp {
         let drained = events.len();
         let now_s = ctx.time;
         let mut history_requests: Vec<String> = Vec::new();
+        let mut link_metadata_requests: Vec<(String, String, String)> = Vec::new();
+        let mut check_sms_forwarding = false;
 
         for ev in events {
             match &ev {
@@ -232,12 +304,30 @@ impl EnclaveApp {
                     active_chat_messages,
                     ..
                 } => {
-                    if let Some((_, msgs)) = active_chat_messages {
+                    if let Some((cid, msgs)) = active_chat_messages {
                         for m in msgs {
                             if m.effect.is_some() {
                                 self.record_seen_effect_guid(m.guid.to_ascii_lowercase());
                             }
                         }
+                        let mut queued = 0usize;
+                        for m in msgs.iter().rev() {
+                            if queued >= MAX_LINK_FETCHES_PER_CHAT_LOAD {
+                                break;
+                            }
+                            let before = link_metadata_requests.len();
+                            self.maybe_queue_link_metadata(cid, m, &mut link_metadata_requests);
+                            if link_metadata_requests.len() > before {
+                                queued += 1;
+                            }
+                        }
+                    }
+                    if matches!(connection, ConnectionState::Connected { .. })
+                        && !self.is_headless
+                        && !self.checked_sms_forwarding_on_connect
+                    {
+                        self.checked_sms_forwarding_on_connect = true;
+                        check_sms_forwarding = true;
                     }
                     if matches!(connection, ConnectionState::NeedsSetup(_))
                         && !self.is_mock
@@ -255,10 +345,29 @@ impl EnclaveApp {
                             self.record_seen_effect_guid(m.guid.to_ascii_lowercase());
                         }
                     }
+                    let mut queued = 0usize;
+                    for m in messages.iter().rev() {
+                        if queued >= MAX_LINK_FETCHES_PER_CHAT_LOAD {
+                            break;
+                        }
+                        let before = link_metadata_requests.len();
+                        self.maybe_queue_link_metadata(chat_id, m, &mut link_metadata_requests);
+                        if link_metadata_requests.len() > before {
+                            queued += 1;
+                        }
+                    }
                 }
                 BackendEvent::ConnectionChanged(conn) => {
                     if !matches!(conn, ConnectionState::NeedsSetup(_)) {
                         self.setup_wizard_dismissed = false;
+                    }
+                    if matches!(conn, ConnectionState::Connected { .. }) {
+                        if !self.is_headless && !self.checked_sms_forwarding_on_connect {
+                            self.checked_sms_forwarding_on_connect = true;
+                            check_sms_forwarding = true;
+                        }
+                    } else {
+                        self.checked_sms_forwarding_on_connect = false;
                     }
                 }
                 BackendEvent::MessageUpserted {
@@ -266,6 +375,7 @@ impl EnclaveApp {
                     message,
                     is_new_incoming,
                 } => {
+                    self.maybe_queue_link_metadata(chat_id, message, &mut link_metadata_requests);
                     if let Some(fx) = &message.effect {
                         let key = message.guid.to_ascii_lowercase();
                         let is_fresh = self.record_seen_effect_guid(key);
@@ -363,10 +473,22 @@ impl EnclaveApp {
             }
         }
 
-        let queued_follow_up = !history_requests.is_empty();
+        let queued_follow_up = !history_requests.is_empty()
+            || !link_metadata_requests.is_empty()
+            || check_sms_forwarding;
         if let Some(backend) = self.backend() {
             for cid in history_requests {
                 backend.request_chat_history(&cid);
+            }
+            for (chat_id, msg_guid, url) in link_metadata_requests {
+                backend.send(BackendCommand::FetchLinkMetadata {
+                    chat_id,
+                    msg_guid,
+                    url,
+                });
+            }
+            if check_sms_forwarding {
+                backend.send(BackendCommand::CheckSmsForwarding);
             }
         }
         // `drain_backend_events` runs at the top of `update()` before painting, so newly applied
@@ -1163,6 +1285,20 @@ fn prefs_fingerprint(state: &UiState, visual_style: VisualStyle) -> u64 {
     draft_xor.hash(&mut h);
     draft_sum.hash(&mut h);
     h.finish()
+}
+
+/// Extract the first bare `http://` or `https://` URL token from plain message text.
+fn extract_bare_http_url(text: &str) -> Option<String> {
+    for tok in text.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | ',' | ';' | '[' | ']')
+        });
+        let clean = clean.trim_end_matches(['.', '!', '?']);
+        if (clean.starts_with("https://") || clean.starts_with("http://")) && clean.len() > 10 {
+            return Some(clean.to_owned());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2539,6 +2675,115 @@ mod tests {
                 "NativeFlat {appearance:?} @ {size:?} must settle to 0% idle repaints"
             );
         }
+    }
+
+    #[test]
+    fn bare_url_triggers_deduped_link_metadata_fetch_and_connected_checks_sms() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingBackend {
+            events: Arc<Mutex<VecDeque<BackendEvent>>>,
+            cmds: Arc<Mutex<Vec<BackendCommand>>>,
+        }
+        impl BackendHandle for RecordingBackend {
+            fn send(&self, cmd: BackendCommand) {
+                self.cmds.lock().unwrap().push(cmd);
+            }
+            fn try_recv(&self) -> Option<BackendEvent> {
+                self.events.lock().unwrap().pop_front()
+            }
+            fn request_chat_history(&self, _chat_id: &str) {}
+        }
+
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let backend = RecordingBackend {
+            events: Arc::clone(&events),
+            cmds: Arc::clone(&cmds),
+        };
+        // Non-headless live-shaped app so link-metadata + SMS forwarding triggers run.
+        let mut app = EnclaveApp::with_backend(Box::new(backend), None, false, false);
+        let mut ctx = Context::new();
+        app.setup(&mut ctx);
+
+        let url_msg = messages_types::MessageItem {
+            guid: "URL-GUID-1".into(),
+            chat_id: "mailto:peer@icloud.com".into(),
+            sender: "mailto:peer@icloud.com".into(),
+            is_from_me: false,
+            text: Some("https://example.org/enclave".into()),
+            subject: None,
+            rich_runs: Vec::new(),
+            timestamp_ns: Some(1_798_062_100_000_000_000),
+            verified_pq3: true,
+            reply_to_guid: None,
+            effect: None,
+            is_audio_message: false,
+            audio_peaks: None,
+            attachments: Vec::new(),
+            balloon: None,
+            link_preview_image_path: None,
+            active_reactions: Vec::new(),
+            edits: Vec::new(),
+            unsent: false,
+            delivery: messages_types::DeliveryStatus::Delivered,
+            read_by: Vec::new(),
+        };
+
+        {
+            let mut q = events.lock().unwrap();
+            let connected = messages_types::ConnectionState::Connected {
+                handle: "mailto:me@icloud.com".into(),
+                pq3_active: true,
+                sep_baa_active: false,
+            };
+            q.push_back(BackendEvent::ConnectionChanged(connected.clone()));
+            q.push_back(BackendEvent::ConnectionChanged(connected));
+            q.push_back(BackendEvent::ChatMessagesLoaded {
+                chat_id: "mailto:peer@icloud.com".into(),
+                messages: vec![url_msg.clone()],
+            });
+            q.push_back(BackendEvent::ChatMessagesLoaded {
+                chat_id: "mailto:peer@icloud.com".into(),
+                messages: vec![url_msg.clone()],
+            });
+            q.push_back(BackendEvent::MessageUpserted {
+                chat_id: "mailto:peer@icloud.com".into(),
+                message: url_msg,
+                is_new_incoming: true,
+            });
+        }
+
+        let drained = app.drain_backend_events(&mut ctx);
+        assert_eq!(drained, 5);
+
+        let recorded = cmds.lock().unwrap();
+        let sms_checks = recorded
+            .iter()
+            .filter(|c| matches!(c, BackendCommand::CheckSmsForwarding))
+            .count();
+        assert_eq!(
+            sms_checks, 1,
+            "transition to Connected must dispatch CheckSmsForwarding once"
+        );
+        let link_fetches: Vec<_> = recorded
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    BackendCommand::FetchLinkMetadata {
+                        msg_guid,
+                        url,
+                        ..
+                    } if msg_guid == "URL-GUID-1" && url == "https://example.org/enclave"
+                )
+            })
+            .collect();
+        assert_eq!(
+            link_fetches.len(),
+            1,
+            "bare URL message must dispatch FetchLinkMetadata exactly once across reloads/upserts"
+        );
     }
 }
 

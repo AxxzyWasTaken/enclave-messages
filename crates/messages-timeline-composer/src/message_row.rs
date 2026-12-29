@@ -17,8 +17,8 @@ use messages_theme::{
 };
 use messages_types::{
     BackendCommand, BackendHandle, ClusterPos, DeliveryStatus, EncryptionTier, MessageEffect,
-    MessageItem, ParsedBalloon, ReachabilityState, SendMessageReq, ThemeTokens, TimelineRow,
-    UiState, extract_core_guid,
+    MessageItem, ParsedBalloon, ReachabilityState, ThemeTokens, TimelineRow, UiState,
+    extract_core_guid,
 };
 use rust_glass::context::Cursor;
 use rust_glass::prelude::{Color, Corner, Rect, Sense, TextStyle, Ui, Vec2, Weight, vec2};
@@ -145,6 +145,9 @@ fn resolve_bubble_style(item: &MessageItem, state: &UiState) -> BubbleStyle {
     if !item.is_from_me {
         return BubbleStyle::Incoming;
     }
+    if state.service_type_for_chat(&item.chat_id).is_sms() {
+        return BubbleStyle::Sms;
+    }
     if !item.verified_pq3
         && let Some(chat) = state.active_chat()
         && !chat.is_group
@@ -161,33 +164,24 @@ fn resolve_bubble_style(item: &MessageItem, state: &UiState) -> BubbleStyle {
     BubbleStyle::IMessage
 }
 
-fn dispatch_retry_send(item: &MessageItem, ctx: &MessageRowContext<'_>) {
-    let (recipients, group_id, group_name) = ctx
-        .state
-        .active_chat()
-        .map(|c| {
-            (
-                c.participants.clone(),
-                c.group_id.clone(),
-                c.is_group.then(|| c.display_title.clone()),
-            )
-        })
-        .unwrap_or_else(|| (vec![item.chat_id.clone()], None, None));
-    ctx.backend.send(BackendCommand::SendMessage(SendMessageReq {
-        client_temp_guid: item.guid.clone(),
+fn dispatch_retry_send(item: &MessageItem, ctx: &mut MessageRowContext<'_>) {
+    ctx.state.mark_message_retrying(&item.chat_id, &item.guid);
+    ctx.backend.send(BackendCommand::RetrySendMessage {
         chat_id: item.chat_id.clone(),
-        recipients,
-        group_id,
-        group_name,
-        text: item.text.clone().unwrap_or_default(),
-        subject: item.subject.clone(),
-        reply_to_guid: item.reply_to_guid.clone(),
-        reply_to_part: item.reply_to_guid.as_ref().map(|_| 0),
-        effect: item.effect.clone(),
-        rich_runs: item.rich_runs.clone(),
-        attachments: Vec::new(),
-        url_preview: None,
-    }));
+        guid: item.guid.clone(),
+    });
+}
+
+fn truncate_error_for_footer(reason: &str, max_chars: usize) -> String {
+    let clean: String = reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.chars().count() <= max_chars {
+        return clean;
+    }
+    let prefix: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", prefix.trim_end())
 }
 
 fn paint_system_event(ui: &mut Ui, text: &str, tokens: &ThemeTokens) {
@@ -1314,11 +1308,21 @@ fn paint_metadata_footer(
                 ctx.tokens.incoming_text_secondary,
                 false,
             ),
-            DeliveryStatus::Failed => (
-                Cow::Borrowed("Not Delivered — Click to Retry"),
-                ctx.tokens.destructive_red,
-                true,
-            ),
+            DeliveryStatus::Failed => {
+                let label = match ctx
+                    .state
+                    .send_error_for(&item.guid)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(reason) => {
+                        let short = truncate_error_for_footer(reason, 56);
+                        Cow::Owned(format!("Not Delivered ({short}) — Click to Retry"))
+                    }
+                    None => Cow::Borrowed("Not Delivered — Click to Retry"),
+                };
+                (label, ctx.tokens.destructive_red, true)
+            }
         };
         parts.push(FooterPart {
             kind: if is_retry {
@@ -1368,7 +1372,7 @@ fn paint_metadata_footer(
         + sep_l.size.x * parts.len().saturating_sub(1) as f32;
 
     let mut cur_x = if item.is_from_me {
-        row_rect.min.x + right_x - total_w - 4.0
+        (row_rect.min.x + right_x - total_w - 4.0).max(row_rect.min.x + left_x + 4.0)
     } else {
         row_rect.min.x + left_x + 4.0
     };

@@ -1738,6 +1738,12 @@ mod integration_tests {
             .entry(MOCK_ALICE_CHAT.to_owned())
             .or_default()
             .push(failed_msg);
+        state.apply_backend_event(messages_types::BackendEvent::MessageSendFailed {
+            chat_id: MOCK_ALICE_CHAT.to_owned(),
+            guid: fail_guid.clone(),
+            error: "Network unreachable".to_owned(),
+        });
+        assert_eq!(state.send_error_for(&fail_guid), Some("Network unreachable"));
         *state
             .chat_revisions
             .entry(MOCK_ALICE_CHAT.to_owned())
@@ -1805,7 +1811,7 @@ mod integration_tests {
             .expect("failed_retry_footer mark must be painted under failed outgoing bubble");
         assert!(badge.width() >= 18.0 && footer.width() >= 40.0);
 
-        // Clicking the red `!` badge dispatches BackendCommand::SendMessage immediately.
+        // Clicking the red `!` badge dispatches BackendCommand::RetrySendMessage and marks Sending.
         for evs in [
             vec![Event::PointerMoved(badge.center())],
             vec![Event::PointerDown],
@@ -1842,16 +1848,75 @@ mod integration_tests {
             ctx.end_frame();
         }
 
-        let dispatched = sent.lock().unwrap();
+        {
+            let dispatched = sent.lock().unwrap();
+            assert!(
+                dispatched.iter().any(|c| matches!(
+                    c,
+                    BackendCommand::RetrySendMessage { chat_id, guid }
+                        if chat_id == MOCK_ALICE_CHAT && guid == &fail_guid
+                )),
+                "clicking red `!` alert badge must dispatch RetrySendMessage, got: {:?}",
+                *dispatched
+            );
+        }
         assert!(
-            dispatched.iter().any(|c| matches!(c, BackendCommand::SendMessage(req) if req.client_temp_guid == fail_guid)),
-            "clicking red `!` alert badge must dispatch SendMessage retry, got: {:?}",
-            *dispatched
+            state.send_error_for(&fail_guid).is_none(),
+            "mark_message_retrying must clear send_error_for while retrying"
         );
-        let after_badge_count = dispatched.len();
-        drop(dispatched);
+        assert_eq!(
+            state
+                .message_by_guid(MOCK_ALICE_CHAT, &fail_guid)
+                .map(|m| m.delivery.clone()),
+            Some(DeliveryStatus::Sending),
+            "clicking retry badge must transition delivery to Sending immediately"
+        );
 
-        // Clicking the `"Not Delivered — Click to Retry"` footer also dispatches retry.
+        // Simulate retry failing again so the clickable failed footer reappears.
+        state.apply_backend_event(messages_types::BackendEvent::MessageSendFailed {
+            chat_id: MOCK_ALICE_CHAT.to_owned(),
+            guid: fail_guid.clone(),
+            error: "Still offline".to_owned(),
+        });
+        for _ in 0..3 {
+            t += 0.016;
+            state.marks.0.clear();
+            ctx.begin_frame(stage.size(), 2.0, t, &[]);
+            let layer = ctx.layer(rust_glass::Id::new("fail_stage"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, rust_glass::Id::new("fail_ui"), stage);
+            let ch = paint_composer_capsule(
+                &mut ui,
+                &mut composer,
+                &mut state,
+                &backend,
+                &mut textures,
+                &tok_flat,
+                &gl_flat,
+                stage,
+            );
+            paint_timeline(
+                &mut ui,
+                &mut timeline,
+                &mut state,
+                &backend,
+                &mut textures,
+                &mut bubbles,
+                &mut effects,
+                &tok_flat,
+                &gl_flat,
+                stage,
+                54.0,
+                ch,
+            );
+            ctx.end_frame();
+        }
+        let footer = state
+            .marks
+            .get(&format!("failed_retry_footer_{fail_guid}"))
+            .expect("failed_retry_footer mark must reappear after second failure");
+        let after_badge_count = sent.lock().unwrap().len();
+
+        // Clicking the `"Not Delivered (...) — Click to Retry"` footer also dispatches RetrySendMessage.
         for evs in [
             vec![Event::PointerMoved(footer.center())],
             vec![Event::PointerDown],
@@ -1888,11 +1953,26 @@ mod integration_tests {
             );
             ctx.end_frame();
         }
-        assert_eq!(
-            sent.lock().unwrap().len(),
-            after_badge_count + 1,
-            "clicking failed footer must also dispatch SendMessage retry"
-        );
+        {
+            let dispatched = sent.lock().unwrap();
+            assert_eq!(
+                dispatched.len(),
+                after_badge_count + 1,
+                "clicking failed footer must also dispatch RetrySendMessage"
+            );
+            assert!(matches!(
+                dispatched.last(),
+                Some(BackendCommand::RetrySendMessage { chat_id, guid })
+                    if chat_id == MOCK_ALICE_CHAT && guid == &fail_guid
+            ));
+        }
+
+        // Also verify ChatServiceTypeUpdated(Sms) switches outgoing bubbles to SMS cleanly.
+        state.apply_backend_event(messages_types::BackendEvent::ChatServiceTypeUpdated {
+            chat_id: MOCK_ALICE_CHAT.to_owned(),
+            service: messages_types::ServiceType::Sms,
+        });
+        assert!(state.service_type_for_chat(MOCK_ALICE_CHAT).is_sms());
 
         // Settle in NativeFlat and confirm 0 idle repaints.
         for _ in 0..90 {

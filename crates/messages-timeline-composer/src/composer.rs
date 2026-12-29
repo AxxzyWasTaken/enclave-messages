@@ -1135,6 +1135,8 @@ pub fn paint_composer_capsule(
                 let input_id = Id::new(COMPOSER_INPUT_ID);
                 let hint = if is_edit {
                     "Edit message…"
+                } else if let Some(cid) = state.selected_chat_id.as_deref() {
+                    state.service_type_for_chat(cid).label()
                 } else {
                     "iMessage"
                 };

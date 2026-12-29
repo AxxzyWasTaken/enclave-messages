@@ -44,6 +44,11 @@ quinn = { path = "crates/enclave-facetime/vendor/quinn/quinn" }
 quinn-proto = { path = "crates/enclave-facetime/vendor/quinn/quinn-proto" }
 quinn-udp = { path = "crates/enclave-facetime/vendor/quinn/quinn-udp" }
 
+# Temporary local patch for cross-crate integration against the unified enclave-imsg
+# branch; switch [workspace.dependencies].imsg rev to the pushed commit on push.
+[patch."https://github.com/AxxzyWasTaken/enclave-imsg.git"]
+imsg = { path = "/home/gast/aurora/wt/enclave-imsg-integrated" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

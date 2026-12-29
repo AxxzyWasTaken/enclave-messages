@@ -819,10 +819,14 @@ pub(crate) fn maybe_convert_heic_to_png(
         let lower = m.to_ascii_lowercase();
         lower.contains("heic") || lower.contains("heif")
     });
-    let is_heic_magic = bytes.len() >= 12
-        && &bytes[4..8] == b"ftyp"
-        && matches!(&bytes[8..12], b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1");
-    if !(is_heic_ext || is_heic_mime || is_heic_magic) {
+    let resolved_heic = imsg::mmcs::resolve_media_type(
+        Some(bytes),
+        saved.file_name().and_then(|n| n.to_str()),
+        mime_opt,
+        None,
+    )
+    .is_some_and(|info| info.mime_type == "image/heic");
+    if !(is_heic_ext || is_heic_mime || resolved_heic) {
         return saved.to_path_buf();
     }
     let png_path = saved.with_extension("png");
