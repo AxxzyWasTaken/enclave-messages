@@ -27,7 +27,7 @@ pub use mock::{
 pub use protocol::{
     ATTACHMENT_PROGRESS_EVICTED, BackendCommand, BackendEvent, BackendHandle, ConnectionState,
     EscrowDeviceSummary, OutgoingAttachment, ReachabilityState, ReceiptKind, SendMessageReq,
-    SetupStep,
+    ServiceType, SetupStep, SmsForwardingStatus,
 };
 pub use state::{
     ActiveReaction, ChatSummary, ClusterPos, ContactEntry, DeliveryStatus, DoctorReport,
@@ -932,5 +932,192 @@ mod tests {
             state.message_by_guid(chat_id, "LOCAL-FAILED-1").is_some(),
             "ChatMessagesLoaded must preserve local Failed/Sending optimistic bubbles"
         );
+    }
+
+    #[test]
+    fn ui_state_honest_delivery_retry_service_type_sms_and_link_metadata() {
+        let mut state = UiState::new();
+        let imsg_chat = "mailto:alice@example.com";
+        let sms_chat = "tel:+14155550199";
+        let mk_msg = |guid: &str, chat: &str, text: &str, delivery: DeliveryStatus| MessageItem {
+            guid: guid.to_owned(),
+            chat_id: chat.to_owned(),
+            sender: "mailto:me@example.com".to_owned(),
+            is_from_me: true,
+            text: Some(text.to_owned()),
+            subject: None,
+            rich_runs: Vec::new(),
+            timestamp_ns: Some(1_798_062_500_000_000_000),
+            verified_pq3: true,
+            reply_to_guid: None,
+            effect: None,
+            is_audio_message: false,
+            audio_peaks: None,
+            attachments: Vec::new(),
+            balloon: None,
+            link_preview_image_path: None,
+            active_reactions: Vec::new(),
+            edits: Vec::new(),
+            unsent: false,
+            delivery,
+            read_by: Vec::new(),
+        };
+
+        state.apply_backend_event(BackendEvent::InitialSnapshot {
+            self_handle: Some("mailto:me@example.com".to_owned()),
+            chats: vec![
+                ChatSummary {
+                    id: imsg_chat.to_owned(),
+                    display_title: "Alice".to_owned(),
+                    participants: vec![imsg_chat.to_owned()],
+                    is_group: false,
+                    group_id: None,
+                    group_version: 0,
+                    group_photo_path: None,
+                    last_message_ns: Some(1_798_062_500_000_000_000),
+                    last_preview: "https://example.org/post".to_owned(),
+                    unread_count: 0,
+                    encryption: EncryptionTier::Pq3Tetra,
+                    peer_devices: Vec::new(),
+                },
+                ChatSummary {
+                    id: sms_chat.to_owned(),
+                    display_title: "+1 (415) 555-0199".to_owned(),
+                    participants: vec![sms_chat.to_owned()],
+                    is_group: false,
+                    group_id: None,
+                    group_version: 0,
+                    group_photo_path: None,
+                    last_message_ns: Some(1_798_062_400_000_000_000),
+                    last_preview: "Green bubble".to_owned(),
+                    unread_count: 0,
+                    encryption: EncryptionTier::LegacyPair,
+                    peer_devices: Vec::new(),
+                },
+            ],
+            active_chat_messages: Some((
+                imsg_chat.to_owned(),
+                vec![mk_msg(
+                    "TEMP-SEND-1",
+                    imsg_chat,
+                    "https://example.org/post",
+                    DeliveryStatus::Sending,
+                )],
+            )),
+            contacts: std::collections::HashMap::new(),
+            connection: ConnectionState::Connected {
+                handle: "mailto:me@example.com".to_owned(),
+                pq3_active: true,
+                sep_baa_active: false,
+            },
+            doctor: DoctorReport::default(),
+        });
+
+        // 1. MessageDeliveryUpdated marks Failed + records human-readable failure reason & retryability.
+        state.apply_backend_event(BackendEvent::MessageDeliveryUpdated {
+            chat_id: imsg_chat.to_owned(),
+            guid: "TEMP-SEND-1".to_owned(),
+            delivery: DeliveryStatus::Failed,
+            error: Some("APNs socket dropped before confirmation".to_owned()),
+            delivered_by: Vec::new(),
+            read_by: Vec::new(),
+            played_by: Vec::new(),
+        });
+        assert!(state.can_retry_message(imsg_chat, "TEMP-SEND-1"));
+        assert_eq!(
+            state.send_error_for("temp-send-1"),
+            Some("APNs socket dropped before confirmation")
+        );
+
+        // 2. mark_message_retrying transitions Failed -> Sending and clears error cleanly.
+        state.mark_message_retrying(imsg_chat, "TEMP-SEND-1");
+        assert_eq!(
+            state.message_by_guid(imsg_chat, "TEMP-SEND-1").map(|m| m.delivery),
+            Some(DeliveryStatus::Sending)
+        );
+        assert!(state.send_error_for("TEMP-SEND-1").is_none());
+
+        // 3. MessageSendConfirmed renames TEMP-SEND-1 -> WIRE-SEND-1 with zero duplicates.
+        state.apply_backend_event(BackendEvent::MessageSendConfirmed {
+            chat_id: imsg_chat.to_owned(),
+            client_temp_guid: "TEMP-SEND-1".to_owned(),
+            wire_guid: "WIRE-SEND-1".to_owned(),
+        });
+        assert_eq!(state.messages_by_chat[imsg_chat].len(), 1);
+        assert!(state.message_by_guid(imsg_chat, "TEMP-SEND-1").is_none());
+        assert!(state.message_by_guid(imsg_chat, "WIRE-SEND-1").is_some());
+
+        // 4. Delivery/Read/Played receipts populate receipt lists and transition delivery state.
+        let read_ts = 1_798_062_510_000_000_000u64;
+        state.apply_backend_event(BackendEvent::MessageDeliveryUpdated {
+            chat_id: imsg_chat.to_owned(),
+            guid: "WIRE-SEND-1".to_owned(),
+            delivery: DeliveryStatus::Read {
+                timestamp_ns: Some(read_ts),
+            },
+            error: None,
+            delivered_by: vec![imsg_chat.to_owned()],
+            read_by: vec![imsg_chat.to_owned()],
+            played_by: vec![imsg_chat.to_owned()],
+        });
+        assert_eq!(
+            state.message_by_guid(imsg_chat, "WIRE-SEND-1").map(|m| m.delivery),
+            Some(DeliveryStatus::Read {
+                timestamp_ns: Some(read_ts)
+            })
+        );
+        assert_eq!(
+            state.delivered_by_for("WIRE-SEND-1"),
+            &[imsg_chat.to_owned()]
+        );
+        assert_eq!(state.played_by_for("WIRE-SEND-1"), &[imsg_chat.to_owned()]);
+
+        // 5. HandleReachability(Unregistered) infers ServiceType::Sms for tel: handles, and
+        //    SmsForwardingStatusUpdated tracks honest SMS forwarding availability.
+        state.apply_backend_event(BackendEvent::HandleReachability {
+            uri: sms_chat.to_owned(),
+            state: ReachabilityState::Unregistered,
+            devices: Vec::new(),
+        });
+        assert_eq!(state.service_type_for_chat(sms_chat), ServiceType::Sms);
+        assert_eq!(
+            state.service_type_for_chat(imsg_chat),
+            ServiceType::IMessage
+        );
+        state.apply_backend_event(BackendEvent::SmsForwardingStatusUpdated(
+            SmsForwardingStatus::Unavailable {
+                reason: "SMS relay unavailable".to_owned(),
+            },
+        ));
+        assert!(matches!(
+            state.sms_forwarding,
+            SmsForwardingStatus::Unavailable { .. }
+        ));
+
+        // 6. LinkMetadataResolved creates/enriches UrlPreview balloon and attaches preview image.
+        let prev_rev = state.chat_revision(imsg_chat);
+        state.apply_backend_event(BackendEvent::LinkMetadataResolved {
+            chat_id: imsg_chat.to_owned(),
+            msg_guid: "WIRE-SEND-1".to_owned(),
+            url: "https://example.org/post".to_owned(),
+            title: Some("Example Engineering Post".to_owned()),
+            summary: Some("Deep dive into real-time sync.".to_owned()),
+            site_name: Some("Example".to_owned()),
+            image_path: Some(std::path::PathBuf::from("/tmp/preview.jpg")),
+        });
+        assert_ne!(state.chat_revision(imsg_chat), prev_rev);
+        let enriched = state.message_by_guid(imsg_chat, "WIRE-SEND-1").unwrap();
+        assert_eq!(
+            enriched.link_preview_image_path.as_deref(),
+            Some(std::path::Path::new("/tmp/preview.jpg"))
+        );
+        match enriched.balloon.as_ref() {
+            Some(ParsedBalloon::UrlPreview(u)) => {
+                assert_eq!(u.title.as_deref(), Some("Example Engineering Post"));
+                assert_eq!(u.summary.as_deref(), Some("Deep dive into real-time sync."));
+                assert_eq!(u.site_name.as_deref(), Some("Example"));
+            }
+            other => panic!("expected UrlPreview balloon, got {other:?}"),
+        }
     }
 }

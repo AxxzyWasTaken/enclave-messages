@@ -4,12 +4,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use imsg::balloons::ParsedBalloon;
-use imsg::message_ops::{MessageEffect, Reaction, RichTextRun};
+use imsg::message_ops::{MessageEffect, Reaction, RichTextRun, UrlPreviewPayload};
 use imsg::store::{StoredAttachment, StoredEdit, StoredPeerDevice};
 use rust_glass::prelude::Rect;
 
 use crate::facetime::{FaceTimeCallInfo, FaceTimeCallPhase};
-use crate::protocol::{BackendEvent, ConnectionState, EscrowDeviceSummary, ReachabilityState};
+use crate::protocol::{
+    BackendEvent, ConnectionState, EscrowDeviceSummary, ReachabilityState, ServiceType,
+    SmsForwardingStatus,
+};
 use crate::theme::{AppearanceMode, QualityPreset};
 
 /// Key used in `UiState::drafts` while composing a brand-new conversation.
@@ -417,6 +420,16 @@ pub struct UiState {
     pub chat_revisions: HashMap<String, u64>,
     /// Monotonic revision bumped whenever `chats`, pins, mutes, or contacts mutate.
     pub chats_revision: u64,
+    /// Human-readable send failure reasons keyed by uppercase core GUID.
+    pub failed_send_reasons: HashMap<String, String>,
+    /// Remote recipients that confirmed delivery (`c = 101`) per uppercase core GUID.
+    pub delivered_by_by_guid: HashMap<String, Vec<String>>,
+    /// Remote recipients that confirmed audio playback (`c = 103`) per uppercase core GUID.
+    pub played_by_by_guid: HashMap<String, Vec<String>>,
+    /// Transport service (`IMessage` vs `Sms`) per `chat_id`.
+    pub chat_service_types: HashMap<String, ServiceType>,
+    /// Current Text Message Forwarding (SMS relay) availability on the active Apple ID.
+    pub sms_forwarding: SmsForwardingStatus,
     /// Monotonic revision bumped whenever `contacts` mutate.
     pub contacts_revision: u64,
     contact_index: ContactLookupIndex,
@@ -487,6 +500,11 @@ impl Default for UiState {
             global_snapshot_revision: 0,
             chat_revisions: HashMap::new(),
             chats_revision: 0,
+            failed_send_reasons: HashMap::new(),
+            delivered_by_by_guid: HashMap::new(),
+            played_by_by_guid: HashMap::new(),
+            chat_service_types: HashMap::new(),
+            sms_forwarding: SmsForwardingStatus::Unknown,
             contacts_revision: 0,
             contact_index: ContactLookupIndex::default(),
             msg_index: MessageLookupIndex::default(),
@@ -498,6 +516,74 @@ impl UiState {
     /// Create a fresh [`UiState`] with macOS 26 Tahoe defaults.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return the human-readable failure reason recorded for a failed outgoing message, if any.
+    pub fn send_error_for(&self, guid: &str) -> Option<&str> {
+        let key = core_guid_upper(guid);
+        self.failed_send_reasons.get(&key).map(String::as_str)
+    }
+
+    /// True if `guid` in `chat_id` is currently in [`DeliveryStatus::Failed`] and can be retried.
+    pub fn can_retry_message(&self, chat_id: &str, guid: &str) -> bool {
+        self.message_by_guid(chat_id, guid)
+            .is_some_and(|m| m.is_from_me && m.delivery == DeliveryStatus::Failed)
+    }
+
+    /// Remote handles that confirmed delivery (`c = 101`) for `guid`.
+    pub fn delivered_by_for(&self, guid: &str) -> &[String] {
+        let key = core_guid_upper(guid);
+        self.delivered_by_by_guid
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Remote handles that confirmed audio playback (`c = 103`) for `guid`.
+    pub fn played_by_for(&self, guid: &str) -> &[String] {
+        let key = core_guid_upper(guid);
+        self.played_by_by_guid
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Return the resolved messaging transport ([`ServiceType::IMessage`] or [`ServiceType::Sms`])
+    /// for `chat_id`, defaulting to [`ServiceType::IMessage`].
+    pub fn service_type_for_chat(&self, chat_id: &str) -> ServiceType {
+        if let Some(&svc) = self.chat_service_types.get(chat_id) {
+            return svc;
+        }
+        let norm = normalize_handle(chat_id);
+        if let Some(&svc) = self.chat_service_types.get(&norm) {
+            return svc;
+        }
+        ServiceType::IMessage
+    }
+
+    /// Optimistically mark a failed message as [`DeliveryStatus::Sending`] right when the user
+    /// triggers [`crate::BackendCommand::RetrySendMessage`].
+    pub fn mark_message_retrying(&mut self, chat_id: &str, guid: &str) {
+        let key = core_guid_upper(guid);
+        self.failed_send_reasons.remove(&key);
+        if let Some(list) = self.messages_by_chat.get_mut(chat_id) {
+            self.msg_index.sync_chat(chat_id, list);
+            let found_pos = self
+                .msg_index
+                .per_chat
+                .get(chat_id)
+                .and_then(|idx| idx.by_core_guid.get(&key).copied())
+                .filter(|&pos| {
+                    list.get(pos)
+                        .is_some_and(|m| core_guid_upper(&m.guid) == key)
+                })
+                .or_else(|| list.iter().rposition(|m| core_guid_upper(&m.guid) == key));
+            if let Some(pos) = found_pos {
+                list[pos].delivery = DeliveryStatus::Sending;
+                self.bump_chat_revision(chat_id);
+                self.data_revision = self.data_revision.wrapping_add(1);
+            }
+        }
     }
 
     /// Return a monotonic revision token scoped to `chat_id` (plus full-snapshot reloads).
@@ -823,6 +909,9 @@ impl UiState {
                 let preview = preview_for_message(&message);
                 let ts = message.timestamp_ns;
                 let msg_core_key = core_guid_upper(&message.guid);
+                if message.delivery != DeliveryStatus::Failed {
+                    self.failed_send_reasons.remove(&msg_core_key);
+                }
                 let list = self.messages_by_chat.entry(chat_id.clone()).or_default();
                 self.msg_index.sync_chat(&chat_id, list);
 
@@ -922,10 +1011,12 @@ impl UiState {
                 client_temp_guid,
                 wire_guid,
             } => {
+                let temp_key = core_guid_upper(&client_temp_guid);
+                let wire_key = core_guid_upper(&wire_guid);
+                self.failed_send_reasons.remove(&temp_key);
+                self.failed_send_reasons.remove(&wire_key);
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
                     self.msg_index.sync_chat(&chat_id, list);
-                    let temp_key = core_guid_upper(&client_temp_guid);
-                    let wire_key = core_guid_upper(&wire_guid);
                     let wire_already_present = !client_temp_guid.eq_ignore_ascii_case(&wire_guid)
                         && self
                             .msg_index
@@ -938,6 +1029,17 @@ impl UiState {
                             });
                     if wire_already_present {
                         list.retain(|m| !m.guid.eq_ignore_ascii_case(&client_temp_guid));
+                        if let Some(wire_msg) = list
+                            .iter_mut()
+                            .rev()
+                            .find(|m| m.guid.eq_ignore_ascii_case(&wire_guid))
+                            && matches!(
+                                wire_msg.delivery,
+                                DeliveryStatus::Sending | DeliveryStatus::Failed
+                            )
+                        {
+                            wire_msg.delivery = DeliveryStatus::Sent;
+                        }
                         self.msg_index.rebuild_chat(&chat_id, list);
                     } else {
                         let found_pos = self
@@ -964,7 +1066,10 @@ impl UiState {
                             });
                         if let Some(pos) = found_pos {
                             list[pos].guid = wire_guid.clone();
-                            if list[pos].delivery == DeliveryStatus::Sending {
+                            if matches!(
+                                list[pos].delivery,
+                                DeliveryStatus::Sending | DeliveryStatus::Failed
+                            ) {
                                 list[pos].delivery = DeliveryStatus::Sent;
                             }
                             if let Some(idx) = self.msg_index.per_chat.get_mut(&chat_id) {
@@ -994,11 +1099,14 @@ impl UiState {
             BackendEvent::MessageSendFailed {
                 chat_id,
                 guid,
-                error: _,
+                error,
             } => {
+                let key = core_guid_upper(&guid);
+                if !error.trim().is_empty() {
+                    self.failed_send_reasons.insert(key.clone(), error);
+                }
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
                     self.msg_index.sync_chat(&chat_id, list);
-                    let key = core_guid_upper(&guid);
                     let found_pos = self
                         .msg_index
                         .per_chat
@@ -1015,9 +1123,9 @@ impl UiState {
                     if let Some(pos) = found_pos {
                         list[pos].delivery = DeliveryStatus::Failed;
                     }
-                    self.bump_chat_revision(&chat_id);
-                    self.data_revision = self.data_revision.wrapping_add(1);
                 }
+                self.bump_chat_revision(&chat_id);
+                self.data_revision = self.data_revision.wrapping_add(1);
             }
             BackendEvent::PeerTyping {
                 chat_id,
@@ -1156,6 +1264,21 @@ impl UiState {
                 state,
                 devices,
             } => {
+                let norm = normalize_handle(&uri);
+                match &state {
+                    ReachabilityState::ReachablePq3 { .. }
+                    | ReachabilityState::ReachableClassical { .. } => {
+                        if !norm.is_empty() {
+                            self.chat_service_types
+                                .insert(norm.clone(), ServiceType::IMessage);
+                        }
+                    }
+                    ReachabilityState::Unregistered if norm.starts_with("tel:") => {
+                        self.chat_service_types
+                            .insert(norm.clone(), ServiceType::Sms);
+                    }
+                    _ => {}
+                }
                 self.reachability_cache.insert(uri.clone(), state);
                 for chat in &mut self.chats {
                     if chat.participants.iter().any(|p| p == &uri) {
@@ -1313,6 +1436,128 @@ impl UiState {
             }
             BackendEvent::FaceTimeRemoteVideoFrame { .. }
             | BackendEvent::FaceTimeLocalVideoFrame { .. } => {}
+            BackendEvent::MessageDeliveryUpdated {
+                chat_id,
+                guid,
+                delivery,
+                error,
+                delivered_by,
+                read_by,
+                played_by,
+            } => {
+                let key = core_guid_upper(&guid);
+                match error {
+                    Some(err) if !err.trim().is_empty() => {
+                        self.failed_send_reasons.insert(key.clone(), err);
+                    }
+                    _ if delivery != DeliveryStatus::Failed => {
+                        self.failed_send_reasons.remove(&key);
+                    }
+                    _ => {}
+                }
+                if delivered_by.is_empty() {
+                    self.delivered_by_by_guid.remove(&key);
+                } else {
+                    self.delivered_by_by_guid.insert(key.clone(), delivered_by);
+                }
+                if played_by.is_empty() {
+                    self.played_by_by_guid.remove(&key);
+                } else {
+                    self.played_by_by_guid.insert(key.clone(), played_by);
+                }
+                if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
+                    self.msg_index.sync_chat(&chat_id, list);
+                    let found_pos = self
+                        .msg_index
+                        .per_chat
+                        .get(&chat_id)
+                        .and_then(|idx| idx.by_core_guid.get(&key).copied())
+                        .filter(|&pos| {
+                            list.get(pos)
+                                .is_some_and(|m| core_guid_upper(&m.guid) == key)
+                        })
+                        .or_else(|| list.iter().rposition(|m| core_guid_upper(&m.guid) == key));
+                    if let Some(pos) = found_pos {
+                        list[pos].delivery = delivery;
+                        list[pos].read_by = read_by;
+                    }
+                }
+                self.bump_chat_revision(&chat_id);
+                self.data_revision = self.data_revision.wrapping_add(1);
+            }
+            BackendEvent::ChatServiceTypeUpdated { chat_id, service } => {
+                self.chat_service_types.insert(chat_id.clone(), service);
+                let norm = normalize_handle(&chat_id);
+                if !norm.is_empty() && norm != chat_id {
+                    self.chat_service_types.insert(norm, service);
+                }
+                self.bump_chat_revision(&chat_id);
+                self.chats_revision = self.chats_revision.wrapping_add(1);
+                self.data_revision = self.data_revision.wrapping_add(1);
+            }
+            BackendEvent::SmsForwardingStatusUpdated(status) => {
+                self.sms_forwarding = status;
+                self.data_revision = self.data_revision.wrapping_add(1);
+            }
+            BackendEvent::LinkMetadataResolved {
+                chat_id,
+                msg_guid,
+                url,
+                title,
+                summary,
+                site_name,
+                image_path,
+            } => {
+                let key = core_guid_upper(&msg_guid);
+                if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
+                    self.msg_index.sync_chat(&chat_id, list);
+                    let found_pos = self
+                        .msg_index
+                        .per_chat
+                        .get(&chat_id)
+                        .and_then(|idx| idx.by_core_guid.get(&key).copied())
+                        .filter(|&pos| {
+                            list.get(pos)
+                                .is_some_and(|m| core_guid_upper(&m.guid) == key)
+                        })
+                        .or_else(|| list.iter().rposition(|m| core_guid_upper(&m.guid) == key));
+                    if let Some(pos) = found_pos {
+                        let msg = &mut list[pos];
+                        match &mut msg.balloon {
+                            Some(ParsedBalloon::UrlPreview(existing)) => {
+                                if title.is_some() {
+                                    existing.title = title;
+                                }
+                                if summary.is_some() {
+                                    existing.summary = summary;
+                                }
+                                if site_name.is_some() {
+                                    existing.site_name = site_name;
+                                }
+                            }
+                            None => {
+                                msg.balloon = Some(ParsedBalloon::UrlPreview(UrlPreviewPayload {
+                                    url: url.clone(),
+                                    original_url: Some(url),
+                                    title,
+                                    summary,
+                                    site_name,
+                                    image_data: None,
+                                    participants: Vec::new(),
+                                    group_id: None,
+                                    group_name: None,
+                                }));
+                            }
+                            _ => {}
+                        }
+                        if image_path.is_some() {
+                            msg.link_preview_image_path = image_path;
+                        }
+                        self.bump_chat_revision(&chat_id);
+                        self.data_revision = self.data_revision.wrapping_add(1);
+                    }
+                }
+            }
         }
     }
 }

@@ -588,6 +588,16 @@ impl BackendHandle for MockBackend {
                         }
                         msg.text = Some(new_text);
                         let updated = msg.clone();
+                        let is_latest = list
+                            .last()
+                            .is_some_and(|last| last.guid.eq_ignore_ascii_case(&target_guid));
+                        if is_latest
+                            && let Some(chat) = inner.chats.iter_mut().find(|c| c.id == chat_id)
+                        {
+                            chat.last_preview = preview_for_message(&updated);
+                            let chat_clone = chat.clone();
+                            self.emit(BackendEvent::GroupMetadataUpdated { chat: chat_clone });
+                        }
                         self.emit(BackendEvent::MessageUpserted {
                             chat_id,
                             message: updated,
@@ -611,6 +621,16 @@ impl BackendHandle for MockBackend {
                         msg.text = None;
                         msg.attachments.clear();
                         let updated = msg.clone();
+                        let is_latest = list
+                            .last()
+                            .is_some_and(|last| last.guid.eq_ignore_ascii_case(&target_guid));
+                        if is_latest
+                            && let Some(chat) = inner.chats.iter_mut().find(|c| c.id == chat_id)
+                        {
+                            chat.last_preview = preview_for_message(&updated);
+                            let chat_clone = chat.clone();
+                            self.emit(BackendEvent::GroupMetadataUpdated { chat: chat_clone });
+                        }
                         self.emit(BackendEvent::MessageUpserted {
                             chat_id,
                             message: updated,
@@ -1190,6 +1210,67 @@ impl BackendHandle for MockBackend {
                     self.emit(BackendEvent::FaceTimeCallUpdated(updated));
                 }
                 self.emit(BackendEvent::FaceTimeLinkCreated { url, chat_id });
+            }
+
+            BackendCommand::RetrySendMessage { chat_id, guid } => {
+                inner.next_seq += 1;
+                let wire_guid = format!("MOCK-WIRE-{:06}", inner.next_seq);
+                if let Some(list) = inner.messages.get_mut(&chat_id)
+                    && let Some(msg) = list
+                        .iter_mut()
+                        .find(|m| m.guid.eq_ignore_ascii_case(&guid))
+                {
+                    let old_guid = msg.guid.clone();
+                    msg.guid = wire_guid.clone();
+                    msg.delivery = DeliveryStatus::Delivered;
+                    let updated = msg.clone();
+                    self.emit(BackendEvent::MessageSendConfirmed {
+                        chat_id: chat_id.clone(),
+                        client_temp_guid: old_guid,
+                        wire_guid: wire_guid.clone(),
+                    });
+                    self.emit(BackendEvent::MessageDeliveryUpdated {
+                        chat_id: chat_id.clone(),
+                        guid: wire_guid,
+                        delivery: DeliveryStatus::Delivered,
+                        error: None,
+                        delivered_by: vec![chat_id.clone()],
+                        read_by: Vec::new(),
+                        played_by: Vec::new(),
+                    });
+                    self.emit(BackendEvent::MessageUpserted {
+                        chat_id,
+                        message: updated,
+                        is_new_incoming: false,
+                    });
+                }
+            }
+
+            BackendCommand::FetchLinkMetadata {
+                chat_id,
+                msg_guid,
+                url,
+            } => {
+                let site_name = url
+                    .strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"))
+                    .and_then(|s| s.split('/').next())
+                    .map(|h| h.strip_prefix("www.").unwrap_or(h).to_owned());
+                self.emit(BackendEvent::LinkMetadataResolved {
+                    chat_id,
+                    msg_guid,
+                    url: url.clone(),
+                    title: Some(format!("Preview: {url}")),
+                    summary: Some("Rich link metadata resolved in mock mode.".to_owned()),
+                    site_name,
+                    image_path: None,
+                });
+            }
+
+            BackendCommand::CheckSmsForwarding => {
+                self.emit(BackendEvent::SmsForwardingStatusUpdated(
+                    crate::protocol::SmsForwardingStatus::Available { relay_devices: 1 },
+                ));
             }
         }
     }
