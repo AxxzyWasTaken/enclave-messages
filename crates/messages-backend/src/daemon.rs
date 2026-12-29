@@ -6,6 +6,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -53,22 +55,559 @@ const PAUSE_READ_TIMEOUT: Duration = Duration::from_millis(5_000);
 const CTL_IO_TIMEOUT: Duration = Duration::from_millis(200);
 const CTL_SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const PAUSE_WAIT_SLICE: Duration = Duration::from_secs(2);
-/// Idle APNs socket read timeout while daemon is connected.
-/// Kept at 200ms so GUI `PAUSE` handoff completes in ~100ms average / <= 200ms worst-case
-/// without interrupting `poll_messages_with_signer` mid-batch via signals (zero EINTR message loss)
-/// and with negligible idle CPU (~5 wakeups/sec).
-const APNS_POLL_SLICE: Duration = Duration::from_millis(200);
+/// Fallback idle APNs socket read timeout used ONLY when no OS-pollable socket fd is
+/// available (e.g. non-Linux targets or if socket fd discovery falls back).
+/// On Linux, steady-state idle sleeps in kernel `poll(apns_fd, eventfd, boottime_timerfd)`
+/// for up to `KEEPALIVE_INTERVAL` (90s) with ~0 wakeups/sec and instant (< 1ms) wakeup on
+/// incoming APNs packets, GUI `PAUSE`/`RESUME`, or `SIGTERM`/`SIGINT`.
+const APNS_FALLBACK_POLL_SLICE: Duration = Duration::from_millis(200);
+/// Drain slice used immediately after `poll(2)` reports the APNs TCP socket readable so
+/// incoming messages deliver quickly (<= 35ms) while coalescing multi-packet bursts cleanly.
+const APNS_EVENT_DRAIN_SLICE: Duration = APNS_BURST_POLL_SLICE;
+const SESSION_LOCK_RETRY_INITIAL: Duration = Duration::from_millis(50);
 const STORE_FLUSH_DEBOUNCE: Duration = Duration::from_millis(500);
 const STORE_FLUSH_MAX_DELAY: Duration = Duration::from_secs(5);
 const UNCONFIGURED_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CTL_LINE_BYTES: usize = 256;
+#[cfg(target_os = "linux")]
+const APNS_COURIER_PORTS: [u16; 2] = [5223, 443];
 
 /// Global termination flag set by `SIGTERM` / `SIGINT` handlers in daemon mode.
 static GLOBAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+/// Async-signal-safe `eventfd` registered while `run_sync_daemon` is active so
+/// `SIGTERM` / `SIGINT` wakes `poll(2)` immediately without polling timeouts.
+#[cfg(target_os = "linux")]
+static GLOBAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 #[cfg(unix)]
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     GLOBAL_SHUTDOWN.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    {
+        let fd = GLOBAL_WAKE_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let one: u64 = 1;
+            let _ = unsafe {
+                libc::write(
+                    fd,
+                    (&one as *const u64).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct GlobalWakeFdGuard {
+    active: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl GlobalWakeFdGuard {
+    fn register(waker: &DaemonWaker, enabled: bool) -> Self {
+        if enabled {
+            GLOBAL_WAKE_FD.store(waker.raw_fd(), Ordering::Release);
+        }
+        Self { active: enabled }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GlobalWakeFdGuard {
+    fn drop(&mut self) {
+        if self.active {
+            GLOBAL_WAKE_FD.store(-1, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    Wake,
+    Timeout,
+    SocketReady,
+    SocketInvalid,
+}
+
+/// Event-driven wakeup primitive backed by Linux `eventfd(2)` (or a `Condvar` fallback on
+/// non-Linux targets) so the daemon sleeps at ~0 wakeups/sec while waking immediately on
+/// `PAUSE`/`RESUME` IPC commands and `SIGTERM`/`SIGINT`.
+#[cfg(target_os = "linux")]
+struct DaemonWaker {
+    fd: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl DaemonWaker {
+    fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd })
+    }
+
+    fn raw_fd(&self) -> libc::c_int {
+        self.fd
+    }
+
+    fn wake(&self) {
+        let one: u64 = 1;
+        loop {
+            let rc = unsafe {
+                libc::write(
+                    self.fd,
+                    (&one as *const u64).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if rc >= 0 {
+                return;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf: u64 = 0;
+        loop {
+            let rc = unsafe {
+                libc::read(
+                    self.fd,
+                    (&mut buf as *mut u64).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DaemonWaker {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::close(self.fd);
+        }
+    }
+}
+
+/// Monotonic-plus-suspend (`CLOCK_BOOTTIME`) timerfd owned by the daemon main loop so
+/// 90s keepalive / backoff deadlines advance across Linux S2R suspend and wake `poll(2)`
+/// immediately upon resume.
+#[cfg(target_os = "linux")]
+struct BoottimeTimer {
+    fd: Option<libc::c_int>,
+}
+
+#[cfg(target_os = "linux")]
+impl BoottimeTimer {
+    fn new() -> Self {
+        let fd = unsafe {
+            libc::timerfd_create(
+                libc::CLOCK_BOOTTIME,
+                libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+            )
+        };
+        Self {
+            fd: (fd >= 0).then_some(fd),
+        }
+    }
+
+    fn raw_fd(&self) -> Option<libc::c_int> {
+        self.fd
+    }
+
+    fn arm(&self, dur: Duration) -> bool {
+        let Some(fd) = self.fd else {
+            return false;
+        };
+        let clamped = dur.max(Duration::from_nanos(1));
+        let spec = libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: libc::timespec {
+                tv_sec: clamped.as_secs().min(i64::MAX as u64) as libc::time_t,
+                tv_nsec: clamped.subsec_nanos() as libc::c_long,
+            },
+        };
+        unsafe { libc::timerfd_settime(fd, 0, &spec, std::ptr::null_mut()) == 0 }
+    }
+
+    fn disarm(&self) {
+        let Some(fd) = self.fd else {
+            return;
+        };
+        let zero = libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+        };
+        unsafe {
+            let _ = libc::timerfd_settime(fd, 0, &zero, std::ptr::null_mut());
+        }
+    }
+
+    fn drain(&self) {
+        let Some(fd) = self.fd else {
+            return;
+        };
+        let mut expirations: u64 = 0;
+        loop {
+            let rc = unsafe {
+                libc::read(
+                    fd,
+                    (&mut expirations as *mut u64).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for BoottimeTimer {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn timeout_to_poll_ms(timeout: Duration) -> libc::c_int {
+    timeout
+        .as_millis()
+        .clamp(1, i32::MAX as u128) as libc::c_int
+}
+
+/// Block in kernel `poll(2)` until `socket_fd` (if any) becomes readable/closed, `waker`
+/// fires, or `timeout` elapses (tracked via `CLOCK_BOOTTIME` when `timer` is available).
+#[cfg(target_os = "linux")]
+fn wait_for_events(
+    waker: &DaemonWaker,
+    timer: &BoottimeTimer,
+    socket_fd: Option<libc::c_int>,
+    timeout: Duration,
+) -> WaitOutcome {
+    if timeout.is_zero() {
+        return WaitOutcome::Timeout;
+    }
+
+    let timer_armed = timer.arm(timeout);
+    let poll_timeout_ms = if timer_armed {
+        -1
+    } else {
+        timeout_to_poll_ms(timeout)
+    };
+
+    let mut pfds = [
+        libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        };
+        3
+    ];
+    let mut nfds: usize = 0;
+
+    let sock_idx = socket_fd.map(|fd| {
+        let idx = nfds;
+        pfds[idx] = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        nfds += 1;
+        idx
+    });
+
+    let wake_idx = nfds;
+    pfds[wake_idx] = libc::pollfd {
+        fd: waker.raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    nfds += 1;
+
+    let timer_idx = if timer_armed {
+        timer.raw_fd().map(|fd| {
+            let idx = nfds;
+            pfds[idx] = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+            idx
+        })
+    } else {
+        None
+    };
+
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, poll_timeout_ms) };
+    if timer_armed {
+        if let Some(tidx) = timer_idx {
+            if pfds[tidx].revents & libc::POLLIN != 0 {
+                timer.drain();
+            }
+        }
+        timer.disarm();
+    }
+
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            log::debug!("Daemon poll(2) returned error: {err}");
+        }
+        return WaitOutcome::Wake;
+    }
+    if rc == 0 {
+        return WaitOutcome::Timeout;
+    }
+
+    if let Some(sidx) = sock_idx {
+        if pfds[sidx].revents & libc::POLLNVAL != 0 {
+            return WaitOutcome::SocketInvalid;
+        }
+    }
+    if pfds[wake_idx].revents & libc::POLLIN != 0 {
+        waker.drain();
+        return WaitOutcome::Wake;
+    }
+    if let Some(sidx) = sock_idx {
+        if pfds[sidx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return WaitOutcome::SocketReady;
+        }
+    }
+    if let Some(tidx) = timer_idx {
+        if pfds[tidx].revents & libc::POLLIN != 0 {
+            return WaitOutcome::Timeout;
+        }
+    }
+    WaitOutcome::Wake
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TrackedSocket {
+    fd: libc::c_int,
+    ino: u64,
+    peer_port: u16,
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_connected_tcp_socket(fd: libc::c_int) -> Option<TrackedSocket> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+        return None;
+    }
+
+    let mut sock_type: libc::c_int = 0;
+    let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut sock_type as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut opt_len,
+        )
+    } != 0
+        || sock_type != libc::SOCK_STREAM
+    {
+        return None;
+    }
+
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if unsafe {
+        libc::getpeername(
+            fd,
+            (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr>(),
+            &mut addr_len,
+        )
+    } != 0
+    {
+        return None;
+    }
+
+    let peer_port = match storage.ss_family as libc::c_int {
+        libc::AF_INET => {
+            let sin = unsafe { &*((&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>()) };
+            u16::from_be(sin.sin_port)
+        }
+        libc::AF_INET6 => {
+            let sin6 = unsafe { &*((&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()) };
+            u16::from_be(sin6.sin6_port)
+        }
+        _ => return None,
+    };
+
+    Some(TrackedSocket {
+        fd,
+        ino: st.st_ino as u64,
+        peer_port,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn snapshot_connected_tcp_sockets() -> HashSet<TrackedSocket> {
+    let mut out = HashSet::new();
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(fd) = name.parse::<libc::c_int>() else {
+            continue;
+        };
+        if let Some(sock) = inspect_connected_tcp_socket(fd) {
+            out.insert(sock);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn discover_new_tcp_socket(
+    before: &HashSet<TrackedSocket>,
+    after: &HashSet<TrackedSocket>,
+    preferred_ports: &[u16],
+) -> Option<TrackedSocket> {
+    let new_socks: Vec<TrackedSocket> = after
+        .iter()
+        .copied()
+        .filter(|s| !before.contains(s))
+        .collect();
+    for &port in preferred_ports {
+        let matches: Vec<TrackedSocket> = new_socks
+            .iter()
+            .copied()
+            .filter(|s| s.peer_port == port)
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0]);
+        }
+        if matches.len() > 1 {
+            return None;
+        }
+    }
+    if new_socks.len() == 1 {
+        return Some(new_socks[0]);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn verify_socket_inode(sock: TrackedSocket) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::fstat(sock.fd, &mut st) } == 0;
+    ok && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK && (st.st_ino as u64) == sock.ino
+}
+
+#[cfg(not(target_os = "linux"))]
+struct DaemonWaker {
+    state: (Mutex<bool>, Condvar),
+}
+
+#[cfg(not(target_os = "linux"))]
+impl DaemonWaker {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            state: (Mutex::new(false), Condvar::new()),
+        })
+    }
+
+    fn wake(&self) {
+        let (lock, cvar) = &self.state;
+        let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *flag = true;
+        cvar.notify_all();
+    }
+
+    fn drain(&self) {
+        let (lock, _) = &self.state;
+        let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *flag = false;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct BoottimeTimer;
+
+#[cfg(not(target_os = "linux"))]
+impl BoottimeTimer {
+    fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_for_events(
+    waker: &DaemonWaker,
+    _timer: &BoottimeTimer,
+    _socket_fd: Option<i32>,
+    timeout: Duration,
+) -> WaitOutcome {
+    if timeout.is_zero() {
+        return WaitOutcome::Timeout;
+    }
+    let (lock, cvar) = &waker.state;
+    let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *flag {
+        *flag = false;
+        return WaitOutcome::Wake;
+    }
+    let (mut next, res) = cvar
+        .wait_timeout(flag, timeout)
+        .unwrap_or_else(|e| e.into_inner());
+    if *next {
+        *next = false;
+        WaitOutcome::Wake
+    } else if res.timed_out() {
+        WaitOutcome::Timeout
+    } else {
+        WaitOutcome::Wake
+    }
 }
 
 #[cfg(unix)]
@@ -356,6 +895,7 @@ struct DaemonShared {
 struct CtlSocketGuard {
     ctl_path: PathBuf,
     shared: Arc<(Mutex<DaemonShared>, Condvar)>,
+    waker: Arc<DaemonWaker>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -369,6 +909,7 @@ impl Drop for CtlSocketGuard {
             guard.connected = false;
             cvar.notify_all();
         }
+        self.waker.wake();
         // Unblock `UnixListener::accept()` cleanly.
         let _ = UnixStream::connect(&self.ctl_path);
         if let Some(handle) = self.thread.take() {
@@ -379,7 +920,11 @@ impl Drop for CtlSocketGuard {
 }
 
 #[cfg(unix)]
-fn handle_ctl_client(stream: &mut UnixStream, shared: &Arc<(Mutex<DaemonShared>, Condvar)>) {
+fn handle_ctl_client(
+    stream: &mut UnixStream,
+    shared: &Arc<(Mutex<DaemonShared>, Condvar)>,
+    waker: &DaemonWaker,
+) {
     let _ = stream.set_read_timeout(Some(CTL_SERVER_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CTL_SERVER_IO_TIMEOUT));
     let Ok(line) = read_line_bounded(stream, MAX_CTL_LINE_BYTES) else {
@@ -392,6 +937,7 @@ fn handle_ctl_client(stream: &mut UnixStream, shared: &Arc<(Mutex<DaemonShared>,
             if !guard.is_paused {
                 guard.pause_requested = true;
                 cvar.notify_all();
+                waker.wake();
                 let deadline = Instant::now() + PAUSE_READ_TIMEOUT;
                 while !guard.is_paused && !guard.shutdown {
                     let rem = deadline.saturating_duration_since(Instant::now());
@@ -422,6 +968,7 @@ fn handle_ctl_client(stream: &mut UnixStream, shared: &Arc<(Mutex<DaemonShared>,
             guard.pause_requested = false;
             cvar.notify_all();
             drop(guard);
+            waker.wake();
             let _ = stream.write_all(b"OK\n");
             let _ = stream.flush();
         }
@@ -459,6 +1006,9 @@ struct ActiveDaemonState {
     peer_cache_seeded_from_disk: bool,
     device_target_cache: HashMap<String, (Instant, Vec<DeviceTarget>)>,
     bundle: Option<CourierBundle>,
+    #[cfg(target_os = "linux")]
+    apns_socket: Option<TrackedSocket>,
+    apns_needs_drain: bool,
     apns_burst_until: Option<Instant>,
     apns_burst_quiet_polls: u8,
     store_dirty: bool,
@@ -475,7 +1025,7 @@ impl Drop for ActiveDaemonState {
     fn drop(&mut self) {
         self.drain_pending_before_drop(false, None);
         self.flush_now();
-        self.bundle = None;
+        self.clear_bundle();
         if let Some(ephemeral_dir) = self.ephemeral_store_dir.take() {
             let _ = std::fs::remove_dir_all(&ephemeral_dir);
         }
@@ -513,6 +1063,9 @@ impl ActiveDaemonState {
             peer_cache_seeded_from_disk: false,
             device_target_cache,
             bundle: None,
+            #[cfg(target_os = "linux")]
+            apns_socket: None,
+            apns_needs_drain: false,
             apns_burst_until: None,
             apns_burst_quiet_polls: APNS_BURST_QUIET_THRESHOLD,
             store_dirty: false,
@@ -589,9 +1142,30 @@ impl ActiveDaemonState {
         }
     }
 
+    fn clear_bundle(&mut self) {
+        self.bundle = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.apns_socket = None;
+        }
+        self.apns_needs_drain = false;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn valid_apns_socket(&mut self) -> Option<TrackedSocket> {
+        let sock = self.apns_socket?;
+        if verify_socket_inode(sock) {
+            Some(sock)
+        } else {
+            self.apns_socket = None;
+            None
+        }
+    }
+
     fn enter_apns_burst_mode(&mut self) {
         self.apns_burst_until = Some(Instant::now() + APNS_POST_CONNECT_BURST_WINDOW);
         self.apns_burst_quiet_polls = 0;
+        self.apns_needs_drain = true;
     }
 
     fn in_apns_burst_mode(&self) -> bool {
@@ -715,7 +1289,7 @@ impl ActiveDaemonState {
             return APNS_BURST_POLL_SLICE;
         }
         if !self.store_dirty {
-            return APNS_POLL_SLICE;
+            return APNS_FALLBACK_POLL_SLICE;
         }
         let rem_quiet = self
             .last_mutation_at
@@ -727,7 +1301,25 @@ impl ActiveDaemonState {
             .unwrap_or(Duration::ZERO);
         rem_quiet
             .min(rem_max)
-            .clamp(Duration::from_millis(10), APNS_POLL_SLICE)
+            .clamp(Duration::from_millis(10), APNS_FALLBACK_POLL_SLICE)
+    }
+
+    /// Next deadline for event-driven kernel `poll(2)` idle sleep:
+    /// bounded only by the APNs keepalive interval (90s) and any pending debounced store flush.
+    fn next_idle_wait(&self) -> Duration {
+        let keepalive_rem = KEEPALIVE_INTERVAL.saturating_sub(self.last_keepalive_at.elapsed());
+        if !self.store_dirty {
+            return keepalive_rem;
+        }
+        let rem_quiet = self
+            .last_mutation_at
+            .map(|t| STORE_FLUSH_DEBOUNCE.saturating_sub(t.elapsed()))
+            .unwrap_or(Duration::ZERO);
+        let rem_max = self
+            .first_dirty_at
+            .map(|t| STORE_FLUSH_MAX_DELAY.saturating_sub(t.elapsed()))
+            .unwrap_or(Duration::ZERO);
+        keepalive_rem.min(rem_quiet.min(rem_max))
     }
 
     fn attempt_connect(&mut self) -> bool {
@@ -744,8 +1336,12 @@ impl ActiveDaemonState {
             self.self_aliases.insert(norm);
         }
 
+        #[cfg(target_os = "linux")]
+        let pre_socks = snapshot_connected_tcp_sockets();
         match open_courier_bundle(&self.state_dir, &handle) {
             Ok((mut bundle, token_changed)) => {
+                #[cfg(target_os = "linux")]
+                let post_socks = snapshot_connected_tcp_sockets();
                 if token_changed {
                     log::warn!(
                         "Daemon observed APNs push token rotation on connect; open GUI or run imsg register to refresh IDS"
@@ -779,6 +1375,11 @@ impl ActiveDaemonState {
                         .poll_messages_with_signer(Duration::ZERO, &known_peers, None);
                 }
                 self.bundle = Some(bundle);
+                #[cfg(target_os = "linux")]
+                {
+                    self.apns_socket =
+                        discover_new_tcp_socket(&pre_socks, &post_socks, &APNS_COURIER_PORTS);
+                }
                 self.peer_cache_seeded_from_disk = seeded_from_disk;
                 self.device_target_cache.clear();
                 self.peer_targets_cache
@@ -788,6 +1389,19 @@ impl ActiveDaemonState {
                 self.last_keepalive_at = Instant::now();
                 self.wake_detector.reset();
                 self.enter_apns_burst_mode();
+                #[cfg(target_os = "linux")]
+                if let Some(sock) = self.apns_socket {
+                    log::info!(
+                        "Daemon connected to APNs courier for {handle} (event-driven poll fd={}, port={})",
+                        sock.fd,
+                        sock.peer_port
+                    );
+                } else {
+                    log::info!(
+                        "Daemon connected to APNs courier for {handle} (fallback bounded poll slice)"
+                    );
+                }
+                #[cfg(not(target_os = "linux"))]
                 log::info!("Daemon connected to APNs courier for {handle}");
                 true
             }
@@ -802,7 +1416,7 @@ impl ActiveDaemonState {
     fn schedule_backoff(&mut self, socket_alive: bool) {
         self.drain_pending_before_drop(socket_alive, socket_alive.then(|| Duration::from_secs(2)));
         self.flush_now();
-        self.bundle = None;
+        self.clear_bundle();
         self.peer_cache_seeded_from_disk = false;
         self.device_target_cache.clear();
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
@@ -825,20 +1439,29 @@ impl ActiveDaemonState {
             log::info!("GUI took lease before daemon APNs reconnect; dropping bundle");
             self.drain_pending_before_drop(false, None);
             self.flush_now();
-            self.bundle = None;
+            self.clear_bundle();
             self.peer_cache_seeded_from_disk = false;
             return false;
         }
         if let Some(bundle) = self.bundle.as_mut() {
+            #[cfg(target_os = "linux")]
+            let pre_socks = snapshot_connected_tcp_sockets();
             match bundle.messenger.reconnect(&mut bundle.lifecycle) {
                 Ok(token_changed) => {
+                    #[cfg(target_os = "linux")]
+                    let post_socks = snapshot_connected_tcp_sockets();
                     if is_gui_active(&self.state_dir) {
                         log::info!("GUI took lease during daemon APNs reconnect; draining cached peers and dropping bundle");
                         self.drain_pending_before_drop(false, None);
                         self.flush_now();
-                        self.bundle = None;
+                        self.clear_bundle();
                         self.peer_cache_seeded_from_disk = false;
                         return false;
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.apns_socket =
+                            discover_new_tcp_socket(&pre_socks, &post_socks, &APNS_COURIER_PORTS);
                     }
                     if token_changed {
                         self.device_target_cache.clear();
@@ -857,6 +1480,19 @@ impl ActiveDaemonState {
                     self.last_keepalive_at = Instant::now();
                     self.wake_detector.reset();
                     self.enter_apns_burst_mode();
+                    #[cfg(target_os = "linux")]
+                    if let Some(sock) = self.apns_socket {
+                        log::info!(
+                            "Daemon reconnected APNs courier in place (event-driven poll fd={}, port={})",
+                            sock.fd,
+                            sock.peer_port
+                        );
+                    } else {
+                        log::info!(
+                            "Daemon reconnected APNs courier in place (fallback bounded poll slice)"
+                        );
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     log::info!("Daemon reconnected APNs courier in place");
                     return true;
                 }
@@ -1306,7 +1942,7 @@ impl ActiveDaemonState {
             self.peer_cache_seeded_from_disk = false;
             self.drain_pending_before_drop(true, Some(Duration::from_secs(2)));
             self.flush_now();
-            self.bundle = None;
+            self.clear_bundle();
             self.next_reconnect_at = Some(Instant::now());
         }
 
@@ -1345,6 +1981,10 @@ fn run_sync_daemon_with_hooks(
     }
 
     let shared = Arc::new((Mutex::new(DaemonShared::default()), Condvar::new()));
+    let waker = Arc::new(DaemonWaker::new()?);
+    let boottime_timer = BoottimeTimer::new();
+    #[cfg(target_os = "linux")]
+    let _global_wake_guard = GlobalWakeFdGuard::register(&waker, check_global_signal);
 
     #[cfg(unix)]
     let _ctl_guard = {
@@ -1354,6 +1994,7 @@ fn run_sync_daemon_with_hooks(
         let listener = UnixListener::bind(&ctl_path)?;
         let _ = std::fs::set_permissions(&ctl_path, std::fs::Permissions::from_mode(0o600));
         let ctl_shared = shared.clone();
+        let ctl_waker = waker.clone();
         let ctl_stop = stop.clone();
         let thread = thread::Builder::new()
             .name("enclave-daemon-ctl".to_owned())
@@ -1370,7 +2011,7 @@ fn run_sync_daemon_with_hooks(
                         break;
                     }
                     match incoming {
-                        Ok(mut stream) => handle_ctl_client(&mut stream, &ctl_shared),
+                        Ok(mut stream) => handle_ctl_client(&mut stream, &ctl_shared, &ctl_waker),
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                         Err(err) => {
                             log::debug!("daemon.ctl accept error: {err}");
@@ -1381,6 +2022,7 @@ fn run_sync_daemon_with_hooks(
         CtlSocketGuard {
             ctl_path,
             shared: shared.clone(),
+            waker: waker.clone(),
             thread: Some(thread),
         }
     };
@@ -1398,6 +2040,7 @@ fn run_sync_daemon_with_hooks(
     // Declare `session_lock` BEFORE `active` so reverse-order Drop (including panic unwind)
     // ALWAYS flushes and drops `active` BEFORE releasing `session.lock`.
     let mut session_lock: Option<File> = None;
+    let mut session_lock_retry = SESSION_LOCK_RETRY_INITIAL;
     let mut active: Option<ActiveDaemonState> = None;
     let mut last_unconfigured_check = Instant::now() - UNCONFIGURED_RECHECK_INTERVAL;
 
@@ -1418,7 +2061,7 @@ fn run_sync_daemon_with_hooks(
                 // re-dump & SHA-256 hash `messenger_state` (on transient save failure, retain
                 // `bundle` so `Drop::drop` gets one last retry).
                 if !state.store_dirty && !state.messenger_state_dirty {
-                    state.bundle = None;
+                    state.clear_bundle();
                 }
                 // Drop LocalStore and ContactsStore from RAM while GUI owns the session.
                 drop(state);
@@ -1427,6 +2070,7 @@ fn run_sync_daemon_with_hooks(
                 flock_unlock(&sf);
                 drop(sf);
             }
+            session_lock_retry = SESSION_LOCK_RETRY_INITIAL;
             if let Some(hook) = &state_loaded_hook {
                 hook.store(false, Ordering::Release);
             }
@@ -1442,22 +2086,25 @@ fn run_sync_daemon_with_hooks(
 
             log::info!("Daemon paused while GUI is active (APNs closed, state dropped from RAM)");
 
-            // Zero-CPU paused wait loop until GUI releases `gui_active.lock` or shutdown arrives.
+            // Event-driven paused wait loop until GUI releases `gui_active.lock` (instant via
+            // `RESUME` over `daemon.ctl`, or bounded `PAUSE_WAIT_SLICE` fallback after GUI crash)
+            // or shutdown arrives.
             loop {
+                waker.drain();
                 if should_stop() {
                     break;
                 }
-                let (lock, cvar) = &*shared;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !guard.pause_requested && !is_gui_active(&state_dir) {
-                    guard.is_paused = false;
-                    cvar.notify_all();
-                    log::info!("GUI released lease; daemon resuming background sync");
-                    break;
+                {
+                    let (lock, cvar) = &*shared;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.pause_requested && !is_gui_active(&state_dir) {
+                        guard.is_paused = false;
+                        cvar.notify_all();
+                        log::info!("GUI released lease; daemon resuming background sync");
+                        break;
+                    }
                 }
-                let _ = cvar
-                    .wait_timeout(guard, PAUSE_WAIT_SLICE)
-                    .unwrap_or_else(|e| e.into_inner());
+                let _ = wait_for_events(&waker, &boottime_timer, None, PAUSE_WAIT_SLICE);
             }
 
             // Force immediate credential/state check after GUI closes (user may have finished setup).
@@ -1478,14 +2125,22 @@ fn run_sync_daemon_with_hooks(
             match acquired {
                 Some(sf) => {
                     session_lock = Some(sf);
+                    session_lock_retry = SESSION_LOCK_RETRY_INITIAL;
                 }
                 None => {
-                    let (lock, cvar) = &*shared;
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if !guard.pause_requested && !should_stop() {
-                        let _ = cvar
-                            .wait_timeout(guard, Duration::from_millis(200))
-                            .unwrap_or_else(|e| e.into_inner());
+                    waker.drain();
+                    let pause_now = shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pause_requested;
+                    if !pause_now && !should_stop() {
+                        let outcome =
+                            wait_for_events(&waker, &boottime_timer, None, session_lock_retry);
+                        session_lock_retry = match outcome {
+                            WaitOutcome::Wake => SESSION_LOCK_RETRY_INITIAL,
+                            _ => (session_lock_retry * 2).min(PAUSE_WAIT_SLICE),
+                        };
                     }
                     continue;
                 }
@@ -1516,15 +2171,17 @@ fn run_sync_daemon_with_hooks(
                         continue;
                     }
                 }
-                let (lock, cvar) = &*shared;
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !guard.pause_requested && !should_stop() {
+                waker.drain();
+                let pause_now = shared
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pause_requested;
+                if !pause_now && !should_stop() {
                     let wait = UNCONFIGURED_RECHECK_INTERVAL
                         .saturating_sub(last_unconfigured_check.elapsed())
-                        .clamp(Duration::from_millis(50), PAUSE_WAIT_SLICE);
-                    let _ = cvar
-                        .wait_timeout(guard, wait)
-                        .unwrap_or_else(|e| e.into_inner());
+                        .max(Duration::from_millis(50));
+                    let _ = wait_for_events(&waker, &boottime_timer, None, wait);
                 }
                 continue;
             }
@@ -1532,12 +2189,14 @@ fn run_sync_daemon_with_hooks(
             if let Some(at) = state.next_reconnect_at {
                 let rem = at.saturating_duration_since(Instant::now());
                 if !rem.is_zero() {
-                    let (lock, cvar) = &*shared;
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if !guard.pause_requested && !should_stop() {
-                        let _ = cvar
-                            .wait_timeout(guard, rem.min(PAUSE_WAIT_SLICE))
-                            .unwrap_or_else(|e| e.into_inner());
+                    waker.drain();
+                    let pause_now = shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pause_requested;
+                    if !pause_now && !should_stop() {
+                        let _ = wait_for_events(&waker, &boottime_timer, None, rem);
                     }
                     continue;
                 }
@@ -1584,7 +2243,58 @@ fn run_sync_daemon_with_hooks(
             state.last_keepalive_at = Instant::now();
         }
 
-        let poll_slice = state.next_poll_slice();
+        // Event-driven idle wait: once post-connect / post-message burst draining has
+        // finished and both `pending_notifications` and rustls plaintext buffers are empty,
+        // sleep in kernel `poll(apns_fd, eventfd, boottime_timerfd)` with ~0 wakeups/sec
+        // until an APNs packet arrives, a GUI PAUSE/RESUME or SIGTERM/SIGINT wakes us, a
+        // debounced store flush becomes due, or the 90s keepalive/S2R deadline expires.
+        let mut woke_from_socket_ready = false;
+        #[cfg(target_os = "linux")]
+        {
+            let pending_count = state
+                .bundle
+                .as_ref()
+                .map_or(0, |b| b.messenger.pending_notification_count());
+            if !state.in_apns_burst_mode() && !state.apns_needs_drain && pending_count == 0 {
+                if let Some(sock) = state.valid_apns_socket() {
+                    waker.drain();
+                    let pause_now = shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pause_requested;
+                    if should_stop() || pause_now || is_gui_active(&state_dir) {
+                        continue;
+                    }
+                    let idle_wait = state.next_idle_wait();
+                    if idle_wait.is_zero() {
+                        continue;
+                    }
+                    match wait_for_events(&waker, &boottime_timer, Some(sock.fd), idle_wait) {
+                        WaitOutcome::Wake | WaitOutcome::Timeout => {
+                            continue;
+                        }
+                        WaitOutcome::SocketReady => {
+                            woke_from_socket_ready = true;
+                        }
+                        WaitOutcome::SocketInvalid => {
+                            log::warn!(
+                                "Daemon APNs tracked socket fd={} became invalid; falling back to bounded poll slice",
+                                sock.fd
+                            );
+                            state.apns_socket = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        let poll_slice = if woke_from_socket_ready {
+            APNS_EVENT_DRAIN_SLICE
+        } else {
+            state.next_poll_slice()
+        };
+        let poll_started = Instant::now();
         let poll_res = {
             let Some(bundle) = state.bundle.as_mut() else {
                 continue;
@@ -1598,11 +2308,13 @@ fn run_sync_daemon_with_hooks(
                 .messenger
                 .poll_messages_with_signer(poll_slice, &known, Some(&signer))
         };
+        let poll_elapsed = poll_started.elapsed();
 
         match poll_res {
             Ok(events) => {
                 if !events.is_empty() {
                     state.apns_burst_quiet_polls = 0;
+                    state.apns_needs_drain = true;
                     let shared_for_pause = &shared;
                     let new_msgs = state.process_events_with_pause_check(events, || {
                         shared_for_pause
@@ -1615,8 +2327,20 @@ fn run_sync_daemon_with_hooks(
                         let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                         guard.msgs_received = guard.msgs_received.saturating_add(new_msgs);
                     }
-                } else if state.apns_burst_quiet_polls < APNS_BURST_QUIET_THRESHOLD {
-                    state.apns_burst_quiet_polls = state.apns_burst_quiet_polls.saturating_add(1);
+                } else {
+                    let has_pending = state
+                        .bundle
+                        .as_ref()
+                        .is_some_and(|b| b.messenger.pending_notification_count() > 0);
+                    // If a non-notification frame consumed the full slice right at the deadline,
+                    // drain once more before returning to kernel poll(2) sleep so no coalesced
+                    // TLS plaintext packet can remain buffered inside rustls.
+                    state.apns_needs_drain =
+                        has_pending || poll_elapsed > poll_slice + Duration::from_millis(10);
+                    if state.apns_burst_quiet_polls < APNS_BURST_QUIET_THRESHOLD {
+                        state.apns_burst_quiet_polls =
+                            state.apns_burst_quiet_polls.saturating_add(1);
+                    }
                     if state.apns_burst_quiet_polls >= APNS_BURST_QUIET_THRESHOLD
                         && state
                             .apns_burst_until
@@ -1642,7 +2366,7 @@ fn run_sync_daemon_with_hooks(
                     state.drain_pending_before_drop(false, None);
                     state.flush_now();
                     if !state.store_dirty && !state.messenger_state_dirty {
-                        state.bundle = None;
+                        state.clear_bundle();
                     }
                     state.peer_cache_seeded_from_disk = false;
                     shared
@@ -1662,8 +2386,10 @@ fn run_sync_daemon_with_hooks(
             }
             Err(e) => {
                 log::warn!("Daemon APNs decode error (staying connected): {e}");
-                // Flush any PQ3/EC ratchet steps committed on earlier packets before the error.
+                // Flush any PQ3/EC ratchet steps committed on earlier packets before the error,
+                // and drain once more before returning to kernel poll sleep.
                 state.flush_messenger_state_now();
+                state.apns_needs_drain = true;
             }
         }
     }
@@ -1672,7 +2398,7 @@ fn run_sync_daemon_with_hooks(
         state.drain_pending_before_drop(false, None);
         state.flush_now();
         if !state.store_dirty && !state.messenger_state_dirty {
-            state.bundle = None;
+            state.clear_bundle();
         }
         drop(state);
     }
@@ -2188,13 +2914,21 @@ mod tests {
     fn daemon_to_gui_handoff_latency_burst_slice_and_pause_abort() {
         let dir = temp_state_dir("handoff-latency");
 
-        // 1. Verify APNs poll slice bounds: 200ms max idle (5x faster than legacy 1s),
-        //    35ms in post-connect burst mode.
-        assert_eq!(APNS_POLL_SLICE, Duration::from_millis(200));
+        // 1. Verify APNs poll slice & event-driven idle wait bounds:
+        //    - Event-driven idle wait sleeps up to KEEPALIVE_INTERVAL (90s) when store is clean
+        //      and bounds tightly to STORE_FLUSH_DEBOUNCE (500ms) when dirty.
+        //    - Fallback slice (non-Linux / no tracked fd) stays at 200ms, burst drain at 35ms.
+        assert_eq!(APNS_FALLBACK_POLL_SLICE, Duration::from_millis(200));
+        assert_eq!(APNS_EVENT_DRAIN_SLICE, APNS_BURST_POLL_SLICE);
         let mut state = ActiveDaemonState::load(&dir);
         state.self_handle = Some("mailto:me@example.com".to_owned());
         state.self_aliases.insert("mailto:me@example.com".to_owned());
-        assert_eq!(state.next_poll_slice(), APNS_POLL_SLICE);
+        assert_eq!(state.next_poll_slice(), APNS_FALLBACK_POLL_SLICE);
+        let clean_wait = state.next_idle_wait();
+        assert!(
+            clean_wait > Duration::from_secs(60) && clean_wait <= KEEPALIVE_INTERVAL,
+            "clean idle wait should sleep up to KEEPALIVE_INTERVAL (got {clean_wait:?})"
+        );
         state.enter_apns_burst_mode();
         assert_eq!(state.next_poll_slice(), APNS_BURST_POLL_SLICE);
 
@@ -2358,6 +3092,129 @@ mod tests {
         assert!(
             acquired.load(Ordering::Acquire),
             "GuiLeaseGuard::acquire must proceed immediately once session.lock is released"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn event_driven_wait_wakes_immediately_on_socket_or_command_without_polling() {
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        // 1. Verify `/proc/self/fd` socket discovery uniquely identifies the newly opened TCP fd.
+        let before = snapshot_connected_tcp_sockets();
+        let client = TcpStream::connect(addr).expect("connect loopback");
+        let (mut server, _) = listener.accept().expect("accept loopback");
+        let after = snapshot_connected_tcp_sockets();
+        let discovered = discover_new_tcp_socket(&before, &after, &[addr.port()])
+            .expect("should uniquely discover newly connected loopback client socket");
+        assert_eq!(discovered.fd, client.as_raw_fd());
+        assert_eq!(discovered.peer_port, addr.port());
+        assert!(verify_socket_inode(discovered));
+
+        let waker = Arc::new(DaemonWaker::new().expect("create eventfd waker"));
+        let timer = BoottimeTimer::new();
+
+        // 2. Command/shutdown wakeup interrupts a 5-second idle poll immediately (<< 200ms).
+        let waker_bg = waker.clone();
+        let wake_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            waker_bg.wake();
+        });
+        let t0 = Instant::now();
+        let out = wait_for_events(
+            &waker,
+            &timer,
+            Some(discovered.fd),
+            Duration::from_secs(5),
+        );
+        let elapsed = t0.elapsed();
+        wake_thread.join().unwrap();
+        assert_eq!(out, WaitOutcome::Wake);
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "command/shutdown wakeup took {elapsed:?} (expected immediate << 200ms)"
+        );
+
+        // 3. Pre-signaled waker never loses a wakeup (level-triggered eventfd).
+        waker.wake();
+        let t_pre = Instant::now();
+        let out_pre = wait_for_events(
+            &waker,
+            &timer,
+            Some(discovered.fd),
+            Duration::from_secs(5),
+        );
+        assert_eq!(out_pre, WaitOutcome::Wake);
+        assert!(
+            t_pre.elapsed() < Duration::from_millis(50),
+            "pre-signaled wakeup must return immediately"
+        );
+
+        // 4. Incoming TCP data on the APNs socket wakes a 5-second idle poll immediately.
+        let send_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            server.write_all(b"\x0a").expect("write byte to peer");
+            server.flush().unwrap();
+            server
+        });
+        let t_sock = Instant::now();
+        let out_sock = wait_for_events(
+            &waker,
+            &timer,
+            Some(discovered.fd),
+            Duration::from_secs(5),
+        );
+        let sock_elapsed = t_sock.elapsed();
+        let server = send_thread.join().unwrap();
+        assert_eq!(out_sock, WaitOutcome::SocketReady);
+        assert!(
+            sock_elapsed < Duration::from_millis(150),
+            "incoming socket byte wakeup took {sock_elapsed:?} (expected immediate << 200ms)"
+        );
+
+        // Drain the byte and verify clean deadline timeout (no busy-spin when idle).
+        let mut byte = [0u8; 1];
+        std::io::Read::read_exact(&mut (&client), &mut byte).unwrap();
+        assert_eq!(byte[0], 0x0a);
+
+        let t_to = Instant::now();
+        let out_to = wait_for_events(
+            &waker,
+            &timer,
+            Some(discovered.fd),
+            Duration::from_millis(60),
+        );
+        let to_elapsed = t_to.elapsed();
+        assert_eq!(out_to, WaitOutcome::Timeout);
+        assert!(
+            to_elapsed >= Duration::from_millis(45) && to_elapsed < Duration::from_millis(250),
+            "idle timeout returned at {to_elapsed:?} (expected ~60ms)"
+        );
+
+        // 5. Closing the socket invalidates the tracked inode cleanly.
+        drop(server);
+        drop(client);
+        assert!(!verify_socket_inode(discovered));
+    }
+
+    #[test]
+    fn dirty_store_bounds_event_driven_idle_wait_to_debounce_window() {
+        let dir = temp_state_dir("idle-wait-dirty");
+        let mut state = ActiveDaemonState::load(&dir);
+        let clean = state.next_idle_wait();
+        assert!(clean > Duration::from_secs(60) && clean <= KEEPALIVE_INTERVAL);
+
+        state.mark_dirty();
+        let dirty = state.next_idle_wait();
+        assert!(
+            dirty <= STORE_FLUSH_DEBOUNCE,
+            "dirty store must bound idle wait to <= {STORE_FLUSH_DEBOUNCE:?}, got {dirty:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
