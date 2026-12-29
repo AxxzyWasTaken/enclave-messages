@@ -205,21 +205,6 @@ pub fn paint_lightbox(
     }
 
     let bar = ui.available();
-    let title_str = truncate_chars(filename, 28);
-    let title_l = ui.layout_text(&title_str, &TextStyle::new(13.5).weight(Weight::Semibold));
-    let dims_str = if let Some(entry) = texture_entry {
-        format!("{}×{} · {}%", entry.width, entry.height, (lightbox.zoom * 100.0).round() as u32)
-    } else {
-        format!("{}%", (lightbox.zoom * 100.0).round() as u32)
-    };
-    let dims_l = ui.layout_text(&dims_str, &TextStyle::new(11.0).weight(Weight::Medium));
-
-    ui.painter().text(vec2(bar.min.x + 2.0, bar.min.y + 1.0), &title_l, Color::WHITE);
-    ui.painter().text(
-        vec2(bar.min.x + 2.0, bar.min.y + 18.0),
-        &dims_l,
-        Color::white(0.76),
-    );
 
     // Right-aligned toolbar controls: [ - ] [ + ] [ Save As… ] [ × ]
     let close_r = Rect::from_min_size(
@@ -241,6 +226,38 @@ pub fn paint_lightbox(
         vec2(plus_r.min.x - 6.0 - 28.0, bar.center().y - 14.0),
         Vec2::splat(28.0),
     );
+
+    let text_max_w = (minus_r.min.x - bar.min.x - 10.0).max(0.0);
+    if text_max_w > 12.0 {
+        let max_title_chars = ((text_max_w / 7.5).floor() as usize).clamp(4, 28);
+        let title_str = truncate_chars(filename, max_title_chars);
+        let title_l = ui.layout_text(&title_str, &TextStyle::new(13.5).weight(Weight::Semibold));
+        let dims_str = if let Some(entry) = texture_entry {
+            format!(
+                "{}×{} · {}%",
+                entry.width,
+                entry.height,
+                (lightbox.zoom * 100.0).round() as u32
+            )
+        } else {
+            format!("{}%", (lightbox.zoom * 100.0).round() as u32)
+        };
+        let dims_l = ui.layout_text(&dims_str, &TextStyle::new(11.0).weight(Weight::Medium));
+
+        let old_clip = ui.clip;
+        ui.clip = old_clip.intersect(Rect::from_min_size(
+            bar.min,
+            vec2(text_max_w, bar.height()),
+        ));
+        ui.painter()
+            .text(vec2(bar.min.x + 2.0, bar.min.y + 1.0), &title_l, Color::WHITE);
+        ui.painter().text(
+            vec2(bar.min.x + 2.0, bar.min.y + 18.0),
+            &dims_l,
+            Color::white(0.76),
+        );
+        ui.clip = old_clip;
+    }
 
     // Zoom Out (-)
     let m_resp = ui.interact(id.with("zoom_out"), minus_r, Sense::Click);

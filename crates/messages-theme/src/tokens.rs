@@ -34,9 +34,9 @@ fn tahoe_tokens(dark: bool) -> ThemeTokens {
             imessage_blue_solid: Color::hex(0x007AFF),
             imessage_grad_top: Color::hex(0x2898FF),
             imessage_grad_bottom: Color::hex(0x006CE6),
-            sms_green_solid: Color::hex(0x34C759),
-            sms_green_grad_top: Color::hex(0x46DA6B),
-            sms_green_grad_bottom: Color::hex(0x24B54A),
+            sms_green_solid: Color::hex(0x187D3E),
+            sms_green_grad_top: Color::hex(0x1B8443),
+            sms_green_grad_bottom: Color::hex(0x146B34),
             outgoing_text_primary: Color::WHITE,
             outgoing_text_secondary: Color::rgba(1.0, 1.0, 1.0, 0.80),
             incoming_bubble_fill: Color::hex(0xE8E8ED),
@@ -96,9 +96,9 @@ fn tahoe_tokens(dark: bool) -> ThemeTokens {
             imessage_blue_solid: Color::hex(0x0A84FF),
             imessage_grad_top: Color::hex(0x2E9BFF),
             imessage_grad_bottom: Color::hex(0x006DF0),
-            sms_green_solid: Color::hex(0x30D158),
-            sms_green_grad_top: Color::hex(0x42DE6B),
-            sms_green_grad_bottom: Color::hex(0x22B84A),
+            sms_green_solid: Color::hex(0x198040),
+            sms_green_grad_top: Color::hex(0x1C8644),
+            sms_green_grad_bottom: Color::hex(0x156E36),
             outgoing_text_primary: Color::WHITE,
             outgoing_text_secondary: Color::rgba(1.0, 1.0, 1.0, 0.82),
             incoming_bubble_fill: Color::hex(0x26262A),
@@ -150,7 +150,7 @@ fn tahoe_tokens(dark: bool) -> ThemeTokens {
 fn native_flat_tokens(dark: bool) -> ThemeTokens {
     if !dark {
         let accent = Color::hex(0x1E78C8);
-        let sms_green = Color::hex(0x218C4A);
+        let sms_green = Color::hex(0x177A3D);
         ThemeTokens {
             dark: false,
             style: VisualStyle::NativeFlat,
@@ -175,7 +175,7 @@ fn native_flat_tokens(dark: bool) -> ThemeTokens {
             incoming_bubble_stroke: Color::hex(0xD2D8DE),
             incoming_text_primary: Color::hex(0x232629),
             incoming_text_secondary: Color::hex(0x5C646C),
-            text_tertiary: Color::hex(0x7F8C8D),
+            text_tertiary: Color::hex(0x596369),
             unread_dot: Color::hex(0x2980B9),
             sidebar_row_selected: Color::hex(0x2980B9),
             sidebar_row_hover: Color::rgba(41.0 / 255.0, 128.0 / 255.0, 185.0 / 255.0, 0.11),
@@ -187,7 +187,7 @@ fn native_flat_tokens(dark: bool) -> ThemeTokens {
             tapback_heart_accent: Color::hex(0xDA4453),
             pq3_verified_pill_bg: Color::rgba(39.0 / 255.0, 174.0 / 255.0, 96.0 / 255.0, 0.14),
             pq3_verified_pill_fg: Color::hex(0x1E8449),
-            status_warning: Color::hex(0xD68910),
+            status_warning: Color::hex(0x945700),
             destructive_red: Color::hex(0xDA4453),
             edited_link: accent,
             unsent_ghost_border: Color::hex(0xBDC3C7),
@@ -214,7 +214,7 @@ fn native_flat_tokens(dark: bool) -> ThemeTokens {
         }
     } else {
         let accent = Color::hex(0x2980B9);
-        let sms_green = Color::hex(0x27AE60);
+        let sms_green = Color::hex(0x1A8242);
         ThemeTokens {
             dark: true,
             style: VisualStyle::NativeFlat,
@@ -568,5 +568,66 @@ pub fn glass_presets_for(
         compose_capsule,
         tapback_bar,
         modal_sheet,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(c: Color) -> f32 {
+        fn lin(ch: f32) -> f32 {
+            if ch <= 0.03928 {
+                ch / 12.92
+            } else {
+                ((ch + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn sms_bubbles_and_flat_light_text_meet_wcag_aa() {
+        for style in [VisualStyle::TahoeGlass, VisualStyle::NativeFlat] {
+            for dark in [false, true] {
+                let t = tokens_for(dark, style);
+                for (name, bg) in [
+                    ("sms_green_solid", t.sms_green_solid),
+                    ("sms_green_grad_top", t.sms_green_grad_top),
+                    ("sms_green_grad_bottom", t.sms_green_grad_bottom),
+                ] {
+                    let ratio = contrast_ratio(t.outgoing_text_primary, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{style:?} dark={dark} {name} contrast {ratio:.2}:1 < 4.5:1"
+                    );
+                }
+            }
+        }
+
+        let flat_light = tokens_for(false, VisualStyle::NativeFlat);
+        assert!(
+            contrast_ratio(flat_light.status_warning, flat_light.canvas_backdrop) >= 4.5,
+            "NativeFlat light status_warning must meet WCAG AA"
+        );
+        assert!(
+            contrast_ratio(flat_light.status_warning, flat_light.sidebar_glass_tint) >= 4.5,
+            "NativeFlat light status_warning on sidebar must meet WCAG AA"
+        );
+        assert!(
+            contrast_ratio(flat_light.text_tertiary, flat_light.canvas_backdrop) >= 4.5,
+            "NativeFlat light text_tertiary must meet WCAG AA"
+        );
+        assert!(
+            contrast_ratio(flat_light.text_tertiary, flat_light.sidebar_glass_tint) >= 4.5,
+            "NativeFlat light text_tertiary on sidebar must meet WCAG AA"
+        );
     }
 }

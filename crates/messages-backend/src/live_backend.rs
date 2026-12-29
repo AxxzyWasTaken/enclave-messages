@@ -105,9 +105,14 @@ use crate::facetime_bridge::{
 };
 use crate::link_preview::{ResolvedLinkMetadata, fetch_link_metadata_safe};
 use crate::net_watch::{
-    APNS_COURIER_PORTS, BoottimeTimer, EventFdWaker, NetlinkRouteMonitor, TrackedSocket,
-    boottime_suspend_offset, discover_new_tcp_socket, poll_wait_fds, snapshot_tcp_socket_inodes,
+    BoottimeTimer, EventFdWaker, NetlinkRouteMonitor, TrackedSocket, boottime_suspend_offset,
+    poll_wait_fds,
 };
+
+const MAX_MMS_RELAY_BYTES: usize = 5 * 1024 * 1024;
+const MAX_MMS_RELAY_PARTS: usize = 16;
+const MAX_ATTEMPTED_LINK_FETCHES: usize = 512;
+const DISCONNECTED_NETLINK_RETRY_DEBOUNCE: Duration = Duration::from_millis(750);
 
 pub(crate) const MSG_ZONE: &str = "messageManateeZone";
 const ATTACHMENTS_DIRNAME: &str = "attachments";
@@ -1041,11 +1046,16 @@ struct BackendWorker {
     link_preview_path_cache: HashMap<String, Option<PathBuf>>,
     in_flight_link_fetches: HashSet<String>,
     attempted_link_fetches: HashSet<String>,
+    attempted_link_fetch_order: VecDeque<String>,
     /// Per-message normalized `(read_timestamp_ns, played_timestamp_ns)` captured from live receipts.
     msg_receipt_timestamps: HashMap<String, (Option<u64>, Option<u64>)>,
     /// Persisted failed outgoing sends (`failed_sends.json`) with honest reasons + retry payloads.
     failed_sends: FailedSendsStore,
     failed_sends_dirty: bool,
+    /// In-flight SMS/MMS relay retry payloads kept until verified iPhone `SendConfirmed` (`status=0`)
+    /// so temporary voice/attachment retry artifacts survive async cellular failures.
+    pending_sms_retry_payloads: HashMap<String, FailedRetryPayload>,
+    last_disconnected_netlink_retry_at: Option<Instant>,
     sms_forwarding_status: SmsForwardingStatus,
     sms_relay_sm: SmsRelayStateMachine,
     sms_relay_targets: Vec<DeviceTarget>,
@@ -1253,9 +1263,12 @@ impl BackendWorker {
             link_preview_path_cache: HashMap::new(),
             in_flight_link_fetches: HashSet::new(),
             attempted_link_fetches: HashSet::new(),
+            attempted_link_fetch_order: VecDeque::new(),
             msg_receipt_timestamps: HashMap::new(),
             failed_sends,
             failed_sends_dirty: false,
+            pending_sms_retry_payloads: HashMap::new(),
+            last_disconnected_netlink_retry_at: None,
             sms_forwarding_status: SmsForwardingStatus::Unknown,
             sms_relay_sm: SmsRelayStateMachine::new(),
             sms_relay_targets: Vec::new(),
@@ -1678,8 +1691,6 @@ impl BackendWorker {
             Duration::from_millis(5)
         } else if self.in_apns_burst_mode() {
             APNS_BURST_POLL_SLICE
-        } else if self.facetime.has_active_or_incoming_call() {
-            Duration::from_millis(50)
         } else if self.cloudkit_sync_running && self.window_focused {
             APNS_CLOUDKIT_ACTIVE_POLL_SLICE
         } else if self.user_typing || self.last_cmd_at.elapsed() < Duration::from_secs(2) {
@@ -1715,16 +1726,23 @@ impl BackendWorker {
         self.shutdown_media_worker();
     }
 
-    fn harden_new_apns_socket(&mut self, before_inodes: &HashSet<u64>) {
+    #[cfg(target_os = "linux")]
+    fn harden_new_apns_socket(&mut self, apns_fd: std::os::unix::io::RawFd) {
         self.apns_socket = None;
-        if let Some(sock) = discover_new_tcp_socket(before_inodes, &APNS_COURIER_PORTS) {
+        if let Some(sock) = TrackedSocket::from_raw_fd(apns_fd) {
             if let Err(err) = sock.configure_apns_tcp_keepalive() {
                 log::debug!("Failed setting APNs TCP keepalive/user-timeout options: {err}");
             }
             self.apns_socket = Some(sock);
         } else {
-            log::debug!("APNs TCP socket fd not discovered; falling back to timed courier polls");
+            log::debug!("APNs TCP socket inode unavailable for fd={apns_fd}; falling back to timed courier polls");
         }
+        self.last_socket_health_check_at = Instant::now();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn harden_new_apns_socket(&mut self, _apns_fd: i32) {
+        self.apns_socket = None;
         self.last_socket_health_check_at = Instant::now();
     }
 
@@ -1948,11 +1966,33 @@ impl BackendWorker {
                                         if let Some(monitor) = &self.net_monitor {
                                             let change = monitor.drain_changes();
                                             if change.changed {
-                                                log::info!(
-                                                    "Network change ({change:?}) while disconnected; retrying APNs immediately"
-                                                );
-                                                self.next_reconnect_at = None;
-                                                self.reconnect_attempt = 0;
+                                                let now = Instant::now();
+                                                let debounced = self
+                                                    .last_disconnected_netlink_retry_at
+                                                    .is_some_and(|last| {
+                                                        now.saturating_duration_since(last)
+                                                            < DISCONNECTED_NETLINK_RETRY_DEBOUNCE
+                                                    });
+                                                if debounced {
+                                                    let retry_at = now
+                                                        + DISCONNECTED_NETLINK_RETRY_DEBOUNCE;
+                                                    if self
+                                                        .next_reconnect_at
+                                                        .is_none_or(|cur| retry_at < cur)
+                                                    {
+                                                        self.next_reconnect_at = Some(retry_at);
+                                                    }
+                                                } else {
+                                                    log::info!(
+                                                        "Network change ({change:?}) while disconnected; scheduling APNs retry"
+                                                    );
+                                                    self.last_disconnected_netlink_retry_at =
+                                                        Some(now);
+                                                    self.next_reconnect_at = Some(
+                                                        now + DISCONNECTED_NETLINK_RETRY_DEBOUNCE,
+                                                    );
+                                                    self.reconnect_attempt = 0;
+                                                }
                                             }
                                         }
                                     }
@@ -2162,9 +2202,15 @@ impl BackendWorker {
             if !self.in_apns_burst_mode()
                 && !self.apns_needs_drain
                 && !has_buffered_apns
-                && !self.facetime.has_active_or_incoming_call()
-                && let (Some(sock), Some(worker_waker)) = (&self.apns_socket, &self.worker_waker)
+                && let (Some(sock), Some(worker_waker)) = (self.apns_socket, &self.worker_waker)
             {
+                if !sock.is_same_socket() {
+                    log::warn!("Tracked APNs TCP socket fd was closed or replaced before poll; reconnecting");
+                    self.apns_socket = None;
+                    self.had_transport_drop = true;
+                    self.handle_transport_drop("APNs TCP socket fd closed or replaced");
+                    continue;
+                }
                 let wait_dur = self.next_idle_wait_duration();
                 if let Some(timer) = &self.boottime_timer {
                     let _ = timer.arm(Some(wait_dur));
@@ -2293,10 +2339,12 @@ impl BackendWorker {
         insert_alias(&mut self.self_aliases, &handle);
         self.emit(BackendEvent::ConnectionChanged(ConnectionState::Connecting));
 
-        let before_inodes = snapshot_tcp_socket_inodes();
         match open_courier_bundle(&self.state_dir, &handle) {
             Ok((mut bundle, token_changed)) => {
-                self.harden_new_apns_socket(&before_inodes);
+                #[cfg(unix)]
+                self.harden_new_apns_socket(bundle.messenger.courier.raw_fd());
+                #[cfg(not(unix))]
+                self.harden_new_apns_socket(-1);
                 restore_messenger_state_with_legacy_fallback(
                     &self.state_dir,
                     &self.store,
@@ -2535,11 +2583,14 @@ impl BackendWorker {
         self.apns_socket = None;
         self.apns_needs_drain = false;
         if let Some(bundle) = self.bundle.as_mut() {
-            let before_inodes = snapshot_tcp_socket_inodes();
             let reconnect_res = bundle.messenger.reconnect(&mut bundle.lifecycle);
             match reconnect_res {
                 Ok(token_changed) => {
-                    self.harden_new_apns_socket(&before_inodes);
+                    #[cfg(unix)]
+                    let new_fd = bundle.messenger.courier.raw_fd();
+                    #[cfg(not(unix))]
+                    let new_fd = -1;
+                    self.harden_new_apns_socket(new_fd);
                     if let Some(tok) = self
                         .bundle
                         .as_ref()
@@ -2564,6 +2615,7 @@ impl BackendWorker {
                     if token_changed {
                         self.device_target_cache.clear();
                         self.facetime_target_cache.clear();
+                        self.sms_relay_targets.clear();
                         self.maybe_auto_reregister_ids("APNs push token rotated on reconnect");
                     }
                     self.maybe_trigger_incremental_cloudkit_catchup(ck_catchup_min_interval);
@@ -2582,6 +2634,7 @@ impl BackendWorker {
         self.peer_cache_seeded_from_disk = false;
         self.device_target_cache.clear();
         self.facetime_target_cache.clear();
+        self.sms_relay_targets.clear();
         self.had_transport_drop = true;
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         let backoff_secs = (1u64 << self.reconnect_attempt.min(5)).min(30);
@@ -5386,16 +5439,63 @@ impl BackendWorker {
         }
     }
 
+    /// Return `true` when all remote recipients are `tel:` phone numbers and IDS target lookup
+    /// confirms zero registered iMessage peer devices, allowing media sends to bypass MMCS
+    /// uploads and route straight to SMS/MMS Text Message Forwarding.
+    fn should_bypass_mmcs_for_sms_relay(&mut self, norm_recipients: &[String]) -> bool {
+        let remote_recipients: Vec<&str> = norm_recipients
+            .iter()
+            .map(String::as_str)
+            .filter(|r| !r.is_empty() && !self.is_self_handle(r))
+            .collect();
+        if remote_recipients.is_empty()
+            || !remote_recipients
+                .iter()
+                .all(|r| r.to_ascii_lowercase().starts_with("tel:"))
+        {
+            return false;
+        }
+        let Ok(targets) = self.resolve_targets(norm_recipients) else {
+            return false;
+        };
+        !targets.iter().any(|t| !self.is_self_handle(&t.participant))
+    }
+
+    fn note_sms_relay_confirmed_paired(&mut self) {
+        if self.sms_relay_sm.can_send() {
+            return;
+        }
+        let devices: Vec<SmsRelayDevice> = if !self.sms_relay_targets.is_empty() {
+            self.sms_relay_targets
+                .iter()
+                .map(SmsRelayDevice::from_device_target)
+                .collect()
+        } else {
+            vec![SmsRelayDevice {
+                push_token: Vec::new(),
+                session_token: Vec::new(),
+                participant: self
+                    .self_handle
+                    .clone()
+                    .unwrap_or_else(|| "self".to_owned()),
+                supports_ngm: false,
+                supports_mms: true,
+            }]
+        };
+        self.sms_relay_sm.mark_paired(devices);
+    }
+
     /// Attempt to send an outbound SMS/MMS through paired sibling iPhone Text Message Forwarding
     /// (`com.apple.private.alloy.sms`) when all remote recipients are phone numbers with 0
-    /// registered iMessage devices. Returns `Ok((guid, deferred))` on successful relay dispatch,
-    /// or an actionable `Err` describing why SMS forwarding is unavailable.
+    /// registered iMessage devices. Returns `Ok((guid, deferred, true))` on successful relay
+    /// dispatch, or an actionable `Err` describing why SMS forwarding is unavailable.
     fn try_send_sms_relay_for_immessage(
         &mut self,
         msg: &IMMessage,
         norm_recipients: &[String],
-        sms_parts: &[SmsRelayContentPart],
-    ) -> ImsgResult<(String, Vec<ReceivedEvent>)> {
+        sms_parts: Result<&[SmsRelayContentPart], String>,
+    ) -> ImsgResult<(String, Vec<ReceivedEvent>, bool)> {
+        let sms_parts = sms_parts.map_err(IMessageError::Protocol)?;
         if matches!(
             self.sms_relay_sm.state(),
             SmsRelayState::Disabled | SmsRelayState::Rejected { .. }
@@ -5497,26 +5597,30 @@ impl BackendWorker {
                 .messenger
                 .send_sms_relay_message(&outgoing, &relay_targets)?
         };
-        let status = SmsForwardingStatus::Available {
-            relay_devices: relay_targets.len(),
-        };
-        self.sms_forwarding_status = status.clone();
-        self.emit(BackendEvent::SmsForwardingStatusUpdated(status));
+        if self.sms_relay_sm.can_send() {
+            let status = SmsForwardingStatus::Available {
+                relay_devices: relay_targets.len(),
+            };
+            self.sms_forwarding_status = status.clone();
+            self.emit(BackendEvent::SmsForwardingStatusUpdated(status));
+        }
         let deferred = self.drain_messenger_pending_events();
-        Ok((sms_guid, deferred))
+        Ok((sms_guid, deferred, true))
     }
 
     /// Send an [`IMMessage`] via `Messenger::send_with_5032_retry_report` with full self-alias
     /// reflection fanout, strict target coverage verification, `c = 255` confirmation checks,
     /// automatic single `5032`/`5040`/`5041`/`5006` stale-token retry, and automatic SMS/MMS
     /// Text Message Forwarding relay fallback for unregistered `tel:` recipients when paired.
+    ///
+    /// Returns `(wire_guid, deferred_events, used_sms_relay)`.
     fn send_verified_imessage(
         &mut self,
         chat_id: &str,
         msg: &IMMessage,
         norm_recipients: &[String],
-        sms_parts: &[SmsRelayContentPart],
-    ) -> ImsgResult<(String, Vec<ReceivedEvent>)> {
+        sms_parts: Result<&[SmsRelayContentPart], String>,
+    ) -> ImsgResult<(String, Vec<ReceivedEvent>, bool)> {
         self.ensure_healthy_courier_before_send("iMessage send");
         self.sync_messenger_self_aliases();
         let report_res = {
@@ -5570,7 +5674,7 @@ impl BackendWorker {
                     service: ServiceType::IMessage,
                 });
                 let deferred = self.drain_messenger_pending_events();
-                Ok((rep.guid, deferred))
+                Ok((rep.guid, deferred, false))
             }
             Err(err) => {
                 let remote_recipients: Vec<&str> = norm_recipients
@@ -5582,10 +5686,7 @@ impl BackendWorker {
                     && remote_recipients
                         .iter()
                         .all(|r| r.to_ascii_lowercase().starts_with("tel:"));
-                let no_peer_devices = err
-                    .to_string()
-                    .contains("no registered iMessage devices found");
-                if no_peer_devices && all_remote_phone {
+                if err.is_no_recipient_devices() && all_remote_phone {
                     self.emit(BackendEvent::ChatServiceTypeUpdated {
                         chat_id: chat_id.to_owned(),
                         service: ServiceType::Sms,
@@ -5669,6 +5770,58 @@ impl BackendWorker {
         }
         if wire_key != old_key && self.failed_sends.remove(&wire_key).is_some() {
             self.failed_sends_dirty = true;
+        }
+        if let Some(FailedRetryPayload::Voice {
+            voice_file_path, ..
+        }) = self.pending_sms_retry_payloads.remove(&wire_key)
+        {
+            let _ = std::fs::remove_file(&voice_file_path);
+        }
+        if old_key != wire_key
+            && let Some(FailedRetryPayload::Voice {
+                voice_file_path, ..
+            }) = self.pending_sms_retry_payloads.remove(&old_key)
+        {
+            let _ = std::fs::remove_file(&voice_file_path);
+        }
+    }
+
+    /// Move a retry payload into `pending_sms_retry_payloads` when an SMS/MMS relay send is
+    /// dispatched to the iPhone, clearing any stale `Failed` marker without deleting retry
+    /// media files until verified `SmsRelayEvent::SendConfirmed(status=0)` arrives.
+    fn defer_sms_retry_cleanup(
+        &mut self,
+        old_guid: &str,
+        wire_guid: &str,
+        fallback_payload: Option<FailedRetryPayload>,
+    ) {
+        let old_key = FailedSendsStore::normalize_key(old_guid);
+        let wire_key = FailedSendsStore::normalize_key(wire_guid);
+        let mut preserved = fallback_payload;
+        if let Some(prev) = self.failed_sends.remove(&old_key) {
+            self.failed_sends_dirty = true;
+            if preserved.is_none() {
+                preserved = prev.payload;
+            }
+            if old_key != wire_key && self.store.get_message(&old_key).is_some() {
+                self.store.remove_message(&old_key);
+                self.chat_last_msg_cache.clear();
+                self.mark_store_dirty();
+            }
+        }
+        if let Some(payload) = preserved {
+            if self.pending_sms_retry_payloads.len() >= MAX_FAILED_SENDS
+                && !self.pending_sms_retry_payloads.contains_key(&wire_key)
+                && let Some(evict_key) = self.pending_sms_retry_payloads.keys().next().cloned()
+            {
+                if let Some(FailedRetryPayload::Voice {
+                    voice_file_path, ..
+                }) = self.pending_sms_retry_payloads.remove(&evict_key)
+                {
+                    let _ = std::fs::remove_file(&voice_file_path);
+                }
+            }
+            self.pending_sms_retry_payloads.insert(wire_key, payload);
         }
     }
 
@@ -5795,10 +5948,14 @@ impl BackendWorker {
         if !self.in_flight_link_fetches.insert(key.clone()) {
             return;
         }
-        if self.attempted_link_fetches.len() >= 512 {
-            self.attempted_link_fetches.clear();
+        while self.attempted_link_fetches.len() >= MAX_ATTEMPTED_LINK_FETCHES {
+            let Some(oldest) = self.attempted_link_fetch_order.pop_front() else {
+                break;
+            };
+            self.attempted_link_fetches.remove(&oldest);
         }
-        self.attempted_link_fetches.insert(key);
+        self.attempted_link_fetches.insert(key.clone());
+        self.attempted_link_fetch_order.push_back(key);
         let _ = self.media_tx.send(MediaJob::FetchLinkMetadata {
             chat_id,
             msg_guid,
@@ -5819,48 +5976,48 @@ impl BackendWorker {
             self.sync_messenger_self_aliases();
             let probe_res = {
                 let bundle = self.bundle.as_mut().expect("checked above");
+                let subscribed = bundle.messenger.sms_relay_subscribed();
                 let signer = IdSigningKey::Rsa {
                     key: &bundle.ids_key,
                     cert_der: &bundle.ids_cert,
                 };
-                let report = bundle.messenger.check_sms_relay_readiness(&signer);
-                let targets = if report.as_ref().is_ok_and(|r| r.discovered_devices > 0) {
-                    bundle.messenger.query_sms_relay_devices(&signer).ok()
-                } else {
-                    None
-                };
-                report.map(|r| (r, targets))
+                bundle
+                    .messenger
+                    .query_sms_relay_devices(&signer)
+                    .map(|targets| (subscribed, targets))
             };
             match probe_res {
-                Ok((report, targets_opt)) => {
-                    if let Some(targets) = targets_opt {
-                        let devs: Vec<SmsRelayDevice> = targets
-                            .iter()
-                            .map(SmsRelayDevice::from_device_target)
-                            .collect();
-                        self.sms_relay_sm.update_discovered_devices(devs);
-                        self.sms_relay_targets = targets;
-                    } else if report.discovered_devices == 0 {
-                        self.sms_relay_sm.update_discovered_devices(Vec::new());
-                        self.sms_relay_targets.clear();
+                Ok((subscribed, targets)) => {
+                    let devs: Vec<SmsRelayDevice> = targets
+                        .iter()
+                        .map(SmsRelayDevice::from_device_target)
+                        .collect();
+                    self.sms_relay_sm.update_discovered_devices(devs);
+                    self.sms_relay_targets = targets;
+
+                    if subscribed
+                        && !self.sms_relay_targets.is_empty()
+                        && matches!(self.sms_relay_sm.state(), SmsRelayState::Unpaired)
+                    {
+                        let targets_clone = self.sms_relay_targets.clone();
+                        if let Some(bundle) = self.bundle.as_mut()
+                            && let Ok(req_guid) = bundle
+                                .messenger
+                                .request_sms_relay_enable(Some("Enclave Messages"), &targets_clone)
+                        {
+                            self.sms_relay_sm.begin_pairing(req_guid);
+                        }
                     }
-                    let blocked = matches!(
-                        self.sms_relay_sm.state(),
-                        SmsRelayState::Disabled | SmsRelayState::Rejected { .. }
-                    );
-                    if report.subscribed_topic && report.discovered_devices > 0 && !blocked {
+
+                    if subscribed && self.sms_relay_sm.can_send() {
                         SmsForwardingStatus::Available {
-                            relay_devices: report.discovered_devices,
+                            relay_devices: self.sms_relay_sm.relay_devices().len(),
                         }
                     } else {
-                        let effective = if blocked {
-                            self.sms_relay_sm.capability_report(report.subscribed_topic)
-                        } else {
-                            report
-                        };
-                        let reason = match effective.remediation_hint() {
-                            Some(hint) => format!("{}. {hint}", effective.diagnostic_summary()),
-                            None => effective.diagnostic_summary(),
+                        let report = self.sms_relay_sm.capability_report(subscribed);
+                        let reason = match report.remediation_hint() {
+                            Some(hint) => format!("{}. {hint}", report.diagnostic_summary()),
+                            None => report.diagnostic_summary(),
                         };
                         SmsForwardingStatus::Unavailable { reason }
                     }
@@ -5992,22 +6149,24 @@ impl BackendWorker {
             Option<ParsedBalloon>,
             Option<IMMessage>,
             Vec<ReceivedEvent>,
+            bool,
         )> = (|| {
             if !req.attachments.is_empty() {
-                let mut uploaded_xmls = Vec::with_capacity(req.attachments.len());
-                let mut stored_atts = Vec::with_capacity(req.attachments.len());
+                let mut loaded_atts = Vec::with_capacity(req.attachments.len());
                 let mut sms_parts: Vec<SmsRelayContentPart> = Vec::new();
                 let mut sms_parts_bytes: usize = 0;
-                const MAX_MMS_RELAY_BYTES: usize = 5 * 1024 * 1024;
-                let total = req.attachments.len() as f32;
-
-                for (idx, att) in req.attachments.iter().enumerate() {
+                let mut sms_parts_exceeded = false;
+                for att in &req.attachments {
                     let data = std::fs::read(&att.path).map_err(|e| {
                         IMessageError::Storage(format!("read {}: {e}", att.path.display()))
                     })?;
                     let (uti, guessed_mime) = guess_file_types(&att.path, &data);
                     let mime = att.mime_type.as_deref().or(guessed_mime);
-                    if sms_parts_bytes.saturating_add(data.len()) <= MAX_MMS_RELAY_BYTES {
+                    if sms_parts.len() >= MAX_MMS_RELAY_PARTS
+                        || sms_parts_bytes.saturating_add(data.len()) > MAX_MMS_RELAY_BYTES
+                    {
+                        sms_parts_exceeded = true;
+                    } else {
                         sms_parts_bytes += data.len();
                         sms_parts.push(SmsRelayContentPart {
                             mime_type: mime.unwrap_or("application/octet-stream").to_owned(),
@@ -6015,6 +6174,52 @@ impl BackendWorker {
                             data: data.clone(),
                         });
                     }
+                    loaded_atts.push((att, data, uti.map(str::to_owned), mime.map(str::to_owned)));
+                }
+
+                // Avoid wasted MMCS uploads when all remote recipients are unregistered phone numbers.
+                if self.should_bypass_mmcs_for_sms_relay(&norm_recipients) {
+                    self.emit(BackendEvent::ChatServiceTypeUpdated {
+                        chat_id: chat_id.clone(),
+                        service: ServiceType::Sms,
+                    });
+                    if sms_parts_exceeded {
+                        return Err(IMessageError::Protocol(
+                            "Attachments exceed the 5 MiB MMS Text Message Forwarding limit"
+                                .into(),
+                        ));
+                    }
+                    let mut msg = IMMessage::new_text(&req.text, participants.clone(), handle.clone());
+                    msg.group_id = group_id.clone();
+                    msg.group_name = req.group_name.clone();
+                    msg.subject = req.subject.clone();
+                    msg.reply_to_guid = req.reply_to_guid.clone();
+                    msg.reply_to_part = req.reply_to_part;
+                    let (wire_guid, deferred, used_sms) = self.try_send_sms_relay_for_immessage(
+                        &msg,
+                        &norm_recipients,
+                        Ok(&sms_parts),
+                    )?;
+                    let stored_atts = loaded_atts
+                        .into_iter()
+                        .map(|(att, data, uti, mime)| StoredAttachment {
+                            guid: att.filename.clone(),
+                            filename: Some(att.filename.clone()),
+                            mime_type: mime,
+                            uti,
+                            size: Some(data.len() as u64),
+                            local_path: Some(att.path.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        })
+                        .collect();
+                    return Ok((wire_guid, stored_atts, None, Some(msg), deferred, used_sms));
+                }
+
+                let mut uploaded_xmls = Vec::with_capacity(loaded_atts.len());
+                let mut stored_atts = Vec::with_capacity(loaded_atts.len());
+                let total = loaded_atts.len() as f32;
+
+                for (idx, (att, data, uti, mime)) in loaded_atts.into_iter().enumerate() {
                     let att_guid = format!("{}-att-{idx}", req.client_temp_guid);
                     self.emit(BackendEvent::AttachmentProgress {
                         msg_guid: req.client_temp_guid.clone(),
@@ -6065,8 +6270,8 @@ impl BackendWorker {
                         signature: uploaded.signature.clone(),
                         decryption_key: key,
                         file_size: uploaded.size as u64,
-                        uti_type: uti.map(str::to_owned),
-                        mime_type: mime.map(str::to_owned),
+                        uti_type: uti,
+                        mime_type: mime,
                         width: dims.map(|(w, _)| u64::from(w)),
                         height: dims.map(|(_, h)| u64::from(h)),
                         is_inline: false,
@@ -6111,10 +6316,17 @@ impl BackendWorker {
                 msg.reply_to_part = req.reply_to_part;
                 msg.effect = req.effect.as_ref().map(|e| e.as_id().to_owned());
 
-                let (wire_guid, deferred) = {
+                let (wire_guid, deferred, used_sms) = {
                     let mut attempt = 0u8;
                     loop {
-                        match self.send_verified_imessage(&chat_id, &msg, &norm_recipients, &sms_parts) {
+                        let sms_arg = if sms_parts_exceeded {
+                            Err("Attachments exceed the 5 MiB MMS Text Message Forwarding limit"
+                                .to_owned())
+                        } else {
+                            Ok(sms_parts.as_slice())
+                        };
+                        match self.send_verified_imessage(&chat_id, &msg, &norm_recipients, sms_arg)
+                        {
                             Ok(res) => break res,
                             Err(err)
                                 if attempt == 0
@@ -6126,7 +6338,7 @@ impl BackendWorker {
                         }
                     }
                 };
-                Ok((wire_guid, stored_atts, None, Some(msg), deferred))
+                Ok((wire_guid, stored_atts, None, Some(msg), deferred, used_sms))
             } else if let Some(url) = &req.url_preview {
                 let mut attempt = 0u8;
                 let (wire_guid, payload, deferred) = loop {
@@ -6250,6 +6462,7 @@ impl BackendWorker {
                     Some(ParsedBalloon::UrlPreview(payload)),
                     None,
                     deferred,
+                    false,
                 ))
             } else {
                 let mut msg = if !req.rich_runs.is_empty() {
@@ -6268,10 +6481,11 @@ impl BackendWorker {
                 msg.reply_to_part = req.reply_to_part;
                 msg.effect = req.effect.as_ref().map(|e| e.as_id().to_owned());
 
-                let (wire_guid, deferred) = {
+                let (wire_guid, deferred, used_sms) = {
                     let mut attempt = 0u8;
                     loop {
-                        match self.send_verified_imessage(&chat_id, &msg, &norm_recipients, &[]) {
+                        match self.send_verified_imessage(&chat_id, &msg, &norm_recipients, Ok(&[]))
+                        {
                             Ok(res) => break res,
                             Err(err)
                                 if attempt == 0
@@ -6283,17 +6497,21 @@ impl BackendWorker {
                         }
                     }
                 };
-                Ok((wire_guid, Vec::new(), None, Some(msg), deferred))
+                Ok((wire_guid, Vec::new(), None, Some(msg), deferred, used_sms))
             }
         })();
 
         match result {
-            Ok((wire_guid, stored_atts, balloon, sent_msg, deferred_events)) => {
+            Ok((wire_guid, stored_atts, balloon, sent_msg, deferred_events, used_sms_relay)) => {
                 if let Some(mut im_msg) = sent_msg {
                     im_msg.id = wire_guid.clone();
                     self.recent_outbound.record(&im_msg);
                 }
-                self.clear_failed_send_on_success(&req.client_temp_guid, &wire_guid);
+                if used_sms_relay {
+                    self.defer_sms_retry_cleanup(&req.client_temp_guid, &wire_guid, retry_payload);
+                } else {
+                    self.clear_failed_send_on_success(&req.client_temp_guid, &wire_guid);
+                }
                 let ts_ns = now_unix_ns();
                 let stored = StoredMessage {
                     guid: wire_guid.to_uppercase(),
@@ -6576,9 +6794,48 @@ impl BackendWorker {
         let mmcs_cfg = build_mmcs_config(&self.state_dir);
 
         // Unified verified voice send path (for BOTH reply and non-reply voice notes):
-        // verifies remote target coverage, uploads via MMCS with reconnect retry, and sends
-        // through `send_verified_imessage` so voice notes get full 5032 retry + c=255 checks.
-        let send_result: ImsgResult<(String, AttachmentXml, Vec<ReceivedEvent>)> = (|| {
+        // verifies remote target coverage, bypasses MMCS for known unregistered phone numbers,
+        // uploads via MMCS with reconnect retry for iMessage, and sends through
+        // `send_verified_imessage` so voice notes get full 5032 retry + c=255 checks.
+        let send_result: ImsgResult<(String, AttachmentXml, Vec<ReceivedEvent>, bool)> = (|| {
+            if self.should_bypass_mmcs_for_sms_relay(&norm_recipients) {
+                self.emit(BackendEvent::ChatServiceTypeUpdated {
+                    chat_id: chat_id.clone(),
+                    service: ServiceType::Sms,
+                });
+                if caf_bytes.len() > MAX_MMS_RELAY_BYTES {
+                    return Err(IMessageError::Protocol(
+                        "Voice message exceeds the 5 MiB MMS Text Message Forwarding limit".into(),
+                    ));
+                }
+                let voice_part = vec![SmsRelayContentPart {
+                    mime_type: "audio/x-caf".to_owned(),
+                    filename: Some("Audio Message.caf".to_owned()),
+                    data: caf_bytes.clone(),
+                }];
+                let att = AttachmentXml::audio_message(
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    [0u8; 32],
+                    caf_bytes.len() as u64,
+                );
+                let mut msg =
+                    IMMessage::new_audio_message(att.clone(), participants.clone(), handle.clone());
+                msg.group_id = group_id.clone();
+                msg.group_name = group_name.clone();
+                if let Some(ref reply_guid) = reply_to_guid {
+                    msg.reply_to_guid = Some(reply_guid.clone());
+                    msg.reply_to_part = Some(0);
+                }
+                let (wire_guid, deferred, used_sms) = self.try_send_sms_relay_for_immessage(
+                    &msg,
+                    &norm_recipients,
+                    Ok(&voice_part),
+                )?;
+                return Ok((wire_guid, att, deferred, used_sms));
+            }
+
             let key = random_32_bytes();
             let prepared = prepare_attachment(&caf_bytes, key);
             let agent = imsg::mmcs::mmcs_agent();
@@ -6630,23 +6887,30 @@ impl BackendWorker {
                 msg.reply_to_part = Some(0);
             }
 
-            let voice_sms_parts = if caf_bytes.len() <= 5 * 1024 * 1024 {
-                vec![SmsRelayContentPart {
+            let voice_sms_parts = if caf_bytes.len() <= MAX_MMS_RELAY_BYTES {
+                Some(vec![SmsRelayContentPart {
                     mime_type: "audio/x-caf".to_owned(),
                     filename: Some("Audio Message.caf".to_owned()),
                     data: caf_bytes.clone(),
-                }]
+                }])
             } else {
-                Vec::new()
+                None
             };
-            let (wire_guid, deferred) = {
+            let (wire_guid, deferred, used_sms) = {
                 let mut attempt = 0u8;
                 loop {
+                    let sms_arg = match voice_sms_parts.as_deref() {
+                        Some(parts) => Ok(parts),
+                        None => Err(
+                            "Voice message exceeds the 5 MiB MMS Text Message Forwarding limit"
+                                .to_owned(),
+                        ),
+                    };
                     match self.send_verified_imessage(
                         &chat_id,
                         &msg,
                         &norm_recipients,
-                        &voice_sms_parts,
+                        sms_arg,
                     ) {
                         Ok(ok) => break ok,
                         Err(err)
@@ -6659,11 +6923,11 @@ impl BackendWorker {
                     }
                 }
             };
-            Ok((wire_guid, att, deferred))
+            Ok((wire_guid, att, deferred, used_sms))
         })();
 
         match send_result {
-            Ok((wire_guid, att, deferred_events)) => {
+            Ok((wire_guid, att, deferred_events, used_sms_relay)) => {
                 let mut voice_msg =
                     IMMessage::new_audio_message(att.clone(), participants.clone(), handle.clone());
                 voice_msg.id = wire_guid.clone();
@@ -6672,7 +6936,27 @@ impl BackendWorker {
                 voice_msg.reply_to_guid = reply_to_guid.clone();
                 voice_msg.reply_to_part = reply_to_guid.as_ref().map(|_| 0);
                 self.recent_outbound.record(&voice_msg);
-                self.clear_failed_send_on_success(&client_temp_guid, &wire_guid);
+                if used_sms_relay {
+                    let retry_voice_payload =
+                        save_retry_voice(&self.att_dir, &wire_guid, &caf_bytes).map(
+                            |voice_file_path| FailedRetryPayload::Voice {
+                                recipients: recipients.clone(),
+                                group_id: Some(group_id.clone()),
+                                group_name: group_name.clone(),
+                                voice_file_path,
+                                duration_secs,
+                                waveform_peaks: waveform_peaks.clone(),
+                                reply_to_guid: reply_to_guid.clone(),
+                            },
+                        );
+                    self.defer_sms_retry_cleanup(
+                        &client_temp_guid,
+                        &wire_guid,
+                        retry_voice_payload,
+                    );
+                } else {
+                    self.clear_failed_send_on_success(&client_temp_guid, &wire_guid);
+                }
 
                 let ts_ns = now_unix_ns();
                 let att_dir = self.state_dir.join(ATTACHMENTS_DIRNAME);
@@ -8828,11 +9112,12 @@ impl BackendWorker {
                     outer_keys,
                     error,
                 } => {
+                    let safe_err = redact_wire_error_text(&error);
                     log::warn!(
-                        "Wire decode error (cmd={command}, keys={:?}): {error}",
+                        "Wire decode error (cmd={command}, keys={:?}): {safe_err}",
                         outer_keys
                     );
-                    append_redacted_wire_error(&self.state_dir, command, &outer_keys, &error);
+                    append_redacted_wire_error(&self.state_dir, command, &outer_keys, &safe_err);
                     if matches!(command, 100 | 118 | 190) && is_peer_key_verification_error(&error)
                     {
                         self.device_target_cache.clear();
@@ -8850,6 +9135,14 @@ impl BackendWorker {
                 }
                 ReceivedEvent::SmsRelay(sms_ev) => match sms_ev {
                     SmsRelayEvent::IncomingMessage(incoming) => {
+                        if incoming.verified != Some(true) {
+                            log::warn!(
+                                "Rejecting unauthenticated SMS/MMS relay incoming message (guid={}, verified={:?})",
+                                guid_prefix(&incoming.guid),
+                                incoming.verified
+                            );
+                            continue;
+                        }
                         let sender = normalize_handle(&incoming.sender);
                         let is_from_me = self.is_self_handle(&sender);
                         let participants: Vec<String> = incoming
@@ -8874,8 +9167,35 @@ impl BackendWorker {
                         } else {
                             incoming.guid.to_uppercase()
                         };
-                        let mut stored_attachments = Vec::with_capacity(incoming.parts.len());
-                        for (idx, part) in incoming.parts.iter().enumerate() {
+                        if let Some(existing) = self.store.get_message(&guid) {
+                            let same_sender = existing.sender.is_empty()
+                                || normalize_handle(&existing.sender) == sender;
+                            if existing.chat_id != chat_id
+                                || !same_sender
+                                || existing.is_from_me != is_from_me
+                            {
+                                log::warn!(
+                                    "Rejecting SMS/MMS relay message with conflicting existing GUID={}",
+                                    guid_prefix(&guid)
+                                );
+                                continue;
+                            }
+                        }
+                        let mut stored_attachments =
+                            Vec::with_capacity(incoming.parts.len().min(MAX_MMS_RELAY_PARTS));
+                        let mut total_mms_bytes = 0usize;
+                        for (idx, part) in incoming.parts.iter().take(MAX_MMS_RELAY_PARTS).enumerate()
+                        {
+                            if total_mms_bytes.saturating_add(part.data.len()) > MAX_MMS_RELAY_BYTES
+                            {
+                                log::warn!(
+                                    "Skipping oversized incoming MMS part idx={idx} (guid={}, bytes={})",
+                                    guid_prefix(&guid),
+                                    part.data.len()
+                                );
+                                continue;
+                            }
+                            total_mms_bytes = total_mms_bytes.saturating_add(part.data.len());
                             let resolved = resolve_media_type(
                                 (!part.data.is_empty()).then_some(part.data.as_slice()),
                                 part.filename.as_deref(),
@@ -8895,6 +9215,7 @@ impl BackendWorker {
                                 .filter(|s| !s.trim().is_empty())
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| format!("mms_{idx}.{ext}"));
+                            let att_guid = format!("{guid}-mms-{idx}");
                             let local_path = if !part.data.is_empty() {
                                 save_downloaded_attachment(
                                     &self.att_dir,
@@ -8907,17 +9228,21 @@ impl BackendWorker {
                                 .map(|p| {
                                     let final_p =
                                         maybe_convert_heic_to_png(&p, mime.as_deref(), &part.data);
-                                    let _ = maybe_generate_video_thumbnail(
-                                        &final_p,
-                                        mime.as_deref(),
-                                    );
+                                    if mime.as_deref().is_some_and(|m| m.starts_with("video/")) {
+                                        let _ = self.media_tx.send(MediaJob::GenerateVideoThumb {
+                                            msg_guid: guid.clone(),
+                                            attachment_guid: att_guid.clone(),
+                                            video_path: final_p.clone(),
+                                            mime_type: mime.clone(),
+                                        });
+                                    }
                                     final_p.to_string_lossy().into_owned()
                                 })
                             } else {
                                 None
                             };
                             stored_attachments.push(StoredAttachment {
-                                guid: format!("{guid}-mms-{idx}"),
+                                guid: att_guid,
                                 filename: Some(raw_name),
                                 mime_type: mime,
                                 uti,
@@ -8956,9 +9281,10 @@ impl BackendWorker {
                             chat_id: chat_id.clone(),
                             service: ServiceType::Sms,
                         });
-                        if incoming.verified == Some(true) && !self.sms_forwarding_status.is_available() {
+                        self.note_sms_relay_confirmed_paired();
+                        if !self.sms_forwarding_status.is_available() {
                             let status = SmsForwardingStatus::Available {
-                                relay_devices: self.sms_relay_targets.len().max(1),
+                                relay_devices: self.sms_relay_sm.relay_devices().len().max(1),
                             };
                             self.sms_forwarding_status = status.clone();
                             self.emit_no_wake(BackendEvent::SmsForwardingStatusUpdated(status));
@@ -9017,10 +9343,32 @@ impl BackendWorker {
                         self.emit_no_wake(BackendEvent::SmsForwardingStatusUpdated(status));
                         emitted_any_ui = true;
                     }
-                    SmsRelayEvent::SendConfirmed { guid, status } => {
+                    SmsRelayEvent::SendConfirmed {
+                        guid,
+                        status,
+                        verified,
+                    } => {
+                        if verified != Some(true) {
+                            log::warn!(
+                                "Rejecting unauthenticated SMS relay SendConfirmed (guid={}, verified={:?})",
+                                guid.as_deref().map(guid_prefix).unwrap_or("-"),
+                                verified
+                            );
+                            continue;
+                        }
                         if let Some(u) = guid {
                             let core = extract_core_guid(&u).to_ascii_uppercase();
                             if status == 0 {
+                                self.note_sms_relay_confirmed_paired();
+                                if !self.sms_forwarding_status.is_available() {
+                                    let avail = SmsForwardingStatus::Available {
+                                        relay_devices: self.sms_relay_sm.relay_devices().len().max(1),
+                                    };
+                                    self.sms_forwarding_status = avail.clone();
+                                    self.emit_no_wake(BackendEvent::SmsForwardingStatusUpdated(
+                                        avail,
+                                    ));
+                                }
                                 self.clear_failed_send_on_success(&u, &core);
                                 if let Some(msg) = self
                                     .store
@@ -9047,11 +9395,21 @@ impl BackendWorker {
                                     .or_else(|| self.store.get_message(&core))
                                     .cloned()
                                 {
+                                    let msg_key = FailedSendsStore::normalize_key(&msg.guid);
+                                    let retry_payload = self
+                                        .pending_sms_retry_payloads
+                                        .remove(&msg_key)
+                                        .or_else(|| self.pending_sms_retry_payloads.remove(&core))
+                                        .or_else(|| {
+                                            self.failed_sends
+                                                .get(&msg_key)
+                                                .and_then(|r| r.payload.clone())
+                                        });
                                     self.failed_sends.record(
                                         &msg.guid,
                                         &msg.chat_id,
                                         detail.clone(),
-                                        None,
+                                        retry_payload,
                                     );
                                     self.failed_sends_dirty = true;
                                     self.emit_no_wake(BackendEvent::MessageSendFailed {
@@ -9077,13 +9435,25 @@ impl BackendWorker {
                         guid,
                         status,
                         error,
+                        verified,
                     } => {
-                        let detail = error.unwrap_or_else(|| {
-                            format!(
-                                "SMS/MMS relay failed (status={})",
-                                status.map(|s| s.to_string()).unwrap_or_else(|| "unknown".into())
-                            )
-                        });
+                        if verified != Some(true) {
+                            log::warn!(
+                                "Rejecting unauthenticated SMS relay SendFailed (guid={}, verified={:?})",
+                                guid.as_deref().map(guid_prefix).unwrap_or("-"),
+                                verified
+                            );
+                            continue;
+                        }
+                        let detail = error
+                            .map(|e| redact_wire_error_text(&e))
+                            .filter(|e| !e.is_empty())
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "SMS/MMS relay failed (status={})",
+                                    status.map(|s| s.to_string()).unwrap_or_else(|| "unknown".into())
+                                )
+                            });
                         if let Some(u) = guid {
                             let core = extract_core_guid(&u).to_ascii_uppercase();
                             if let Some(msg) = self
@@ -9092,11 +9462,21 @@ impl BackendWorker {
                                 .or_else(|| self.store.get_message(&core))
                                 .cloned()
                             {
+                                let msg_key = FailedSendsStore::normalize_key(&msg.guid);
+                                let retry_payload = self
+                                    .pending_sms_retry_payloads
+                                    .remove(&msg_key)
+                                    .or_else(|| self.pending_sms_retry_payloads.remove(&core))
+                                    .or_else(|| {
+                                        self.failed_sends
+                                            .get(&msg_key)
+                                            .and_then(|r| r.payload.clone())
+                                    });
                                 self.failed_sends.record(
                                     &msg.guid,
                                     &msg.chat_id,
                                     detail.clone(),
-                                    None,
+                                    retry_payload,
                                 );
                                 self.failed_sends_dirty = true;
                                 self.emit_no_wake(BackendEvent::MessageSendFailed {
@@ -9125,12 +9505,21 @@ impl BackendWorker {
                         guid,
                         sender,
                         timestamp_ns,
+                        verified,
                     } => {
+                        if verified != Some(true) {
+                            log::warn!(
+                                "Rejecting unauthenticated SMS relay ReadReceipt (guid={}, verified={:?})",
+                                guid.as_deref().map(guid_prefix).unwrap_or("-"),
+                                verified
+                            );
+                            continue;
+                        }
                         if let Some(u) = guid {
                             let core = extract_core_guid(&u).to_ascii_uppercase();
                             let from_self =
                                 sender.as_deref().is_some_and(|s| self.is_self_handle(s));
-                            if let Some(msg) = self
+                            if let Some(mut msg) = self
                                 .store
                                 .get_message(&u)
                                 .or_else(|| self.store.get_message(&core))
@@ -9152,6 +9541,19 @@ impl BackendWorker {
                                         .or_insert((None, None));
                                     if read_ts.is_some() {
                                         entry.0 = read_ts;
+                                    }
+                                    if let Some(raw_sender) = sender.as_deref() {
+                                        let norm_sender = normalize_handle(raw_sender);
+                                        if !norm_sender.is_empty()
+                                            && !msg
+                                                .read_by
+                                                .iter()
+                                                .any(|r| r.eq_ignore_ascii_case(&norm_sender))
+                                        {
+                                            msg.read_by.push(norm_sender);
+                                            self.store.upsert_message(msg.clone());
+                                            mutated = true;
+                                        }
                                     }
                                     self.emit_no_wake(BackendEvent::MessageDeliveryUpdated {
                                         chat_id: msg.chat_id,
@@ -11512,12 +11914,8 @@ fn decode_stored_balloon(stored: &StoredMessage) -> Option<ParsedBalloon> {
         }
     }
     if let Some(text) = stored.text.as_deref() {
-        if let Some(url) = extract_first_http_url(text) {
-            let site_name = url
-                .split("://")
-                .nth(1)
-                .and_then(|rest| rest.split('/').next())
-                .map(|host| host.strip_prefix("www.").unwrap_or(host).to_string());
+        if let Some((url, host)) = extract_first_http_url_with_host(text) {
+            let site_name = Some(host.strip_prefix("www.").unwrap_or(&host).to_string());
             return Some(ParsedBalloon::UrlPreview(UrlPreviewPayload {
                 url: url.clone(),
                 original_url: None,
@@ -11534,14 +11932,68 @@ fn decode_stored_balloon(stored: &StoredMessage) -> Option<ParsedBalloon> {
     None
 }
 
-fn extract_first_http_url(text: &str) -> Option<String> {
+fn extract_first_http_url_with_host(text: &str) -> Option<(String, String)> {
     for tok in text.split_whitespace() {
-        let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | ',' | ';'));
-        if clean.starts_with("https://") || clean.starts_with("http://") {
-            if clean.len() > 10 {
-                return Some(clean.to_string());
+        let mut s = tok;
+        loop {
+            let prev = s;
+            s = s.trim_start_matches(['(', '<', '"', '\'', '[', ',', ';']);
+            s = s.trim_end_matches(['.', '!', '?', ',', ';', ':', '"', '\'', '>', ']']);
+            if let Some(stripped) = s.strip_suffix(')') {
+                let opens = stripped.bytes().filter(|&b| b == b'(').count();
+                let closes = stripped.bytes().filter(|&b| b == b')').count();
+                if closes >= opens {
+                    s = stripped;
+                }
+            }
+            if s == prev {
+                break;
             }
         }
+        if s.len() <= 10
+            || s.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(
+                        c,
+                        '\u{061C}'
+                            | '\u{200E}'
+                            | '\u{200F}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2066}'..='\u{2069}'
+                    )
+            })
+        {
+            continue;
+        }
+        let Some(rest) = s
+            .strip_prefix("https://")
+            .or_else(|| s.strip_prefix("http://"))
+        else {
+            continue;
+        };
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if authority.is_empty() || authority.contains('@') {
+            continue;
+        }
+        let host = if let Some(v6_rest) = authority.strip_prefix('[') {
+            let Some(close) = v6_rest.find(']') else {
+                continue;
+            };
+            &v6_rest[..close]
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+                Some(_) => continue,
+                None => authority,
+            }
+        };
+        let host = host.trim_end_matches('.');
+        if host.is_empty() || host.contains("..") {
+            continue;
+        }
+        return Some((s.to_string(), host.to_ascii_lowercase()));
     }
     None
 }
@@ -11717,8 +12169,85 @@ pub(crate) fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Scrub handles (`mailto:`, `tel:`, bare emails, phone-like digit runs), long hex/base64
+/// tokens, and control characters from diagnostic wire error strings before logging or writing
+/// to `wire_errors.log`.
+pub(crate) fn redact_wire_error_text(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .filter_map(|c| {
+            if matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            ) {
+                None
+            } else if c.is_control() {
+                c.is_whitespace().then_some(' ')
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    let mut tokens = Vec::new();
+    for word in sanitized.split_whitespace() {
+        let trimmed = word.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';')
+        });
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("mailto:") {
+            tokens.push("mailto:<redacted>".to_owned());
+            continue;
+        }
+        if lower.contains("tel:") {
+            tokens.push("tel:<redacted>".to_owned());
+            continue;
+        }
+        if trimmed.contains('@') && trimmed.len() >= 3 {
+            tokens.push("<redacted-email>".to_owned());
+            continue;
+        }
+        let candidate = trimmed
+            .rsplit_once(['=', ':'])
+            .map(|(_, v)| {
+                v.trim_matches(|c: char| {
+                    matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';')
+                })
+            })
+            .unwrap_or(trimmed);
+        let digit_count = candidate.chars().filter(char::is_ascii_digit).count();
+        let phone_shape = digit_count >= 7
+            && candidate.chars().all(|c| {
+                c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | '/')
+            });
+        if phone_shape {
+            tokens.push("<redacted-phone>".to_owned());
+            continue;
+        }
+        let token_shape = candidate.len() >= 24
+            && candidate
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'))
+            && (candidate.chars().any(|c| c.is_ascii_digit())
+                || candidate.chars().any(|c| c.is_ascii_uppercase()));
+        if token_shape {
+            tokens.push("<redacted-token>".to_owned());
+            continue;
+        }
+        if !word.is_empty() {
+            tokens.push(word.to_owned());
+        }
+    }
+    let joined = tokens.join(" ");
+    joined.chars().take(240).collect()
+}
+
 /// Append a secret-free wire decode diagnostic (command code, sorted top-level plist key names,
-/// and error summary — never message text or handles) to `<state_dir>/wire_errors.log` (`0600`).
+/// and redacted error summary — never message text, handles, or tokens) to
+/// `<state_dir>/wire_errors.log` (`0600`).
 pub(crate) fn append_redacted_wire_error(
     state_dir: &Path,
     command: i64,
@@ -11745,11 +12274,7 @@ pub(crate) fn append_redacted_wire_error(
     if let Ok(mut file) = opts.open(&path) {
         use std::io::Write as _;
         let keys = outer_keys.join(",");
-        let safe_err: String = error
-            .chars()
-            .take(240)
-            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-            .collect();
+        let safe_err = redact_wire_error_text(error);
         let _ = writeln!(
             file,
             "[{}] cmd={} keys=[{}] err={}",
@@ -19219,19 +19744,60 @@ mod tests {
                 ReceivedEvent::SmsRelay(SmsRelayEvent::SendConfirmed {
                     guid: Some("SMS-OUT-OK".into()),
                     status: 0,
+                    verified: Some(true),
                 }),
                 ReceivedEvent::SmsRelay(SmsRelayEvent::ReadReceipt {
                     guid: Some("SMS-OUT-OK".into()),
                     sender: Some("tel:+15551234567".into()),
                     timestamp_ns: Some(1_798_062_108_000_000_000),
+                    verified: Some(true),
                 }),
                 ReceivedEvent::SmsRelay(SmsRelayEvent::SendFailed {
                     guid: Some("SMS-OUT-FAIL".into()),
                     status: Some(42),
                     error: Some("Carrier rejected".into()),
+                    verified: Some(true),
+                }),
+                // Unauthenticated frames MUST be rejected without mutating store or delivery state.
+                ReceivedEvent::SmsRelay(SmsRelayEvent::IncomingMessage(
+                    imsg::sms_reg::IncomingSmsMessage {
+                        guid: "SMS-SPOOF-UNVERIFIED".into(),
+                        sender: "tel:+15559998888".into(),
+                        receiver: Some("tel:+15550001111".into()),
+                        participants: vec!["tel:+15559998888".into(), "tel:+15550001111".into()],
+                        text: "Forged SMS".into(),
+                        subject: None,
+                        parts: Vec::new(),
+                        is_mms: false,
+                        timestamp_ns: Some(1_798_062_110_000_000_000),
+                        service: "SMS".into(),
+                        verified: Some(false),
+                    },
+                )),
+                ReceivedEvent::SmsRelay(SmsRelayEvent::SendFailed {
+                    guid: Some("SMS-OUT-OK".into()),
+                    status: Some(99),
+                    error: Some("Forged failure".into()),
+                    verified: None,
                 }),
             ],
             false,
+        );
+
+        assert!(
+            worker.store.get_message("SMS-SPOOF-UNVERIFIED").is_none(),
+            "unverified incoming SMS relay message must be rejected"
+        );
+        assert!(
+            worker
+                .store
+                .get_message("SMS-OUT-OK")
+                .is_some_and(|m| m.read_by.iter().any(|r| r == "tel:+15551234567")),
+            "verified SMS relay ReadReceipt must persist read_by in store"
+        );
+        assert!(
+            !worker.failed_sends.contains("SMS-OUT-OK"),
+            "unverified SendFailed must not mark SMS-OUT-OK failed"
         );
 
         let mut saw_delivered = false;
@@ -19337,5 +19903,21 @@ mod tests {
 
         worker.shutdown_media_worker();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_wire_error_text_scrubs_handles_tokens_and_controls() {
+        let raw = "decode failed for sender=mailto:alice@example.com uri=tel:+15551234567 \
+                   contact bob@corp.org phone 555-867-5309 \
+                   token=ABCDEF0123456789ABCDEF0123456789\u{202E}\x07";
+        let red = redact_wire_error_text(raw);
+        assert!(!red.contains("alice@example.com"), "leaked mailto: {red}");
+        assert!(!red.contains("15551234567"), "leaked tel: {red}");
+        assert!(!red.contains("bob@corp.org"), "leaked email: {red}");
+        assert!(!red.contains("555-867-5309"), "leaked phone: {red}");
+        assert!(!red.contains("ABCDEF0123456789"), "leaked token: {red}");
+        assert!(!red.contains('\u{202E}'), "leaked bidi: {red}");
+        assert!(!red.contains('\x07'), "leaked control: {red}");
+        assert!(red.contains("decode failed for"));
     }
 }

@@ -450,7 +450,8 @@ fn paint_inline_pill_segmented(
     marks: Option<(&mut messages_types::Marks, &[&str])>,
 ) -> bool {
     let height = 28.0;
-    let bar_rect = ui.allocate(vec2(width, height));
+    let clamped_w = width.min(ui.available_width().max(80.0));
+    let bar_rect = ui.allocate(vec2(clamped_w, height));
     let pill_corner = tokens.pill_corner();
     let is_flat = tokens.is_flat();
     let track_fill = if is_flat {
@@ -565,6 +566,11 @@ fn paint_general_tab(
         "Appearance & Liquid Glass"
     };
     settings_card(ui, tokens, card_title, |ui| {
+        let card_w = ui.available_width();
+        let seg_w_2 = (card_w * 0.48).clamp(140.0, 216.0);
+        let seg_w_3 = (card_w * 0.54).clamp(156.0, 246.0);
+        let slider_w = (card_w * 0.40).clamp(110.0, 180.0);
+
         let mut app_idx = match state.appearance {
             AppearanceMode::Auto => 0,
             AppearanceMode::Light => 1,
@@ -578,7 +584,7 @@ fn paint_general_tab(
                     "settings_appearance_seg",
                     &mut app_idx,
                     &["Auto", "Light", "Dark"],
-                    216.0,
+                    seg_w_2,
                     tokens,
                     None,
                 ) {
@@ -602,7 +608,7 @@ fn paint_general_tab(
                     "settings_style_seg",
                     &mut style_idx,
                     &["Tahoe Glass", "Native Flat"],
-                    216.0,
+                    seg_w_2,
                     tokens,
                     Some((
                         &mut state.marks,
@@ -617,6 +623,10 @@ fn paint_general_tab(
             });
 
         let glass_enabled = !tokens.is_flat();
+        let prev_opacity = ui.opacity;
+        if !glass_enabled {
+            ui.opacity *= 0.45;
+        }
         ui.add_enabled(glass_enabled, |ui| {
             let mut qual_idx = match state.quality_preset {
                 QualityPreset::Ultra => 0,
@@ -631,7 +641,7 @@ fn paint_general_tab(
                         "settings_quality_seg",
                         &mut qual_idx,
                         &["Ultra", "Balanced", "Reduced"],
-                        246.0,
+                        seg_w_3,
                         tokens,
                         None,
                     ) {
@@ -649,18 +659,20 @@ fn paint_general_tab(
                 .show(ui, |ui| {
                     ui.add(
                         Slider::new(&mut state.glass_tint, 0.0..=1.0)
-                            .width(180.0)
+                            .width(slider_w)
                             .tint(tokens.imessage_blue_solid),
                     );
                 });
         });
+        ui.opacity = prev_opacity;
 
         if !glass_enabled {
+            let note_w = ui.available_width().max(80.0);
             let note = ui.layout_text(
                 "Native Flat uses docked solid panels, 1px dividers, and tailless rounded cards.",
-                &TextStyle::new(11.5),
+                &TextStyle::new(11.5).wrap(note_w),
             );
-            let nr = ui.allocate(vec2(ui.available_width(), note.size.y + 2.0));
+            let nr = ui.allocate(vec2(note_w, note.size.y + 2.0));
             ui.painter()
                 .text(nr.min, &note, tokens.incoming_text_secondary);
         }

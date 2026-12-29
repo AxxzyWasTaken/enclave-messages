@@ -149,17 +149,33 @@ fn resolve_bubble_style(item: &MessageItem, state: &UiState) -> BubbleStyle {
         return BubbleStyle::Sms;
     }
     if !item.verified_pq3
-        && let Some(chat) = state.active_chat()
+        && let Some(chat) = state.chats.iter().find(|c| c.id == item.chat_id)
         && !chat.is_group
         && matches!(chat.encryption, EncryptionTier::Unknown)
-        && chat.participants.first().is_some_and(|uri| {
-            matches!(
-                state.reachability_cache.get(uri),
-                Some(ReachabilityState::Unregistered)
-            )
-        })
     {
-        return BubbleStyle::Sms;
+        let self_norm = state
+            .self_handle
+            .as_deref()
+            .map(messages_types::normalize_handle);
+        let peer = chat.participants.iter().find(|uri| {
+            self_norm
+                .as_deref()
+                .is_none_or(|sh| messages_types::normalize_handle(uri) != sh)
+        });
+        if let Some(uri) = peer {
+            let norm = messages_types::normalize_handle(uri);
+            if norm.starts_with("tel:")
+                && matches!(
+                    state
+                        .reachability_cache
+                        .get(uri)
+                        .or_else(|| state.reachability_cache.get(&norm)),
+                    Some(ReachabilityState::Unregistered)
+                )
+            {
+                return BubbleStyle::Sms;
+            }
+        }
     }
     BubbleStyle::IMessage
 }
@@ -173,7 +189,21 @@ fn dispatch_retry_send(item: &MessageItem, ctx: &mut MessageRowContext<'_>) {
 }
 
 fn truncate_error_for_footer(reason: &str, max_chars: usize) -> String {
-    let clean: String = reason
+    let stripped: String = reason
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{061C}'
+                )
+        })
+        .collect();
+    let clean: String = stripped
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -1309,15 +1339,25 @@ fn paint_metadata_footer(
                 false,
             ),
             DeliveryStatus::Failed => {
+                let footer_avail_w = (right_x - left_x - 8.0).max(40.0);
+                let max_reason_chars = if footer_avail_w < 240.0 {
+                    0usize
+                } else {
+                    (((footer_avail_w - 205.0) / 6.2).floor() as usize).clamp(8, 44)
+                };
                 let label = match ctx
                     .state
                     .send_error_for(&item.guid)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && max_reason_chars >= 8)
                 {
                     Some(reason) => {
-                        let short = truncate_error_for_footer(reason, 56);
-                        Cow::Owned(format!("Not Delivered ({short}) — Click to Retry"))
+                        let short = truncate_error_for_footer(reason, max_reason_chars);
+                        if short.is_empty() {
+                            Cow::Borrowed("Not Delivered — Click to Retry")
+                        } else {
+                            Cow::Owned(format!("Not Delivered ({short}) — Click to Retry"))
+                        }
                     }
                     None => Cow::Borrowed("Not Delivered — Click to Retry"),
                 };
@@ -1378,6 +1418,13 @@ fn paint_metadata_footer(
     };
     let cy = row_rect.center().y;
 
+    let footer_clip = Rect::from_min_size(
+        vec2(row_rect.min.x + left_x, row_rect.min.y),
+        vec2((right_x - left_x).max(0.0), row_rect.height()),
+    );
+    let old_clip = ui.clip;
+    ui.clip = old_clip.intersect(footer_clip);
+
     for (i, (part, layout)) in parts.into_iter().zip(layouts).enumerate() {
         if i > 0 {
             ui.painter().text(
@@ -1390,7 +1437,8 @@ fn paint_metadata_footer(
         let prect = Rect::from_min_size(
             vec2(cur_x - 3.0, row_rect.min.y),
             vec2(layout.size.x + 6.0, row_rect.height()),
-        );
+        )
+        .intersect(footer_clip);
         ui.painter().text(
             vec2(cur_x, cy - layout.size.y * 0.5),
             &layout,
@@ -1459,6 +1507,7 @@ fn paint_metadata_footer(
 
         cur_x += layout.size.x;
     }
+    ui.clip = old_clip;
 }
 
 struct FooterPart {

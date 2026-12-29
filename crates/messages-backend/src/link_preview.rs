@@ -1,15 +1,15 @@
 //! Bounded, SSRF-safe OpenGraph / HTML rich link metadata fetcher for URL preview cards.
 
-use std::io::Read as _;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::desktop::write_atomic_0600;
 use crate::live_backend::sanitize_message_id;
 
 const LINK_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const LINK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const LINK_TOTAL_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_REDIRECT_HOPS: usize = 3;
 const MAX_HTML_BYTES: usize = 256 * 1024;
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -91,14 +91,24 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
         (authority.to_ascii_lowercase(), default_port)
     };
 
+    let host = host.trim_end_matches('.').to_owned();
+
     if host.is_empty()
         || host.eq_ignore_ascii_case("localhost")
         || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
+        || host.contains("..")
         || host.contains(char::is_whitespace)
+        || host.chars().any(is_control_or_bidi)
     {
         return Err("Disallowed non-public host".to_owned());
+    }
+
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && !is_globally_routable_ip(ip)
+    {
+        return Err(format!("Blocked non-public IP address: {ip}"));
     }
 
     let canonical = if port == default_port {
@@ -135,10 +145,15 @@ fn resolve_relative_url(base: &ParsedHttpUrl, reference: &str) -> Option<String>
         return Some(format!("{}:{r}", base.scheme));
     }
     let default_port = if base.scheme == "https" { 443 } else { 80 };
-    let origin = if base.port == default_port {
-        format!("{}://{}", base.scheme, base.host)
+    let host_part = if base.host.contains(':') {
+        format!("[{}]", base.host)
     } else {
-        format!("{}://{}:{}", base.scheme, base.host, base.port)
+        base.host.clone()
+    };
+    let origin = if base.port == default_port {
+        format!("{}://{host_part}", base.scheme)
+    } else {
+        format!("{}://{host_part}:{}", base.scheme, base.port)
     };
     if r.starts_with('/') {
         return Some(format!("{origin}{r}"));
@@ -197,46 +212,55 @@ fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
     }
-    let seg0 = ip.segments()[0];
-    // Unique local (fc00::/7), link-local (fe80::/10), site-local (fec0::/10)
-    if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xffc0) == 0xfec0 {
+    let segs = ip.segments();
+    // Enforce IANA global unicast 2000::/3 — automatically rejects ::/96 IPv4-compatible,
+    // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64, 100::/64 discard, fc00::/7 ULA, fe80::/10 link-local,
+    // fec0::/10 site-local, and ff00::/8 multicast.
+    if (segs[0] & 0xe000) != 0x2000 {
         return false;
     }
-    // Documentation (2001:db8::/32)
-    if seg0 == 0x2001 && ip.segments()[1] == 0x0db8 {
+    // RFC 6890 non-global ranges inside 2000::/3:
+    // - 2001::/23 (IETF protocol assignments: Teredo 2001:0::/32, Benchmarking 2001:2::/48, etc.)
+    // - 2001:db8::/32 (Documentation)
+    // - 2002::/16 (6to4)
+    if (segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0x0000)
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || segs[0] == 0x2002
+    {
         return false;
     }
     true
 }
 
-fn validate_public_url(parsed: &ParsedHttpUrl) -> Result<(), String> {
-    if let Ok(ip) = parsed.host.parse::<IpAddr>() {
-        if !is_globally_routable_ip(ip) {
-            return Err(format!("Blocked non-public IP address: {ip}"));
-        }
-        return Ok(());
-    }
-    let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {}: {e}", parsed.host))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("No DNS records found for {}", parsed.host));
-    }
-    for addr in &addrs {
-        if !is_globally_routable_ip(addr.ip()) {
-            return Err(format!(
-                "Blocked non-public address {} resolved for {}",
-                addr.ip(),
-                parsed.host
+/// Custom `ureq::Resolver` that validates every resolved `SocketAddr` directly inside the dialer
+/// so DNS rebinding cannot bypass SSRF checks between validation and TCP connect.
+#[derive(Debug)]
+struct PublicIpResolver;
+
+impl ureq::Resolver for PublicIpResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No DNS records found",
             ));
         }
+        for addr in &addrs {
+            if !is_globally_routable_ip(addr.ip()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Blocked non-public IP address {}", addr.ip()),
+                ));
+            }
+        }
+        Ok(addrs)
     }
-    Ok(())
 }
 
 fn build_preview_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
+        .resolver(PublicIpResolver)
         .timeout_connect(LINK_CONNECT_TIMEOUT)
         .timeout_read(LINK_READ_TIMEOUT)
         .timeout_write(LINK_CONNECT_TIMEOUT)
@@ -245,16 +269,57 @@ fn build_preview_agent() -> ureq::Agent {
         .build()
 }
 
+fn read_bounded_with_deadline<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut out = Vec::with_capacity(max_bytes.min(16 * 1024));
+    let mut chunk = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return Err("Timed out reading link preview response".to_owned());
+        }
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("Failed reading link preview response: {e}"))?;
+        if n == 0 {
+            return Ok((out, false));
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if n > remaining {
+            out.extend_from_slice(&chunk[..remaining]);
+            return Ok((out, true));
+        }
+        out.extend_from_slice(&chunk[..n]);
+        if out.len() >= max_bytes {
+            // Probe 1 byte to know whether the body exceeded `max_bytes`.
+            let mut extra = [0u8; 1];
+            let truncated = reader.read(&mut extra).unwrap_or(0) > 0;
+            return Ok((out, truncated));
+        }
+    }
+}
+
 fn fetch_url_following_safe_redirects(
     agent: &ureq::Agent,
     initial_url: &str,
     accept: &str,
+    require_https: bool,
+    deadline: Instant,
 ) -> Result<(ParsedHttpUrl, ureq::Response), String> {
     let mut current = parse_http_url(initial_url)?;
     for _ in 0..=MAX_REDIRECT_HOPS {
-        validate_public_url(&current)?;
+        if require_https && current.scheme != "https" {
+            return Err("Blocked HTTPS-to-HTTP downgrade in link preview".to_owned());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Link preview request timed out".to_owned());
+        }
         let resp = match agent
             .get(&current.canonical)
+            .timeout(remaining)
             .set("Accept", accept)
             .call()
         {
@@ -295,11 +360,14 @@ pub fn fetch_link_metadata_safe(
     msg_guid: Option<&str>,
     keep_image_bytes: bool,
 ) -> Result<ResolvedLinkMetadata, String> {
+    let deadline = Instant::now() + LINK_TOTAL_TIMEOUT;
     let agent = build_preview_agent();
     let (final_url, resp) = fetch_url_following_safe_redirects(
         &agent,
         url,
         "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+        false,
+        deadline,
     )?;
 
     let content_type = resp
@@ -326,11 +394,7 @@ pub fn fetch_link_metadata_safe(
         });
     }
 
-    let mut html_bytes = Vec::with_capacity(16 * 1024);
-    resp.into_reader()
-        .take(MAX_HTML_BYTES as u64)
-        .read_to_end(&mut html_bytes)
-        .map_err(|e| format!("Failed reading link preview HTML: {e}"))?;
+    let (html_bytes, _) = read_bounded_with_deadline(resp.into_reader(), MAX_HTML_BYTES, deadline)?;
     let html = String::from_utf8_lossy(&html_bytes);
 
     let parsed = parse_html_link_metadata(&html);
@@ -343,12 +407,16 @@ pub fn fetch_link_metadata_safe(
 
     let mut image_path = None;
     let mut image_bytes = None;
+    let require_https_img = final_url.scheme == "https";
     if let Some(raw_img) = parsed.image_url.as_deref()
         && let Some(resolved_img) = resolve_relative_url(&final_url, raw_img)
+        && Instant::now() < deadline
         && let Ok((_, img_resp)) = fetch_url_following_safe_redirects(
             &agent,
             &resolved_img,
             "image/png,image/jpeg,image/webp,image/gif;q=0.8",
+            require_https_img,
+            deadline,
         )
     {
         let img_ct = img_resp
@@ -366,24 +434,21 @@ pub fn fetch_link_metadata_safe(
         } else {
             None
         };
-        if let Some(ext) = ext {
-            let mut bytes = Vec::new();
-            let read_ok = img_resp
-                .into_reader()
-                .take((MAX_IMAGE_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .is_ok();
-            if read_ok && !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES {
-                if let (Some(dir), Some(guid)) = (att_dir, msg_guid) {
-                    let safe = sanitize_message_id(guid);
-                    let path = dir.join(format!("lp_{safe}.{ext}"));
-                    if write_atomic_0600(&path, &bytes).is_ok() {
-                        image_path = Some(path);
-                    }
+        if let Some(ext) = ext
+            && let Ok((bytes, exceeded)) =
+                read_bounded_with_deadline(img_resp.into_reader(), MAX_IMAGE_BYTES, deadline)
+            && !exceeded
+            && !bytes.is_empty()
+        {
+            if let (Some(dir), Some(guid)) = (att_dir, msg_guid) {
+                let safe = sanitize_message_id(guid);
+                let path = dir.join(format!("lp_{safe}.{ext}"));
+                if write_atomic_0600(&path, &bytes).is_ok() {
+                    image_path = Some(path);
                 }
-                if keep_image_bytes {
-                    image_bytes = Some(bytes);
-                }
+            }
+            if keep_image_bytes {
+                image_bytes = Some(bytes);
             }
         }
     }
@@ -560,15 +625,35 @@ fn parse_html_attrs(tag: &str) -> Vec<(String, String)> {
     attrs
 }
 
+fn is_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn clean_url_attr(raw: &str) -> Option<String> {
     let decoded = decode_html_entities(raw);
-    let trimmed = decoded.trim();
+    let cleaned: String = decoded
+        .chars()
+        .filter(|&c| !is_control_or_bidi(c))
+        .collect();
+    let trimmed = cleaned.trim();
     (!trimmed.is_empty() && trimmed.len() <= 2048).then(|| trimmed.to_owned())
 }
 
 fn clean_text(raw: &str, max_chars: usize) -> Option<String> {
     let decoded = decode_html_entities(raw);
-    let collapsed: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = decoded
+        .chars()
+        .filter(|&c| !is_control_or_bidi(c))
+        .collect();
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
     }
@@ -637,7 +722,14 @@ mod tests {
             "fc00::1",
             "::ffff:127.0.0.1",
             "::ffff:100.72.252.5",
+            "::127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001:0::1",
+            "2001:2::1",
             "2001:db8::1",
+            "2002:7f00:0001::1",
         ];
         for raw in blocked {
             let ip: IpAddr = raw.parse().unwrap();
@@ -652,14 +744,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_http_url_rejects_local_and_credentialed_urls() {
+    fn parse_http_url_rejects_local_trailing_dot_and_credentialed_urls() {
         assert!(parse_http_url("http://localhost:8080/secret").is_err());
+        assert!(parse_http_url("http://localhost./secret").is_err());
+        assert!(parse_http_url("http://printer.local./status").is_err());
+        assert!(parse_http_url("http://svc.internal./meta").is_err());
+        assert!(parse_http_url("http://127.0.0.1/admin").is_err());
+        assert!(parse_http_url("http://[::1]/admin").is_err());
         assert!(parse_http_url("https://user:pass@example.com/a").is_err());
         assert!(parse_http_url("file:///etc/passwd").is_err());
         assert!(parse_http_url("http://printer.local/status").is_err());
-        let ok = parse_http_url("https://Example.COM/path?a=1#frag").unwrap();
+        let ok = parse_http_url("https://Example.COM./path?a=1#frag").unwrap();
         assert_eq!(ok.host, "example.com");
         assert_eq!(ok.canonical, "https://example.com/path?a=1");
+
+        let ipv6_base = parse_http_url("https://[2606:4700:4700::1111]/blog/post").unwrap();
+        assert_eq!(
+            resolve_relative_url(&ipv6_base, "/og.png").as_deref(),
+            Some("https://[2606:4700:4700::1111]/og.png")
+        );
+    }
+
+    #[test]
+    fn clean_text_strips_control_and_bidi_override_characters() {
+        let dirty = "Safe\u{202E}gpj.exe\u{202C}\x00\x07 Title";
+        assert_eq!(clean_text(dirty, 64).as_deref(), Some("Safegpj.exe Title"));
     }
 
     #[test]

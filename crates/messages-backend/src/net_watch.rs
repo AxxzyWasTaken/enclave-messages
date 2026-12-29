@@ -518,6 +518,14 @@ pub struct TrackedSocket {
 
 #[cfg(target_os = "linux")]
 impl TrackedSocket {
+    /// Construct a verified [`TrackedSocket`] directly from an exact OS socket descriptor
+    /// owned by `imsg::apns::Courier` (recording its `/proc/self/fd` socket inode without
+    /// scanning unrelated process sockets).
+    pub fn from_raw_fd(fd: RawFd) -> Option<Self> {
+        let inode = fd_socket_inode(fd)?;
+        Some(Self { fd, inode })
+    }
+
     pub fn raw_fd(&self) -> RawFd {
         self.fd
     }
@@ -742,9 +750,14 @@ pub fn snapshot_tcp_socket_inodes() -> HashSet<u64> {
 }
 
 /// Find the newly opened TCP socket matching one of `ports` (e.g. [`APNS_COURIER_PORTS`]).
+///
+/// Prefers dedicated APNs courier ports (`5223` / `2197`) over port `443` and refuses an
+/// ambiguous multi-socket fallback on `443` so concurrent HTTPS traffic is never hijacked.
 #[cfg(target_os = "linux")]
 pub fn discover_new_tcp_socket(before: &HashSet<u64>, ports: &[u16]) -> Option<TrackedSocket> {
     let entries = std::fs::read_dir("/proc/self/fd").ok()?;
+    let mut dedicated_matches = Vec::new();
+    let mut fallback_443_matches = Vec::new();
     for entry in entries.flatten() {
         let Ok(fd) = entry.file_name().to_string_lossy().parse::<RawFd>() else {
             continue;
@@ -758,8 +771,19 @@ pub fn discover_new_tcp_socket(before: &HashSet<u64>, ports: &[u16]) -> Option<T
         if let Some(port) = tcp_peer_port(fd)
             && ports.contains(&port)
         {
-            return Some(TrackedSocket { fd, inode });
+            let tracked = TrackedSocket { fd, inode };
+            if port == 443 {
+                fallback_443_matches.push(tracked);
+            } else {
+                dedicated_matches.push(tracked);
+            }
         }
+    }
+    if dedicated_matches.len() == 1 {
+        return dedicated_matches.pop();
+    }
+    if dedicated_matches.is_empty() && fallback_443_matches.len() == 1 {
+        return fallback_443_matches.pop();
     }
     None
 }

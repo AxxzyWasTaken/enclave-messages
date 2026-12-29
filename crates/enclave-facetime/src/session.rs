@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use prost::Message;
@@ -44,7 +45,9 @@ use crate::rtp_video::{
     AppleImageDescription, AvFeatureFooter, CameraStatus, PT_H264, PT_HEVC, VIDEO_RTP_CLOCK_RATE,
     VideoCodec, VideoRotation, VideoRtpReceiver, VideoRtpSender,
 };
-use crate::sframe::{SFrameContext, is_sframe_control_packet};
+use crate::sframe::{
+    SFRAME_AUTH_TAG_LEN, SFrameContext, SFrameHeader, is_sframe_control_packet,
+};
 use crate::srtp::{AppleSrtpProfile, SrtpCipher, SrtpContext, parse_rtp_header};
 
 /// Largest video RTP payload we emit.
@@ -702,11 +705,13 @@ struct SessionRuntimeState {
     srtp_scratch: Vec<u8>,
     /// Bounded queue of early `VCControlChannelV2` SFrame control packets received before the
     /// peer's media keys finished arriving over APNs / QuickRelay material exchange.
-    pending_sframe_packets: VecDeque<(Option<u64>, Vec<u8>)>,
+    pending_sframe_packets: VecDeque<(Option<u64>, Instant, Vec<u8>)>,
 }
 
 const MAX_PENDING_SFRAME_PACKETS: usize = 16;
+const MAX_PENDING_SFRAME_PER_SENDER: usize = 4;
 const MAX_PENDING_SFRAME_BYTES: usize = 4096;
+const PENDING_SFRAME_TTL: Duration = Duration::from_secs(8);
 
 impl SessionRuntimeState {
     fn new(
@@ -1044,19 +1049,43 @@ impl SessionRuntimeState {
 
         // In live calls (and loopback handshakes), a peer's initial `StreamGroupState` or
         // `OneToOneEnabledState` SFrame packet can arrive slightly before `InstallPeerMediaKey`
-        // completes. Buffer a strictly bounded number of early packets until the peer's key is
-        // installed rather than dropping the state transition with a spurious decrypt error.
+        // completes. Validate the SFrame header/length and buffer a strictly bounded, TTL-expiring
+        // queue per sender until the peer's key is installed rather than dropping the state
+        // transition with a spurious decrypt error.
         let awaiting_peer_key = match hinted_id {
             Some(id) => !self.peers.contains_key(&id),
             None => self.peers.is_empty(),
         };
         if awaiting_peer_key {
-            if packet.len() <= MAX_PENDING_SFRAME_BYTES {
+            let now = Instant::now();
+            self.pending_sframe_packets
+                .retain(|(_, ts, _)| now.saturating_duration_since(*ts) <= PENDING_SFRAME_TTL);
+            let valid_vccc_sframe = packet.len() <= MAX_PENDING_SFRAME_BYTES
+                && SFrameHeader::decode(packet).is_ok_and(|h| {
+                    !h.signature_present
+                        && h.key_id == 0
+                        && packet.len() >= h.header_len + SFRAME_AUTH_TAG_LEN
+                });
+            if valid_vccc_sframe {
+                let per_sender = self
+                    .pending_sframe_packets
+                    .iter()
+                    .filter(|(hint, _, _)| *hint == sender_hint)
+                    .count();
+                if per_sender >= MAX_PENDING_SFRAME_PER_SENDER {
+                    if let Some(pos) = self
+                        .pending_sframe_packets
+                        .iter()
+                        .position(|(hint, _, _)| *hint == sender_hint)
+                    {
+                        self.pending_sframe_packets.remove(pos);
+                    }
+                }
                 if self.pending_sframe_packets.len() >= MAX_PENDING_SFRAME_PACKETS {
                     self.pending_sframe_packets.pop_front();
                 }
                 self.pending_sframe_packets
-                    .push_back((sender_hint, packet.to_vec()));
+                    .push_back((sender_hint, now, packet.to_vec()));
             }
             return;
         }
@@ -1085,12 +1114,16 @@ impl SessionRuntimeState {
         if self.pending_sframe_packets.is_empty() {
             return;
         }
+        let now = Instant::now();
         let queued = std::mem::take(&mut self.pending_sframe_packets);
         let mut remaining = VecDeque::new();
-        for (sender_hint, packet) in queued {
+        for (sender_hint, buffered_at, packet) in queued {
+            if now.saturating_duration_since(buffered_at) > PENDING_SFRAME_TTL {
+                continue;
+            }
             let hinted_id = sender_hint.map(|pid| self.resolve_participant(pid) as i64);
             if hinted_id.is_some_and(|id| id != participant_id) {
-                remaining.push_back((sender_hint, packet));
+                remaining.push_back((sender_hint, buffered_at, packet));
                 continue;
             }
             let decrypted = self
@@ -1104,7 +1137,7 @@ impl SessionRuntimeState {
                     "failed to decrypt inbound VCControlChannelV2 SFrame packet".into(),
                 ));
             } else {
-                remaining.push_back((sender_hint, packet));
+                remaining.push_back((sender_hint, buffered_at, packet));
             }
         }
         self.pending_sframe_packets = remaining;
@@ -1904,6 +1937,7 @@ async fn run_session_loop(
         }
     }
 
+    state.pending_sframe_packets.clear();
     requests.shutdown().await;
     if let TransportBackend::Live(link) = transport {
         let _ = link.disconnect(1).await;

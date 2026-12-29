@@ -186,12 +186,13 @@ impl BubblePainter {
         bubble_rect: Rect,
         right_edge: bool,
         bottom_edge: bool,
-        is_from_me: bool,
+        style: BubbleStyle,
         hovered: bool,
         inner_radius: f32,
         incoming_fill: Color,
         gradient: &ViewportGradient,
     ) {
+        let is_from_me = !matches!(style, BubbleStyle::Incoming);
         let pw = (bubble_rect.width() * 0.5).min(25.0);
         let ph = (bubble_rect.height() * 0.5).min(25.0);
         if pw < 4.0 || ph < 4.0 {
@@ -211,8 +212,13 @@ impl BubblePainter {
         if is_from_me {
             let (mut top, mut bot) = gradient.bubble_stops(patch);
             if hovered {
-                top = top.lerp(Color::WHITE, 0.055);
-                bot = bot.lerp(Color::WHITE, 0.055);
+                let (target, amount) = if matches!(style, BubbleStyle::Sms) {
+                    (Color::BLACK, 0.06)
+                } else {
+                    (Color::WHITE, 0.055)
+                };
+                top = top.lerp(target, amount);
+                bot = bot.lerp(target, amount);
             }
             ui.painter().gradient(
                 patch,
@@ -320,7 +326,11 @@ impl BubblePainter {
             let tail_tint = if is_from_me {
                 let c = active_gradient.sample_y(bubble_rect.max.y - 5.0);
                 if hovered {
-                    c.lerp(Color::WHITE, 0.055)
+                    if matches!(style, BubbleStyle::Sms) {
+                        c.lerp(Color::BLACK, 0.06)
+                    } else {
+                        c.lerp(Color::WHITE, 0.055)
+                    }
                 } else {
                     c
                 }
@@ -349,8 +359,13 @@ impl BubblePainter {
         if is_from_me {
             let (mut top, mut bot) = active_gradient.bubble_stops(bubble_rect);
             if hovered {
-                top = top.lerp(Color::WHITE, 0.055);
-                bot = bot.lerp(Color::WHITE, 0.055);
+                let (target, amount) = if matches!(style, BubbleStyle::Sms) {
+                    (Color::BLACK, 0.06)
+                } else {
+                    (Color::WHITE, 0.055)
+                };
+                top = top.lerp(target, amount);
+                bot = bot.lerp(target, amount);
             }
             ui.painter().gradient(
                 bubble_rect,
@@ -381,7 +396,7 @@ impl BubblePainter {
                 bubble_rect,
                 is_from_me,
                 false,
-                is_from_me,
+                style,
                 hovered,
                 inner_r,
                 incoming_fill,
@@ -394,7 +409,7 @@ impl BubblePainter {
                 bubble_rect,
                 is_from_me,
                 true,
-                is_from_me,
+                style,
                 hovered,
                 inner_r,
                 incoming_fill,

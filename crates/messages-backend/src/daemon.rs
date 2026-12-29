@@ -91,8 +91,6 @@ const IDS_RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const DAEMON_CK_CATCHUP_MIN_INTERVAL: Duration = Duration::from_secs(120);
 /// Minimum interval for CloudKit delta catch-up triggered immediately after OS sleep-wake.
 const DAEMON_CK_WAKE_CATCHUP_MIN_INTERVAL: Duration = Duration::from_secs(10);
-#[cfg(target_os = "linux")]
-const APNS_COURIER_PORTS: [u16; 3] = [5223, 443, 2197];
 
 /// Global termination flag set by `SIGTERM` / `SIGINT` handlers in daemon mode.
 static GLOBAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -540,7 +538,7 @@ fn inspect_connected_tcp_socket(fd: libc::c_int) -> Option<TrackedSocket> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn snapshot_connected_tcp_sockets() -> HashSet<TrackedSocket> {
     let mut out = HashSet::new();
     let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
@@ -560,7 +558,7 @@ fn snapshot_connected_tcp_sockets() -> HashSet<TrackedSocket> {
     out
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn discover_new_tcp_socket(
     before: &HashSet<TrackedSocket>,
     after: &HashSet<TrackedSocket>,
@@ -1641,12 +1639,8 @@ impl ActiveDaemonState {
             self.self_aliases.insert(norm);
         }
 
-        #[cfg(target_os = "linux")]
-        let pre_socks = snapshot_connected_tcp_sockets();
         match open_courier_bundle(&self.state_dir, &handle) {
             Ok((mut bundle, token_changed)) => {
-                #[cfg(target_os = "linux")]
-                let post_socks = snapshot_connected_tcp_sockets();
                 // If the GUI acquired the lease while we were connecting to APNs,
                 // abort immediately without touching messenger_state.json or polling.
                 if is_gui_active(&self.state_dir) {
@@ -1669,12 +1663,13 @@ impl ActiveDaemonState {
                         .poll_messages_with_signer(Duration::ZERO, &known_peers, None);
                 }
                 let recovering_from_drop = self.had_transport_drop || self.reconnect_attempt > 0;
+                #[cfg(target_os = "linux")]
+                let apns_fd = bundle.messenger.courier.raw_fd();
                 self.bundle = Some(bundle);
                 self.sync_messenger_self_aliases();
                 #[cfg(target_os = "linux")]
                 {
-                    self.apns_socket =
-                        discover_new_tcp_socket(&pre_socks, &post_socks, &APNS_COURIER_PORTS);
+                    self.apns_socket = inspect_connected_tcp_socket(apns_fd);
                     self.harden_apns_socket();
                 }
                 self.peer_cache_seeded_from_disk = seeded_from_disk;
@@ -1692,17 +1687,17 @@ impl ActiveDaemonState {
                 #[cfg(target_os = "linux")]
                 if let Some(sock) = self.apns_socket {
                     log::info!(
-                        "Daemon connected to APNs courier for {handle} (event-driven poll fd={}, port={})",
+                        "Daemon connected to APNs courier (event-driven poll fd={}, port={})",
                         sock.fd,
                         sock.peer_port
                     );
                 } else {
                     log::info!(
-                        "Daemon connected to APNs courier for {handle} (fallback bounded poll slice)"
+                        "Daemon connected to APNs courier (fallback bounded poll slice)"
                     );
                 }
                 #[cfg(not(target_os = "linux"))]
-                log::info!("Daemon connected to APNs courier for {handle}");
+                log::info!("Daemon connected to APNs courier");
                 if token_changed {
                     self.maybe_auto_reregister_ids("APNs push token rotated on daemon connect");
                 } else if ids_registration_due(&self.state_dir, &self.store, now_s) {
@@ -1753,12 +1748,8 @@ impl ActiveDaemonState {
             return false;
         }
         if let Some(bundle) = self.bundle.as_mut() {
-            #[cfg(target_os = "linux")]
-            let pre_socks = snapshot_connected_tcp_sockets();
             match bundle.messenger.reconnect(&mut bundle.lifecycle) {
                 Ok(token_changed) => {
-                    #[cfg(target_os = "linux")]
-                    let post_socks = snapshot_connected_tcp_sockets();
                     if is_gui_active(&self.state_dir) {
                         log::info!("GUI took lease during daemon APNs reconnect; draining cached peers and dropping bundle");
                         self.drain_pending_before_drop(false, None);
@@ -1770,7 +1761,7 @@ impl ActiveDaemonState {
                     #[cfg(target_os = "linux")]
                     {
                         self.apns_socket =
-                            discover_new_tcp_socket(&pre_socks, &post_socks, &APNS_COURIER_PORTS);
+                            inspect_connected_tcp_socket(bundle.messenger.courier.raw_fd());
                     }
                     if let Some(tok) = bundle.lifecycle.token() {
                         let push_path = self.state_dir.join("push_identity.json");
@@ -2185,11 +2176,12 @@ impl ActiveDaemonState {
                     outer_keys,
                     error,
                 } => {
+                    let safe_err = crate::live_backend::redact_wire_error_text(&error);
                     log::warn!(
-                        "Daemon wire decode error (cmd={command}, keys={:?}): {error}",
+                        "Daemon wire decode error (cmd={command}, keys={:?}): {safe_err}",
                         outer_keys
                     );
-                    append_redacted_wire_error(&self.state_dir, command, &outer_keys, &error);
+                    append_redacted_wire_error(&self.state_dir, command, &outer_keys, &safe_err);
                     if matches!(command, 100 | 118 | 190) && is_peer_key_verification_error(&error)
                     {
                         self.device_target_cache.clear();
@@ -2213,6 +2205,14 @@ impl ActiveDaemonState {
                 }
                 ReceivedEvent::SmsRelay(sms_ev) => match sms_ev {
                     SmsRelayEvent::IncomingMessage(incoming) => {
+                        if incoming.verified != Some(true) {
+                            log::warn!(
+                                "Daemon rejecting unauthenticated SMS/MMS relay incoming message (guid={}, verified={:?})",
+                                guid_prefix(&incoming.guid),
+                                incoming.verified
+                            );
+                            continue;
+                        }
                         let sender = normalize_handle(&incoming.sender);
                         let is_from_me = is_handle_in_set(&sender, &self.self_aliases);
                         let participants: Vec<String> = incoming
@@ -2239,9 +2239,38 @@ impl ActiveDaemonState {
                         } else {
                             incoming.guid.to_uppercase()
                         };
+                        if let Some(existing) = self.store.get_message(&msg_guid) {
+                            let same_sender = existing.sender.is_empty()
+                                || normalize_handle(&existing.sender) == sender;
+                            if existing.chat_id != chat_id
+                                || !same_sender
+                                || existing.is_from_me != is_from_me
+                            {
+                                log::warn!(
+                                    "Daemon rejecting SMS/MMS relay message with conflicting existing GUID={}",
+                                    guid_prefix(&msg_guid)
+                                );
+                                continue;
+                            }
+                        }
                         let att_dir = self.state_dir.join("attachments");
-                        let mut stored_attachments = Vec::with_capacity(incoming.parts.len());
-                        for (idx, part) in incoming.parts.iter().enumerate() {
+                        const MAX_DAEMON_MMS_BYTES: usize = 5 * 1024 * 1024;
+                        const MAX_DAEMON_MMS_PARTS: usize = 16;
+                        let mut stored_attachments =
+                            Vec::with_capacity(incoming.parts.len().min(MAX_DAEMON_MMS_PARTS));
+                        let mut total_mms_bytes = 0usize;
+                        for (idx, part) in incoming.parts.iter().take(MAX_DAEMON_MMS_PARTS).enumerate()
+                        {
+                            if total_mms_bytes.saturating_add(part.data.len()) > MAX_DAEMON_MMS_BYTES
+                            {
+                                log::warn!(
+                                    "Daemon skipping oversized incoming MMS part idx={idx} (guid={}, bytes={})",
+                                    guid_prefix(&msg_guid),
+                                    part.data.len()
+                                );
+                                continue;
+                            }
+                            total_mms_bytes = total_mms_bytes.saturating_add(part.data.len());
                             let resolved = resolve_media_type(
                                 (!part.data.is_empty()).then_some(part.data.as_slice()),
                                 part.filename.as_deref(),
@@ -2314,7 +2343,20 @@ impl ActiveDaemonState {
                             }
                         }
                     }
-                    SmsRelayEvent::ReadReceipt { guid, sender, .. } => {
+                    SmsRelayEvent::ReadReceipt {
+                        guid,
+                        sender,
+                        verified,
+                        ..
+                    } => {
+                        if verified != Some(true) {
+                            log::warn!(
+                                "Daemon rejecting unauthenticated SMS relay ReadReceipt (guid={}, verified={:?})",
+                                guid.as_deref().map(guid_prefix).unwrap_or("-"),
+                                verified
+                            );
+                            continue;
+                        }
                         let from_self = sender
                             .as_deref()
                             .is_some_and(|s| is_handle_in_set(s, &self.self_aliases));
@@ -2329,7 +2371,19 @@ impl ActiveDaemonState {
                             }
                         }
                     }
-                    SmsRelayEvent::SendConfirmed { guid, status } => {
+                    SmsRelayEvent::SendConfirmed {
+                        guid,
+                        status,
+                        verified,
+                    } => {
+                        if verified != Some(true) {
+                            log::warn!(
+                                "Daemon rejecting unauthenticated SMS relay SendConfirmed (guid={}, verified={:?})",
+                                guid.as_deref().map(guid_prefix).unwrap_or("-"),
+                                verified
+                            );
+                            continue;
+                        }
                         if status != 0 {
                             log::warn!(
                                 "Daemon SMS relay send rejected (guid={}, status={status})",
@@ -2341,14 +2395,34 @@ impl ActiveDaemonState {
                         guid,
                         status,
                         error,
+                        verified,
                     } => {
+                        if verified != Some(true) {
+                            log::warn!(
+                                "Daemon rejecting unauthenticated SMS relay SendFailed (guid={}, verified={:?})",
+                                guid.as_deref().map(guid_prefix).unwrap_or("-"),
+                                verified
+                            );
+                            continue;
+                        }
+                        let safe_err = error
+                            .as_deref()
+                            .map(crate::live_backend::redact_wire_error_text)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "unknown error".to_owned());
                         log::warn!(
-                            "Daemon SMS relay send failed (guid={}, status={status:?}): {}",
+                            "Daemon SMS relay send failed (guid={}, status={status:?}): {safe_err}",
                             guid.as_deref().map(guid_prefix).unwrap_or("-"),
-                            error.as_deref().unwrap_or("unknown error")
                         );
                     }
                     SmsRelayEvent::EnableResponse(resp) => {
+                        if resp.verified != Some(true) {
+                            log::warn!(
+                                "Daemon rejecting unauthenticated SMS relay EnableResponse (verified={:?})",
+                                resp.verified
+                            );
+                            continue;
+                        }
                         log::info!(
                             "Daemon received SMS relay enable response (accepted={}, disabled={})",
                             resp.accepted,

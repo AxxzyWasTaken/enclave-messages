@@ -3121,8 +3121,9 @@ fn spawn_session_event_router(
         .name("enclave-ft-events".to_owned())
         .spawn(move || {
             let emit_signal = |sig: FaceTimeSessionSignal| {
-                let _ = signal_tx.send((call_uuid.clone(), sig));
-                if let Some(w) = &worker_waker {
+                if signal_tx.send((call_uuid.clone(), sig)).is_ok()
+                    && let Some(w) = &worker_waker
+                {
                     w.wake();
                 }
             };

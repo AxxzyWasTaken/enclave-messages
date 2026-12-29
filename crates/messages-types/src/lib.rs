@@ -832,11 +832,13 @@ mod tests {
         );
 
         // 3. Direct optimistic append (as done by composer.rs) stays O(1)-searchable and confirms cleanly.
+        let mut optimistic = mk_msg("TEMP-OPT-1", 300, "Optimistic", None);
+        optimistic.delivery = DeliveryStatus::Sending;
         state
             .messages_by_chat
             .get_mut(chat_id)
             .unwrap()
-            .push(mk_msg("TEMP-OPT-1", 300, "Optimistic", None));
+            .push(optimistic);
         assert_eq!(
             state
                 .message_by_guid(chat_id, "TEMP-OPT-1")
@@ -855,8 +857,13 @@ mod tests {
                 .and_then(|m| m.text.as_deref()),
             Some("Optimistic")
         );
+        assert_eq!(
+            state.message_by_guid(chat_id, "WIRE-300").map(|m| m.delivery),
+            Some(DeliveryStatus::Sent)
+        );
 
-        // 4. Case-insensitive MessageSendFailed marks the message Failed.
+        // 4. Case-insensitive MessageSendFailed marks a Sent message Failed,
+        //    but must NOT downgrade an already-Delivered message (MSG-200).
         state.apply_backend_event(BackendEvent::MessageSendFailed {
             chat_id: chat_id.to_owned(),
             guid: "wire-300".to_owned(),
@@ -865,6 +872,15 @@ mod tests {
         assert_eq!(
             state.message_by_guid(chat_id, "WIRE-300").map(|m| m.delivery),
             Some(DeliveryStatus::Failed)
+        );
+        state.apply_backend_event(BackendEvent::MessageSendFailed {
+            chat_id: chat_id.to_owned(),
+            guid: "MSG-200".to_owned(),
+            error: "stale late error".to_owned(),
+        });
+        assert_eq!(
+            state.message_by_guid(chat_id, "MSG-200").map(|m| m.delivery),
+            Some(DeliveryStatus::Delivered)
         );
 
         // 5. AttachmentReady updates the indexed message via global_chat_hint.

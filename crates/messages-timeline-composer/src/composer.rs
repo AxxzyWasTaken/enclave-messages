@@ -26,7 +26,8 @@ use enclave_media::{
 use messages_theme::{ImageRole, MsgIcon, TextureCache, TextureState, paint_icon};
 use messages_types::{
     BackendCommand, BackendHandle, DraftState, GlassPresets, MessageEffect, OutgoingAttachment,
-    RichTextRun, SendMessageReq, TextEffect, ThemeTokens, UiState,
+    ReachabilityState, RichTextRun, SendMessageReq, SmsForwardingStatus, TextEffect, ThemeTokens,
+    UiState,
 };
 use rust_glass::Waker;
 use rust_glass::animation::{Spring, Tuning};
@@ -561,20 +562,60 @@ pub fn paint_composer_capsule(
     };
     let _ = draft_is_empty;
 
+    let active_is_sms = if state.composing_new_chat {
+        !state.new_chat_recipients.is_empty()
+            && state.new_chat_recipients.iter().all(|uri| {
+                let norm = messages_types::normalize_handle(uri);
+                norm.starts_with("tel:")
+                    && matches!(
+                        state
+                            .reachability_cache
+                            .get(uri)
+                            .or_else(|| state.reachability_cache.get(&norm)),
+                        Some(ReachabilityState::Unregistered)
+                    )
+            })
+    } else {
+        state
+            .selected_chat_id
+            .as_deref()
+            .is_some_and(|cid| state.service_type_for_chat(cid).is_sms())
+    };
+    let accent_color = if active_is_sms {
+        tokens.sms_green_solid
+    } else {
+        tokens.imessage_blue_solid
+    };
+    let sms_unavail_reason: Option<String> = if active_is_sms {
+        match &state.sms_forwarding {
+            SmsForwardingStatus::Unavailable { reason } => Some(reason.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let has_banner = if in_voice_bar {
         has_reply
     } else {
         has_reply || is_edit
     };
 
+    let sms_banner_h = if sms_unavail_reason.is_some() { 34.0 } else { 0.0 };
     let banner_h = if has_banner { 36.0 } else { 0.0 };
     let files_h = if has_files { 64.0 } else { 0.0 };
     let subject_h = if has_subject { 34.0 } else { 0.0 };
     let rich_h = if has_rich_bar { 36.0 } else { 0.0 };
     let fx_badge_h = if has_pending_fx { 28.0 } else { 0.0 };
 
-    let target_h =
-        capsule_pad_y * 2.0 + banner_h + files_h + subject_h + rich_h + fx_badge_h + input_h;
+    let target_h = capsule_pad_y * 2.0
+        + sms_banner_h
+        + banner_h
+        + files_h
+        + subject_h
+        + rich_h
+        + fx_badge_h
+        + input_h;
 
     if composer.capsule_height.step_within(
         target_h,
@@ -610,6 +651,7 @@ pub fn paint_composer_capsule(
     let mut trigger_start_voice = false;
     let mut trigger_cancel_voice = false;
     let mut trigger_send_voice = false;
+    let mut trigger_check_sms_forwarding = false;
 
     // Resolve reply banner metadata with memoization (avoids O(N) scan per scroll frame and
     // ignores unrelated background-chat activity).
@@ -675,6 +717,79 @@ pub fn paint_composer_capsule(
                 max: capsule_rect.max - vec2(capsule_pad_x, capsule_pad_y),
             };
             let mut y = content.min.y;
+
+            // 0. Inline SMS Text Message Forwarding warning banner when unavailable on an SMS chat.
+            if let Some(reason) = sms_unavail_reason.as_deref() {
+                let srect = Rect::from_min_size(vec2(content.min.x, y), vec2(content.width(), 28.0));
+                state.marks.set("composer_sms_warning", srect);
+                ui.painter().fill(
+                    srect,
+                    tokens.row_corner(),
+                    tokens
+                        .status_warning
+                        .alpha(if tokens.dark { 0.18 } else { 0.14 }),
+                );
+
+                let check_lbl =
+                    ui.layout_text("Check Again", &TextStyle::new(11.5).weight(Weight::Semibold));
+                let check_w = (check_lbl.size.x + 18.0).min((srect.width() * 0.42).max(64.0));
+                let check_r = Rect::from_min_size(
+                    vec2(srect.max.x - check_w - 4.0, srect.center().y - 11.0),
+                    vec2(check_w, 22.0),
+                );
+                let ckid = ui.make_id("sms_forwarding_recheck");
+                let ckresp = ui.interact(ckid, check_r, Sense::Click);
+                if ckresp.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                ui.painter().fill(
+                    check_r,
+                    Corner::Capsule,
+                    tokens
+                        .status_warning
+                        .alpha(if ckresp.hovered { 0.28 } else { 0.18 }),
+                );
+                ui.painter()
+                    .text_centered(check_r, &check_lbl, tokens.status_warning, 1.0);
+                if ckresp.clicked {
+                    trigger_check_sms_forwarding = true;
+                }
+
+                let text_avail_w = (check_r.min.x - srect.min.x - 16.0).max(20.0);
+                let max_chars = ((text_avail_w / 6.5).floor() as usize).max(12);
+                let clean_reason: String = reason
+                    .chars()
+                    .filter(|c| {
+                        !c.is_control()
+                            && !matches!(
+                                c,
+                                '\u{200E}'
+                                    | '\u{200F}'
+                                    | '\u{202A}'..='\u{202E}'
+                                    | '\u{2066}'..='\u{2069}'
+                                    | '\u{061C}'
+                            )
+                    })
+                    .collect();
+                let msg_str = if clean_reason.trim().is_empty() {
+                    "SMS Forwarding unavailable — enable on iPhone".to_owned()
+                } else {
+                    truncate_ellipsis(&format!("SMS Forwarding: {}", clean_reason.trim()), max_chars)
+                };
+                let ml = ui.layout_text(&msg_str, &TextStyle::new(11.5).weight(Weight::Medium));
+                let old_clip = ui.clip;
+                ui.clip = old_clip.intersect(Rect::from_min_size(
+                    srect.min,
+                    vec2((check_r.min.x - srect.min.x - 6.0).max(0.0), srect.height()),
+                ));
+                ui.painter().text(
+                    vec2(srect.min.x + 10.0, srect.center().y - ml.size.y * 0.5),
+                    &ml,
+                    tokens.status_warning,
+                );
+                ui.clip = old_clip;
+                y += sms_banner_h;
+            }
 
             // 1. Reply or Edit Banner strip.
             if has_banner {
@@ -964,9 +1079,9 @@ pub fn paint_composer_capsule(
                     send_rect,
                     Corner::Capsule,
                     if vsend_resp.hovered {
-                        tokens.imessage_blue_solid.fade(0.92)
+                        accent_color.fade(0.92)
                     } else {
-                        tokens.imessage_blue_solid
+                        accent_color
                     },
                 );
                 paint_icon(
@@ -1135,6 +1250,10 @@ pub fn paint_composer_capsule(
                 let input_id = Id::new(COMPOSER_INPUT_ID);
                 let hint = if is_edit {
                     "Edit message…"
+                } else if active_is_sms {
+                    "Text Message · SMS"
+                } else if state.composing_new_chat {
+                    "iMessage"
                 } else if let Some(cid) = state.selected_chat_id.as_deref() {
                     state.service_type_for_chat(cid).label()
                 } else {
@@ -1248,7 +1367,7 @@ pub fn paint_composer_capsule(
                         .fill_color()
                         .fade(if mic_resp.hovered { 1.35 } else { 1.0 });
                     let mic_fg = if mic_resp.hovered {
-                        tokens.imessage_blue_solid
+                        accent_color
                     } else {
                         ui.surface.secondary_color()
                     };
@@ -1277,7 +1396,7 @@ pub fn paint_composer_capsule(
                 let send_bg = ui
                     .surface
                     .fill_color()
-                    .lerp(tokens.imessage_blue_solid, ready_t.clamp(0.0, 1.0));
+                    .lerp(accent_color, ready_t.clamp(0.0, 1.0));
                 let send_fg = ui
                     .surface
                     .tertiary_color()
@@ -1324,6 +1443,11 @@ pub fn paint_composer_capsule(
                 }
             }
         });
+
+    if trigger_check_sms_forwarding {
+        backend.send(BackendCommand::CheckSmsForwarding);
+        ui.ctx.request_repaint();
+    }
 
     if trigger_start_voice {
         start_live_voice_recording(ui, composer, state, backend, now);

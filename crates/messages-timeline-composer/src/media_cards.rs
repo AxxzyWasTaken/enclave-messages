@@ -1583,7 +1583,11 @@ fn paint_audio_waveform_pill_inner(
         Corner::Capsule
     };
     let fill = if msg.is_from_me {
-        tokens.imessage_blue_solid
+        if state.service_type_for_chat(&msg.chat_id).is_sms() {
+            tokens.sms_green_solid
+        } else {
+            tokens.imessage_blue_solid
+        }
     } else {
         tokens.incoming_bubble_fill
     };
@@ -1771,6 +1775,68 @@ fn paint_audio_waveform_pill_inner(
     )
 }
 
+fn is_bidi_or_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061C}'
+        )
+}
+
+fn strip_bidi_and_control(s: &str) -> String {
+    s.chars().filter(|c| !is_bidi_or_control(*c)).collect()
+}
+
+/// Extract the verified authority host from an `http://` or `https://` URL.
+/// Rejects non-HTTP(S) schemes, embedded `@` userinfo, control/bidi chars, and empty hosts.
+fn verified_http_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || is_bidi_or_control(c))
+    {
+        return None;
+    }
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let ipv6 = &rest[..close];
+        let tail = &rest[close + 1..];
+        if !tail.is_empty() {
+            let port = tail.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        ipv6
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            Some(_) => return None,
+            None => authority,
+        }
+    };
+    let host = host.trim_end_matches('.');
+    if host.is_empty() || host.contains("..") {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
 /// Paint a Rich URL preview or iOS 26 Ecosystem Balloon (`ParsedBalloon`).
 /// Returns `(card_rect, secondary_clicked)`.
 #[allow(clippy::too_many_arguments)]
@@ -1798,16 +1864,32 @@ pub fn paint_balloon_card(
 
     match balloon {
         ParsedBalloon::UrlPreview(url) => {
-            let title = url
+            let verified_host = verified_http_host(&url.url);
+            let clean_url_fallback = strip_bidi_and_control(url.url.trim());
+            let clean_title = url
                 .title
                 .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&url.url);
-            let domain = url
+                .map(strip_bidi_and_control)
+                .filter(|s| !s.trim().is_empty());
+            let title = clean_title.as_deref().unwrap_or(&clean_url_fallback);
+            let clean_site = url
                 .site_name
                 .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Web Link");
+                .map(strip_bidi_and_control)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let domain = match (&verified_host, clean_site.as_deref()) {
+                (Some(host), Some(site))
+                    if !site.eq_ignore_ascii_case(host)
+                        && !host
+                            .strip_prefix("www.")
+                            .is_some_and(|h| site.eq_ignore_ascii_case(h)) =>
+                {
+                    format!("{} · {host}", truncate_ellipsis(site, 24))
+                }
+                (Some(host), _) => host.clone(),
+                (None, _) => "Invalid Link".to_owned(),
+            };
 
             let hero_tex = msg.link_preview_image_path.as_deref().and_then(|p| {
                 match textures.get_or_request(ui.ctx, p, ImageRole::TimelineThumb) {
@@ -1823,14 +1905,19 @@ pub fn paint_balloon_card(
                 &truncate_ellipsis(title, 72),
                 &TextStyle::new(13.5).weight(Weight::Semibold).wrap(inner_w),
             );
-            let sum_l = url.summary.as_deref().filter(|s| !s.is_empty()).map(|s| {
-                ui.layout_text(
-                    &truncate_ellipsis(s, 110),
-                    &TextStyle::new(12.0).wrap(inner_w),
-                )
-            });
+            let sum_l = url
+                .summary
+                .as_deref()
+                .map(strip_bidi_and_control)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    ui.layout_text(
+                        &truncate_ellipsis(s.trim(), 110),
+                        &TextStyle::new(12.0).wrap(inner_w),
+                    )
+                });
             let dom_l = ui.layout_text(
-                &format!("{domain} ›"),
+                &format!("{} ›", truncate_ellipsis(&domain, 42)),
                 &TextStyle::new(11.5).weight(Weight::Medium),
             );
 
@@ -1860,7 +1947,7 @@ pub fn paint_balloon_card(
 
             let id = ui.make_id(("url_card", &msg.guid));
             let resp = ui.interact(id, card_rect, Sense::Click);
-            if resp.hovered {
+            if resp.hovered && verified_host.is_some() {
                 ui.ctx.cursor = Cursor::Pointer;
             }
 
@@ -1915,14 +2002,21 @@ pub fn paint_balloon_card(
                 tokens.card_stroke,
             );
             y += 9.0;
-            ui.painter()
-                .text(vec2(card_rect.min.x + 12.0, y), &dom_l, tokens.imessage_blue_solid);
+            ui.painter().text(
+                vec2(card_rect.min.x + 12.0, y),
+                &dom_l,
+                if verified_host.is_some() {
+                    tokens.imessage_blue_solid
+                } else {
+                    tokens.incoming_text_secondary
+                },
+            );
             ui.painter().stroke(card_rect, card_corner, 0.75, border);
 
-            if resp.clicked {
+            if resp.clicked && verified_host.is_some() {
                 ui.ctx
                     .host_commands
-                    .push(HostCommand::OpenUrl(url.url.clone()));
+                    .push(HostCommand::OpenUrl(url.url.trim().to_owned()));
             }
             (card_rect, resp.secondary_clicked)
         }

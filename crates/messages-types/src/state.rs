@@ -551,11 +551,11 @@ impl UiState {
     /// Return the resolved messaging transport ([`ServiceType::IMessage`] or [`ServiceType::Sms`])
     /// for `chat_id`, defaulting to [`ServiceType::IMessage`].
     pub fn service_type_for_chat(&self, chat_id: &str) -> ServiceType {
-        if let Some(&svc) = self.chat_service_types.get(chat_id) {
+        let key = canonical_service_key(chat_id);
+        if let Some(&svc) = self.chat_service_types.get(&key) {
             return svc;
         }
-        let norm = normalize_handle(chat_id);
-        if let Some(&svc) = self.chat_service_types.get(&norm) {
+        if let Some(&svc) = self.chat_service_types.get(chat_id) {
             return svc;
         }
         ServiceType::IMessage
@@ -565,25 +565,27 @@ impl UiState {
     /// triggers [`crate::BackendCommand::RetrySendMessage`].
     pub fn mark_message_retrying(&mut self, chat_id: &str, guid: &str) {
         let key = core_guid_upper(guid);
-        self.failed_send_reasons.remove(&key);
-        if let Some(list) = self.messages_by_chat.get_mut(chat_id) {
-            self.msg_index.sync_chat(chat_id, list);
-            let found_pos = self
-                .msg_index
-                .per_chat
-                .get(chat_id)
-                .and_then(|idx| idx.by_core_guid.get(&key).copied())
-                .filter(|&pos| {
-                    list.get(pos)
-                        .is_some_and(|m| core_guid_upper(&m.guid) == key)
-                })
-                .or_else(|| list.iter().rposition(|m| core_guid_upper(&m.guid) == key));
-            if let Some(pos) = found_pos {
-                list[pos].delivery = DeliveryStatus::Sending;
-                self.bump_chat_revision(chat_id);
-                self.data_revision = self.data_revision.wrapping_add(1);
-            }
+        let Some(list) = self.messages_by_chat.get_mut(chat_id) else {
+            return;
+        };
+        self.msg_index.sync_chat(chat_id, list);
+        let Some(pos) = find_message_pos_exact_or_unique_core(
+            list,
+            self.msg_index.per_chat.get(chat_id),
+            guid,
+            &key,
+        ) else {
+            return;
+        };
+        if !list[pos].is_from_me || list[pos].delivery != DeliveryStatus::Failed {
+            return;
         }
+        let target_key = core_guid_upper(&list[pos].guid);
+        self.failed_send_reasons.remove(&key);
+        self.failed_send_reasons.remove(&target_key);
+        list[pos].delivery = DeliveryStatus::Sending;
+        self.bump_chat_revision(chat_id);
+        self.data_revision = self.data_revision.wrapping_add(1);
     }
 
     /// Return a monotonic revision token scoped to `chat_id` (plus full-snapshot reloads).
@@ -856,6 +858,11 @@ impl UiState {
                 self.data_revision = self.data_revision.wrapping_add(1);
                 self.global_snapshot_revision = self.global_snapshot_revision.wrapping_add(1);
                 self.chat_revisions.clear();
+                self.failed_send_reasons.clear();
+                self.delivered_by_by_guid.clear();
+                self.played_by_by_guid.clear();
+                self.chat_service_types.clear();
+                self.sms_forwarding = SmsForwardingStatus::Unknown;
                 self.msg_index.clear();
                 self.rebuild_contact_index();
                 if let Some((chat_id, msgs)) = active_chat_messages {
@@ -911,6 +918,11 @@ impl UiState {
                 let msg_core_key = core_guid_upper(&message.guid);
                 if message.delivery != DeliveryStatus::Failed {
                     self.failed_send_reasons.remove(&msg_core_key);
+                }
+                if message.unsent {
+                    self.failed_send_reasons.remove(&msg_core_key);
+                    self.delivered_by_by_guid.remove(&msg_core_key);
+                    self.played_by_by_guid.remove(&msg_core_key);
                 }
                 let list = self.messages_by_chat.entry(chat_id.clone()).or_default();
                 self.msg_index.sync_chat(&chat_id, list);
@@ -1102,30 +1114,39 @@ impl UiState {
                 error,
             } => {
                 let key = core_guid_upper(&guid);
-                if !error.trim().is_empty() {
-                    self.failed_send_reasons.insert(key.clone(), error);
-                }
+                let sanitized = sanitize_ui_error_text(&error);
+                let mut mutated = false;
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
                     self.msg_index.sync_chat(&chat_id, list);
-                    let found_pos = self
-                        .msg_index
-                        .per_chat
-                        .get(&chat_id)
-                        .and_then(|idx| idx.by_core_guid.get(&key).copied())
-                        .filter(|&pos| {
-                            list.get(pos)
-                                .is_some_and(|m| m.guid.eq_ignore_ascii_case(&guid))
-                        })
-                        .or_else(|| {
-                            list.iter()
-                                .rposition(|m| m.guid.eq_ignore_ascii_case(&guid))
-                        });
-                    if let Some(pos) = found_pos {
-                        list[pos].delivery = DeliveryStatus::Failed;
+                    if let Some(pos) = find_message_pos_exact_or_unique_core(
+                        list,
+                        self.msg_index.per_chat.get(&chat_id),
+                        &guid,
+                        &key,
+                    ) {
+                        if delivery_rank(list[pos].delivery) <= 1 {
+                            if list[pos].delivery != DeliveryStatus::Failed {
+                                list[pos].delivery = DeliveryStatus::Failed;
+                                mutated = true;
+                            }
+                            if !sanitized.is_empty() {
+                                let target_key = core_guid_upper(&list[pos].guid);
+                                if self.failed_send_reasons.get(&target_key) != Some(&sanitized) {
+                                    bounded_meta_insert(
+                                        &mut self.failed_send_reasons,
+                                        target_key,
+                                        sanitized,
+                                    );
+                                    mutated = true;
+                                }
+                            }
+                        }
                     }
                 }
-                self.bump_chat_revision(&chat_id);
-                self.data_revision = self.data_revision.wrapping_add(1);
+                if mutated {
+                    self.bump_chat_revision(&chat_id);
+                    self.data_revision = self.data_revision.wrapping_add(1);
+                }
             }
             BackendEvent::PeerTyping {
                 chat_id,
@@ -1264,27 +1285,46 @@ impl UiState {
                 state,
                 devices,
             } => {
-                let norm = normalize_handle(&uri);
-                match &state {
+                let key = canonical_service_key(&uri);
+                let new_svc = match &state {
                     ReachabilityState::ReachablePq3 { .. }
-                    | ReachabilityState::ReachableClassical { .. } => {
-                        if !norm.is_empty() {
-                            self.chat_service_types
-                                .insert(norm.clone(), ServiceType::IMessage);
-                        }
+                    | ReachabilityState::ReachableClassical { .. }
+                        if !key.is_empty() =>
+                    {
+                        Some(ServiceType::IMessage)
                     }
-                    ReachabilityState::Unregistered if norm.starts_with("tel:") => {
-                        self.chat_service_types
-                            .insert(norm.clone(), ServiceType::Sms);
+                    ReachabilityState::Unregistered if key.starts_with("tel:") => {
+                        Some(ServiceType::Sms)
                     }
-                    _ => {}
+                    _ => None,
+                };
+                let mut service_changed = false;
+                if let Some(svc) = new_svc {
+                    if uri != key {
+                        self.chat_service_types.remove(&uri);
+                    }
+                    if self.chat_service_types.insert(key.clone(), svc) != Some(svc) {
+                        service_changed = true;
+                    }
                 }
                 self.reachability_cache.insert(uri.clone(), state);
+                let mut affected_chats = Vec::new();
                 for chat in &mut self.chats {
+                    let matches_chat = canonical_service_key(&chat.id) == key
+                        || chat.participants.iter().any(|p| p == &uri || canonical_service_key(p) == key);
                     if chat.participants.iter().any(|p| p == &uri) {
                         chat.peer_devices.retain(|d| d.participant != uri);
                         chat.peer_devices.extend(devices.clone());
                     }
+                    if service_changed && matches_chat {
+                        affected_chats.push(chat.id.clone());
+                    }
+                }
+                for cid in affected_chats {
+                    self.bump_chat_revision(&cid);
+                }
+                if service_changed {
+                    self.data_revision = self.data_revision.wrapping_add(1);
                 }
                 self.chats_revision = self.chats_revision.wrapping_add(1);
             }
@@ -1446,58 +1486,107 @@ impl UiState {
                 played_by,
             } => {
                 let key = core_guid_upper(&guid);
-                match error {
-                    Some(err) if !err.trim().is_empty() => {
-                        self.failed_send_reasons.insert(key.clone(), err);
-                    }
-                    _ if delivery != DeliveryStatus::Failed => {
-                        self.failed_send_reasons.remove(&key);
-                    }
-                    _ => {}
-                }
-                if delivered_by.is_empty() {
-                    self.delivered_by_by_guid.remove(&key);
-                } else {
-                    self.delivered_by_by_guid.insert(key.clone(), delivered_by);
-                }
-                if played_by.is_empty() {
-                    self.played_by_by_guid.remove(&key);
-                } else {
-                    self.played_by_by_guid.insert(key.clone(), played_by);
-                }
+                let mut mutated = false;
+                let mut target_key = key.clone();
+                let mut effective_delivery = delivery;
+
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
                     self.msg_index.sync_chat(&chat_id, list);
-                    let found_pos = self
-                        .msg_index
-                        .per_chat
-                        .get(&chat_id)
-                        .and_then(|idx| idx.by_core_guid.get(&key).copied())
-                        .filter(|&pos| {
-                            list.get(pos)
-                                .is_some_and(|m| core_guid_upper(&m.guid) == key)
-                        })
-                        .or_else(|| list.iter().rposition(|m| core_guid_upper(&m.guid) == key));
-                    if let Some(pos) = found_pos {
-                        list[pos].delivery = delivery;
-                        list[pos].read_by = read_by;
+                    if let Some(pos) = find_message_pos_exact_or_unique_core(
+                        list,
+                        self.msg_index.per_chat.get(&chat_id),
+                        &guid,
+                        &key,
+                    ) {
+                        target_key = core_guid_upper(&list[pos].guid);
+                        let old_delivery = list[pos].delivery;
+                        if should_apply_delivery_transition(old_delivery, delivery) {
+                            if old_delivery != delivery {
+                                list[pos].delivery = delivery;
+                                mutated = true;
+                            }
+                            effective_delivery = delivery;
+                        } else {
+                            effective_delivery = old_delivery;
+                        }
+                        if !read_by.is_empty() && merge_receipt_handles(&mut list[pos].read_by, &read_by) {
+                            mutated = true;
+                        }
                     }
                 }
-                self.bump_chat_revision(&chat_id);
-                self.data_revision = self.data_revision.wrapping_add(1);
+
+                if effective_delivery != DeliveryStatus::Failed {
+                    if self.failed_send_reasons.remove(&target_key).is_some()
+                        || (target_key != key && self.failed_send_reasons.remove(&key).is_some())
+                    {
+                        mutated = true;
+                    }
+                } else if let Some(err) = error {
+                    let sanitized = sanitize_ui_error_text(&err);
+                    if !sanitized.is_empty()
+                        && self.failed_send_reasons.get(&target_key) != Some(&sanitized)
+                    {
+                        bounded_meta_insert(
+                            &mut self.failed_send_reasons,
+                            target_key.clone(),
+                            sanitized,
+                        );
+                        mutated = true;
+                    }
+                }
+
+                if !delivered_by.is_empty() {
+                    let mut merged = self
+                        .delivered_by_by_guid
+                        .get(&target_key)
+                        .cloned()
+                        .unwrap_or_default();
+                    if merge_receipt_handles(&mut merged, &delivered_by) {
+                        bounded_meta_insert(
+                            &mut self.delivered_by_by_guid,
+                            target_key.clone(),
+                            merged,
+                        );
+                        mutated = true;
+                    }
+                }
+                if !played_by.is_empty() {
+                    let mut merged = self
+                        .played_by_by_guid
+                        .get(&target_key)
+                        .cloned()
+                        .unwrap_or_default();
+                    if merge_receipt_handles(&mut merged, &played_by) {
+                        bounded_meta_insert(
+                            &mut self.played_by_by_guid,
+                            target_key.clone(),
+                            merged,
+                        );
+                        mutated = true;
+                    }
+                }
+
+                if mutated {
+                    self.bump_chat_revision(&chat_id);
+                    self.data_revision = self.data_revision.wrapping_add(1);
+                }
             }
             BackendEvent::ChatServiceTypeUpdated { chat_id, service } => {
-                self.chat_service_types.insert(chat_id.clone(), service);
-                let norm = normalize_handle(&chat_id);
-                if !norm.is_empty() && norm != chat_id {
-                    self.chat_service_types.insert(norm, service);
+                let key = canonical_service_key(&chat_id);
+                if key != chat_id {
+                    self.chat_service_types.remove(&chat_id);
                 }
-                self.bump_chat_revision(&chat_id);
-                self.chats_revision = self.chats_revision.wrapping_add(1);
-                self.data_revision = self.data_revision.wrapping_add(1);
+                if self.chat_service_types.insert(key, service) != Some(service) {
+                    self.bump_chat_revision(&chat_id);
+                    self.chats_revision = self.chats_revision.wrapping_add(1);
+                    self.data_revision = self.data_revision.wrapping_add(1);
+                }
             }
             BackendEvent::SmsForwardingStatusUpdated(status) => {
-                self.sms_forwarding = status;
-                self.data_revision = self.data_revision.wrapping_add(1);
+                if self.sms_forwarding != status {
+                    self.sms_forwarding = status;
+                    self.data_revision = self.data_revision.wrapping_add(1);
+                }
             }
             BackendEvent::LinkMetadataResolved {
                 chat_id,
@@ -1508,37 +1597,59 @@ impl UiState {
                 site_name,
                 image_path,
             } => {
+                let trimmed_url = url.trim();
+                let valid_scheme = (trimmed_url.starts_with("https://")
+                    || trimmed_url.starts_with("http://"))
+                    && !trimmed_url.chars().any(is_control_or_bidi);
+                let title = title.and_then(|s| non_empty_clean_meta(&s, 240));
+                let summary = summary.and_then(|s| non_empty_clean_meta(&s, 400));
+                let site_name = site_name.and_then(|s| non_empty_clean_meta(&s, 96));
+                if !valid_scheme
+                    || (title.is_none()
+                        && summary.is_none()
+                        && site_name.is_none()
+                        && image_path.is_none())
+                {
+                    return;
+                }
                 let key = core_guid_upper(&msg_guid);
                 if let Some(list) = self.messages_by_chat.get_mut(&chat_id) {
                     self.msg_index.sync_chat(&chat_id, list);
-                    let found_pos = self
-                        .msg_index
-                        .per_chat
-                        .get(&chat_id)
-                        .and_then(|idx| idx.by_core_guid.get(&key).copied())
-                        .filter(|&pos| {
-                            list.get(pos)
-                                .is_some_and(|m| core_guid_upper(&m.guid) == key)
-                        })
-                        .or_else(|| list.iter().rposition(|m| core_guid_upper(&m.guid) == key));
-                    if let Some(pos) = found_pos {
+                    if let Some(pos) = find_message_pos_exact_or_unique_core(
+                        list,
+                        self.msg_index.per_chat.get(&chat_id),
+                        &msg_guid,
+                        &key,
+                    ) {
                         let msg = &mut list[pos];
+                        if msg.unsent {
+                            return;
+                        }
+                        let mut mutated = false;
                         match &mut msg.balloon {
                             Some(ParsedBalloon::UrlPreview(existing)) => {
-                                if title.is_some() {
+                                if title.is_some() && existing.title != title {
                                     existing.title = title;
+                                    mutated = true;
                                 }
-                                if summary.is_some() {
+                                if summary.is_some() && existing.summary != summary {
                                     existing.summary = summary;
+                                    mutated = true;
                                 }
-                                if site_name.is_some() {
+                                if site_name.is_some() && existing.site_name != site_name {
                                     existing.site_name = site_name;
+                                    mutated = true;
+                                }
+                                if image_path.is_some() && msg.link_preview_image_path != image_path
+                                {
+                                    msg.link_preview_image_path = image_path;
+                                    mutated = true;
                                 }
                             }
                             None => {
                                 msg.balloon = Some(ParsedBalloon::UrlPreview(UrlPreviewPayload {
-                                    url: url.clone(),
-                                    original_url: Some(url),
+                                    url: trimmed_url.to_owned(),
+                                    original_url: Some(trimmed_url.to_owned()),
                                     title,
                                     summary,
                                     site_name,
@@ -1547,19 +1658,171 @@ impl UiState {
                                     group_id: None,
                                     group_name: None,
                                 }));
+                                if image_path.is_some() {
+                                    msg.link_preview_image_path = image_path;
+                                }
+                                mutated = true;
                             }
                             _ => {}
                         }
-                        if image_path.is_some() {
-                            msg.link_preview_image_path = image_path;
+                        if mutated {
+                            self.bump_chat_revision(&chat_id);
+                            self.data_revision = self.data_revision.wrapping_add(1);
                         }
-                        self.bump_chat_revision(&chat_id);
-                        self.data_revision = self.data_revision.wrapping_add(1);
                     }
                 }
             }
         }
     }
+}
+
+/// Maximum number of per-GUID metadata entries retained in `UiState` auxiliary maps.
+const MAX_TRACKED_GUID_META: usize = 4096;
+
+fn bounded_meta_insert<V>(map: &mut HashMap<String, V>, key: String, val: V) {
+    if !map.contains_key(&key) && map.len() >= MAX_TRACKED_GUID_META {
+        if let Some(evict_key) = map.keys().next().cloned() {
+            map.remove(&evict_key);
+        }
+    }
+    map.insert(key, val);
+}
+
+fn is_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn sanitize_ui_error_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !is_control_or_bidi(c))
+        .collect();
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(200).collect()
+}
+
+fn non_empty_clean_meta(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !is_control_or_bidi(c))
+        .collect();
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed.chars().take(max_chars).collect())
+    }
+}
+
+fn delivery_rank(d: DeliveryStatus) -> u8 {
+    match d {
+        DeliveryStatus::Sending | DeliveryStatus::Failed => 0,
+        DeliveryStatus::Sent => 1,
+        DeliveryStatus::Delivered => 2,
+        DeliveryStatus::Read { .. } => 3,
+        DeliveryStatus::Played { .. } => 4,
+    }
+}
+
+fn should_apply_delivery_transition(old: DeliveryStatus, new: DeliveryStatus) -> bool {
+    if matches!((old, new), (DeliveryStatus::Sent, DeliveryStatus::Failed)) {
+        // Allow async carrier/relay failure (e.g. SMS SendFailed) after initial handoff.
+        return true;
+    }
+    let old_r = delivery_rank(old);
+    let new_r = delivery_rank(new);
+    if new_r > old_r {
+        return true;
+    }
+    if new_r == old_r {
+        // Allow Sending <-> Failed and enriching Read/Played timestamps without losing existing ones.
+        return match (old, new) {
+            (
+                DeliveryStatus::Read { timestamp_ns: Some(_) },
+                DeliveryStatus::Read { timestamp_ns: None },
+            )
+            | (
+                DeliveryStatus::Played { timestamp_ns: Some(_) },
+                DeliveryStatus::Played { timestamp_ns: None },
+            ) => false,
+            _ => true,
+        };
+    }
+    false
+}
+
+fn merge_receipt_handles(dst: &mut Vec<String>, incoming: &[String]) -> bool {
+    let mut changed = false;
+    for handle in incoming {
+        let trimmed = handle.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !dst.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+            dst.push(trimmed.to_owned());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn find_message_pos_exact_or_unique_core(
+    list: &[MessageItem],
+    chat_idx: Option<&ChatMessageIndex>,
+    raw_guid: &str,
+    core_key: &str,
+) -> Option<usize> {
+    if let Some(pos) = chat_idx
+        .and_then(|idx| idx.by_core_guid.get(core_key).copied())
+        .filter(|&pos| list.get(pos).is_some_and(|m| m.guid.eq_ignore_ascii_case(raw_guid)))
+    {
+        return Some(pos);
+    }
+    if let Some(pos) = list.iter().rposition(|m| m.guid.eq_ignore_ascii_case(raw_guid)) {
+        return Some(pos);
+    }
+    // Fallback to core GUID only when unambiguous (exactly one matching part in this chat).
+    let mut matched = None;
+    for (idx, msg) in list.iter().enumerate() {
+        if core_guid_upper(&msg.guid) == core_key {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(idx);
+        }
+    }
+    matched
+}
+
+/// Canonical lookup key for `chat_service_types` so raw and normalized 1:1 handles never shadow
+/// each other while preserving group chat IDs verbatim.
+fn canonical_service_key(chat_id: &str) -> String {
+    let trimmed = chat_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("mailto:") {
+        return format!("mailto:{}", trimmed["mailto:".len()..].to_ascii_lowercase());
+    }
+    if trimmed.starts_with("tel:") || trimmed.contains('@') {
+        return normalize_handle(trimmed);
+    }
+    let phone_chars = trimmed.chars().all(|c| {
+        c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' ' | '.')
+    });
+    let digit_count = trimmed.chars().filter(char::is_ascii_digit).count();
+    if phone_chars && digit_count >= 3 {
+        return normalize_handle(trimmed);
+    }
+    trimmed.to_owned()
 }
 
 /// Strip Apple CloudKit/APNs reply/part prefixes (`r:<part>:<start>:<len>:<UUID>`,

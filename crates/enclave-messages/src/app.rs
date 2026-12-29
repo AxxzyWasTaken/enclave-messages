@@ -41,22 +41,26 @@ pub fn load_visual_style(dir: &Path) -> VisualStyle {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return VisualStyle::default();
     };
-    let trimmed = raw.trim();
-    if trimmed.contains("native_flat") || trimmed.contains("NativeFlat") {
-        VisualStyle::NativeFlat
-    } else {
-        VisualStyle::TahoeGlass
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+        return match val.get("visual_style").and_then(|v| v.as_str()) {
+            Some("native_flat" | "NativeFlat") => VisualStyle::NativeFlat,
+            _ => VisualStyle::TahoeGlass,
+        };
     }
+    VisualStyle::TahoeGlass
 }
 
 /// Atomically persist the selected visual chrome preset to `<dir>/visual_style.json`.
 pub fn save_visual_style(dir: &Path, style: VisualStyle) -> std::io::Result<()> {
-    let _ = std::fs::create_dir_all(dir);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir)?;
     let payload = match style {
         VisualStyle::TahoeGlass => "{\"visual_style\":\"tahoe_glass\"}\n",
         VisualStyle::NativeFlat => "{\"visual_style\":\"native_flat\"}\n",
     };
-    let tmp = dir.join(".visual_style.json.tmp");
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".visual_style.json.{}.{n}.tmp", std::process::id()));
     let dst = dir.join(VISUAL_STYLE_FILE);
     std::fs::write(&tmp, payload)?;
     std::fs::rename(&tmp, &dst)
@@ -92,6 +96,7 @@ pub struct EnclaveApp {
     checked_sms_forwarding_on_connect: bool,
     last_window_size: Option<(f32, f32)>,
     last_prefs_fingerprint: u64,
+    last_saved_visual_style: Option<VisualStyle>,
     prefs_dirty_since: Option<f64>,
     last_selected_chat: Option<String>,
     requested_history_chat: Option<String>,
@@ -158,6 +163,7 @@ impl EnclaveApp {
             checked_sms_forwarding_on_connect: false,
             last_window_size: None,
             last_prefs_fingerprint: fp,
+            last_saved_visual_style: None,
             prefs_dirty_since: None,
             last_selected_chat: None,
             requested_history_chat: None,
@@ -254,11 +260,20 @@ impl EnclaveApp {
                     .as_deref()
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty());
-                if has_real_title || has_summary || msg.link_preview_image_path.is_some() {
+                let resolved_without_html = lp.title.is_none()
+                    && lp
+                        .site_name
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                if has_real_title
+                    || has_summary
+                    || resolved_without_html
+                    || msg.link_preview_image_path.is_some()
+                {
                     return;
                 }
-                let u = lp.url.trim();
-                (u.starts_with("https://") || u.starts_with("http://")).then(|| u.to_owned())
+                sanitize_http_url_candidate(&lp.url)
             }
             Some(_) => return,
         };
@@ -375,7 +390,9 @@ impl EnclaveApp {
                     message,
                     is_new_incoming,
                 } => {
-                    self.maybe_queue_link_metadata(chat_id, message, &mut link_metadata_requests);
+                    if link_metadata_requests.len() < MAX_LINK_FETCHES_PER_CHAT_LOAD {
+                        self.maybe_queue_link_metadata(chat_id, message, &mut link_metadata_requests);
+                    }
                     if let Some(fx) = &message.effect {
                         let key = message.guid.to_ascii_lowercase();
                         let is_fresh = self.record_seen_effect_guid(key);
@@ -512,8 +529,14 @@ impl EnclaveApp {
         if let Err(err) = save_ui_prefs(dir, &prefs) {
             log::warn!("Failed to save ui_state.json to {}: {err}", dir.display());
         }
-        if let Err(err) = save_visual_style(dir, self.sidebar_modals.settings.visual_style) {
-            log::warn!("Failed to save {VISUAL_STYLE_FILE} to {}: {err}", dir.display());
+        let cur_style = self.sidebar_modals.settings.visual_style;
+        if self.last_saved_visual_style != Some(cur_style) {
+            match save_visual_style(dir, cur_style) {
+                Ok(()) => self.last_saved_visual_style = Some(cur_style),
+                Err(err) => {
+                    log::warn!("Failed to save {VISUAL_STYLE_FILE} to {}: {err}", dir.display());
+                }
+            }
         }
         self.prefs_dirty_since = None;
         self.last_prefs_fingerprint =
@@ -786,7 +809,9 @@ impl App for EnclaveApp {
                 let dir = live.state_dir().to_path_buf();
                 let prefs = load_ui_prefs(&dir);
                 prefs.apply_to_ui_state(&mut self.state);
-                self.sidebar_modals.settings.visual_style = load_visual_style(&dir);
+                let loaded_style = load_visual_style(&dir);
+                self.sidebar_modals.settings.visual_style = loaded_style;
+                self.last_saved_visual_style = Some(loaded_style);
                 self.state.diagnostic_log_path = Some(messages_backend::enclave_log_path(&dir));
                 self.state_dir = Some(dir);
                 self.backend = BackendSlot::Ready(Box::new(live));
@@ -794,7 +819,9 @@ impl App for EnclaveApp {
         } else if let Some(dir) = self.state_dir.clone() {
             let prefs = load_ui_prefs(&dir);
             prefs.apply_to_ui_state(&mut self.state);
-            self.sidebar_modals.settings.visual_style = load_visual_style(&dir);
+            let loaded_style = load_visual_style(&dir);
+            self.sidebar_modals.settings.visual_style = loaded_style;
+            self.last_saved_visual_style = Some(loaded_style);
         }
 
         if self.is_mock && self.state.pinned_chat_ids.is_empty() {
@@ -1287,15 +1314,83 @@ fn prefs_fingerprint(state: &UiState, visual_style: VisualStyle) -> u64 {
     h.finish()
 }
 
-/// Extract the first bare `http://` or `https://` URL token from plain message text.
+fn is_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061C}'
+        )
+}
+
+/// Validate a candidate HTTP(S) URL before enqueuing `FetchLinkMetadata`.
+/// Rejects control/bidi chars, whitespace, embedded `@` userinfo, and missing/invalid hosts.
+fn sanitize_http_url_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 10
+        || trimmed.chars().any(|c| c.is_whitespace() || is_control_or_bidi(c))
+    {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(v6_rest) = authority.strip_prefix('[') {
+        let close = v6_rest.find(']')?;
+        let v6 = &v6_rest[..close];
+        let tail = &v6_rest[close + 1..];
+        if !tail.is_empty() {
+            let port = tail.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        v6
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            Some(_) => return None,
+            None => authority,
+        }
+    };
+    let host = host.trim_end_matches('.');
+    if host.is_empty() || host.contains("..") {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Extract the first valid `http://` or `https://` URL token from plain message text,
+/// preserving balanced internal parentheses (e.g. Wikipedia links) while stripping outer
+/// punctuation and rejecting malformed/userinfo/control-char URLs.
 fn extract_bare_http_url(text: &str) -> Option<String> {
     for tok in text.split_whitespace() {
-        let clean = tok.trim_matches(|c: char| {
-            matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | ',' | ';' | '[' | ']')
-        });
-        let clean = clean.trim_end_matches(['.', '!', '?']);
-        if (clean.starts_with("https://") || clean.starts_with("http://")) && clean.len() > 10 {
-            return Some(clean.to_owned());
+        let mut s = tok;
+        loop {
+            let prev = s;
+            s = s.trim_start_matches(['(', '<', '"', '\'', '[', ',', ';']);
+            s = s.trim_end_matches(['.', '!', '?', ',', ';', ':', '"', '\'', '>', ']']);
+            if let Some(stripped) = s.strip_suffix(')') {
+                let opens = stripped.bytes().filter(|&b| b == b'(').count();
+                let closes = stripped.bytes().filter(|&b| b == b')').count();
+                if closes >= opens {
+                    s = stripped;
+                }
+            }
+            if s == prev {
+                break;
+            }
+        }
+        if let Some(valid) = sanitize_http_url_candidate(s) {
+            return Some(valid);
         }
     }
     None
@@ -2784,6 +2879,31 @@ mod tests {
             1,
             "bare URL message must dispatch FetchLinkMetadata exactly once across reloads/upserts"
         );
+    }
+
+    #[test]
+    fn extract_bare_http_url_handles_balanced_parens_punctuation_and_rejects_bad_urls() {
+        assert_eq!(
+            extract_bare_http_url("See (https://en.wikipedia.org/wiki/Rust_(programming_language))."),
+            Some("https://en.wikipedia.org/wiki/Rust_(programming_language)".to_owned())
+        );
+        assert_eq!(
+            extract_bare_http_url("Check https://example.com/a: now"),
+            Some("https://example.com/a".to_owned())
+        );
+        assert_eq!(
+            extract_bare_http_url("(https://example.com/a)."),
+            Some("https://example.com/a".to_owned())
+        );
+        assert_eq!(
+            extract_bare_http_url("https://user:pass@evil.example/login"),
+            None
+        );
+        assert_eq!(
+            extract_bare_http_url("https://example.com/\u{202E}spoof"),
+            None
+        );
+        assert_eq!(extract_bare_http_url("javascript:alert(1)"), None);
     }
 }
 

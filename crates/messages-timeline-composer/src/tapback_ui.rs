@@ -443,6 +443,7 @@ pub fn paint_tapback_overlay(
         let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
         p.glass(&pill_glass);
         if is_flat {
+            p.opacity = appear;
             p.fill(pill_rect, pill_corner, tokens.elevated_scrim);
             p.stroke(pill_rect, pill_corner, 1.0, tokens.card_stroke);
         }
@@ -578,6 +579,7 @@ pub fn paint_tapback_overlay(
             let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
             p.glass(&eg);
             if is_flat {
+                p.opacity = appear;
                 p.fill(grid_rect, card_corner, tokens.elevated_scrim);
                 p.stroke(grid_rect, card_corner, 1.0, tokens.card_stroke);
             }
@@ -664,6 +666,7 @@ pub fn paint_tapback_overlay(
         let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
         p.glass(&mg);
         if is_flat {
+            p.opacity = appear;
             p.fill(menu_rect, card_corner, tokens.elevated_scrim);
             p.stroke(menu_rect, card_corner, 1.0, tokens.card_stroke);
         }
@@ -907,6 +910,7 @@ fn paint_tapback_details_popover(
         let mut p = ui.ctx.painter(layer, Rect::EVERYTHING);
         p.glass(&g);
         if tokens.is_flat() {
+            p.opacity = appear;
             p.fill(pop_rect, card_corner, tokens.elevated_scrim);
             p.stroke(pop_rect, card_corner, 1.0, tokens.card_stroke);
         }

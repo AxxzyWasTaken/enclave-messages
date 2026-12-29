@@ -365,11 +365,11 @@ fn paint_conversation_header(
                 let corridor_w = if use_centered {
                     (symmetric_half * 2.0).max(120.0)
                 } else {
-                    (identity_max_x - left_x).max(80.0)
+                    (identity_max_x - left_x).max(0.0)
                 };
-                let max_text_w = (corridor_w - av_size - av_gap - 12.0).max(40.0);
+                let max_text_w = (corridor_w - av_size - av_gap - 12.0).max(0.0);
 
-                let title_chars = (((max_text_w - chev_w).max(24.0) / 8.0).floor() as usize).max(5);
+                let title_chars = (((max_text_w - chev_w).max(0.0) / 8.0).floor() as usize).max(1);
                 let title_str = truncate_chars(&chat.display_title, title_chars);
                 let title_l = ui.layout_text(
                     &title_str,
@@ -377,46 +377,64 @@ fn paint_conversation_header(
                 );
 
                 // Pre-layout subtitle / PQ3 badge so centered mode sizes the pill symmetrically.
-                let (pq3_pill_opt, plain_sub_opt, plain_sub_color) = match chat.encryption {
-                    EncryptionTier::Pq3Tetra => {
-                        let badge_label = if chat.is_group {
-                            format!("iMessage · PQ3 · {group_people_count} people")
-                        } else {
-                            "iMessage · PQ3 Verified".to_owned()
-                        };
-                        let bl = ui.layout_text(
-                            &badge_label,
-                            &TextStyle::new(11.0).weight(Weight::Medium),
-                        );
-                        (Some(bl), None, tokens.pq3_verified_pill_fg)
-                    }
-                    EncryptionTier::NgmEc => {
-                        let sub = if chat.is_group {
-                            format!("iMessage · NGM-EC · {group_people_count} people")
-                        } else {
-                            "iMessage · NGM-EC".to_owned()
-                        };
-                        let sl = ui.layout_text(&sub, &TextStyle::new(11.0).weight(Weight::Medium));
-                        (None, Some(sl), ui.surface.secondary_color())
-                    }
-                    EncryptionTier::LegacyPair => {
-                        let sl = ui.layout_text(
-                            "iMessage · Legacy Pair",
-                            &TextStyle::new(11.0).weight(Weight::Medium),
-                        );
-                        (None, Some(sl), tokens.status_warning)
-                    }
-                    EncryptionTier::Unknown => {
-                        let sub = if chat.is_group {
-                            format!("{group_people_count} people")
-                        } else {
-                            chat.participants
-                                .first()
-                                .map(|u| pretty_handle(u))
-                                .unwrap_or_else(|| "iMessage".to_owned())
-                        };
-                        let sl = ui.layout_text(&sub, &TextStyle::new(11.0).weight(Weight::Medium));
-                        (None, Some(sl), ui.surface.secondary_color())
+                let is_sms = state.service_type_for_chat(&chat.id).is_sms();
+                let (pq3_pill_opt, plain_sub_opt, plain_sub_color) = if is_sms {
+                    let sub = if chat.is_group {
+                        format!("Text Message · SMS · {group_people_count} people")
+                    } else {
+                        "Text Message · SMS".to_owned()
+                    };
+                    let sl = ui.layout_text(&sub, &TextStyle::new(11.0).weight(Weight::Medium));
+                    let sms_sub_color = if tokens.dark {
+                        tokens.pq3_verified_pill_fg
+                    } else {
+                        tokens.sms_green_solid
+                    };
+                    (None, Some(sl), sms_sub_color)
+                } else {
+                    match chat.encryption {
+                        EncryptionTier::Pq3Tetra => {
+                            let badge_label = if chat.is_group {
+                                format!("iMessage · PQ3 · {group_people_count} people")
+                            } else {
+                                "iMessage · PQ3 Verified".to_owned()
+                            };
+                            let bl = ui.layout_text(
+                                &badge_label,
+                                &TextStyle::new(11.0).weight(Weight::Medium),
+                            );
+                            (Some(bl), None, tokens.pq3_verified_pill_fg)
+                        }
+                        EncryptionTier::NgmEc => {
+                            let sub = if chat.is_group {
+                                format!("iMessage · NGM-EC · {group_people_count} people")
+                            } else {
+                                "iMessage · NGM-EC".to_owned()
+                            };
+                            let sl =
+                                ui.layout_text(&sub, &TextStyle::new(11.0).weight(Weight::Medium));
+                            (None, Some(sl), ui.surface.secondary_color())
+                        }
+                        EncryptionTier::LegacyPair => {
+                            let sl = ui.layout_text(
+                                "iMessage · Legacy Pair",
+                                &TextStyle::new(11.0).weight(Weight::Medium),
+                            );
+                            (None, Some(sl), tokens.status_warning)
+                        }
+                        EncryptionTier::Unknown => {
+                            let sub = if chat.is_group {
+                                format!("{group_people_count} people")
+                            } else {
+                                chat.participants
+                                    .first()
+                                    .map(|u| pretty_handle(u))
+                                    .unwrap_or_else(|| "iMessage".to_owned())
+                            };
+                            let sl =
+                                ui.layout_text(&sub, &TextStyle::new(11.0).weight(Weight::Medium));
+                            (None, Some(sl), ui.surface.secondary_color())
+                        }
                     }
                 };
 
@@ -442,21 +460,26 @@ fn paint_conversation_header(
                     let id_r = Rect {
                         min: vec2((start_x - pad_x).max(left_x), top_row.min.y - 1.0),
                         max: vec2(
-                            (start_x + cluster_w + pad_x).min(identity_max_x),
+                            (start_x + cluster_w + pad_x)
+                                .min(identity_max_x)
+                                .max(left_x),
                             top_row.max.y + 1.0,
                         ),
                     };
-                    (id_r, av_r, av_r.max.x + av_gap, text_block_w)
+                    let tx = av_r.max.x + av_gap;
+                    let avail = (id_r.max.x - tx).clamp(0.0, text_block_w);
+                    (id_r, av_r, tx, avail)
                 } else {
                     let av_r = Rect::from_min_size(
                         vec2(left_x, top_row.center().y - av_size * 0.5),
                         Vec2::splat(av_size),
                     );
+                    let clamped_max_x = identity_max_x.max(left_x);
                     let tx = av_r.max.x + av_gap;
-                    let avail = (identity_max_x - tx).max(40.0);
+                    let avail = (clamped_max_x - tx).max(0.0);
                     let id_r = Rect {
                         min: vec2(left_x, top_row.min.y),
-                        max: vec2(identity_max_x.max(left_x + 40.0), top_row.max.y),
+                        max: vec2(clamped_max_x, top_row.max.y),
                     };
                     (id_r, av_r, tx, avail)
                 };
@@ -464,7 +487,7 @@ fn paint_conversation_header(
                 state.marks.set("header_identity_btn", identity_rect);
                 let id_resp =
                     ui.interact(Id::new("header_identity_btn"), identity_rect, Sense::Click);
-                if id_resp.hovered {
+                if id_resp.hovered && identity_rect.width() > 0.0 {
                     ui.ctx.cursor = Cursor::Pointer;
                     ui.painter()
                         .fill(identity_rect, pill_corner, tokens.sidebar_row_hover);
@@ -473,54 +496,62 @@ fn paint_conversation_header(
                     toggle_info = true;
                 }
 
-                paint_chat_avatar(ui, textures, state, chat, av_rect, tokens);
+                let old_clip = ui.clip;
+                if identity_rect.width() >= av_size * 0.5 {
+                    ui.clip = old_clip.intersect(identity_rect.expand(1.0));
+                    paint_chat_avatar(ui, textures, state, chat, av_rect, tokens);
+                }
 
                 let tc = ui.surface.text_color();
                 let sc = ui.surface.secondary_color();
-                let old_clip = ui.clip;
-                let text_clip = Rect::from_min_size(
-                    vec2(text_x, top_row.min.y - 1.0),
-                    vec2(text_avail, top_row.height() + 2.0),
-                );
-                ui.clip = old_clip.intersect(text_clip);
-                ui.painter().text(vec2(text_x, top_row.min.y + 0.5), &title_l, tc);
-                let chev_x = (text_x + title_l.size.x + 6.5).min(text_x + text_avail - 4.0);
-                ui.painter().icon(
-                    vec2(chev_x, top_row.min.y + 0.5 + title_l.size.y * 0.52),
-                    10.5,
-                    Icon::ChevronRight,
-                    if id_resp.hovered { tc } else { sc.fade(0.75) },
-                );
+                if text_avail > 2.0 {
+                    let text_clip = Rect::from_min_size(
+                        vec2(text_x, top_row.min.y - 1.0),
+                        vec2(text_avail, top_row.height() + 2.0),
+                    );
+                    ui.clip = old_clip.intersect(text_clip);
+                    ui.painter().text(vec2(text_x, top_row.min.y + 0.5), &title_l, tc);
+                    if text_avail >= 16.0 {
+                        let chev_x =
+                            (text_x + title_l.size.x + 6.5).min(text_x + text_avail - 5.5);
+                        ui.painter().icon(
+                            vec2(chev_x, top_row.min.y + 0.5 + title_l.size.y * 0.52),
+                            10.5,
+                            Icon::ChevronRight,
+                            if id_resp.hovered { tc } else { sc.fade(0.75) },
+                        );
+                    }
 
-                // Subtitle / PQ3 Verified pill
-                let sub_y = top_row.min.y + 19.5;
-                if let Some(bl) = pq3_pill_opt {
-                    let pill_w = (bl.size.x + 24.0).min(text_avail);
-                    let pill_r =
-                        Rect::from_min_size(vec2(text_x, sub_y - 1.5), vec2(pill_w, 17.5));
-                    ui.painter()
-                        .fill(pill_r, pill_corner, tokens.pq3_verified_pill_bg);
-                    paint_icon(
-                        ui,
-                        vec2(pill_r.min.x + 10.0, pill_r.center().y),
-                        11.0,
-                        MsgIcon::ShieldCheckPq3,
-                        tokens.pq3_verified_pill_fg,
-                    );
-                    ui.clip = ui.clip.intersect(pill_r);
-                    ui.painter().text(
-                        vec2(pill_r.min.x + 18.0, pill_r.center().y - bl.size.y * 0.5),
-                        &bl,
-                        tokens.pq3_verified_pill_fg,
-                    );
-                } else if let Some(sl) = plain_sub_opt {
-                    ui.painter().text(vec2(text_x, sub_y), &sl, plain_sub_color);
+                    // Subtitle / PQ3 Verified pill
+                    let sub_y = top_row.min.y + 19.5;
+                    if let Some(bl) = pq3_pill_opt {
+                        let pill_w = (bl.size.x + 24.0).min(text_avail);
+                        let pill_r =
+                            Rect::from_min_size(vec2(text_x, sub_y - 1.5), vec2(pill_w, 17.5));
+                        ui.painter()
+                            .fill(pill_r, pill_corner, tokens.pq3_verified_pill_bg);
+                        paint_icon(
+                            ui,
+                            vec2(pill_r.min.x + 10.0, pill_r.center().y),
+                            11.0,
+                            MsgIcon::ShieldCheckPq3,
+                            tokens.pq3_verified_pill_fg,
+                        );
+                        ui.clip = ui.clip.intersect(pill_r);
+                        ui.painter().text(
+                            vec2(pill_r.min.x + 18.0, pill_r.center().y - bl.size.y * 0.5),
+                            &bl,
+                            tokens.pq3_verified_pill_fg,
+                        );
+                    } else if let Some(sl) = plain_sub_opt {
+                        ui.painter().text(vec2(text_x, sub_y), &sl, plain_sub_color);
+                    }
                 }
                 ui.clip = old_clip;
             } else {
                 let identity_rect = Rect {
                     min: vec2(left_x, top_row.min.y),
-                    max: vec2(identity_max_x.max(left_x + 40.0), top_row.max.y),
+                    max: vec2(identity_max_x.max(left_x), top_row.max.y),
                 };
                 state.marks.set("header_identity_btn", identity_rect);
                 let _ = ui.interact(Id::new("header_identity_btn"), identity_rect, Sense::Click);

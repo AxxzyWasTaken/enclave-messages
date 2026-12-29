@@ -734,7 +734,8 @@ pub fn encode_pcm_i16_to_caf(
     result
 }
 
-/// Encodes a raw `s16le` mono PCM file into `.caf` Opus, falling back to `.m4a` AAC.
+/// Encodes a raw `s16le` mono PCM file into `.caf` Opus, falling back to `.m4a` AAC
+/// while sharing a single total wall-clock budget ([`FFMPEG_ENCODE_TIMEOUT`]).
 fn encode_pcm_file_to_voice_message(
     pcm_path: &Path,
     preferred_caf_path: &Path,
@@ -747,15 +748,24 @@ fn encode_pcm_file_to_voice_message(
         ));
     }
 
+    let deadline = Instant::now() + FFMPEG_ENCODE_TIMEOUT;
+
     let caf_path = preferred_caf_path.with_extension("caf");
-    if run_ffmpeg_caf_opus(pcm_path, &caf_path, sample_rate, opus_bitrate_bps).is_ok() {
-        enforce_private_file_mode(&caf_path)?;
-        return Ok((caf_path, VoiceFormat::CafOpus));
+    match run_ffmpeg_caf_opus(pcm_path, &caf_path, sample_rate, opus_bitrate_bps, deadline) {
+        Ok(()) => {
+            enforce_private_file_mode(&caf_path)?;
+            return Ok((caf_path, VoiceFormat::CafOpus));
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&caf_path);
+            if Instant::now() >= deadline {
+                return Err(err);
+            }
+        }
     }
-    let _ = fs::remove_file(&caf_path);
 
     let m4a_path = preferred_caf_path.with_extension("m4a");
-    if let Err(err) = run_ffmpeg_m4a_aac(pcm_path, &m4a_path, sample_rate) {
+    if let Err(err) = run_ffmpeg_m4a_aac(pcm_path, &m4a_path, sample_rate, deadline) {
         let _ = fs::remove_file(&m4a_path);
         return Err(err);
     }
@@ -763,18 +773,32 @@ fn encode_pcm_file_to_voice_message(
     Ok((m4a_path, VoiceFormat::M4aAac))
 }
 
-/// Maximum time allowed for an `ffmpeg` voice-message encode subprocess before killing it.
+/// Maximum total wall-clock time allowed across voice-message encode attempts before killing `ffmpeg`.
 const FFMPEG_ENCODE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum bytes captured from `ffmpeg` stderr for error diagnostics.
 const FFMPEG_MAX_STDERR_BYTES: usize = 64 * 1024;
 
-/// Runs an external command with a hard wall-clock timeout and bounded stderr capture,
+/// Format a local filesystem path with `ffmpeg`'s explicit `file:` protocol so paths starting
+/// with `-` or containing `:` are never parsed as options or remote/pipe protocols.
+fn ffmpeg_local_file_arg(path: &Path) -> std::ffi::OsString {
+    let mut arg = std::ffi::OsString::from("file:");
+    arg.push(path.as_os_str());
+    arg
+}
+
+/// Runs an external command with a hard wall-clock `deadline` and bounded stderr capture,
 /// using [`ManagedChild`] so any timeout or panic kills and reaps the child cleanly.
 fn run_bounded_encode_command(
     mut cmd: Command,
     label: &str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err(MediaError::ProcessFailed(format!(
+            "{label} timed out after {}s",
+            FFMPEG_ENCODE_TIMEOUT.as_secs()
+        )));
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -792,7 +816,6 @@ fn run_bounded_encode_command(
         })
     });
 
-    let deadline = Instant::now() + timeout;
     let mut poll_ms = 2u64;
     let status = loop {
         if let Some(status) = managed.try_wait_status()? {
@@ -815,7 +838,7 @@ fn run_bounded_encode_command(
     let Some(status) = status else {
         return Err(MediaError::ProcessFailed(format!(
             "{label} timed out after {}s",
-            timeout.as_secs()
+            FFMPEG_ENCODE_TIMEOUT.as_secs()
         )));
     };
     if !status.success() {
@@ -833,6 +856,7 @@ fn run_ffmpeg_caf_opus(
     caf_path: &Path,
     sample_rate: u32,
     bitrate_bps: u32,
+    deadline: Instant,
 ) -> Result<()> {
     let sr = sample_rate.to_string();
     let bitrate = format!("{}k", (bitrate_bps / 1000).max(12));
@@ -850,7 +874,7 @@ fn run_ffmpeg_caf_opus(
         "1",
         "-i",
     ])
-    .arg(pcm_path)
+    .arg(ffmpeg_local_file_arg(pcm_path))
     .args([
         "-c:a",
         "libopus",
@@ -863,12 +887,17 @@ fn run_ffmpeg_caf_opus(
         "-f",
         "caf",
     ])
-    .arg(caf_path);
+    .arg(ffmpeg_local_file_arg(caf_path));
 
-    run_bounded_encode_command(cmd, "ffmpeg CAF/Opus encode", FFMPEG_ENCODE_TIMEOUT)
+    run_bounded_encode_command(cmd, "ffmpeg CAF/Opus encode", deadline)
 }
 
-fn run_ffmpeg_m4a_aac(pcm_path: &Path, m4a_path: &Path, sample_rate: u32) -> Result<()> {
+fn run_ffmpeg_m4a_aac(
+    pcm_path: &Path,
+    m4a_path: &Path,
+    sample_rate: u32,
+    deadline: Instant,
+) -> Result<()> {
     let sr = sample_rate.to_string();
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
@@ -884,7 +913,7 @@ fn run_ffmpeg_m4a_aac(pcm_path: &Path, m4a_path: &Path, sample_rate: u32) -> Res
         "1",
         "-i",
     ])
-    .arg(pcm_path)
+    .arg(ffmpeg_local_file_arg(pcm_path))
     .args([
         "-c:a",
         "aac",
@@ -899,13 +928,9 @@ fn run_ffmpeg_m4a_aac(pcm_path: &Path, m4a_path: &Path, sample_rate: u32) -> Res
         "-f",
         "ipod",
     ])
-    .arg(m4a_path);
+    .arg(ffmpeg_local_file_arg(m4a_path));
 
-    run_bounded_encode_command(
-        cmd,
-        "ffmpeg M4A/AAC fallback encode",
-        FFMPEG_ENCODE_TIMEOUT,
-    )
+    run_bounded_encode_command(cmd, "ffmpeg M4A/AAC fallback encode", deadline)
 }
 
 #[cfg(test)]
@@ -1098,7 +1123,11 @@ mod tests {
         let mut hung = Command::new("sleep");
         hung.arg("30");
         let t0 = Instant::now();
-        let err = run_bounded_encode_command(hung, "synthetic hung encode", Duration::from_millis(120))
+        let err = run_bounded_encode_command(
+            hung,
+            "synthetic hung encode",
+            Instant::now() + Duration::from_millis(120),
+        )
             .expect_err("hung encode subprocess must time out");
         let elapsed = t0.elapsed();
         assert!(
@@ -1117,7 +1146,11 @@ mod tests {
             "-c",
             "head -c 131072 /dev/zero | tr '\\0' 'e' >&2; exit 3",
         ]);
-        let err_noisy = run_bounded_encode_command(noisy, "noisy encode", Duration::from_secs(5))
+        let err_noisy = run_bounded_encode_command(
+            noisy,
+            "noisy encode",
+            Instant::now() + Duration::from_secs(5),
+        )
             .expect_err("non-zero exit must fail");
         let noisy_msg = err_noisy.to_string();
         assert!(

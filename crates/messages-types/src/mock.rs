@@ -45,6 +45,7 @@ struct MockInner {
     active_facetime_call: Option<FaceTimeCallInfo>,
     incoming_facetime_call: Option<FaceTimeCallInfo>,
     facetime_frame_seq: u32,
+    sms_forwarding_status: crate::protocol::SmsForwardingStatus,
 }
 
 /// Offline in-memory [`BackendHandle`] for `--mock`, `--qa-capture`, and unit tests.
@@ -123,10 +124,22 @@ impl MockBackend {
                 active_facetime_call: None,
                 incoming_facetime_call: None,
                 facetime_frame_seq: 0,
+                sms_forwarding_status: crate::protocol::SmsForwardingStatus::Available {
+                    relay_devices: 1,
+                },
             }),
             tx,
             rx,
         }
+    }
+
+    /// Configure the [`crate::protocol::SmsForwardingStatus`] returned by
+    /// [`BackendCommand::CheckSmsForwarding`] in offline tests and QA harnesses.
+    pub fn set_sms_forwarding_status(&self, status: crate::protocol::SmsForwardingStatus) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sms_forwarding_status = status;
     }
 
     /// Default 4 pinned conversation IDs matching the QA matrix.
@@ -620,6 +633,13 @@ impl BackendHandle for MockBackend {
                         msg.unsent = true;
                         msg.text = None;
                         msg.attachments.clear();
+                        msg.balloon = None;
+                        msg.link_preview_image_path = None;
+                        msg.subject = None;
+                        msg.edits.clear();
+                        msg.audio_peaks = None;
+                        msg.rich_runs.clear();
+                        msg.active_reactions.clear();
                         let updated = msg.clone();
                         let is_latest = list
                             .last()
@@ -1213,17 +1233,34 @@ impl BackendHandle for MockBackend {
             }
 
             BackendCommand::RetrySendMessage { chat_id, guid } => {
-                inner.next_seq += 1;
-                let wire_guid = format!("MOCK-WIRE-{:06}", inner.next_seq);
-                if let Some(list) = inner.messages.get_mut(&chat_id)
-                    && let Some(msg) = list
-                        .iter_mut()
-                        .find(|m| m.guid.eq_ignore_ascii_case(&guid))
-                {
+                let recipient_handle = inner
+                    .chats
+                    .iter()
+                    .find(|c| c.id == chat_id)
+                    .and_then(|c| {
+                        c.participants
+                            .iter()
+                            .find(|p| p.as_str() != MOCK_SELF_HANDLE)
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| chat_id.clone());
+                let next_seq = inner.next_seq + 1;
+                let updated_payload = if let Some(list) = inner.messages.get_mut(&chat_id)
+                    && let Some(msg) = list.iter_mut().find(|m| {
+                        m.guid.eq_ignore_ascii_case(&guid)
+                            && m.is_from_me
+                            && m.delivery == DeliveryStatus::Failed
+                    }) {
+                    let wire_guid = format!("MOCK-WIRE-{:06}", next_seq);
                     let old_guid = msg.guid.clone();
                     msg.guid = wire_guid.clone();
                     msg.delivery = DeliveryStatus::Delivered;
-                    let updated = msg.clone();
+                    Some((old_guid, wire_guid, msg.clone()))
+                } else {
+                    None
+                };
+                if let Some((old_guid, wire_guid, updated)) = updated_payload {
+                    inner.next_seq = next_seq;
                     self.emit(BackendEvent::MessageSendConfirmed {
                         chat_id: chat_id.clone(),
                         client_temp_guid: old_guid,
@@ -1234,7 +1271,7 @@ impl BackendHandle for MockBackend {
                         guid: wire_guid,
                         delivery: DeliveryStatus::Delivered,
                         error: None,
-                        delivered_by: vec![chat_id.clone()],
+                        delivered_by: vec![recipient_handle],
                         read_by: Vec::new(),
                         played_by: Vec::new(),
                     });
@@ -1251,16 +1288,38 @@ impl BackendHandle for MockBackend {
                 msg_guid,
                 url,
             } => {
-                let site_name = url
+                let trimmed = url.trim();
+                let Some(rest) = trimmed
                     .strip_prefix("https://")
-                    .or_else(|| url.strip_prefix("http://"))
-                    .and_then(|s| s.split('/').next())
-                    .map(|h| h.strip_prefix("www.").unwrap_or(h).to_owned());
+                    .or_else(|| trimmed.strip_prefix("http://"))
+                else {
+                    return;
+                };
+                if trimmed.chars().any(char::is_control) {
+                    return;
+                }
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                if authority.is_empty() || authority.contains('@') {
+                    return;
+                }
+                let host = if authority.starts_with('[') {
+                    authority
+                        .find(']')
+                        .map(|idx| &authority[1..idx])
+                        .unwrap_or("")
+                } else {
+                    authority.split(':').next().unwrap_or("")
+                };
+                let host = host.trim_end_matches('.');
+                if host.is_empty() {
+                    return;
+                }
+                let site_name = Some(host.strip_prefix("www.").unwrap_or(host).to_owned());
                 self.emit(BackendEvent::LinkMetadataResolved {
                     chat_id,
                     msg_guid,
-                    url: url.clone(),
-                    title: Some(format!("Preview: {url}")),
+                    url: trimmed.to_owned(),
+                    title: Some(format!("Preview: {host}")),
                     summary: Some("Rich link metadata resolved in mock mode.".to_owned()),
                     site_name,
                     image_path: None,
@@ -1268,9 +1327,8 @@ impl BackendHandle for MockBackend {
             }
 
             BackendCommand::CheckSmsForwarding => {
-                self.emit(BackendEvent::SmsForwardingStatusUpdated(
-                    crate::protocol::SmsForwardingStatus::Available { relay_devices: 1 },
-                ));
+                let status = inner.sms_forwarding_status.clone();
+                self.emit(BackendEvent::SmsForwardingStatusUpdated(status));
             }
         }
     }
