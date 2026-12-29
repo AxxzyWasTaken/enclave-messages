@@ -156,6 +156,10 @@ const IDS_CERT_EXPIRY_MARGIN_SECS: u64 = 24 * 3600;
 const CLOUDKIT_RECONNECT_CATCHUP_MIN_INTERVAL: Duration = Duration::from_secs(60);
 /// Minimum interval before triggering an incremental CloudKit catch-up on window focus regain.
 const CLOUDKIT_FOCUS_CATCHUP_MIN_INTERVAL: Duration = Duration::from_secs(180);
+/// Debounce delay before triggering incremental CloudKit catch-up after an APNs decode error.
+const CLOUDKIT_DECODE_ERROR_DELAY: Duration = Duration::from_secs(10);
+/// Minimum interval between incremental CloudKit catch-ups triggered by APNs decode errors.
+const CLOUDKIT_DECODE_ERROR_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const STORE_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 const FAST_SYNC_MSG_PAGES: usize = 8;
 const FAST_SYNC_ATT_PAGES: usize = 12;
@@ -1100,6 +1104,7 @@ struct BackendWorker {
     net_monitor: Option<NetlinkRouteMonitor>,
     boottime_timer: Option<BoottimeTimer>,
     pending_net_reconcile_at: Option<Instant>,
+    pending_ck_catchup_at: Option<Instant>,
     last_socket_health_check_at: Instant,
     last_ids_check_at: Instant,
     apns_needs_drain: bool,
@@ -1310,6 +1315,7 @@ impl BackendWorker {
             net_monitor,
             boottime_timer,
             pending_net_reconcile_at: None,
+            pending_ck_catchup_at: None,
             last_socket_health_check_at: now,
             last_ids_check_at: now,
             apns_needs_drain: false,
@@ -1785,6 +1791,9 @@ impl BackendWorker {
         if let Some(due) = self.pending_net_reconcile_at {
             wait = wait.min(due.saturating_duration_since(now));
         }
+        if let Some(due) = self.pending_ck_catchup_at {
+            wait = wait.min(due.saturating_duration_since(now));
+        }
         wait.max(Duration::from_millis(50))
     }
 
@@ -2137,6 +2146,30 @@ impl BackendWorker {
                 self.maybe_trigger_incremental_cloudkit_catchup(
                     CLOUDKIT_WAKE_CATCHUP_MIN_INTERVAL,
                 );
+            }
+
+            // Trigger debounced incremental CloudKit catch-up scheduled after APNs decode errors.
+            // Never silently drop the scheduled catch-up if blocked purely by cooldown or an
+            // in-flight sync; reschedule to the cooldown boundary instead.
+            if self
+                .pending_ck_catchup_at
+                .is_some_and(|due| Instant::now() >= due)
+            {
+                if !self.can_run_incremental_cloudkit_catchup() {
+                    self.pending_ck_catchup_at = None;
+                } else if self.cloudkit_sync_running {
+                    self.pending_ck_catchup_at =
+                        Some(Instant::now() + CLOUDKIT_DECODE_ERROR_DELAY);
+                } else if let Some(last) = self.last_cloudkit_sync_at
+                    && last.elapsed() < CLOUDKIT_DECODE_ERROR_MIN_INTERVAL
+                {
+                    self.pending_ck_catchup_at = Some(last + CLOUDKIT_DECODE_ERROR_MIN_INTERVAL);
+                } else {
+                    self.pending_ck_catchup_at = None;
+                    self.maybe_trigger_incremental_cloudkit_catchup(
+                        CLOUDKIT_DECODE_ERROR_MIN_INTERVAL,
+                    );
+                }
             }
 
             // Periodic kernel `TCP_INFO` / `SO_ERROR` socket health check to catch silent
@@ -5013,18 +5046,36 @@ impl BackendWorker {
         }
     }
 
+    fn can_run_incremental_cloudkit_catchup(&self) -> bool {
+        self.auto_sync_icloud
+            && pcs_messages3_path(&self.state_dir).exists()
+            && self.store.cloud_enrichment_version() >= CLOUD_ENRICHMENT_VERSION
+            && self.store.sync_token(MSG_ZONE).is_some()
+    }
+
+    /// Schedule a debounced, cooldown-respecting incremental CloudKit catch-up when an
+    /// incoming APNs message/edit/chat packet fails to decrypt or decode.
+    fn schedule_decode_error_cloudkit_catchup(&mut self, command: i64, error: &str) -> bool {
+        if !should_trigger_decode_error_cloudkit_catchup(command, error)
+            || !self.can_run_incremental_cloudkit_catchup()
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let after_delay = now + CLOUDKIT_DECODE_ERROR_DELAY;
+        let after_cooldown = self
+            .last_cloudkit_sync_at
+            .map(|t| t + CLOUDKIT_DECODE_ERROR_MIN_INTERVAL)
+            .unwrap_or(now);
+        let target = after_delay.max(after_cooldown);
+        self.pending_ck_catchup_at.get_or_insert(target);
+        true
+    }
+
     /// Trigger a lightweight steady-state incremental CloudKit catch-up when already enriched
     /// and throttled by `min_interval` (0 wakeups while unfocused; 1 RTT on wake/reconnect/focus).
     fn maybe_trigger_incremental_cloudkit_catchup(&mut self, min_interval: Duration) -> bool {
-        if !self.auto_sync_icloud || self.cloudkit_sync_running {
-            return false;
-        }
-        if !pcs_messages3_path(&self.state_dir).exists() {
-            return false;
-        }
-        if self.store.cloud_enrichment_version() < CLOUD_ENRICHMENT_VERSION
-            || self.store.sync_token(MSG_ZONE).is_none()
-        {
+        if self.cloudkit_sync_running || !self.can_run_incremental_cloudkit_catchup() {
             return false;
         }
         if self
@@ -9118,6 +9169,7 @@ impl BackendWorker {
                         outer_keys
                     );
                     append_redacted_wire_error(&self.state_dir, command, &outer_keys, &safe_err);
+                    self.schedule_decode_error_cloudkit_catchup(command, &error);
                     if matches!(command, 100 | 118 | 190) && is_peer_key_verification_error(&error)
                     {
                         self.device_target_cache.clear();
@@ -12169,6 +12221,29 @@ pub(crate) fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Return `true` when an incoming APNs `DecodeError` should schedule a debounced,
+/// rate-limited CloudKit incremental catch-up (`cmd = 100 | 118 | 190`, excluding benign
+/// duplicate message-key consumption and `pair-ec`/NGM-EC replay rejections).
+pub(crate) fn should_trigger_decode_error_cloudkit_catchup(command: i64, error: &str) -> bool {
+    if !matches!(command, 100 | 118 | 190) {
+        return false;
+    }
+    let lower = error.to_ascii_lowercase();
+    !lower.contains("duplicate") && !lower.contains("already consumed") && !lower.contains("replay")
+}
+
+/// Explicit allowlist of known safe >=24-char protocol error identifiers that may appear
+/// verbatim in wire diagnostics without leaking PII or credentials.
+fn is_known_safe_protocol_identifier(token: &str) -> bool {
+    matches!(
+        token,
+        "missingRegisteredKeysHash"
+            | "RegistrationRefreshRequired"
+            | "TetraRatchetingErrors"
+            | "nonInitiationKemEncap"
+    )
+}
+
 /// Scrub handles (`mailto:`, `tel:`, bare emails, phone-like digit runs), long hex/base64
 /// tokens, and control characters from diagnostic wire error strings before logging or writing
 /// to `wire_errors.log`.
@@ -12195,7 +12270,10 @@ pub(crate) fn redact_wire_error_text(raw: &str) -> String {
     let mut tokens = Vec::new();
     for word in sanitized.split_whitespace() {
         let trimmed = word.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';')
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '.' | '?' | '!'
+            )
         });
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("mailto:") {
@@ -12210,14 +12288,19 @@ pub(crate) fn redact_wire_error_text(raw: &str) -> String {
             tokens.push("<redacted-email>".to_owned());
             continue;
         }
-        let candidate = trimmed
-            .rsplit_once(['=', ':'])
-            .map(|(_, v)| {
-                v.trim_matches(|c: char| {
-                    matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';')
-                })
-            })
-            .unwrap_or(trimmed);
+        let without_b64_pad = trimmed.trim_end_matches('=');
+        let (has_kv_prefix, candidate) = match without_b64_pad.rfind(['=', ':']) {
+            Some(idx) if idx + 1 < without_b64_pad.len() => (
+                true,
+                trimmed[idx + 1..].trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '.' | '?' | '!'
+                    )
+                }),
+            ),
+            _ => (false, trimmed),
+        };
         let digit_count = candidate.chars().filter(char::is_ascii_digit).count();
         let phone_shape = digit_count >= 7
             && candidate.chars().all(|c| {
@@ -12227,12 +12310,19 @@ pub(crate) fn redact_wire_error_text(raw: &str) -> String {
             tokens.push("<redacted-phone>".to_owned());
             continue;
         }
-        let token_shape = candidate.len() >= 24
+        // Only exempt an explicit allowlist of bare (non-key=value) protocol error identifiers;
+        // redact all >=24-char digit-bearing, uppercase-bearing, hex, or base64-punctuated tokens.
+        let unpadded = candidate.trim_end_matches('=');
+        let safe_protocol_id = !has_kv_prefix && is_known_safe_protocol_identifier(candidate);
+        let token_shape = !safe_protocol_id
+            && candidate.len() >= 24
             && candidate
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'))
             && (candidate.chars().any(|c| c.is_ascii_digit())
-                || candidate.chars().any(|c| c.is_ascii_uppercase()));
+                || candidate.chars().any(|c| c.is_ascii_uppercase())
+                || candidate.chars().any(|c| matches!(c, '+' | '/' | '='))
+                || (!unpadded.is_empty() && unpadded.chars().all(|c| c.is_ascii_hexdigit())));
         if token_shape {
             tokens.push("<redacted-token>".to_owned());
             continue;
@@ -13260,12 +13350,27 @@ impl CachedCloudKitSession {
         }
     }
     fn connect(state_dir: &Path) -> ImsgResult<Self> {
+        Self::connect_with_mode(state_dir, true)
+    }
+
+    /// Disk-read-only CloudKit session connect for the background daemon's detached catch-up
+    /// thread: reuses the persisted CloudKit session in `client_state.json` and NEVER calls
+    /// `client.save_state(...)`, preventing races with GUI state writes across PAUSE handoff.
+    fn connect_readonly(state_dir: &Path) -> ImsgResult<Self> {
+        Self::connect_with_mode(state_dir, false)
+    }
+
+    fn connect_with_mode(state_dir: &Path, allow_state_write: bool) -> ImsgResult<Self> {
         let key_path = pcs_messages3_path(state_dir);
         let raw_pcs_key = std::fs::read(&key_path).map_err(|e| {
             IMessageError::CloudKit(format!("PCS key missing ({}): {e}", key_path.display()))
         })?;
         let svc_privs = parse_service_private_keys(&raw_pcs_key)?;
-        let (client, mut ani, mme_token) = ensure_mme_client(state_dir)?;
+        let (client, mut ani, mme_token) = if allow_state_write {
+            ensure_mme_client(state_dir)?
+        } else {
+            ensure_mme_client_readonly(state_dir)?
+        };
         let mut ck = client.cloudkit_messages_client()?;
         let ani_data = ani.get_data()?;
         ck.ck_app_init(&mme_token, &ani_data)?;
@@ -13486,14 +13591,17 @@ pub(crate) fn refresh_ids_registration_for_dir(
 }
 
 /// Bounded incremental CloudKit `messageManateeZone` delta fetch used by the background
-/// daemon right after OS sleep-wake or APNs reconnect catch-up.
+/// daemon on startup, resume, wake, reconnect, or APNs decode-error catch-up.
+/// Uses disk-read-only session loading so a detached catch-up thread can never race with
+/// GUI `client_state.json` writes after PAUSE releases `session.lock`.
+/// Returns `(deltas, has_more)` so callers can schedule a follow-up page if >16 pages remain.
 pub(crate) fn fetch_daemon_cloudkit_delta(
     state_dir: &Path,
     msg_token: &[u8],
-) -> ImsgResult<Vec<CloudZoneDelta>> {
-    let mut sess = CachedCloudKitSession::connect(state_dir)?;
-    let (delta, _more) = sess.fetch_zone_changes_lazy(MSG_ZONE, Some(msg_token), 4)?;
-    Ok(vec![delta])
+) -> ImsgResult<(Vec<CloudZoneDelta>, bool)> {
+    let mut sess = CachedCloudKitSession::connect_readonly(state_dir)?;
+    let (delta, more) = sess.fetch_zone_changes_lazy(MSG_ZONE, Some(msg_token), 16)?;
+    Ok((vec![delta], more))
 }
 
 /// Load persisted CloudKit group-chat alias map (`chatGUID -> canonical groupID`) for the daemon.
@@ -15121,6 +15229,22 @@ fn ensure_mme_client(dir: &Path) -> ImsgResult<(Client, Box<dyn AnisetteProvider
         client.save_state(&client_state_path(dir))?;
         tok
     };
+    Ok((client, ani, mme_token))
+}
+
+/// Disk-read-only variant of [`ensure_mme_client`] for background daemon catch-up threads:
+/// uses the already-persisted CloudKit session in `client_state.json` and fails cleanly
+/// without writing `client_state.json` if no CloudKit session is cached yet.
+fn ensure_mme_client_readonly(dir: &Path) -> ImsgResult<(Client, Box<dyn AnisetteProvider>, String)> {
+    let (_headers, adi_identifier) = device_identity(dir)?;
+    let ani = anisette(dir, &adi_identifier)?;
+    let client = load_client(dir)?;
+    let mme_token = client
+        .cloudkit_session()
+        .map(|s| s.mme_auth_token.clone())
+        .ok_or_else(|| {
+            IMessageError::Auth("no cached CloudKit session available for daemon catch-up".into())
+        })?;
     Ok((client, ani, mme_token))
 }
 
@@ -19919,5 +20043,100 @@ mod tests {
         assert!(!red.contains('\u{202E}'), "leaked bidi: {red}");
         assert!(!red.contains('\x07'), "leaked control: {red}");
         assert!(red.contains("decode failed for"));
+
+        // Protocol diagnostic identifiers must stay readable while high-entropy, camelCase PII,
+        // padded lowercase base64, hex+padding, and punctuated tokens are ALL scrubbed.
+        let proto = "Tetra ratchet desync: TetraAKE-0 missingRegisteredKeysHash \
+                     MessageProtection.TetraRatchetingErrors-0 RegistrationRefreshRequired \
+                     tok1=dGhpcyBpcyBhIHNlY3JldCB0b2tlbg== \
+                     c2VjcmV0LWJhcmUtYmFzZTY0LXBheWxvYWQ= \
+                     tok2=abcdefabcdefabcdefabcdef= \
+                     tok3=abcdefghijklmnopqrstuv== \
+                     tok4=AbCdEfGhIjKlMnOpQrStUvWxYz. \
+                     password=MyVerySecretApplePassword \
+                     JohnDoePersonalDeviceName";
+        let red_proto = redact_wire_error_text(proto);
+        assert!(
+            red_proto.contains("missingRegisteredKeysHash"),
+            "must preserve allowlisted diagnostic token: {red_proto}"
+        );
+        assert!(
+            red_proto.contains("MessageProtection.TetraRatchetingErrors-0"),
+            "must preserve Apple MessageProtection error token: {red_proto}"
+        );
+        assert!(
+            red_proto.contains("RegistrationRefreshRequired"),
+            "must preserve allowlisted RegistrationRefreshRequired: {red_proto}"
+        );
+        assert!(!red_proto.contains("dGhpcyBpcyBh"), "must scrub key=base64 token: {red_proto}");
+        assert!(
+            !red_proto.contains("c2VjcmV0LWJhcmU"),
+            "must scrub bare base64 token: {red_proto}"
+        );
+        assert!(
+            !red_proto.contains("abcdefabcdefabcdefabcdef"),
+            "must scrub 24-char hex+padding token: {red_proto}"
+        );
+        assert!(
+            !red_proto.contains("abcdefghijklmnopqrstuv"),
+            "must scrub lowercase padded base64 token: {red_proto}"
+        );
+        assert!(
+            !red_proto.contains("AbCdEfGhIjKlMnOpQrStUvWxYz"),
+            "must scrub sentence-punctuated token: {red_proto}"
+        );
+        assert!(
+            !red_proto.contains("MyVerySecretApplePassword"),
+            "must scrub camelCase secret after key=: {red_proto}"
+        );
+        assert!(
+            !red_proto.contains("JohnDoePersonalDeviceName"),
+            "must scrub arbitrary camelCase PII identifier: {red_proto}"
+        );
+    }
+
+    #[test]
+    fn gui_decode_error_schedules_cloudkit_catchup_and_bounds_idle_wait() {
+        let dir = std::env::temp_dir().join(format!(
+            "enclave-gui-decode-ck-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pcs_messages3.bin"), b"test-pcs").unwrap();
+        let (_cmd_tx, cmd_rx) = unbounded();
+        let (event_tx, _event_rx) = unbounded();
+        let mut worker = BackendWorker::new(dir.clone(), cmd_rx, event_tx, None);
+        worker
+            .store
+            .set_cloud_enrichment_version(CLOUD_ENRICHMENT_VERSION);
+        worker.store.set_sync_token(MSG_ZONE, b"tok-gui-1");
+
+        // Benign duplicate/replay consumption errors must NOT schedule CloudKit catch-up.
+        assert!(!worker.schedule_decode_error_cloudkit_catchup(
+            100,
+            "duplicate Tetra message (key already consumed)"
+        ));
+        assert!(!worker.schedule_decode_error_cloudkit_catchup(
+            100,
+            "Crypto error: replayed pair-ec zero-counter envelope rejected"
+        ));
+        assert!(worker.pending_ck_catchup_at.is_none());
+
+        // Real c=100 decode error MUST schedule CloudKit catch-up and bound idle wait.
+        assert!(worker.schedule_decode_error_cloudkit_catchup(
+            100,
+            "Tetra ratchet desync: TetraAKE-0 missingRegisteredKeysHash (had_session=false)"
+        ));
+        assert!(worker.pending_ck_catchup_at.is_some());
+        let wait = worker.next_idle_wait_duration();
+        assert!(
+            wait <= CLOUDKIT_DECODE_ERROR_DELAY,
+            "pending CloudKit catch-up must bound GUI idle wait to <= {CLOUDKIT_DECODE_ERROR_DELAY:?}, got {wait:?}"
+        );
+
+        worker.shutdown_media_worker();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

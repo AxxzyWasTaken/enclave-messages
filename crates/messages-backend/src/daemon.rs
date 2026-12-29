@@ -91,9 +91,28 @@ const IDS_RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const DAEMON_CK_CATCHUP_MIN_INTERVAL: Duration = Duration::from_secs(120);
 /// Minimum interval for CloudKit delta catch-up triggered immediately after OS sleep-wake.
 const DAEMON_CK_WAKE_CATCHUP_MIN_INTERVAL: Duration = Duration::from_secs(10);
+/// Debounce delay before triggering CloudKit catch-up after an APNs message decode error
+/// (gives the sender's Apple device a brief window to upload to iCloud Messages).
+const DAEMON_CK_DECODE_ERROR_DELAY: Duration = Duration::from_secs(12);
+/// Minimum interval between CloudKit catch-ups triggered by APNs decode errors or backlog paging.
+const DAEMON_CK_DECODE_ERROR_MIN_INTERVAL: Duration = Duration::from_secs(60);
+/// Bounded wait during GUI PAUSE handoff to let an already-in-flight CloudKit catch-up finish
+/// and flush cleanly to `store.json` before releasing `session.lock` without stalling GUI open.
+const DAEMON_PAUSE_CK_WAIT: Duration = Duration::from_millis(150);
 
 /// Global termination flag set by `SIGTERM` / `SIGINT` handlers in daemon mode.
 static GLOBAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+/// Process-wide guard preventing a quick PAUSE->RESUME cycle from spawning a second
+/// overlapping CloudKit delta fetch while a previous detached catch-up thread is still finishing.
+static DAEMON_CK_CATCHUP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct CkCatchupInFlightGuard;
+
+impl Drop for CkCatchupInFlightGuard {
+    fn drop(&mut self) {
+        DAEMON_CK_CATCHUP_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 /// Async-signal-safe `eventfd` registered while `run_sync_daemon` is active so
 /// `SIGTERM` / `SIGINT` wakes `poll(2)` immediately without polling timeouts.
 #[cfg(target_os = "linux")]
@@ -1086,8 +1105,9 @@ struct ActiveDaemonState {
     last_ids_check_at: Instant,
     last_auto_reregister_at: Option<Instant>,
     pending_net_reconcile_at: Option<Instant>,
+    pending_ck_catchup_at: Option<Instant>,
     ck_catchup_rx: Option<
-        crossbeam_channel::Receiver<ImsgResult<Vec<crate::live_backend::CloudZoneDelta>>>,
+        crossbeam_channel::Receiver<ImsgResult<(Vec<crate::live_backend::CloudZoneDelta>, bool)>>,
     >,
     last_ck_catchup_at: Option<Instant>,
     wake_detector: SleepWakeDetector,
@@ -1096,6 +1116,7 @@ struct ActiveDaemonState {
 impl Drop for ActiveDaemonState {
     fn drop(&mut self) {
         self.drain_pending_before_drop(false, None);
+        let _ = self.drain_cloudkit_catchup_with_wait(Duration::ZERO, false, false);
         self.flush_now();
         self.clear_bundle();
         if let Some(ephemeral_dir) = self.ephemeral_store_dir.take() {
@@ -1153,6 +1174,7 @@ impl ActiveDaemonState {
             last_ids_check_at: Instant::now(),
             last_auto_reregister_at: None,
             pending_net_reconcile_at: None,
+            pending_ck_catchup_at: None,
             ck_catchup_rx: None,
             last_ck_catchup_at: None,
             wake_detector: SleepWakeDetector::new(),
@@ -1256,22 +1278,24 @@ impl ActiveDaemonState {
         }
     }
 
+    /// Check static/persisted prerequisites for incremental CloudKit catch-up.
+    fn can_run_cloudkit_catchup(&self) -> bool {
+        self.auto_sync_icloud
+            && pcs_messages3_path(&self.state_dir).exists()
+            && self.store.cloud_enrichment_version() >= CLOUD_ENRICHMENT_VERSION
+            && self.store.sync_token(MSG_ZONE).is_some()
+    }
+
     /// Spawn a single non-blocking incremental CloudKit delta fetch (`messageManateeZone`)
-    /// after sleep-wake, reconnect, or network transition so missed messages land immediately
-    /// instead of waiting for manual GUI sync.
+    /// after startup, resume, sleep-wake, reconnect, or decode-error catch-up so missed
+    /// messages land immediately instead of waiting for manual GUI sync.
     fn maybe_trigger_cloudkit_catchup(
         &mut self,
         waker: &Arc<DaemonWaker>,
         min_interval: Duration,
     ) -> bool {
         self.refresh_ui_prefs_if_changed();
-        if !self.auto_sync_icloud || self.ck_catchup_rx.is_some() {
-            return false;
-        }
-        if !pcs_messages3_path(&self.state_dir).exists() {
-            return false;
-        }
-        if self.store.cloud_enrichment_version() < CLOUD_ENRICHMENT_VERSION {
+        if !self.can_run_cloudkit_catchup() || self.ck_catchup_rx.is_some() {
             return false;
         }
         let Some(msg_token) = self.store.sync_token(MSG_ZONE).map(|t| t.to_vec()) else {
@@ -1283,6 +1307,12 @@ impl ActiveDaemonState {
         {
             return false;
         }
+        if DAEMON_CK_CATCHUP_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
         self.last_ck_catchup_at = Some(Instant::now());
         let (tx, rx) = crossbeam_channel::bounded(1);
         let dir = self.state_dir.clone();
@@ -1290,6 +1320,7 @@ impl ActiveDaemonState {
         if thread::Builder::new()
             .name("enclave-daemon-ck-catchup".to_owned())
             .spawn(move || {
+                let _guard = CkCatchupInFlightGuard;
                 let res = fetch_daemon_cloudkit_delta(&dir, &msg_token);
                 let _ = tx.send(res);
                 w.wake();
@@ -1299,32 +1330,83 @@ impl ActiveDaemonState {
             self.ck_catchup_rx = Some(rx);
             true
         } else {
+            DAEMON_CK_CATCHUP_IN_FLIGHT.store(false, Ordering::Release);
             false
         }
+    }
+
+    /// Schedule a debounced, cooldown-respecting CloudKit delta catch-up after an APNs
+    /// message/edit/chat decode error (`cmd = 100 | 118 | 190`, excluding benign duplicates/replays).
+    fn schedule_decode_error_cloudkit_catchup(&mut self, command: i64, error: &str) -> bool {
+        if !crate::live_backend::should_trigger_decode_error_cloudkit_catchup(command, error) {
+            return false;
+        }
+        self.refresh_ui_prefs_if_changed();
+        if !self.can_run_cloudkit_catchup() {
+            return false;
+        }
+        let now = Instant::now();
+        let after_delay = now + DAEMON_CK_DECODE_ERROR_DELAY;
+        let after_cooldown = self
+            .last_ck_catchup_at
+            .map(|t| t + DAEMON_CK_DECODE_ERROR_MIN_INTERVAL)
+            .unwrap_or(now);
+        let target = after_delay.max(after_cooldown);
+        self.pending_ck_catchup_at.get_or_insert(target);
+        true
     }
 
     /// Apply any completed background incremental CloudKit catch-up delta into `self.store`,
     /// firing desktop notifications for newly caught-up unread incoming messages.
     fn drain_cloudkit_catchup(&mut self) -> u64 {
+        self.drain_cloudkit_catchup_with_wait(Duration::ZERO, true, true)
+    }
+
+    /// Drain an in-flight CloudKit catch-up result (waiting up to `wait` when non-zero, e.g.
+    /// during GUI PAUSE handoff so completed/nearly-finished deltas persist before releasing
+    /// `session.lock`). Desktop notifications are emitted only when `notify` is `true`, and
+    /// `has_more` follow-up paging is scheduled only when `schedule_followup` is `true`.
+    fn drain_cloudkit_catchup_with_wait(
+        &mut self,
+        wait: Duration,
+        notify: bool,
+        schedule_followup: bool,
+    ) -> u64 {
         let result = match self.ck_catchup_rx.as_ref() {
-            Some(rx) => match rx.try_recv() {
-                Ok(res) => {
-                    self.ck_catchup_rx = None;
-                    Some(res)
+            Some(rx) => {
+                if wait.is_zero() {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            self.ck_catchup_rx = None;
+                            Some(res)
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => None,
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            self.ck_catchup_rx = None;
+                            None
+                        }
+                    }
+                } else {
+                    match rx.recv_timeout(wait) {
+                        Ok(res) => {
+                            self.ck_catchup_rx = None;
+                            Some(res)
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                            self.ck_catchup_rx = None;
+                            None
+                        }
+                    }
                 }
-                Err(crossbeam_channel::TryRecvError::Empty) => None,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    self.ck_catchup_rx = None;
-                    None
-                }
-            },
+            }
             None => None,
         };
         let Some(res) = result else {
             return 0;
         };
         match res {
-            Ok(deltas) => {
+            Ok((deltas, has_more)) => {
                 let aliases = load_cloud_chat_aliases_map(&self.state_dir);
                 let mut mutated = false;
                 let mut new_msgs = 0u64;
@@ -1339,14 +1421,18 @@ impl ActiveDaemonState {
                             mutated = true;
                             if is_new {
                                 new_msgs = new_msgs.saturating_add(1);
-                                let is_from_me = stored.is_from_me
-                                    || is_handle_in_set(&stored.sender, &self.self_aliases);
-                                if !is_from_me && stored.read_by.is_empty() && !stored.unsent {
-                                    self.refresh_ui_prefs_if_changed();
-                                    if !self.muted_chat_ids.contains(&stored.chat_id) {
-                                        let title = self.contacts.display_name_for(&stored.sender);
-                                        let preview = preview_for_stored_message(&stored, None);
-                                        self.notifier.notify_message(&title, &preview);
+                                if notify {
+                                    let is_from_me = stored.is_from_me
+                                        || is_handle_in_set(&stored.sender, &self.self_aliases);
+                                    if !is_from_me && stored.read_by.is_empty() && !stored.unsent {
+                                        self.refresh_ui_prefs_if_changed();
+                                        if !self.muted_chat_ids.contains(&stored.chat_id) {
+                                            let title =
+                                                self.contacts.display_name_for(&stored.sender);
+                                            let preview =
+                                                preview_for_stored_message(&stored, None);
+                                            self.notifier.notify_message(&title, &preview);
+                                        }
                                     }
                                 }
                             }
@@ -1365,9 +1451,24 @@ impl ActiveDaemonState {
                     self.flush_now();
                     if new_msgs > 0 {
                         log::info!(
-                            "Daemon CloudKit catch-up synced {new_msgs} new message(s) after wake/reconnect"
+                            "Daemon CloudKit catch-up synced {new_msgs} new message(s)"
                         );
                     }
+                }
+                if has_more && schedule_followup {
+                    let now = Instant::now();
+                    let next_at = self
+                        .last_ck_catchup_at
+                        .map(|t| t + DAEMON_CK_DECODE_ERROR_MIN_INTERVAL)
+                        .unwrap_or(now)
+                        .max(now + DAEMON_CK_DECODE_ERROR_DELAY);
+                    self.pending_ck_catchup_at = Some(
+                        self.pending_ck_catchup_at
+                            .map_or(next_at, |existing| existing.max(next_at)),
+                    );
+                    log::info!(
+                        "Daemon CloudKit catch-up has remaining backlog pages; scheduled follow-up delta"
+                    );
                 }
                 new_msgs
             }
@@ -1603,6 +1704,9 @@ impl ActiveDaemonState {
         if let Some(reconcile_at) = self.pending_net_reconcile_at {
             wait = wait.min(reconcile_at.saturating_duration_since(Instant::now()));
         }
+        if let Some(ck_at) = self.pending_ck_catchup_at {
+            wait = wait.min(ck_at.saturating_duration_since(Instant::now()));
+        }
         if !self.store_dirty {
             return wait;
         }
@@ -1662,7 +1766,6 @@ impl ActiveDaemonState {
                         .messenger
                         .poll_messages_with_signer(Duration::ZERO, &known_peers, None);
                 }
-                let recovering_from_drop = self.had_transport_drop || self.reconnect_attempt > 0;
                 #[cfg(target_os = "linux")]
                 let apns_fd = bundle.messenger.courier.raw_fd();
                 self.bundle = Some(bundle);
@@ -1703,9 +1806,10 @@ impl ActiveDaemonState {
                 } else if ids_registration_due(&self.state_dir, &self.store, now_s) {
                     self.maybe_auto_reregister_ids("IDS registration renewal due");
                 }
-                if recovering_from_drop {
-                    self.maybe_trigger_cloudkit_catchup(waker, DAEMON_CK_CATCHUP_MIN_INTERVAL);
-                }
+                // Always attempt one cooldown-gated CloudKit delta catch-up on initial
+                // startup, post-GUI resume, and post-drop reconnect so messages missed while
+                // offline or across handoffs land promptly in `store.json`.
+                self.maybe_trigger_cloudkit_catchup(waker, DAEMON_CK_CATCHUP_MIN_INTERVAL);
                 true
             }
             Err(err) => {
@@ -2182,6 +2286,7 @@ impl ActiveDaemonState {
                         outer_keys
                     );
                     append_redacted_wire_error(&self.state_dir, command, &outer_keys, &safe_err);
+                    self.schedule_decode_error_cloudkit_catchup(command, &error);
                     if matches!(command, 100 | 118 | 190) && is_peer_key_verification_error(&error)
                     {
                         self.device_target_cache.clear();
@@ -2593,6 +2698,7 @@ fn run_sync_daemon_with_hooks(
     let mut session_lock: Option<File> = None;
     let mut session_lock_retry = SESSION_LOCK_RETRY_INITIAL;
     let mut active: Option<ActiveDaemonState> = None;
+    let mut carried_last_ck_catchup_at: Option<Instant> = None;
     let mut last_unconfigured_check = Instant::now() - UNCONFIGURED_RECHECK_INTERVAL;
 
     while !should_stop() {
@@ -2604,8 +2710,16 @@ fn run_sync_daemon_with_hooks(
         if pause_requested || is_gui_active(&state_dir) {
             if let Some(mut state) = active.take() {
                 // Drain cached-peer already-ACKed `pending_notifications` locally (zero blocking
-                // network `c=96` lookups so PAUSE never stalls behind a 15s RPC timeout).
+                // network `c=96` lookups so PAUSE never stalls behind a 15s RPC timeout), and give
+                // any in-flight CloudKit catch-up a brief bounded window to land before flushing.
                 state.drain_pending_before_drop(false, None);
+                let ck_new =
+                    state.drain_cloudkit_catchup_with_wait(DAEMON_PAUSE_CK_WAIT, false, false);
+                if ck_new > 0 {
+                    let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.msgs_received = guard.msgs_received.saturating_add(ck_new);
+                }
+                carried_last_ck_catchup_at = state.last_ck_catchup_at;
                 state.flush_now();
                 // Drop APNs bundle explicitly before `drop(state)` when both store and
                 // `messenger_state.json` saved cleanly so `Drop::drop` doesn't redundantly
@@ -2700,7 +2814,8 @@ fn run_sync_daemon_with_hooks(
 
         // Load fresh store/contacts/prefs whenever transitioning from startup or pause into active mode.
         let state = active.get_or_insert_with(|| {
-            let loaded = ActiveDaemonState::load(&state_dir);
+            let mut loaded = ActiveDaemonState::load(&state_dir);
+            loaded.last_ck_catchup_at = carried_last_ck_catchup_at;
             if let Some(hook) = &state_loaded_hook {
                 hook.store(true, Ordering::Release);
             }
@@ -2857,6 +2972,34 @@ fn run_sync_daemon_with_hooks(
             state.last_keepalive_at = Instant::now();
             state.last_socket_health_check_at = Instant::now();
             state.maybe_trigger_cloudkit_catchup(&waker, DAEMON_CK_CATCHUP_MIN_INTERVAL);
+        }
+
+        // Trigger debounced CloudKit delta catch-up scheduled after APNs decode errors or
+        // truncated multi-page backlog drains. Never drop the scheduled catch-up when blocked
+        // purely by cooldown or an in-flight fetch; reschedule to the exact cooldown boundary.
+        if state
+            .pending_ck_catchup_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            state.refresh_ui_prefs_if_changed();
+            if !state.can_run_cloudkit_catchup() {
+                state.pending_ck_catchup_at = None;
+            } else if state.ck_catchup_rx.is_some()
+                || DAEMON_CK_CATCHUP_IN_FLIGHT.load(Ordering::Acquire)
+            {
+                state.pending_ck_catchup_at =
+                    Some(Instant::now() + DAEMON_CK_DECODE_ERROR_DELAY);
+            } else if let Some(last) = state.last_ck_catchup_at
+                && last.elapsed() < DAEMON_CK_DECODE_ERROR_MIN_INTERVAL
+            {
+                state.pending_ck_catchup_at = Some(last + DAEMON_CK_DECODE_ERROR_MIN_INTERVAL);
+            } else {
+                state.pending_ck_catchup_at = None;
+                state.maybe_trigger_cloudkit_catchup(
+                    &waker,
+                    DAEMON_CK_DECODE_ERROR_MIN_INTERVAL,
+                );
+            }
         }
 
         // Periodic kernel TCP health check (`SO_ERROR` + `TCP_INFO`) catches dead/stalled sockets
@@ -3991,6 +4134,118 @@ mod tests {
         state.last_auto_reregister_at = Some(pinned);
         assert!(!state.maybe_auto_reregister_ids("test cooldown"));
         assert_eq!(state.last_auto_reregister_at, Some(pinned));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_decode_error_schedules_cloudkit_catchup_and_bounds_idle_wait() {
+        let dir = temp_state_dir("decode-err-ck");
+        // Seed CloudKit catch-up prerequisites (PCS key, enrichment version, MSG_ZONE token).
+        std::fs::write(dir.join("pcs_messages3.bin"), b"test-pcs").unwrap();
+        let mut state = ActiveDaemonState::load(&dir);
+        state.store.set_cloud_enrichment_version(CLOUD_ENRICHMENT_VERSION);
+        state.store.set_sync_token(MSG_ZONE, b"tok-1");
+
+        // Benign duplicate/replay errors and non-message control commands must NOT schedule.
+        state.process_events(vec![
+            ReceivedEvent::DecodeError {
+                command: 100,
+                outer_keys: vec!["P".into()],
+                error: "Tetra error: duplicate Tetra message (key already consumed)".into(),
+            },
+            ReceivedEvent::DecodeError {
+                command: 100,
+                outer_keys: vec!["P".into()],
+                error: "Crypto error: replayed NGM-EC counter 42 below replay window".into(),
+            },
+            ReceivedEvent::DecodeError {
+                command: 102,
+                outer_keys: vec!["c".into()],
+                error: "malformed typing indicator".into(),
+            },
+        ]);
+        assert!(
+            state.pending_ck_catchup_at.is_none(),
+            "duplicates, replays, and control frames must not schedule CloudKit catch-up"
+        );
+
+        // Genuine c=100 Tetra desync MUST schedule debounced CloudKit catch-up and bound idle wait.
+        state.process_events(vec![ReceivedEvent::DecodeError {
+            command: 100,
+            outer_keys: vec!["P".into(), "E".into()],
+            error: "Tetra ratchet desync: TetraAKE-0 missingRegisteredKeysHash (had_session=false)"
+                .into(),
+        }]);
+        assert!(
+            state.pending_ck_catchup_at.is_some(),
+            "c=100 Tetra desync must schedule CloudKit catch-up"
+        );
+        let wait = state.next_idle_wait();
+        assert!(
+            wait <= DAEMON_CK_DECODE_ERROR_DELAY,
+            "pending CloudKit catch-up must bound idle wait to <= {DAEMON_CK_DECODE_ERROR_DELAY:?}, got {wait:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_pause_handoff_drains_inflight_cloudkit_catchup_before_flush() {
+        let dir = temp_state_dir("pause-ck-drain");
+        let mut state = ActiveDaemonState::load(&dir);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        state.ck_catchup_rx = Some(rx);
+
+        let expected_token = b"sync-token-after-catchup".to_vec();
+        let token_clone = expected_token.clone();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let delta = crate::live_backend::CloudZoneDelta {
+                zone_name: MSG_ZONE.to_owned(),
+                records: Vec::new(),
+                next_token: Some(token_clone),
+            };
+            let _ = tx.send(Ok((vec![delta], true)));
+        });
+
+        let _ = state.drain_cloudkit_catchup_with_wait(DAEMON_PAUSE_CK_WAIT, false, false);
+        state.flush_now();
+        producer.join().unwrap();
+
+        assert!(
+            state.ck_catchup_rx.is_none(),
+            "in-flight CloudKit catch-up must be drained during PAUSE handoff"
+        );
+        assert!(
+            state.pending_ck_catchup_at.is_none(),
+            "PAUSE handoff drain must not schedule a wasted follow-up before drop"
+        );
+
+        // Reload store.json from disk as the GUI would after acquiring session.lock.
+        let reloaded = LocalStore::open(&dir).expect("reload store");
+        assert_eq!(
+            reloaded.sync_token(MSG_ZONE).as_deref(),
+            Some(expected_token.as_slice()),
+            "GUI opening after daemon PAUSE must see the flushed CloudKit catch-up token"
+        );
+
+        // Steady-state drain with `has_more=true` and `schedule_followup=true` DOES schedule follow-up.
+        let (tx2, rx2) = crossbeam_channel::bounded(1);
+        state.ck_catchup_rx = Some(rx2);
+        let _ = tx2.send(Ok((
+            vec![crate::live_backend::CloudZoneDelta {
+                zone_name: MSG_ZONE.to_owned(),
+                records: Vec::new(),
+                next_token: Some(b"sync-token-page-2".to_vec()),
+            }],
+            true,
+        )));
+        let _ = state.drain_cloudkit_catchup();
+        assert!(
+            state.pending_ck_catchup_at.is_some(),
+            "steady-state has_more=true must schedule a follow-up catch-up delta"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
