@@ -9,6 +9,13 @@ namespace enclave_ui
 //            {"type":"scroll","x":600,"y":400,"dx":0,"dy":-3}
 //            {"type":"key","key":"Enter","ctrl":false,"alt":false,"shift":false}
 //            {"type":"text","s":"hello"}
+//            {"type":"ime_preedit","text":"にほ","cursor_begin":0,"cursor_end":6}
+//                Uncommitted input-method text; the cursor range is in UTF-8 bytes and defaults
+//                to the end. An empty text, the next "text" event or a lost focus clears it.
+//            {"type":"display_metrics","text_scale":1.25,"dark":true,"compositor_glass":true}
+//                `text_scale` is limited to 0.75..=2.0. Without `dark` the theme stays as it is;
+//                without `compositor_glass` it is false. Sizes and pointer positions in all
+//                events, and all geometry in scenes, are window points at any text scale.
 //            {"type":"tick"}
 //            {"type":"quit"}
 //   stdout : length-prefixed binary `ENCL` v1 frames:
@@ -31,6 +38,8 @@ pub enum HostEvent {
     Scroll { x: f64, y: f64, dx: f64, dy: f64 }
     Key { key: str, ctrl: bool, alt: bool, shift: bool }
     Text { s: str }
+    ImePreedit { text: str, cursor_begin: u64, cursor_end: u64 }
+    DisplayMetrics { text_scale: f64, dark: Option<bool>, compositor_glass: bool }
     AttachFile { path: str }
     Focus { focused: bool }
     VoiceRecordTick { elapsed_ms: u64 }
@@ -140,6 +149,12 @@ priv fn is_finite_f64(v: f64) -> bool {
     v == v && v >= -1_000_000.0 && v <= 1_000_000.0
 }
 
+/// Byte offset inside `text` for a cursor sent by the host, on a character boundary. A negative
+/// value (cursor hidden) means the end.
+priv fn preedit_cursor(text: str, raw: f64) -> u64 {
+    if raw < 0.0 || raw >= text.len().to_f64() { text.len() } else { text.floor_char_boundary(raw.to_u64()) }
+}
+
 /// Fail-closed parser for one JSON-line host UI event.
 pub fn parse_host_event(line: str) -> HostEvent fails { IpcError } {
     if line.len() > HOST_EVENT_MAX_LINE_BYTES {
@@ -224,6 +239,36 @@ pub fn parse_host_event(line: str) -> HostEvent fails { IpcError } {
                 fail .InvalidFieldValue
             }
             .Key { key, ctrl, alt, shift }
+        }
+        "display_metrics" => {
+            let (scale, dark, glass) = try {
+                let d: Option<bool> = if cur.opt_field("dark")? is .Some(v) { .Some(v.as_bool()?) } else { .None }
+                (cur.field("text_scale")?.as_f64()?, d, cur.bool_or("compositor_glass", false)?)
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            // `v * 0` is zero for every number except NaN and the infinities.
+            if !(scale > 0.0) || !(scale * 0.0 == 0.0) {
+                fail .InvalidFieldValue
+            }
+            .DisplayMetrics { text_scale: clamp_text_scale(scale), dark, compositor_glass: glass }
+        }
+        "ime_preedit" => {
+            let (text, begin, end) = try {
+                (cur.field("text")?.as_str()?, cur.f64_or("cursor_begin", -1.0)?, cur.f64_or("cursor_end", -1.0)?)
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            if text.len() > 4096 {
+                fail .FrameTooLarge
+            }
+            if !is_finite_f64(begin) || !is_finite_f64(end) {
+                fail .InvalidFieldValue
+            }
+            let clean = sanitize_scene_text(text)
+            let a = preedit_cursor(clean, begin)
+            let b = preedit_cursor(clean, end)
+            .ImePreedit { text: clean, cursor_begin: if a < b { a } else { b }, cursor_end: if a < b { b } else { a } }
         }
         "text" => {
             let s = try {
@@ -534,7 +579,7 @@ priv fn execute_message_context_action(
 /// Apply a click while a popover is open. A click outside only closes it.
 priv fn click_popover(mut app: UiAppState, layout: SplitLayout, x: f64, y: f64, now_unix_s: u64) -> HostAction {
     if app.filter_menu_open {
-        let menu = filter_menu_rect(layout.sidebar_rect)
+        let menu = filter_menu_rect(layout)
         for i in 0..7 {
             if menu_item_rect(menu, i).contains_point(x, y) {
                 app.active_filter = sidebar_filter_by_index(i)
@@ -1063,6 +1108,27 @@ pub fn apply_host_event(
     ev: HostEvent,
     now_unix_s: u64,
 ) -> HostAction needs { std.sys.Fs } {
+    // Committed text replaces what was being composed, even when no field takes it.
+    let had_preedit = !app.ime_preedit.is_empty()
+    if ev is .Text { .. } {
+        app.clear_ime_preedit()
+    }
+    // Pointer positions arrive in window points; hit testing uses the points of the layout.
+    let scale = app.layout_scale()
+    let action = match ev {
+        .Click { x, y, button } => apply_layout_event(mut app, .Click { x: x / scale, y: y / scale, button }, now_unix_s)
+        .Scroll { x, y, dx, dy } => apply_layout_event(mut app, .Scroll { x: x / scale, y: y / scale, dx, dy }, now_unix_s)
+        _ => apply_layout_event(mut app, ev, now_unix_s)
+    }
+    if had_preedit && app.ime_preedit.is_empty() && action is .None { .Redraw } else { action }
+}
+
+/// `apply_host_event` with pointer positions in text-scaled points.
+priv fn apply_layout_event(
+    mut app: UiAppState,
+    ev: HostEvent,
+    now_unix_s: u64,
+) -> HostAction needs { std.sys.Fs } {
     if app.auth_modal_open && (ev is .Click { .. } || ev is .Text { .. } || ev is .Key { .. }) {
         return apply_auth_modal_event(mut app, ev)
     }
@@ -1071,7 +1137,37 @@ pub fn apply_host_event(
         .Tick => .PollLive
         .Focus { focused } => {
             app.window_focused = focused
+            if !focused {
+                app.clear_ime_preedit()
+            }
             .PollLive
+        }
+        .DisplayMetrics { text_scale, dark, compositor_glass } => {
+            let scale = clamp_text_scale(text_scale)
+            let is_dark = dark ?? app.dark
+            if app.text_scale == scale && app.dark == is_dark && app.compositor_glass == compositor_glass {
+                return .None
+            }
+            app.text_scale = scale
+            app.dark = is_dark
+            app.compositor_glass = compositor_glass
+            // Text wraps differently now; stay within the content.
+            app.timeline_scroll_y = clamp_timeline_scroll(app, app.timeline_scroll_y, now_unix_s)
+            app.message_context_menu = .None
+            .Redraw
+        }
+        .ImePreedit { text, cursor_begin, cursor_end } => {
+            // Nothing typed for the sign-in sheet is kept or shown here: it may be a password.
+            if app.auth_modal_open {
+                return .None
+            }
+            if app.ime_preedit == text && app.ime_cursor_begin == cursor_begin && app.ime_cursor_end == cursor_end {
+                return .None
+            }
+            app.ime_preedit = text.clone()
+            app.ime_cursor_begin = cursor_begin
+            app.ime_cursor_end = cursor_end
+            .Redraw
         }
         .VoiceRecordTick { elapsed_ms } => {
             if active_recording_chat_id(app) is .Some(cid) {
@@ -1214,7 +1310,7 @@ pub fn apply_host_event(
             if button == 2 {
                 let had_overlay = close_popovers(mut app) || app.tapback_picker_guid.is_some()
                 app.tapback_picker_guid = .None
-                if message_at(app, x, y, now_unix_s) is .Some(guid) && app.selected_chat_id is .Some(cid) {
+                if app.current_layout().stage_visible() && message_at(app, x, y, now_unix_s) is .Some(guid) && app.selected_chat_id is .Some(cid) {
                     let msg_opt: Option<MessageItem> = for m in app.messages {
                         if m.guid == guid { break .Some(m.clone()) }
                     } else {
@@ -1347,8 +1443,8 @@ pub fn apply_host_event(
 
             // 3. Header capsule buttons.
             let header = layout.header_rect
-            if header.contains_point(x, y) {
-                if header_shows_back(layout) && header_back_btn_rect(header).contains_point(x, y) {
+            if layout.stage_visible() && header.contains_point(x, y) {
+                if header_shows_back(layout) && header_back_btn_rect(layout).contains_point(x, y) {
                     app.compact_show_sidebar = true
                     app.sidebar_collapsed = false
                     return .Redraw
@@ -1383,7 +1479,7 @@ pub fn apply_host_event(
 
             // 4. Composer capsule controls.
             let comp = layout.composer_rect
-            if comp.contains_point(x, y) {
+            if layout.stage_visible() && comp.contains_point(x, y) {
                 let rec_active = if app.selected_chat_id is .Some(cid) {
                     app.drafts.get_view(cid) is .Some(d) && d.voice_recorder is .Recording { .. }
                 } else {
@@ -1446,21 +1542,21 @@ pub fn apply_host_event(
             // 5. Sidebar controls (buttons, search, pinned grid, conversation rows).
             let sidebar = layout.sidebar_rect
             if layout.sidebar_visible && sidebar.contains_point(x, y) {
-                if sidebar_compose_btn_rect(sidebar).contains_point(x, y) {
+                if sidebar_compose_btn_rect(layout).contains_point(x, y) {
                     app.new_chat_open = true
                     app.new_chat.query = ""
                     return .Redraw
                 }
-                if sidebar_filter_btn_rect(sidebar).contains_point(x, y) {
+                if sidebar_filter_btn_rect(layout).contains_point(x, y) {
                     app.filter_menu_open = true
                     return .Redraw
                 }
-                if sidebar_settings_btn_rect(sidebar).contains_point(x, y) {
+                if sidebar_settings_btn_rect(layout).contains_point(x, y) {
                     app.settings_open = true
                     app.auth_confirm_sign_out = false
                     return .Redraw
                 }
-                let search = sidebar_search_rect(sidebar)
+                let search = sidebar_search_rect(layout)
                 if search.contains_point(x, y) {
                     if search_clear_rect(search).contains_point(x, y) {
                         app.search_query = ""
@@ -1487,6 +1583,10 @@ pub fn apply_host_event(
                         return if was_rec { .CancelVoiceRecord } else { .Redraw }
                     }
                 }
+                return .None
+            }
+
+            if !layout.stage_visible() {
                 return .None
             }
 
@@ -1979,7 +2079,7 @@ priv fn sync_typing(app: UiAppState, mut feed: LiveFeed, now_unix_s: u64) needs 
 
 /// Whether the messages of the selected conversation are on screen in a focused window.
 priv fn conversation_in_view(app: UiAppState) -> bool {
-    app.window_focused && !(app.viewport_w < COMPACT_BREAKPOINT_PT && app.compact_show_sidebar)
+    app.window_focused && app.current_layout().stage_visible()
 }
 
 /// Clear the badge of the open conversation once its messages are on screen. With a live link the

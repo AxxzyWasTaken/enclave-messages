@@ -4,11 +4,11 @@ namespace enclave_ui
 // all 16 macOS 27.2 Messages UI gaps, adversarial error paths, GPU display-list
 // serialization, and line-framed NDJSON v1 IPC round-trips.
 
-test "3-pane adaptive layout docks 340pt inspector at >= 1120pt and collapses to modal sheet below" {
+test "3-pane adaptive layout docks the inspector at >= 1120pt and collapses to modal sheet below" {
     let app = build_demo_app_state(DEMO_NOW_UNIX_S)
     app.details_open = true
 
-    // Wide viewport >= 1120pt -> 3-pane docked Inspector (340pt)
+    // Wide viewport >= 1120pt -> 3-pane docked Inspector
     app.resize_viewport(1280.0, 800.0)
     let wide = app.current_layout()
     assert wide.mode is .SplitWithInspector
@@ -16,7 +16,7 @@ test "3-pane adaptive layout docks 340pt inspector at >= 1120pt and collapses to
     assert wide.sidebar_visible
     assert wide.inspector_docked
     assert !wide.modal_sheet_open
-    assert wide.inspector_rect.w == 340.0
+    assert wide.inspector_rect.w == INSPECTOR_DOCK_WIDTH_PT
     assert wide.stage_rect.x > wide.sidebar_rect.max_x()
     assert wide.stage_rect.max_x() < wide.inspector_rect.x
     assert is_window_drag_backdrop(wide, wide.header_rect.x + 150.0, wide.header_rect.y + 20.0)
@@ -809,7 +809,7 @@ test "stage-3 host-stdio: event parsing, click hit-testing, typing/send, scroll,
     // Appearance popover: gear button opens it, segments switch theme and style, outside click closes.
     let now = DEMO_NOW_UNIX_S
     assert app.dark && app.visual_style is .TahoeGlass
-    assert click_center(mut app, sidebar_settings_btn_rect(layout.sidebar_rect)) is .Redraw
+    assert click_center(mut app, sidebar_settings_btn_rect(layout)) is .Redraw
     assert app.settings_open
     let menu = settings_menu_rect(layout)
     assert click_center(mut app, settings_segment_rect(menu, 0, 0)) is .Redraw
@@ -842,17 +842,17 @@ test "stage-3 host-stdio: event parsing, click hit-testing, typing/send, scroll,
 
     // Filter popover: Unread = index 3, All = index 0
     let sidebar = layout2.sidebar_rect
-    assert click_center(mut app, sidebar_filter_btn_rect(sidebar)) is .Redraw
+    assert click_center(mut app, sidebar_filter_btn_rect(layout2)) is .Redraw
     assert app.filter_menu_open
-    assert click_center(mut app, menu_item_rect(filter_menu_rect(sidebar), 3)) is .Redraw
+    assert click_center(mut app, menu_item_rect(filter_menu_rect(layout2), 3)) is .Redraw
     assert app.active_filter == .Unread && !app.filter_menu_open
     // A filtered list shows every match as a row, pinned or not.
     let unread_rows = sidebar_visible_rows(app, sidebar, now)
     assert unread_rows.len() == 3
     assert click_center(mut app, unread_rows[2].row_rect) is .Redraw
     assert app.selected_chat_id == .Some(unread_rows[2].chat_id.clone())
-    assert click_center(mut app, sidebar_filter_btn_rect(sidebar)) is .Redraw
-    assert click_center(mut app, menu_item_rect(filter_menu_rect(sidebar), 0)) is .Redraw
+    assert click_center(mut app, sidebar_filter_btn_rect(layout2)) is .Redraw
+    assert click_center(mut app, menu_item_rect(filter_menu_rect(layout2), 0)) is .Redraw
     assert app.active_filter == .All
 
     // In the plain inbox pinned conversations live in the grid and are not repeated as rows.
@@ -1118,7 +1118,7 @@ test "a typed address starts a conversation, and only with a live link" {
     let now = DEMO_NOW_UNIX_S
     let app = hydrate_app_from_snapshot(LIVE_SNAP, .None)?
     let enter = HostEvent.Key { key: "Enter", ctrl: false, alt: false, shift: false }
-    assert click_center(mut app, sidebar_compose_btn_rect(app.current_layout().sidebar_rect)) is .Redraw
+    assert click_center(mut app, sidebar_compose_btn_rect(app.current_layout())) is .Redraw
     assert app.new_chat_open
     for (typed, wanted) in [("kim@example.com", true), ("kim@example", false), ("+44 7700 900123", true), ("(555) 010-9999", true), ("Sam", false), ("12345", false), ("a1234567", false)] {
         app.new_chat.query = typed.clone()
@@ -1720,7 +1720,7 @@ test "track-4 auth settings: snapshot hydration, account panel, two-click sign o
 
     // 3. Re-open from Settings -> Sign In button, submit -> immediate buffer wipe, 2FA transition
     let layout = app.current_layout()
-    assert click_center(mut app, sidebar_settings_btn_rect(layout.sidebar_rect)) is .Redraw
+    assert click_center(mut app, sidebar_settings_btn_rect(layout)) is .Redraw
     assert app.settings_open
     let menu_out = settings_menu_rect_for(app, layout)
     assert encode_scene_json(build_render_scene(app, now)).contains("Sign In Required")
@@ -1755,7 +1755,7 @@ test "track-4 auth settings: snapshot hydration, account panel, two-click sign o
     assert app.auth_handles.len() == 2
 
     // 4. Settings Account section: Connected badge, handle switching, two-click Sign Out confirmation
-    assert click_center(mut app, sidebar_settings_btn_rect(layout.sidebar_rect)) is .Redraw
+    assert click_center(mut app, sidebar_settings_btn_rect(layout)) is .Redraw
     let menu_in = settings_menu_rect_for(app, layout)
     let settings_json = encode_scene_json(build_render_scene(app, now))
     assert settings_json.contains("Connected")
@@ -1832,4 +1832,452 @@ test "stage-2 security: 1:1 foreign sender shows label and outbound guids are ra
     assert !g1.starts_with("local-") && !g2.starts_with("local-")
     assert g1.byte(8) == '-' && g1.byte(13) == '-' && g1.byte(14) == '4' && g1.byte(18) == '-' && g1.byte(23) == '-'
     }
+}
+
+test "a narrow window shows and hit-tests either the conversation list or the conversation" {
+    provide { std.sys.SystemFs } {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_demo_app_state(now)
+    app.details_open = false
+    app.resize_viewport(680.0, 720.0)
+    assert glass_rects(build_render_scene(app, now))[0].0 == "header_capsule"
+    assert click_center(mut app, header_back_btn_rect(app.current_layout())) is .Redraw
+    let list = glass_rects(build_render_scene(app, now))
+    assert list.len() == 1 && list[0].0 == "sidebar"
+    // The list's own buttons are where the header would be.
+    assert click_center(mut app, sidebar_settings_btn_rect(app.current_layout())) is .Redraw
+    assert app.settings_open && !app.details_open && !app.in_chat_search_open
+    app.settings_open = false
+    let row = sidebar_visible_rows(app, app.current_layout().sidebar_rect, now)[0]
+    assert click_center(mut app, row.row_rect) is .Redraw
+    assert app.selected_chat_id == .Some(row.chat_id.clone()) && app.current_layout().stage_visible()
+    }
+}
+
+/// Fill of the first flat panel drawn for `role`, 0 when there is none.
+priv fn panel_fill(scene: RenderScene, role: str) -> u32 {
+    for cmd in scene.commands {
+        if cmd is .FlatPanel { role: r, fill_rgba8, .. } && r == role {
+            return fill_rgba8
+        }
+    }
+    0u32
+}
+
+/// `(role, rect)` of every glass panel.
+priv fn glass_rects(scene: RenderScene) -> Vec<(str, Rect)> {
+    let out: Vec<(str, Rect)> = []
+    for cmd in scene.commands {
+        if cmd is .GlassPanel { role, rect, .. } { out.push((role.clone(), rect)) }
+    }
+    out
+}
+
+/// Backdrops as `(rect, alpha of the top color)`.
+priv fn backdrops(scene: RenderScene) -> Vec<(Rect, u32)> {
+    let out: Vec<(Rect, u32)> = []
+    for cmd in scene.commands {
+        if cmd is .BackdropGradient { rect, top_rgba8, .. } { out.push((rect, top_rgba8 & 0xFFu32)) }
+    }
+    out
+}
+
+priv fn near(a: f64, b: f64) -> bool { a - b < 0.01 && b - a < 0.01 }
+
+priv fn same_rect(a: Rect, b: Rect, k: f64) -> bool {
+    near(a.x * k, b.x) && near(a.y * k, b.y) && near(a.w * k, b.w) && near(a.h * k, b.h)
+}
+
+test "display_metrics: parsing, clamping to 0.75..2.0, defaults, and rejection of unusable scales" {
+    let full = parse_host_event("{\"type\":\"display_metrics\",\"text_scale\":1.25,\"dark\":false,\"compositor_glass\":true}")?
+    assert (if full is .DisplayMetrics { text_scale, dark, compositor_glass } {
+        text_scale == 1.25 && dark == .Some(false) && compositor_glass
+    } else { false })
+    // Integers are numbers too; the optional fields have defaults.
+    let bare = parse_host_event("{\"type\":\"display_metrics\",\"text_scale\":1}")?
+    assert (if bare is .DisplayMetrics { text_scale, dark, compositor_glass } {
+        text_scale == 1.0 && dark is .None && !compositor_glass
+    } else { false })
+
+    for (raw, wanted) in [("0.1", 0.75f64), ("0.75", 0.75), ("2.0", 2.0), ("3.5", 2.0), ("5000000000", 2.0)] {
+        let ev = parse_host_event("{\"type\":\"display_metrics\",\"text_scale\":$raw}")?
+        assert (if ev is .DisplayMetrics { text_scale, .. } { text_scale == wanted } else { false })
+    }
+    for raw in ["0", "0.0", "-0.0", "-1", "1e999", "-1e999", "\"1.0\"", "null", "true", "\"NaN\""] {
+        assert (try parse_host_event("{\"type\":\"display_metrics\",\"text_scale\":$raw}")) is .Err(.InvalidFieldValue)
+    }
+    for raw in ["NaN", "Infinity"] {
+        assert (try parse_host_event("{\"type\":\"display_metrics\",\"text_scale\":$raw}")) is .Err(_)
+    }
+    assert (try parse_host_event("{\"type\":\"display_metrics\"}")) is .Err(.InvalidFieldValue)
+    assert (try parse_host_event("{\"type\":\"display_metrics\",\"text_scale\":1,\"dark\":\"yes\"}")) is .Err(.InvalidFieldValue)
+    assert (try parse_host_event("{\"type\":\"display_metrics\",\"text_scale\":1,\"compositor_glass\":1}")) is .Err(.InvalidFieldValue)
+
+    // The same guard for values that never went through the parser.
+    let zero = 0.0
+    assert clamp_text_scale(zero / zero) == 1.0 && clamp_text_scale(-3.0) == 1.0 && clamp_text_scale(0.0) == 1.0
+    assert clamp_text_scale(1.0 / zero) == TEXT_SCALE_MAX && clamp_text_scale(0.01) == TEXT_SCALE_MIN
+}
+
+test "display_metrics: a live light/dark switch redraws once, in the palette of the new theme" {
+    provide { std.sys.SystemFs } {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_demo_app_state(now)
+    assert app.dark && app.text_scale == 1.0 && !app.compositor_glass
+    let same = HostEvent.DisplayMetrics { text_scale: 1.0, dark: .Some(true), compositor_glass: false }
+    assert apply_host_event(mut app, same, now) is .None
+    // Without a theme in the event the current one stays, whatever it is.
+    assert apply_host_event(mut app, .DisplayMetrics { text_scale: 1.0, dark: .None, compositor_glass: false }, now) is .None
+    assert app.dark
+
+    app.active_filter = .Unread
+    app.selected_chat_id = .Some(app.filtered_chat_ids(.Unread, now)[0].clone())
+    let dark_scene = build_render_scene(app, now)
+    assert dark_scene.dark && panel_fill(dark_scene, "sidebar_row_selected") == 0x0A84FFFFu32
+    let light = HostEvent.DisplayMetrics { text_scale: 1.0, dark: .Some(false), compositor_glass: false }
+    assert apply_host_event(mut app, light, now) is .Redraw
+    assert apply_host_event(mut app, light, now) is .None
+    let light_scene = build_render_scene(app, now)
+    assert !light_scene.dark && panel_fill(light_scene, "sidebar_row_selected") == 0x007AFFFFu32
+    // Switching the theme moves nothing.
+    let a = glass_rects(dark_scene)
+    let b = glass_rects(light_scene)
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert a[i].0 == b[i].0 && same_rect(a[i].1, b[i].1, 1.0) }
+    }
+
+    let l = theme_tokens(false, .TahoeGlass)
+    let d = theme_tokens(true, .TahoeGlass)
+    assert l.imessage_blue_solid.to_rgba8() == 0x007AFFFF && d.imessage_blue_solid.to_rgba8() == 0x0A84FFFF
+    assert l.sms_green_solid.to_rgba8() == 0x34C759FF && d.sms_green_solid.to_rgba8() == 0x30D158FF
+    assert l.incoming_bubble_fill.to_rgba8() == 0xE9E9EBFF && d.incoming_bubble_fill.to_rgba8() == 0x26262AFF
+    assert l.incoming_text_primary.to_rgba8() == 0x1D1D1FFF && d.incoming_text_primary.to_rgba8() == 0xF5F5F7FF
+    assert l.incoming_text_secondary.a == 0.66 && d.incoming_text_secondary.a == 0.64
+    assert l.text_tertiary.a == 0.48 && d.text_tertiary.a == 0.46
+    // The default frost setting shows the tints of the palette unchanged.
+    let g = glass_presets_for(true, .Ultra, 0.50, .TahoeGlass)
+    assert g.sidebar.tint.to_rgba8() == d.sidebar_tint.to_rgba8() && g.header_capsule.tint.to_rgba8() == d.header_tint.to_rgba8()
+}
+
+test "text_scale: the frame keeps its size while text, rows, wrapping and hit testing grow together" {
+    provide { std.sys.SystemFs } {
+    let now = DEMO_NOW_UNIX_S
+    for scale in [0.75f64, 1.25, 2.0] {
+        let app = build_demo_app_state(now)
+        app.details_open = false
+        app.selected_chat_id = .Some("chat-unknown")
+        assert apply_host_event(mut app, .DisplayMetrics { text_scale: scale, dark: .None, compositor_glass: false }, now) is .Redraw
+        let scene = build_render_scene(app, now)
+        assert scene.viewport_w == 1280.0 && scene.viewport_h == 800.0
+        let title_pt = 0.0
+        for cmd in scene.commands {
+            match cmd {
+                .GlassPanel { rect, .. } => assert rect.x >= 0.0 && rect.y >= 0.0 && rect.max_x() <= 1280.01 && rect.max_y() <= 800.01
+                .StyledText { text, font_pt, .. } if text == "Messages" => title_pt = font_pt
+                _ => {}
+            }
+        }
+        assert near(title_pt, 22.0 * scale)
+        // The glass panels are the layout rectangles in window points.
+        let layout = app.current_layout()
+        let panels = glass_rects(scene)
+        assert layout.text_scale == scale
+        assert panels[0].0 == "sidebar" && same_rect(layout.sidebar_rect, panels[0].1, scale)
+        assert (match decode_scene_binary_header(encode_scene_binary(scene).view_of())? { h => h.viewport_w_tenths == 12_800u32 })
+
+        // Clicks come in window points and land on what is drawn there.
+        let row = sidebar_visible_rows(app, layout.sidebar_rect, now)[0].row_rect
+        app.selected_chat_id = .Some("chat-sam")
+        let at = HostEvent.Click { x: rect_center_x(row) * scale, y: rect_center_y(row) * scale, button: 0 }
+        assert apply_host_event(mut app, at, now) is .Redraw
+        assert app.selected_chat_id == .Some("chat-unknown")
+        let btn = sidebar_settings_btn_rect(layout)
+        assert apply_host_event(mut app, .Click { x: rect_center_x(btn) * scale, y: rect_center_y(btn) * scale, button: 0 }, now) is .Redraw
+        assert app.settings_open
+    }
+
+    // Larger text leaves fewer characters per line, so a draft wraps into a taller composer.
+    let app = build_demo_app_state(now)
+    app.details_open = false
+    let words = "a few more words to wrap a few more words to wrap a few more words to wrap a few more words to wrap a few more words"
+    assert apply_host_event(mut app, .Text { s: words }, now) is .Redraw
+    let h1 = app.current_layout().composer_rect.h
+    app.text_scale = 2.0
+    assert app.current_layout().composer_rect.h > h1
+
+    // A window too small for the wanted size gets the largest one in which everything fits.
+    app.resize_viewport(680.0, 520.0)
+    let s = app.layout_scale()
+    assert s > 1.4 && s < 1.5 && app.text_scale == 2.0
+    let small = app.current_layout()
+    assert small.composer_rect.max_y() <= app.layout_viewport().h && small.composer_rect.y > small.header_rect.max_y()
+    app.open_auth_modal()
+    let modal = auth_modal_rect(app)
+    assert modal.y >= 0.0 && modal.max_y() <= app.layout_viewport().h && modal.max_x() <= app.layout_viewport().w
+    }
+}
+
+test "text_scale: media controls the host draws at a fixed size keep that size" {
+    let now = DEMO_NOW_UNIX_S
+    for scale in [0.75f64, 1.0, 1.5, 2.0] {
+        let app = build_demo_app_state(now)
+        app.details_open = false
+        app.text_scale = scale
+        for m in mut app.messages { if m.audio is .Some(_) { m.audio = .Some(AudioMessageMeta { duration_ms: 4000, waveform_peaks: [40u8, 80u8] }) } }
+        let seen: u64 = 0
+        for row in visible_timeline_rows(app, "chat-aurora-team", now) {
+            let drawn: Vec<DrawCmd> = []
+            let layout = app.current_layout()
+            let ctx = build_timeline_ctx(app, "chat-aurora-team", layout, theme_tokens(true, .TahoeGlass), now)
+            let _ = emit_timeline_row(mut drawn, app, ctx, row, 100.0)
+            for cmd in drawn {
+                if scale_draw_cmd(cmd, layout.text_scale) is .AudioCard { rect, .. } {
+                    seen += 1
+                    assert near(rect.h, 48.0)
+                }
+            }
+        }
+        assert seen > 0
+    }
+}
+
+test "compositor_glass: only the message area is tinted, and every glass panel stays where it was" {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_demo_app_state(now)
+    app.selected_chat_id = .Some("chat-sam")
+    for c in mut app.chats { c.background = .None }
+    for dark in [true, false] {
+        app.dark = dark
+        app.compositor_glass = false
+        let solid = build_render_scene(app, now)
+        app.compositor_glass = true
+        let clear = build_render_scene(app, now)
+
+        let sb = backdrops(solid)
+        assert sb.len() == 1 && sb[0].1 == 0xFFu32
+        assert sb[0].0.w == 1280.0 && sb[0].0.h == 800.0
+        let cb = backdrops(clear)
+        let layout = app.current_layout()
+        assert cb.len() == 1 && cb[0].1 > 0x40u32 && cb[0].1 < 0xC0u32
+        assert cb[0].0.x >= layout.sidebar_rect.max_x() && cb[0].0.max_x() <= layout.inspector_rect.x
+
+        let a = glass_rects(solid)
+        let b = glass_rects(clear)
+        assert a.len() >= 4 && a.len() == b.len() && solid.glass_pass_count == clear.glass_pass_count
+        for i in 0..a.len() { assert a[i].0 == b[i].0 && same_rect(a[i].1, b[i].1, 1.0) }
+        assert solid.commands.len() == clear.commands.len()
+    }
+    // Flat style and reduced transparency stay opaque.
+    app.quality = .ReducedTransparency
+    assert backdrops(build_render_scene(app, now))[0].1 == 0xFFu32
+    app.quality = .Ultra
+    app.visual_style = .NativeFlat
+    let flat = backdrops(build_render_scene(app, now))
+    assert flat[0].1 == 0xFFu32 && flat[0].0.w == 1280.0
+}
+
+/// Underlines below composed text as `(x0, x1, y, thickness)`.
+priv fn ime_underlines(scene: RenderScene) -> Vec<(f64, f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64, f64)> = []
+    for cmd in scene.commands {
+        if cmd is .DividerLine { kind, x0, y0, x1, thickness, .. } && kind == "ime_underline" { out.push((x0, x1, y0, thickness)) }
+    }
+    out
+}
+
+/// Text of all lines drawn with a caret, joined, and the number of carets.
+priv fn caret_text(scene: RenderScene) -> (str, u64) {
+    let text = ""
+    let n: u64 = 0
+    for cmd in scene.commands {
+        if cmd is .StyledText { caret, text: t, .. } && caret {
+            text.push(t)
+            n += 1
+        }
+    }
+    (text, n)
+}
+
+test "ime_preedit: parsing keeps the cursor inside the text and on character boundaries" {
+    let ev = parse_host_event("{\"type\":\"ime_preedit\",\"text\":\"にほん\",\"cursor_begin\":3,\"cursor_end\":6}")?
+    assert ev is .ImePreedit { text: "にほん", cursor_begin: 3, cursor_end: 6 }
+    // Inside a character, past the end, reversed, hidden, or left out.
+    for (range, b, e) in [
+        ("\"cursor_begin\":4,\"cursor_end\":8", 3u64, 6u64),
+        ("\"cursor_begin\":0,\"cursor_end\":99", 0, 9),
+        ("\"cursor_begin\":6,\"cursor_end\":3", 3, 6),
+        ("\"cursor_begin\":-1,\"cursor_end\":-1", 9, 9),
+        ("\"x\":0", 9, 9),
+    ] {
+        let p = parse_host_event("{\"type\":\"ime_preedit\",\"text\":\"にほん\",$range}")?
+        assert (if p is .ImePreedit { cursor_begin, cursor_end, .. } { cursor_begin == b && cursor_end == e } else { false })
+    }
+    assert parse_host_event("{\"type\":\"ime_preedit\",\"text\":\"\"}")? is .ImePreedit { text: "", cursor_begin: 0, cursor_end: 0 }
+    assert (try parse_host_event("{\"type\":\"ime_preedit\"}")) is .Err(.InvalidFieldValue)
+    assert (try parse_host_event("{\"type\":\"ime_preedit\",\"text\":7}")) is .Err(.InvalidFieldValue)
+    assert (try parse_host_event("{\"type\":\"ime_preedit\",\"text\":\"a\",\"cursor_begin\":\"0\"}")) is .Err(.InvalidFieldValue)
+    let long = "a".repeat(4097)
+    assert (try parse_host_event("{\"type\":\"ime_preedit\",\"text\":\"$long\"}")) is .Err(.FrameTooLarge)
+}
+
+test "ime_preedit: drawn underlined at the caret of the composer, and gone on commit or lost focus" {
+    provide { std.sys.SystemFs } {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_demo_app_state(now)
+    app.details_open = false
+    app.selected_chat_id = .Some("chat-sam")
+    app.drafts.remove("chat-sam")
+    assert apply_host_event(mut app, .Text { s: "go " }, now) is .Redraw
+    let compose = HostEvent.ImePreedit { text: "にほん", cursor_begin: 9, cursor_end: 9 }
+    assert apply_host_event(mut app, compose, now) is .Redraw
+    assert apply_host_event(mut app, compose, now) is .None
+
+    let scene = build_render_scene(app, now)
+    let (line, carets) = caret_text(scene)
+    assert line == "go にほん" && carets == 1
+    let u = ime_underlines(scene)
+    let comp = app.current_layout().composer_rect
+    let text_x = composer_well_rect(comp, 0.0).x + COMPOSER_TEXT_PAD_PT
+    assert u.len() == 1 && u[0].3 == 1.0
+    assert near(u[0].0, text_x + measure_text("go ", 15.0, .Regular)) && near(u[0].1 - u[0].0, 45.0)
+    assert u[0].2 > comp.y && u[0].2 < comp.max_y()
+    // It is not part of the message: the draft and what Send would take are unchanged.
+    assert (if app.drafts.get_view("chat-sam") is .Some(d) { d.text == "go " } else { false })
+
+    // The part being converted has a thicker line, with the caret at its end inside the text.
+    assert apply_host_event(mut app, .ImePreedit { text: "にほん", cursor_begin: 3, cursor_end: 6 }, now) is .Redraw
+    let mid = build_render_scene(app, now)
+    let mu = ime_underlines(mid)
+    assert mu.len() == 2 && mu[1].3 == 2.0 && near(mu[1].0 - mu[0].0, 15.0) && near(mu[1].1 - mu[1].0, 15.0)
+    let (mid_text, mid_carets) = caret_text(mid)
+    assert mid_text == "" && mid_carets == 1
+
+    // Committing replaces it.
+    assert apply_host_event(mut app, .Text { s: "日本" }, now) is .Redraw
+    assert app.ime_preedit.is_empty() && app.ime_cursor_begin == 0 && app.ime_cursor_end == 0
+    let done = build_render_scene(app, now)
+    assert ime_underlines(done).is_empty() && caret_text(done).0 == "go 日本"
+
+    // Long composed text wraps, grows the composer, and is underlined on every line.
+    let h1 = app.current_layout().composer_rect.h
+    let long = "かな".repeat(60)
+    assert apply_host_event(mut app, .ImePreedit { text: long.clone(), cursor_begin: long.len(), cursor_end: long.len() }, now) is .Redraw
+    assert app.current_layout().composer_rect.h > h1 + BODY_LINE_PT
+    assert ime_underlines(build_render_scene(app, now)).len() >= 3
+
+    // Losing the focus drops it, gaining it does not.
+    assert apply_host_event(mut app, .Focus { focused: true }, now) is .PollLive
+    assert !app.ime_preedit.is_empty()
+    assert apply_host_event(mut app, .Focus { focused: false }, now) is .PollLive
+    assert app.ime_preedit.is_empty() && app.current_layout().composer_rect.h == h1
+
+    // An empty composer shows the composed text instead of the placeholder; Enter sends nothing.
+    app.drafts.remove("chat-sam")
+    assert apply_host_event(mut app, compose, now) is .Redraw
+    assert caret_text(build_render_scene(app, now)).0 == "にほん"
+    let count = app.messages.len()
+    let _ = apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, now)
+    assert app.messages.len() == count
+    // Committed text that no field takes still ends the composition.
+    app.composer_focused = false
+    assert apply_host_event(mut app, .Text { s: "x" }, now) is .Redraw
+    assert app.ime_preedit.is_empty()
+
+    // In the sidebar search it follows the query there and leaves the composer alone.
+    app.search_focused = true
+    app.search_query = "sa"
+    assert apply_host_event(mut app, compose, now) is .Redraw
+    let search = build_render_scene(app, now)
+    assert caret_text(search).0 == "saにほん" && ime_underlines(search).len() == 1
+    assert ime_underlines(search)[0].1 < app.current_layout().sidebar_rect.max_x()
+
+    // Nothing composed for the sign-in sheet is kept or drawn: it may be a password.
+    app.open_auth_modal()
+    assert app.ime_preedit.is_empty()
+    assert apply_host_event(mut app, compose, now) is .None
+    assert app.ime_preedit.is_empty() && ime_underlines(build_render_scene(app, now)).is_empty()
+    }
+}
+
+test "traffic lights: no control, title or search field reaches the corner kept free for them" {
+    let now = DEMO_NOW_UNIX_S
+    for flat in [false, true] {
+        for scale in [0.75f64, 1.0, 1.5, 2.0] {
+            for size in [(1280.0f64, 800.0f64), (880.0, 720.0), (680.0, 520.0)] {
+                let app = build_demo_app_state(now)
+                app.details_open = false
+                app.visual_style = if flat { .NativeFlat } else { .TahoeGlass }
+                app.text_scale = scale
+                app.compact_show_sidebar = true
+                app.resize_viewport(size.0, size.1)
+                let layout = app.current_layout()
+                assert layout.sidebar_visible
+                let side = layout.sidebar_rect
+                // In layout points the corner is as large as the lights are in window points.
+                let w = (side.x * layout.text_scale + TRAFFIC_LIGHTS_W_PT) / layout.text_scale
+                let h = (side.y * layout.text_scale + TRAFFIC_LIGHTS_H_PT) / layout.text_scale
+                let lights = Rect { x: 0.0, y: 0.0, w, h }
+                let inner: Vec<Rect> = [
+                    sidebar_settings_btn_rect(layout),
+                    sidebar_filter_btn_rect(layout),
+                    sidebar_compose_btn_rect(layout),
+                    sidebar_title_rect(layout),
+                    sidebar_search_rect(layout),
+                    sidebar_list_rect(app, side),
+                ]
+                for r in inner {
+                    assert r.x >= lights.max_x() - 0.01 || r.y >= lights.max_y() - 0.01
+                    assert r.x >= side.x && r.max_x() <= side.max_x() + 0.01
+                }
+                for i in 0..inner.len() {
+                    for k in i + 1..inner.len() { assert !rects_overlap(inner[i], inner[k]) }
+                }
+                assert drawn_in_corner(build_render_scene(app, now), 78.0, 52.0) == ""
+
+                // Without the sidebar the header is in that corner instead.
+                app.compact_show_sidebar = false
+                app.sidebar_collapsed = true
+                let bare = app.current_layout()
+                assert !bare.sidebar_visible
+                assert header_back_btn_rect(bare).x * bare.text_scale >= 78.0
+                assert !is_window_drag_backdrop(bare, rect_center_x(header_back_btn_rect(bare)), rect_center_y(header_back_btn_rect(bare)))
+                app.in_chat_search_open = true
+                assert drawn_in_corner(build_render_scene(app, now), 78.0, 52.0) == ""
+            }
+        }
+    }
+}
+
+priv fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.max_x() - 0.01 && b.x < a.max_x() - 0.01 && a.y < b.max_y() - 0.01 && b.y < a.max_y() - 0.01
+}
+
+/// First command drawn in the top left `w` x `h` window points other than panes, backdrops and
+/// clipped message content; empty when there is none.
+priv fn drawn_in_corner(scene: RenderScene, w: f64, h: f64) -> str {
+    let corner = Rect { x: 0.0, y: 0.0, w, h }
+    let clip: u64 = 0
+    for cmd in scene.commands {
+        let hit = match cmd {
+            .PushClip { .. } => {
+                clip += 1
+                false
+            }
+            .PopClip => {
+                clip -= 1
+                false
+            }
+            .StyledText { x, y, box_w, font_pt, .. } => rects_overlap(corner, Rect { x, y, w: box_w, h: font_pt * 1.28 })
+            .Icon { cx, cy, size, .. } => rects_overlap(corner, Rect { x: cx - size * 0.5, y: cy - size * 0.5, w: size, h: size })
+            .Avatar { rect, .. } => rects_overlap(corner, rect)
+            .FlatPanel { role, rect, .. } => !(role == "sidebar" || role == "header_capsule") && rects_overlap(corner, rect)
+            _ => false
+        }
+        if hit && clip == 0 {
+            let out = std.json.Writer.with_capacity(256)
+            encode_draw_cmd_json(mut out, cmd)
+            return out.finish()
+        }
+    }
+    ""
 }

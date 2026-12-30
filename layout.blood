@@ -16,20 +16,43 @@ pub const INSPECTOR_DOCK_BREAKPOINT_PT: f64 = 1120.0
 pub const SIDEBAR_MIN_WIDTH_PT: f64 = 240.0
 pub const SIDEBAR_DEFAULT_WIDTH_PT: f64 = 300.0
 pub const SIDEBAR_MAX_WIDTH_PT: f64 = 380.0
-pub const INSPECTOR_DOCK_WIDTH_PT: f64 = 340.0
+pub const INSPECTOR_MIN_WIDTH_PT: f64 = 274.0
+pub const INSPECTOR_DOCK_WIDTH_PT: f64 = 320.0
+
+/// Share of the window width taken by the sidebar and the docked inspector, within their bounds.
+priv const SIDEBAR_WINDOW_SHARE: f64 = 0.26
+priv const INSPECTOR_WINDOW_SHARE: f64 = 0.27
+
+/// Narrowest windows, in text-scaled points, with room for two and for three panes.
+priv const COMPACT_MIN_CONTENT_PT: f64 = 560.0
+priv const INSPECTOR_MIN_CONTENT_PT: f64 = 900.0
+
+/// Corner of the window kept free of controls for the traffic lights drawn by the host. It is
+/// measured in window points: the host does not scale the lights with the text.
+pub const TRAFFIC_LIGHTS_W_PT: f64 = 78.0
+pub const TRAFFIC_LIGHTS_H_PT: f64 = 52.0
+
+/// Range of the desktop text scale the layout follows.
+pub const TEXT_SCALE_MIN: f64 = 0.75
+pub const TEXT_SCALE_MAX: f64 = 2.0
+
+/// Text scale limited to the supported range; anything that is not a positive number is `1.0`.
+pub fn clamp_text_scale(scale: f64) -> f64 {
+    if !(scale > 0.0) { 1.0 } else { clamp_layout(scale, TEXT_SCALE_MIN, TEXT_SCALE_MAX) }
+}
 
 /// Maximum right-margin reveal width for `Show Times` / swipe-left timestamp peek.
 pub const TIMESTAMP_REVEAL_MAX_PT: f64 = 58.0
 
 /// Conversation list row and timeline bubble geometry constants.
-pub const SIDEBAR_ROW_HEIGHT_PT: f64 = 64.0
-pub const SIDEBAR_UNREAD_GUTTER_PT: f64 = 14.0
-pub const SIDEBAR_AVATAR_SIZE_PT: f64 = 44.0
-pub const TIMELINE_ROW_PAD_X_PT: f64 = 18.0
+pub const SIDEBAR_ROW_HEIGHT_PT: f64 = 76.0
+pub const SIDEBAR_UNREAD_GUTTER_PT: f64 = 16.0
+pub const SIDEBAR_AVATAR_SIZE_PT: f64 = 42.0
+pub const TIMELINE_ROW_PAD_X_PT: f64 = 24.0
 pub const GROUP_AVATAR_SIZE_PT: f64 = 28.0
 pub const GROUP_AVATAR_GUTTER_PT: f64 = 36.0
 pub const BUBBLE_MIN_WIDTH_PT: f64 = 220.0
-pub const BUBBLE_MAX_WIDTH_PT: f64 = 520.0
+pub const BUBBLE_MAX_WIDTH_PT: f64 = 490.0
 
 /// Window logical width and height in points.
 @derive(Copy)
@@ -88,10 +111,14 @@ pub struct SplitLayoutOptions {
     pub details_open: bool = false
     pub in_chat_search_open: bool = false
     pub composer_height: f64 = 52.0
+    /// Desktop text scale: the window is laid out in points of this size.
+    pub text_scale: f64 = 1.0
 }
 
-/// Resolved macOS 27 split-view pane rectangles and timeline scroll insets.
+/// Resolved macOS 27 split-view pane rectangles and timeline scroll insets, in text-scaled points:
+/// multiply by `text_scale` to get window points.
 pub struct SplitLayout {
+    pub text_scale: f64
     pub mode: WindowChromeMode
     pub sidebar_visible: bool
     pub inspector_docked: bool
@@ -180,14 +207,17 @@ pub fn compute_split_layout(
     opts: SplitLayoutOptions,
     tokens: ThemeTokens,
 ) -> SplitLayout {
-    let w = if opts.viewport_w > 320.0 { opts.viewport_w } else { 320.0 }
-    let h = if opts.viewport_h > 320.0 { opts.viewport_h } else { 320.0 }
+    let text_scale = clamp_text_scale(opts.text_scale)
+    let window_w = max_f64(opts.viewport_w, 320.0)
+    let w = max_f64(window_w / text_scale, 260.0)
+    let h = max_f64(max_f64(opts.viewport_h, 320.0) / text_scale, 260.0)
     let inset = tokens.panel_inset
     let gap = tokens.stage_gap
     let empty = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 
-    let compact = w < COMPACT_BREAKPOINT_PT
-    let can_dock_inspector = !compact && opts.details_open && w >= INSPECTOR_DOCK_BREAKPOINT_PT
+    let compact = window_w < COMPACT_BREAKPOINT_PT || w < COMPACT_MIN_CONTENT_PT
+    let can_dock_inspector = !compact && opts.details_open
+        && window_w >= INSPECTOR_DOCK_BREAKPOINT_PT && w >= INSPECTOR_MIN_CONTENT_PT
 
     let mode: WindowChromeMode = if compact {
         .CompactSingle
@@ -203,7 +233,7 @@ pub fn compute_split_layout(
         !opts.sidebar_collapsed
     }
 
-    let clamped_sidebar_w = clamp_layout(opts.requested_sidebar_w, SIDEBAR_MIN_WIDTH_PT, SIDEBAR_MAX_WIDTH_PT)
+    let sidebar_w = sidebar_width_for(opts.requested_sidebar_w, w)
     let sidebar_rect = if !sidebar_visible {
         empty
     } else if compact {
@@ -217,16 +247,17 @@ pub fn compute_split_layout(
         Rect {
             x: inset
             y: inset
-            w: clamped_sidebar_w
+            w: sidebar_w
             h: max_f64(h - inset * 2.0, 240.0)
         }
     }
 
+    let inspector_w = inspector_width_for(w)
     let inspector_rect = if can_dock_inspector {
         Rect {
-            x: w - inset - INSPECTOR_DOCK_WIDTH_PT
+            x: w - inset - inspector_w
             y: inset
-            w: INSPECTOR_DOCK_WIDTH_PT
+            w: inspector_w
             h: max_f64(h - inset * 2.0, 240.0)
         }
     } else {
@@ -257,7 +288,7 @@ pub fn compute_split_layout(
     } else if tokens.style is .NativeFlat {
         54.0
     } else {
-        58.0
+        66.0
     }
     let header_margin = tokens.header_margin
     let header_right_pad = if tokens.style is .NativeFlat { 0.0 } else { header_margin + 4.0 }
@@ -282,6 +313,7 @@ pub fn compute_split_layout(
     let bottom_inset = (stage_rect.max_y() - composer_rect.y) + (if tokens.style is .NativeFlat { 8.0 } else { 10.0 })
 
     SplitLayout {
+        text_scale
         mode
         sidebar_visible
         inspector_docked: can_dock_inspector
@@ -293,6 +325,25 @@ pub fn compute_split_layout(
         timeline_top_inset: top_inset
         timeline_bottom_inset: bottom_inset
     }
+}
+
+/// Sidebar width in a window `w` wide: a proportion of the window until the user picks a width.
+priv fn sidebar_width_for(requested: f64, w: f64) -> f64 {
+    let wanted = if requested == SIDEBAR_DEFAULT_WIDTH_PT {
+        min_f64(round_pt(w * SIDEBAR_WINDOW_SHARE), SIDEBAR_DEFAULT_WIDTH_PT)
+    } else {
+        requested
+    }
+    clamp_layout(wanted, SIDEBAR_MIN_WIDTH_PT, SIDEBAR_MAX_WIDTH_PT)
+}
+
+/// Docked inspector width in a window `w` wide.
+priv fn inspector_width_for(w: f64) -> f64 {
+    clamp_layout(round_pt(w * INSPECTOR_WINDOW_SHARE), INSPECTOR_MIN_WIDTH_PT, INSPECTOR_DOCK_WIDTH_PT)
+}
+
+priv fn round_pt(v: f64) -> f64 {
+    (v + 0.5).to_u64().to_f64()
 }
 
 /// Compute exact geometry for up to 9 pinned conversations in a 3-column macOS 27 grid.
@@ -307,7 +358,7 @@ pub fn compute_pinned_grid_layout(
     let row_gap = 14.0
     let width = max_f64(avail_width, 120.0)
     let cell_width = max_f64((width - col_gap * 2.0) / 3.0, 48.0)
-    let avatar_size = min_f64(54.0, max_f64(cell_width - 8.0, 36.0))
+    let avatar_size = min_f64(52.0, max_f64(cell_width - 8.0, 36.0))
     let cell_height = avatar_size + 28.0
     let rows = if item_count == 0 { 0 } else { (item_count + columns - 1) / columns }
     let grid_h = if rows == 0 {
@@ -341,9 +392,9 @@ pub fn PinnedGridLayout.tile_rect(g: PinnedGridLayout, origin_x: f64, origin_y: 
     Rect { x, y, w: g.cell_width, h: g.cell_height }
 }
 
-/// Compute aligned horizontal positions for a standard 64 pt conversation list row.
+/// Compute aligned horizontal positions for a standard conversation list row.
 pub fn compute_sidebar_row_layout(row_x: f64) -> SidebarRowLayout {
-    let unread_dot_x = row_x + 4.0
+    let unread_dot_x = row_x + 4.5
     let avatar_x = row_x + SIDEBAR_UNREAD_GUTTER_PT
     let text_x = avatar_x + SIDEBAR_AVATAR_SIZE_PT + 10.0
     SidebarRowLayout {
@@ -384,7 +435,8 @@ pub fn compute_bubble_row_metrics(opts: BubbleRowOptions) -> BubbleRowMetrics {
     let needs_group_gutter = opts.is_group && !opts.is_from_me
     let group_indent = if needs_group_gutter { GROUP_AVATAR_GUTTER_PT } else { 0.0 }
     let group_avatar_size = if needs_group_gutter { GROUP_AVATAR_SIZE_PT } else { 0.0 }
-    let bubble_max_width = clamp_layout((content_w - group_indent) * 0.66, BUBBLE_MIN_WIDTH_PT, BUBBLE_MAX_WIDTH_PT)
+    let room = content_w - group_indent
+    let bubble_max_width = clamp_layout(room * 0.74, min_f64(BUBBLE_MIN_WIDTH_PT, room), BUBBLE_MAX_WIDTH_PT)
     let timestamp_column_x = opts.stage_width - reveal + 6.0
 
     BubbleRowMetrics {

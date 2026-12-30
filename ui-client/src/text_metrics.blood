@@ -28,6 +28,15 @@ pub struct TextLine {
     pub width: f64
 }
 
+/// Range of the desktop text scale the layout follows.
+pub const TEXT_SCALE_MIN: f64 = 0.75
+pub const TEXT_SCALE_MAX: f64 = 2.0
+
+/// Text scale limited to the supported range; anything that is not a positive number is `1.0`.
+pub fn clamp_text_scale(scale: f64) -> f64 {
+    if !(scale > 0.0) { 1.0 } else { clamp_f64(scale, TEXT_SCALE_MIN, TEXT_SCALE_MAX) }
+}
+
 /// Code point covered by index 0 of the advance tables.
 priv const ADV_FIRST: u32 = 0x20
 priv const ADV_COUNT: u32 = 352

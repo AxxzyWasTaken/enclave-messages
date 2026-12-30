@@ -294,11 +294,15 @@ pub struct RenderScene {
 /// In `VisualStyle.TahoeGlass` the panes are floating Liquid Glass (`GlassPanel`) and the timeline
 /// scrolls behind the header and composer. In `VisualStyle.NativeFlat` (Breeze) every pane is a
 /// flat panel (strictly 0 glass passes) and the timeline is clipped between the two bars.
+///
+/// Everything is laid out in text-scaled points; the finished commands are in window points.
+/// With `compositor_glass` nothing opaque is drawn behind the panes: the message area gets a tint
+/// and the rest of the window stays clear, so the blurred desktop shows through the glass.
 pub fn build_render_scene(app: UiAppState, now_unix_s: u64) -> RenderScene {
     let tokens = theme_tokens(app.dark, app.visual_style)
     let glass = glass_presets_for(app.dark, app.quality, app.frost_tint, app.visual_style)
     let layout = app.current_layout()
-    let viewport = Rect { x: 0.0, y: 0.0, w: app.viewport_w, h: app.viewport_h }
+    let viewport = app.layout_viewport()
     let cmds: Vec<DrawCmd> = []
     let glass_passes: u32 = 0
 
@@ -309,20 +313,35 @@ pub fn build_render_scene(app: UiAppState, now_unix_s: u64) -> RenderScene {
         }
     }
     let bg_grad = background_gradient(active_bg, app.dark, app.visual_style)
+    let see_through = draws_over_compositor_glass(app)
+    let backdrop_alpha = if !see_through {
+        1.0
+    } else if !(active_bg is .None) {
+        // A background chosen for this conversation stays recognizable.
+        0.80
+    } else if app.dark {
+        0.58
+    } else {
+        0.66
+    }
     cmds.push(.BackdropGradient {
-        rect: viewport
-        top_rgba8: bg_grad.top.to_rgba8()
-        bottom_rgba8: bg_grad.bottom.to_rgba8()
+        rect: if see_through { layout.stage_rect } else { viewport }
+        top_rgba8: bg_grad.top.with_alpha(backdrop_alpha).to_rgba8()
+        bottom_rgba8: bg_grad.bottom.with_alpha(backdrop_alpha).to_rgba8()
         background_label: active_bg.label()
     })
 
     // Timeline first: header and composer glass refract whatever scrolls behind them.
-    emit_timeline(mut cmds, app, layout, tokens, now_unix_s)
-    if layout.sidebar_visible {
-        emit_sidebar(mut cmds, mut glass_passes, app, layout.sidebar_rect, tokens, glass, now_unix_s)
+    if layout.stage_visible() {
+        emit_timeline(mut cmds, app, layout, tokens, now_unix_s)
     }
-    emit_header(mut cmds, mut glass_passes, app, layout, tokens, glass)
-    emit_composer(mut cmds, mut glass_passes, app, layout, tokens, glass, now_unix_s)
+    if layout.sidebar_visible {
+        emit_sidebar(mut cmds, mut glass_passes, app, layout, tokens, glass, now_unix_s)
+    }
+    if layout.stage_visible() {
+        emit_header(mut cmds, mut glass_passes, app, layout, tokens, glass)
+        emit_composer(mut cmds, mut glass_passes, app, layout, tokens, glass, now_unix_s)
+    }
 
     if layout.inspector_docked {
         emit_surface_panel(
@@ -354,6 +373,11 @@ pub fn build_render_scene(app: UiAppState, now_unix_s: u64) -> RenderScene {
     if app.auth_modal_open {
         emit_auth_modal(mut cmds, mut glass_passes, app, viewport, tokens, glass)
     }
+    if layout.text_scale != 1.0 {
+        for cmd in mut cmds {
+            cmd = scale_draw_cmd(cmd, layout.text_scale)
+        }
+    }
 
     RenderScene {
         schema_version: SCENE_SCHEMA_VERSION
@@ -364,6 +388,220 @@ pub fn build_render_scene(app: UiAppState, now_unix_s: u64) -> RenderScene {
         viewport_h: app.viewport_h
         glass_pass_count: glass_passes
         commands: cmds
+    }
+}
+
+/// Whether the window lets the desktop blurred by the compositor show through. Flat style and
+/// reduced transparency keep their opaque background.
+priv fn draws_over_compositor_glass(app: UiAppState) -> bool {
+    app.compositor_glass && app.visual_style is .TahoeGlass && !(app.quality is .ReducedTransparency)
+}
+
+priv fn scale_rect(r: Rect, k: f64) -> Rect {
+    Rect { x: r.x * k, y: r.y * k, w: r.w * k, h: r.h * k }
+}
+
+priv fn scale_point(p: Point2D, k: f64) -> Point2D {
+    Point2D { x: p.x * k, y: p.y * k }
+}
+
+/// The same command with its geometry and text `k` times as large. Hairlines keep at least their
+/// width, and glass optics (blur, refraction, shadow) stay as they are: the material does not
+/// change with the text size.
+priv fn scale_draw_cmd(cmd: DrawCmd, k: f64) -> DrawCmd {
+    let line = max_f64(k, 1.0)
+    match cmd {
+        .BackdropGradient { rect, top_rgba8, bottom_rgba8, background_label } => .BackdropGradient {
+            rect: scale_rect(rect, k)
+            top_rgba8
+            bottom_rgba8
+            background_label: background_label.clone()
+        }
+        .GlassPanel {
+            role
+            rect
+            corner_radius
+            corner_power
+            refraction
+            depth
+            outer_refraction
+            outer_depth
+            dispersion
+            blur_radius
+            saturation
+            rim_strength
+            shadow_opacity
+            shadow_radius
+            shadow_offset_y
+            tint_rgba8
+            layer_z
+        } => .GlassPanel {
+            role: role.clone()
+            rect: scale_rect(rect, k)
+            corner_radius: corner_radius * k
+            corner_power
+            refraction
+            depth
+            outer_refraction
+            outer_depth
+            dispersion
+            blur_radius
+            saturation
+            rim_strength
+            shadow_opacity
+            shadow_radius
+            shadow_offset_y
+            tint_rgba8
+            layer_z
+        }
+        .FlatPanel { role, rect, corner_radius, fill_rgba8, stroke_rgba8, stroke_width, layer_z } => .FlatPanel {
+            role: role.clone()
+            rect: scale_rect(rect, k)
+            corner_radius: corner_radius * k
+            fill_rgba8
+            stroke_rgba8
+            stroke_width: stroke_width * line
+            layer_z
+        }
+        .MessageBubble {
+            guid
+            rect
+            shape
+            grad_top_rgba8
+            grad_bottom_rgba8
+            stroke_rgba8
+            tail
+            dash_len
+            dash_gap
+            dissolve_alpha
+            effect_tag
+        } => .MessageBubble {
+            guid: guid.clone()
+            rect: scale_rect(rect, k)
+            shape: BubbleShape {
+                top_left: shape.top_left * k
+                top_right: shape.top_right * k
+                bottom_left: shape.bottom_left * k
+                bottom_right: shape.bottom_right * k
+                ..shape
+            }
+            grad_top_rgba8
+            grad_bottom_rgba8
+            stroke_rgba8
+            tail: if tail is .Some(bz) {
+                .Some(CubicBezier {
+                    p0: scale_point(bz.p0, k)
+                    c1: scale_point(bz.c1, k)
+                    c2: scale_point(bz.c2, k)
+                    p1: scale_point(bz.p1, k)
+                })
+            } else {
+                .None
+            }
+            dash_len: dash_len * k
+            dash_gap: dash_gap * k
+            dissolve_alpha
+            effect_tag: effect_tag.clone()
+        }
+        .PhotoCard { guid, tile_index, rect, rotation_deg, corner_radius, z_order } => .PhotoCard {
+            guid: guid.clone()
+            tile_index
+            rect: scale_rect(rect, k)
+            rotation_deg
+            corner_radius: corner_radius * k
+            z_order
+        }
+        .AudioCard { guid, rect, bar_count, speed_label, kept, transcript_expanded, fill_rgba8 } => .AudioCard {
+            guid: guid.clone()
+            rect: scale_rect(rect, k)
+            bar_count
+            speed_label: speed_label.clone()
+            kept
+            transcript_expanded
+            fill_rgba8
+        }
+        .PollCardDraw { poll_id, rect, option_count, total_votes, fill_rgba8, accent_rgba8 } => .PollCardDraw {
+            poll_id: poll_id.clone()
+            rect: scale_rect(rect, k)
+            option_count
+            total_votes
+            fill_rgba8
+            accent_rgba8
+        }
+        .Avatar { seed_key, rect, grad_top_rgba8, grad_bottom_rgba8, has_unread_dot, has_typing_badge } => .Avatar {
+            seed_key: seed_key.clone()
+            rect: scale_rect(rect, k)
+            grad_top_rgba8
+            grad_bottom_rgba8
+            has_unread_dot
+            has_typing_badge
+        }
+        .TapbackBadge { message_guid, rect, reaction_tag, count, is_mine, fill_rgba8, cutout_pt } => .TapbackBadge {
+            message_guid: message_guid.clone()
+            rect: scale_rect(rect, k)
+            reaction_tag: reaction_tag.clone()
+            count
+            is_mine
+            fill_rgba8
+            cutout_pt: cutout_pt * k
+        }
+        .Scrim { rect, color_rgba8, layer_z } => .Scrim { rect: scale_rect(rect, k), color_rgba8, layer_z }
+        .DividerLine { kind, x0, y0, x1, y1, thickness, color_rgba8 } => .DividerLine {
+            kind: kind.clone()
+            x0: x0 * k
+            y0: y0 * k
+            x1: x1 * k
+            y1: y1 * k
+            thickness: thickness * line
+            color_rgba8
+        }
+        .TextRun { x, y, max_w, font_pt, bold, color_rgba8, text } => .TextRun {
+            x: x * k
+            y: y * k
+            max_w: max_w * k
+            font_pt: font_pt * k
+            bold
+            color_rgba8
+            text: text.clone()
+        }
+        .PushClip { rect, feather_top, feather_bottom } => .PushClip {
+            rect: scale_rect(rect, k)
+            feather_top: feather_top * k
+            feather_bottom: feather_bottom * k
+        }
+        .PopClip => .PopClip
+        .Icon { cx, cy, size, icon, color_rgba8 } => .Icon { cx: cx * k, cy: cy * k, size: size * k, icon, color_rgba8 }
+        .StyledText { x, y, box_w, font_pt, weight, align, ellipsis, caret, color_rgba8, text } => .StyledText {
+            x: x * k
+            y: y * k
+            box_w: box_w * k
+            font_pt: font_pt * k
+            weight
+            align
+            ellipsis
+            caret
+            color_rgba8
+            text: text.clone()
+        }
+        .Artwork { rect, rotation_deg, corner_radius, style } => .Artwork {
+            rect: scale_rect(rect, k)
+            rotation_deg
+            corner_radius: corner_radius * k
+            style
+        }
+        .Image { source, name, rect, rotation_deg, corner_radius } => .Image {
+            source
+            name: name.clone()
+            rect: scale_rect(rect, k)
+            rotation_deg
+            corner_radius: corner_radius * k
+        }
+        .AudioSource { source, name, rect, duration_ms } => .AudioSource {
+            source
+            name: name.clone()
+            rect: scale_rect(rect, k)
+            duration_ms
+        }
     }
 }
 

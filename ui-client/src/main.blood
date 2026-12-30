@@ -222,7 +222,7 @@ priv fn run_verify_3pane(now_unix_s: u64) -> (bool, str) {
     let app = build_demo_app_state(now_unix_s)
     app.details_open = true
 
-    // 1. Wide desktop (>= 1120 pt) -> docked 340 pt Inspector
+    // 1. Wide desktop (>= 1120 pt) -> docked Inspector
     app.resize_viewport(1280.0, 800.0)
     let wide = app.current_layout()
     let wide_ok = wide.mode is .SplitWithInspector
@@ -250,7 +250,7 @@ priv fn run_verify_3pane(now_unix_s: u64) -> (bool, str) {
     let drag_ok = is_window_drag_backdrop(wide, wide.header_rect.x + 150.0, wide.header_rect.y + 20.0)
     let ok = wide_ok && mid_ok && compact_ok && flat_ok && drag_ok
     let status = if ok { "PASS" } else { "FAIL" }
-    (ok, "verify-3pane: $status (wide_340pt=$wide_ok mid_sheet=$mid_ok compact=$compact_ok glass_passes=${glass_scene.glass_pass_count} flat_passes=${flat_scene.glass_pass_count} drag=$drag_ok)\n")
+    (ok, "verify-3pane: $status (wide_docked=$wide_ok mid_sheet=$mid_ok compact=$compact_ok glass_passes=${glass_scene.glass_pass_count} flat_passes=${flat_scene.glass_pass_count} drag=$drag_ok)\n")
 }
 
 priv fn run_verify_shortcuts(now_unix_s: u64) -> (bool, str) {

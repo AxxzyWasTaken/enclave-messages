@@ -64,19 +64,56 @@ priv fn push_panel(
     })
 }
 
+/// Where typed and composed text goes.
+@derive(Copy, Eq, Show)
+priv enum TypingTarget {
+    Nowhere
+    SignIn
+    NewChat
+    SidebarSearch
+    InChatSearch
+    Composer
+}
+
+priv fn typing_target(app: UiAppState) -> TypingTarget {
+    if app.auth_modal_open {
+        .SignIn
+    } else if app.new_chat_open {
+        .NewChat
+    } else if app.search_focused {
+        .SidebarSearch
+    } else if app.in_chat_search_open && !app.composer_focused {
+        .InChatSearch
+    } else if app.composer_focused && app.selected_chat_id is .Some(_) {
+        .Composer
+    } else {
+        .Nowhere
+    }
+}
+
+/// Line under uncommitted input-method text.
+priv fn push_ime_underline(mut cmds: Vec<DrawCmd>, x0: f64, x1: f64, y: f64, thickness: f64, tokens: ThemeTokens) {
+    if x1 <= x0 {
+        return
+    }
+    cmds.push(.DividerLine {
+        kind: "ime_underline"
+        x0
+        y0: y
+        x1
+        y1: y
+        thickness
+        color_rgba8: tokens.incoming_text_primary.to_rgba8()
+    })
+}
+
 priv fn rect_center_x(r: Rect) -> f64 { r.x + r.w * 0.5 }
 
 priv fn rect_center_y(r: Rect) -> f64 { r.y + r.h * 0.5 }
 
 /// Resting fill of round buttons and other small controls.
 priv fn control_fill(tokens: ThemeTokens, active: bool) -> Color {
-    if active {
-        tokens.imessage_blue_solid
-    } else if tokens.dark {
-        Color.rgba(1.0, 1.0, 1.0, 0.095)
-    } else {
-        Color.rgba(0.0, 0.0, 0.0, 0.055)
-    }
+    if active { tokens.imessage_blue_solid } else { tokens.control_fill }
 }
 
 /// Icon color of a round button.

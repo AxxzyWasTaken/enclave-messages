@@ -4,16 +4,20 @@ namespace enclave_ui
 
 /// Widest the message column grows on a large window.
 const TIMELINE_MAX_COLUMN_PT: f64 = 896.0
-const BUBBLE_PAD_X_PT: f64 = 13.0
-const BUBBLE_PAD_Y_PT: f64 = 8.0
+const BUBBLE_PAD_X_PT: f64 = 14.0
+const BUBBLE_PAD_Y_PT: f64 = 7.0
 const BUBBLE_MIN_W_PT: f64 = 38.0
 const TIMELINE_PART_GAP_PT: f64 = 4.0
+/// Window points, whatever the text scale: the host draws its media controls at these sizes.
+const VOICE_BAR_H_PT: f64 = 48.0
+const VIDEO_BADGE_PT: f64 = 46.0
 
 /// Everything a timeline row needs besides the app state.
 priv struct TimelineCtx {
     column_x: f64
     column_w: f64
     stage_h: f64
+    text_scale: f64
     is_group: bool
     /// Newest delivered outgoing message; only this one shows its Delivered/Read state.
     status_guid: str
@@ -63,6 +67,7 @@ priv fn build_timeline_ctx(
         column_x: layout.stage_rect.x + (layout.stage_rect.w - column_w) * 0.5
         column_w
         stage_h: layout.stage_rect.h
+        text_scale: layout.text_scale
         is_group
         status_guid
         now_unix_s
@@ -778,7 +783,7 @@ priv fn emit_reply_quote(
         mut cmds,
         "reply_quote",
         r,
-        min_f64(t.bubble_radius_outer, 14.0),
+        min_f64(t.bubble_radius_outer, 11.0),
         PanelPaint { fill: t.card_fill, stroke: t.reply_thread_line, stroke_w: 1.0 },
         2,
     )
@@ -836,9 +841,9 @@ priv fn emit_text_part(
     let t = ctx.tokens
     let mine = spec.is_from_me
     if jumbo_emoji_count(text) > 0 {
-        let pt = 44.0
+        let pt = 46.0
         let w = measure_text(text, pt, .Regular) + 6.0
-        let r = Rect { x: part_x(ctx, m, mine, w), y, w, h: 56.0 }
+        let r = Rect { x: part_x(ctx, m, mine, w), y, w, h: 57.0 }
         push_text(mut cmds, r.x, r.y, r.w, TextSpec { pt, color: t.incoming_text_primary, ellipsis: false }, text)
         return r
     }
@@ -986,13 +991,16 @@ priv fn emit_audio_part(
     let t = ctx.tokens
     let mine = spec.is_from_me
     let w = min_f64(268.0, m.bubble_max_width)
+    // The host draws its live player over this bar at a fixed size, so the bar keeps that size.
+    let u = 1.0 / ctx.text_scale
+    let bar_h = VOICE_BAR_H_PT * u
     let transcript: Vec<TextLine> = if aud.transcript_expanded && aud.transcript is .Some(tr) {
         wrap_text(tr, 13.0, .Regular, w - 30.0, 40)
     } else {
         []
     }
     let extra = if transcript.is_empty() { 0.0 } else { transcript.len().to_f64() * 17.0 + 10.0 }
-    let r = Rect { x: part_x(ctx, m, mine, w), y, w, h: 48.0 + extra }
+    let r = Rect { x: part_x(ctx, m, mine, w), y, w, h: bar_h + extra }
     let stops = viewport_gradient_for(t, mine, spec.service, 0.0, ctx.stage_h).bubble_stops(r.y, r.max_y())
     cmds.push(.AudioCard {
         guid: guid.clone()
@@ -1004,28 +1012,28 @@ priv fn emit_audio_part(
         fill_rgba8: stops.top.lerp(stops.bottom, 0.5).to_rgba8()
     })
     let fg = if mine { t.outgoing_text_primary } else { t.incoming_text_primary }
-    let play = Rect { x: r.x + 9.0, y: r.y + 9.0, w: 30.0, h: 30.0 }
+    let play = Rect { x: r.x + 9.0 * u, y: r.y + 9.0 * u, w: 30.0 * u, h: 30.0 * u }
     push_panel(
         mut cmds,
         "audio_play",
         play,
-        15.0,
+        15.0 * u,
         PanelPaint { fill: if mine { Color.rgba(1.0, 1.0, 1.0, 0.22) } else { t.imessage_blue_solid } },
         3,
     )
     push_icon(
         mut cmds,
-        rect_center_x(play) + (if aud.is_playing { 0.0 } else { 1.0 }),
+        rect_center_x(play) + (if aud.is_playing { 0.0 } else { u }),
         rect_center_y(play),
-        15.0,
+        15.0 * u,
         if aud.is_playing { ICON_PAUSE } else { ICON_PLAY },
         t.outgoing_text_primary,
     )
 
-    let time_w = 36.0
-    let wave_x = play.max_x() + 10.0
-    let wave_w = r.max_x() - time_w - 16.0 - wave_x
-    let stride = 5.0
+    let time_w = 36.0 * u
+    let wave_x = play.max_x() + 10.0 * u
+    let wave_w = r.max_x() - time_w - 16.0 * u - wave_x
+    let stride = 5.0 * u
     let bars = max_f64(wave_w / stride, 1.0).to_u64()
     let progress = if aud.duration_ms == 0 { 0.0 } else { aud.played_ms.to_f64() / aud.duration_ms.to_f64() }
     let seed = fnv1a_hash(guid)
@@ -1037,30 +1045,30 @@ priv fn emit_audio_part(
             let k = i * aud.waveform_peaks.len() / bars
             clamp_f64(aud.waveform_peaks[k].to_f64() / 100.0, 0.12, 1.0)
         }
-        let bh = 26.0 * level
+        let bh = 26.0 * u * level
         let played = i.to_f64() / bars.to_f64() < progress
         push_panel(
             mut cmds,
             "audio_bar",
-            Rect { x: wave_x + i.to_f64() * stride, y: r.y + 24.0 - bh * 0.5, w: 3.0, h: max_f64(bh, 3.0) },
-            1.5,
+            Rect { x: wave_x + i.to_f64() * stride, y: r.y + bar_h * 0.5 - bh * 0.5, w: 3.0 * u, h: max_f64(bh, 3.0 * u) },
+            1.5 * u,
             PanelPaint { fill: fg.with_alpha(if played { 1.0 } else { 0.5 }) },
             3,
         )
     }
     push_text(
         mut cmds,
-        r.max_x() - time_w - 12.0,
-        r.y + 16.0,
+        r.max_x() - time_w - 12.0 * u,
+        r.y + 16.0 * u,
         time_w,
-        TextSpec { pt: 12.0, weight: .Medium, align: .End, color: fg.with_alpha(0.85), ellipsis: false },
+        TextSpec { pt: 12.0 * u, weight: .Medium, align: .End, color: fg.with_alpha(0.85), ellipsis: false },
         format_duration_mmss(aud.duration_ms),
     )
     for i in 0..transcript.len() {
         push_text(
             mut cmds,
             r.x + 14.0,
-            r.y + 48.0 + i.to_f64() * 17.0,
+            r.y + bar_h + i.to_f64() * 17.0,
             r.w - 28.0,
             TextSpec { pt: 13.0, color: fg.with_alpha(0.9) },
             transcript[i].text,
@@ -1100,7 +1108,7 @@ priv fn emit_info_card(
         mut cmds,
         role,
         r,
-        min_f64(t.bubble_radius_outer, 14.0),
+        min_f64(t.bubble_radius_outer, 15.0),
         PanelPaint { fill: t.incoming_bubble_fill, stroke: t.card_stroke, stroke_w: 0.75 },
         2,
     )
@@ -1207,12 +1215,14 @@ priv fn emit_video_part(
     if !att.local_name.is_empty() {
         push_image(mut cmds, IMAGE_SOURCE_ATTACHMENTS, att.local_name, r, 0.0, radius)
         // Frosted circular play badge centered over the poster frame.
-        let play = Rect { x: cx - 23.0, y: cy - 23.0, w: 46.0, h: 46.0 }
+        // The host replaces it with its own controls and recognizes it by its size.
+        let d = VIDEO_BADGE_PT / ctx.text_scale
+        let play = Rect { x: cx - d * 0.5, y: cy - d * 0.5, w: d, h: d }
         push_panel(
             mut cmds,
             "video_play_badge",
             play,
-            23.0,
+            d * 0.5,
             PanelPaint {
                 fill: Color.rgba(0.0, 0.0, 0.0, 0.56)
                 stroke: Color.rgba(1.0, 1.0, 1.0, 0.36)
@@ -1220,7 +1230,7 @@ priv fn emit_video_part(
             },
             3,
         )
-        push_icon(mut cmds, cx + 1.5, cy, 20.0, ICON_PLAY, Color.hex(0xFFFFFF))
+        push_icon(mut cmds, cx + d * 0.033, cy, d * 0.435, ICON_PLAY, Color.hex(0xFFFFFF))
         let size_txt = format_file_size(att.size_bytes)
         let badge = if size_txt.is_empty() { "Video" } else { size_txt }
         let pill_w = clamp_f64(measure_text(badge, 11.0, .Semibold) + 16.0, 44.0, r.w - 20.0)
@@ -1464,8 +1474,8 @@ priv fn emit_scheduled_row(mut cmds: Vec<DrawCmd>, app: UiAppState, ctx: Timelin
     if ctx.msg_index.get_cloned(guid) is .Some(mi) {
         text = message_summary(app.messages[mi])
     }
-    let lines = wrap_text(text, t.font_body_pt, .Regular, m.bubble_max_width - 26.0, 40)
-    let w = max_f64(max_line_width(lines) + 27.0, 60.0)
+    let lines = wrap_text(text, t.font_body_pt, .Regular, m.bubble_max_width - BUBBLE_PAD_X_PT * 2.0, 40)
+    let w = max_f64(max_line_width(lines) + BUBBLE_PAD_X_PT * 2.0 + 1.0, 60.0)
     push_text(
         mut cmds,
         part_x(ctx, m, true, m.bubble_max_width) - 4.0,
@@ -1474,7 +1484,7 @@ priv fn emit_scheduled_row(mut cmds: Vec<DrawCmd>, app: UiAppState, ctx: Timelin
         TextSpec { pt: 11.0, weight: .Medium, align: .End, color: t.incoming_text_secondary },
         header,
     )
-    let r = Rect { x: part_x(ctx, m, true, w), y: y + 22.0, w, h: lines.len().to_f64() * BODY_LINE_PT + 16.0 }
+    let r = Rect { x: part_x(ctx, m, true, w), y: y + 22.0, w, h: lines.len().to_f64() * BODY_LINE_PT + BUBBLE_PAD_Y_PT * 2.0 }
     cmds.push(.MessageBubble {
         guid: guid.clone()
         rect: r
@@ -1491,9 +1501,9 @@ priv fn emit_scheduled_row(mut cmds: Vec<DrawCmd>, app: UiAppState, ctx: Timelin
     for i in 0..lines.len() {
         push_text(
             mut cmds,
-            r.x + 13.0,
-            r.y + 8.0 + i.to_f64() * BODY_LINE_PT,
-            w - 24.0,
+            r.x + BUBBLE_PAD_X_PT,
+            r.y + BUBBLE_PAD_Y_PT + i.to_f64() * BODY_LINE_PT,
+            w - BUBBLE_PAD_X_PT * 2.0 + 2.0,
             TextSpec { pt: t.font_body_pt, color: t.imessage_blue_solid, ellipsis: false },
             lines[i].text,
         )

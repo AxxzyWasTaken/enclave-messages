@@ -2,28 +2,37 @@ namespace enclave_ui
 
 // Header, composer and popover menus floating above the timeline.
 
-const HEADER_BAR_H_PT: f64 = 56.0
-const HEADER_ACTIONS_W_PT: f64 = 100.0
+/// Height of the bar itself, without the in-conversation search row below it.
+priv fn header_bar_h(header: Rect) -> f64 {
+    if header.h >= HEADER_BAR_H_FLAT_PT + HEADER_SEARCH_ROW_H_PT { header.h - HEADER_SEARCH_ROW_H_PT } else { header.h }
+}
 
-priv fn header_back_btn_rect(header: Rect) -> Rect {
-    Rect { x: header.x + 10.0, y: header.y + 11.0, w: 34.0, h: 34.0 }
+priv fn header_btn_y(header: Rect) -> f64 {
+    header.y + (header_bar_h(header) - 34.0) * 0.5
+}
+
+/// Back button of a window without a sidebar, to the right of the traffic lights.
+priv fn header_back_btn_rect(layout: SplitLayout) -> Rect {
+    let h = layout.header_rect
+    Rect { x: max_f64(h.x + 10.0, traffic_lights_rect(layout.text_scale).max_x()), y: header_btn_y(h), w: 34.0, h: 34.0 }
 }
 
 priv fn header_info_btn_rect(header: Rect) -> Rect {
-    Rect { x: header.max_x() - 12.0 - 34.0, y: header.y + 11.0, w: 34.0, h: 34.0 }
+    Rect { x: header.max_x() - 14.0 - 34.0, y: header_btn_y(header), w: 34.0, h: 34.0 }
 }
 
 priv fn header_search_btn_rect(header: Rect) -> Rect {
-    Rect { x: header.max_x() - 12.0 - 34.0 - 8.0 - 34.0, y: header.y + 11.0, w: 34.0, h: 34.0 }
+    let info = header_info_btn_rect(header)
+    Rect { x: info.x - 8.0 - 34.0, ..info }
 }
 
 /// Search field of the in-conversation search row (second header row).
 priv fn header_search_field_rect(header: Rect) -> Rect {
-    Rect { x: header.x + 14.0, y: header.y + 58.0, w: max_f64(header.w - 28.0 - 150.0, 100.0), h: 34.0 }
+    Rect { x: header.x + 14.0, y: header.y + header_bar_h(header) + 2.0, w: max_f64(header.w - 28.0 - 150.0, 100.0), h: 32.0 }
 }
 
 priv fn header_search_step_rect(header: Rect, idx: u64) -> Rect {
-    Rect { x: header.max_x() - 14.0 - 34.0 * (2 - idx).to_f64() - (1 - idx).to_f64() * 6.0, y: header.y + 58.0, w: 34.0, h: 34.0 }
+    Rect { x: header.max_x() - 14.0 - 32.0 * (2 - idx).to_f64() - (1 - idx).to_f64() * 6.0, y: header.y + header_bar_h(header) + 2.0, w: 32.0, h: 32.0 }
 }
 
 priv fn composer_strips_height(app: UiAppState) -> f64 {
@@ -49,39 +58,41 @@ priv fn composer_attachment_remove_rect(app: UiAppState, comp: Rect) -> Option<R
     let y = comp.y + 8.0
     if d.reply_to_guid is .Some(_) || d.editing_guid is .Some(_) { y += 34.0 }
     if d.send_later_at_unix_s is .Some(_) { y += 30.0 }
-    let chip_x = comp.x + 51.0
+    let chip_x = comp.x + 53.0
     let max_w = max_f64(comp.max_x() - 9.0 - chip_x, 90.0)
     let chip_w = min_f64(max_w, 280.0)
     .Some(Rect { x: chip_x + chip_w - 24.0, y: y + 1.0, w: 22.0, h: 22.0 })
 }
 
 priv fn composer_plus_btn_rect(comp: Rect) -> Rect {
-    Rect { x: comp.x + 9.0, y: comp.max_y() - 9.0 - 34.0, w: 34.0, h: 34.0 }
+    Rect { x: comp.x + 8.0, y: comp.max_y() - 8.0 - 30.0, w: 30.0, h: 30.0 }
 }
 
 priv fn composer_record_cancel_rect(comp: Rect) -> Rect {
     composer_plus_btn_rect(comp)
 }
 
-/// Input well for a composer whose strips (reply banner, toolbar) take `strips_h` at the top.
+/// Text area of a composer whose strips (reply banner, toolbar) take `strips_h` at the top.
 priv fn composer_well_rect(comp: Rect, strips_h: f64) -> Rect {
-    let x = comp.x + 9.0 + 34.0 + 8.0
+    let x = composer_plus_btn_rect(comp).max_x() + 7.0
     Rect {
         x
-        y: comp.y + 8.0 + strips_h
-        w: max_f64(comp.max_x() - 9.0 - x, 90.0)
-        h: max_f64(comp.h - 16.0 - strips_h, 36.0)
+        y: comp.y + 5.0 + strips_h
+        w: max_f64(comp.max_x() - 5.0 - x, 90.0)
+        h: max_f64(comp.h - 10.0 - strips_h, 36.0)
     }
 }
 
 priv fn composer_send_btn_rect(comp: Rect) -> Rect {
-    Rect { x: comp.max_x() - 9.0 - 4.0 - 28.0, y: comp.max_y() - 8.0 - 4.0 - 28.0, w: 28.0, h: 28.0 }
+    Rect { x: comp.max_x() - 8.0 - 30.0, y: comp.max_y() - 8.0 - 30.0, w: 30.0, h: 30.0 }
 }
 
 /// Width the draft text wraps to.
 priv fn composer_text_width(comp: Rect) -> f64 {
-    max_f64(composer_well_rect(comp, 0.0).w - 14.0 - 40.0, 60.0)
+    max_f64(composer_well_rect(comp, 0.0).w - COMPOSER_TEXT_PAD_PT - 41.0, 60.0)
 }
+
+const COMPOSER_TEXT_PAD_PT: f64 = 8.0
 
 priv fn emit_header(
     mut cmds: Vec<DrawCmd>,
@@ -92,28 +103,21 @@ priv fn emit_header(
     glass: GlassPresets,
 ) {
     let h = layout.header_rect
-    // Glass style splits the bar into a title capsule and a button capsule, except while the
-    // search row turns it into one larger panel.
-    let split = tokens.style is .TahoeGlass && !app.in_chat_search_open
-    let title_rect = if split { Rect { w: h.w - HEADER_ACTIONS_W_PT - 8.0, ..h } } else { h }
-    emit_surface_panel(mut cmds, mut glass_passes, "header_capsule", title_rect, tokens.header_radius, glass.header_capsule, tokens, 3)
-    if split {
-        let actions = Rect { x: h.max_x() - HEADER_ACTIONS_W_PT, w: HEADER_ACTIONS_W_PT, ..h }
-        emit_surface_panel(mut cmds, mut glass_passes, "header_actions", actions, tokens.header_radius, glass.header_capsule, tokens, 3)
-    }
+    emit_surface_panel(mut cmds, mut glass_passes, "header_capsule", h, tokens.header_radius, glass.header_capsule, tokens, 3)
 
-    let left = h.x + 12.0
+    let left = h.x + 14.0
     if header_shows_back(layout) {
-        push_icon_button(mut cmds, "header_back_btn", header_back_btn_rect(h), ICON_CHEVRON_LEFT, false, tokens, 4)
-        left = header_back_btn_rect(h).max_x() + 10.0
+        let back = header_back_btn_rect(layout)
+        push_icon_button(mut cmds, "header_back_btn", back, ICON_CHEVRON_LEFT, false, tokens, 4)
+        left = back.max_x() + 10.0
     }
     push_icon_button(mut cmds, "header_search_btn", header_search_btn_rect(h), ICON_SEARCH, app.in_chat_search_open, tokens, 4)
     push_icon_button(mut cmds, "header_info_btn", header_info_btn_rect(h), ICON_INFO, app.details_open, tokens, 4)
 
     let title = "Messages"
     let title_x = left + 4.0
-    let title_right = header_search_btn_rect(h).x - 20.0
-    let cy = h.y + HEADER_BAR_H_PT * 0.5
+    let title_right = header_search_btn_rect(h).x - 12.0
+    let cy = h.y + header_bar_h(h) * 0.5
     if app.selected_chat_id is .Some(cid) {
         if find_chat_view(app.chats, cid) is .Some(chat) {
             title = app.chat_title(chat)
@@ -186,7 +190,7 @@ priv fn in_chat_matches(app: UiAppState) -> Vec<str> {
 
 priv fn emit_in_chat_search(mut cmds: Vec<DrawCmd>, app: UiAppState, h: Rect, tokens: ThemeTokens) {
     let field = header_search_field_rect(h)
-    emit_search_field(mut cmds, "in_chat_search", field, app.in_chat_search_query, true, "Search in Conversation", tokens)
+    emit_search_field(mut cmds, app, "in_chat_search", field, .InChatSearch, "Search in Conversation", tokens)
     let matches = in_chat_matches(app)
     if !app.in_chat_search_query.trim().is_empty() {
         let label = if matches.is_empty() {
@@ -208,7 +212,7 @@ priv fn emit_in_chat_search(mut cmds: Vec<DrawCmd>, app: UiAppState, h: Rect, to
     }
     for i in 0..2 {
         let b = header_search_step_rect(h, i)
-        push_panel(mut cmds, "in_chat_search_step", b, 17.0, PanelPaint { fill: control_fill(tokens, false) }, 4)
+        push_panel(mut cmds, "in_chat_search_step", b, 16.0, PanelPaint { fill: control_fill(tokens, false) }, 4)
         push_icon(
             mut cmds,
             rect_center_x(b),
@@ -272,7 +276,7 @@ priv fn emit_composer(
     if draft.pending_attachment_path is .Some(att_path) {
         let fname = bare_filename(att_path)
         let att_icon = if guess_attachment_kind_from_name(fname) is .Photo { ICON_PHOTO } else { ICON_DOCUMENT }
-        let chip_x = comp.x + 51.0
+        let chip_x = comp.x + 53.0
         let max_w = max_f64(comp.max_x() - 9.0 - chip_x, 90.0)
         let chip_w = min_f64(max_w, 280.0)
         let chip_r = Rect { x: chip_x, y, w: chip_w, h: 24.0 }
@@ -302,7 +306,7 @@ priv fn emit_composer(
         let marks: Vec<(str, bool)> = [("B", draft.style.bold), ("I", draft.style.italic), ("U", draft.style.underline)]
         for i in 0..marks.len() {
             let (name, on) = marks[i]
-            let b = Rect { x: comp.x + 51.0 + i.to_f64() * 34.0, y, w: 28.0, h: 26.0 }
+            let b = Rect { x: comp.x + 53.0 + i.to_f64() * 34.0, y, w: 28.0, h: 26.0 }
             push_panel(mut cmds, "format_btn", b, 8.0, PanelPaint { fill: control_fill(tokens, on) }, 4)
             push_text(
                 mut cmds,
@@ -316,17 +320,21 @@ priv fn emit_composer(
     }
 
     let well = composer_well_rect(comp, composer_strips_height(app))
-    push_panel(
-        mut cmds,
-        "composer_input_well",
-        well,
-        if tokens.style is .TahoeGlass { 18.0 } else { 6.0 },
-        PanelPaint { fill: tokens.compose_well_fill, stroke: tokens.compose_well_stroke, stroke_w: 0.75 },
-        4,
-    )
-    let text_x = well.x + 14.0
+    if tokens.style is .NativeFlat {
+        // The glass capsule is the field itself; a flat bar needs a visible one.
+        push_panel(
+            mut cmds,
+            "composer_input_well",
+            well,
+            6.0,
+            PanelPaint { fill: tokens.compose_well_fill, stroke: tokens.compose_well_stroke, stroke_w: 0.75 },
+            4,
+        )
+    }
+    let text_x = well.x + COMPOSER_TEXT_PAD_PT
     let text_w = composer_text_width(comp)
     let body = TextSpec { pt: 15.0, color: tokens.incoming_text_primary, ellipsis: false }
+    let preedit = composer_preedit(app)
     if draft.voice_recorder is .Recording { elapsed_ms } {
         let dot = Rect { x: well.x + 14.0, y: well.y + 14.0, w: 8.0, h: 8.0 }
         push_panel(mut cmds, "voice_rec_dot", dot, 4.0, PanelPaint { fill: Color.hex(0xFF3B30) }, 5)
@@ -356,7 +364,7 @@ priv fn emit_composer(
             )
             bi += 1
         }
-    } else if draft.text.is_empty() {
+    } else if draft.text.is_empty() && preedit.is_empty() {
         push_text(
             mut cmds,
             text_x,
@@ -367,10 +375,11 @@ priv fn emit_composer(
         )
     } else {
         // Keep the end of a long draft (where typing happens) in view.
-        let lines = composer_draft_lines(draft.text, text_w)
+        let lines = composer_draft_lines("${draft.text}$preedit", text_w)
         let first = if lines.len() > COMPOSER_MAX_LINES { lines.len() - COMPOSER_MAX_LINES } else { 0 }
+        let caret_inside = app.ime_cursor_end < preedit.len()
         for i in first..lines.len() {
-            let last = i + 1 == lines.len()
+            let last = i + 1 == lines.len() && !caret_inside
             push_text(
                 mut cmds,
                 text_x,
@@ -379,6 +388,10 @@ priv fn emit_composer(
                 TextSpec { caret: last && app.composer_focused && !app.search_focused, ..body },
                 lines[i].text,
             )
+        }
+        if !preedit.is_empty() {
+            let at = Point2D { x: text_x, y: well.y + 8.0 }
+            emit_composer_preedit(mut cmds, app, lines, first, at, tokens)
         }
     }
 
@@ -393,7 +406,7 @@ priv fn emit_composer(
         mut cmds,
         "composer_send_btn",
         send,
-        14.0,
+        15.0,
         PanelPaint { fill: if ready { accent } else { control_fill(tokens, false) } },
         5,
     )
@@ -423,6 +436,61 @@ priv fn emit_composer(
     )
 }
 
+/// Underline the uncommitted end of the composer text, twice as thick under the part the input
+/// method is converting, and draw the caret when it is inside that text.
+priv fn emit_composer_preedit(
+    mut cmds: Vec<DrawCmd>,
+    app: UiAppState,
+    lines: [TextLine],
+    first: u64,
+    at: Point2D,
+    tokens: ThemeTokens,
+) {
+    let pre = app.ime_preedit
+    let begin = app.ime_cursor_begin
+    let end = app.ime_cursor_end
+    let from = wrapped_pos_from_end(lines, count_non_space(pre))
+    let to = wrapped_pos_from_end(lines, 0)
+    emit_line_range(mut cmds, lines, first, at, from, to, 1.0, tokens)
+    let caret = wrapped_pos_from_end(lines, count_non_space(pre[end..pre.len()]))
+    if begin < end {
+        let active = wrapped_pos_from_end(lines, count_non_space(pre[begin..pre.len()]))
+        emit_line_range(mut cmds, lines, first, at, active, caret, 2.0, tokens)
+    }
+    if end < pre.len() && caret.line >= first {
+        push_text(
+            mut cmds,
+            at.x + measure_text(lines[caret.line].text[0..caret.byte], 15.0, .Regular),
+            at.y + (caret.line - first).to_f64() * BODY_LINE_PT,
+            8.0,
+            TextSpec { pt: 15.0, color: tokens.incoming_text_primary, ellipsis: false, caret: true },
+            "",
+        )
+    }
+}
+
+/// Underline wrapped composer text between two positions.
+priv fn emit_line_range(
+    mut cmds: Vec<DrawCmd>,
+    lines: [TextLine],
+    first: u64,
+    at: Point2D,
+    from: LinePos,
+    to: LinePos,
+    thickness: f64,
+    tokens: ThemeTokens,
+) {
+    for i in max_u64(from.line, first)..to.line + 1 {
+        let line = lines[i].text
+        let x0 = if i == from.line { measure_text(line[0..from.byte], 15.0, .Regular) } else { 0.0 }
+        let x1 = if i == to.line { measure_text(line[0..to.byte], 15.0, .Regular) } else { lines[i].width }
+        let y = at.y + (i - first).to_f64() * BODY_LINE_PT + 18.5
+        push_ime_underline(mut cmds, at.x + x0, at.x + x1, y, thickness, tokens)
+    }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
 priv fn composer_banner_close_rect(comp: Rect) -> Rect {
     Rect { x: comp.max_x() - 41.0, y: comp.y + 6.0, w: 28.0, h: 28.0 }
 }
@@ -449,7 +517,7 @@ priv fn emit_composer_banner(
     let close = composer_banner_close_rect(comp)
     push_text(
         mut cmds,
-        comp.x + 52.0,
+        comp.x + 53.0,
         y + 5.0,
         label_w,
         TextSpec { pt: 12.5, weight: .Semibold, color: tokens.imessage_blue_solid, ellipsis: false },
@@ -457,7 +525,7 @@ priv fn emit_composer_banner(
     )
     push_text(
         mut cmds,
-        comp.x + 52.0 + label_w,
+        comp.x + 53.0 + label_w,
         y + 5.0,
         close.x - comp.x - 58.0 - label_w,
         TextSpec { pt: 12.5, color: tokens.incoming_text_secondary },
@@ -476,9 +544,9 @@ const SETTINGS_ROW_H_PT: f64 = 44.0
 const NEW_CHAT_ROW_H_PT: f64 = 46.0
 const NEW_CHAT_MAX_ROWS: u64 = 6
 
-priv fn filter_menu_rect(sidebar: Rect) -> Rect {
-    let b = sidebar_filter_btn_rect(sidebar)
-    Rect { x: b.x - 92.0, y: b.max_y() + 8.0, w: 236.0, h: MENU_ITEM_H_PT * 7.0 + MENU_PAD_PT * 2.0 }
+priv fn filter_menu_rect(layout: SplitLayout) -> Rect {
+    let b = sidebar_filter_btn_rect(layout)
+    Rect { x: max_f64(b.x - 92.0, 12.0), y: b.max_y() + 8.0, w: 236.0, h: MENU_ITEM_H_PT * 7.0 + MENU_PAD_PT * 2.0 }
 }
 
 priv fn menu_item_rect(menu: Rect, idx: u64) -> Rect {
@@ -505,8 +573,8 @@ priv fn filter_icon(idx: u64) -> u16 {
 priv fn settings_menu_rect(layout: SplitLayout) -> Rect {
     let h = SETTINGS_ROW_H_PT * 4.0 + 44.0
     if layout.sidebar_visible {
-        let b = sidebar_settings_btn_rect(layout.sidebar_rect)
-        Rect { x: b.x - 52.0, y: b.max_y() + 8.0, w: 320.0, h }
+        let b = sidebar_settings_btn_rect(layout)
+        Rect { x: max_f64(b.x - 52.0, 12.0), y: b.max_y() + 8.0, w: 320.0, h }
     } else {
         Rect { x: rect_center_x(layout.stage_rect) - 160.0, y: layout.header_rect.max_y() + 12.0, w: 320.0, h }
     }
@@ -560,11 +628,12 @@ priv fn settings_sign_out_btn_rect(app: UiAppState, menu: Rect) -> Rect {
 }
 
 priv fn auth_modal_rect(app: UiAppState) -> Rect {
-    let w = min_f64(420.0, max_f64(app.viewport_w - 48.0, 280.0))
+    let vp = app.layout_viewport()
+    let w = min_f64(420.0, max_f64(vp.w - 48.0, 280.0))
     let h = if app.auth_modal_step is .Credentials { 336.0 } else { 276.0 }
     Rect {
-        x: (app.viewport_w - w) * 0.5
-        y: (app.viewport_h - h) * 0.5
+        x: (vp.w - w) * 0.5
+        y: (vp.h - h) * 0.5
         w
         h
     }
@@ -660,8 +729,8 @@ priv fn new_chat_panel_rect(app: UiAppState, layout: SplitLayout, now_unix_s: u6
     let w = 340.0
     let h = 88.0 + body + 10.0
     if layout.sidebar_visible {
-        let b = sidebar_compose_btn_rect(layout.sidebar_rect)
-        Rect { x: min_f64(b.x - 8.0, app.viewport_w - w - 12.0), y: b.max_y() + 8.0, w, h }
+        let b = sidebar_compose_btn_rect(layout)
+        Rect { x: min_f64(b.x - 8.0, app.layout_viewport().w - w - 12.0), y: b.max_y() + 8.0, w, h }
     } else {
         Rect { x: rect_center_x(layout.stage_rect) - w * 0.5, y: layout.header_rect.max_y() + 12.0, w, h }
     }
@@ -741,7 +810,7 @@ priv fn emit_popover_panel(
     tokens: ThemeTokens,
     glass: GlassPresets,
 ) {
-    let radius = if tokens.style is .TahoeGlass { 20.0 } else { 8.0 }
+    let radius = if tokens.style is .TahoeGlass { 14.0 } else { 8.0 }
     emit_surface_panel(mut cmds, mut glass_passes, role, r, radius, glass.modal_sheet, tokens, 8)
 }
 
@@ -765,7 +834,7 @@ priv fn emit_popovers(
         }
     }
     if app.filter_menu_open && layout.sidebar_visible {
-        emit_filter_menu(mut cmds, mut glass_passes, app, filter_menu_rect(layout.sidebar_rect), tokens, glass, now_unix_s)
+        emit_filter_menu(mut cmds, mut glass_passes, app, filter_menu_rect(layout), tokens, glass, now_unix_s)
     }
     if app.settings_open {
         emit_settings_menu(mut cmds, mut glass_passes, app, settings_menu_rect_for(app, layout), tokens, glass)
@@ -787,14 +856,15 @@ pub fn message_context_menu_rect(app: UiAppState, menu: MessageContextMenu) -> R
     let count = if menu.items.is_empty() { 1 } else { menu.items.len() }
     let h = count.to_f64() * MENU_ITEM_H_PT + MENU_PAD_PT * 2.0
     let margin = 12.0
-    let max_x = max_f64(app.viewport_w - w - margin, margin)
-    let max_y = max_f64(app.viewport_h - h - margin, margin)
-    let x = if menu.anchor_x + w + margin > app.viewport_w {
+    let vp = app.layout_viewport()
+    let max_x = max_f64(vp.w - w - margin, margin)
+    let max_y = max_f64(vp.h - h - margin, margin)
+    let x = if menu.anchor_x + w + margin > vp.w {
         menu.anchor_x - w
     } else {
         menu.anchor_x
     }
-    let y = if menu.anchor_y + h + margin > app.viewport_h {
+    let y = if menu.anchor_y + h + margin > vp.h {
         menu.anchor_y - h
     } else {
         menu.anchor_y
@@ -876,7 +946,7 @@ priv fn emit_filter_menu(
         let r = menu_item_rect(menu, i)
         let on = app.active_filter == f
         if on {
-            push_panel(mut cmds, "filter_menu_item", r, min_f64(tokens.row_radius, 13.0), PanelPaint { fill: tokens.sidebar_row_selected }, 9)
+            push_panel(mut cmds, "filter_menu_item", r, min_f64(tokens.row_radius, 8.0), PanelPaint { fill: tokens.sidebar_row_selected }, 9)
         }
         let fg = if on { tokens.outgoing_text_primary } else { tokens.incoming_text_primary }
         let dim = if on { tokens.outgoing_text_primary.with_alpha(0.85) } else { tokens.incoming_text_secondary }
@@ -1456,7 +1526,7 @@ priv fn emit_new_chat_panel(
         TextSpec { pt: 14.0, weight: .Semibold, color: tokens.incoming_text_primary },
         "New Message",
     )
-    emit_search_field(mut cmds, "new_chat_to", new_chat_field_rect(panel), app.new_chat.query, true, "To: name or number", tokens)
+    emit_search_field(mut cmds, app, "new_chat_to", new_chat_field_rect(panel), .NewChat, "To: name or number", tokens)
     let ids = new_chat_matches(app, now_unix_s)
     let address = new_chat_address(app, now_unix_s)
     let first: u64 = 0

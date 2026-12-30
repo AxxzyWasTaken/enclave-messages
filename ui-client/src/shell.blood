@@ -18,10 +18,36 @@ pub const INSPECTOR_DOCK_BREAKPOINT_PT: f64 = 1120.0
 pub const SIDEBAR_MIN_WIDTH_PT: f64 = 240.0
 pub const SIDEBAR_DEFAULT_WIDTH_PT: f64 = 300.0
 pub const SIDEBAR_MAX_WIDTH_PT: f64 = 380.0
-pub const INSPECTOR_DOCK_WIDTH_PT: f64 = 340.0
+pub const INSPECTOR_MIN_WIDTH_PT: f64 = 274.0
+pub const INSPECTOR_DOCK_WIDTH_PT: f64 = 320.0
+
+/// Share of the window width taken by the sidebar and the docked inspector, within their bounds.
+priv const SIDEBAR_WINDOW_SHARE: f64 = 0.26
+priv const INSPECTOR_WINDOW_SHARE: f64 = 0.27
+
+/// Narrowest windows, in text-scaled points, with room for two and for three panes.
+priv const COMPACT_MIN_CONTENT_PT: f64 = 560.0
+priv const INSPECTOR_MIN_CONTENT_PT: f64 = 900.0
+
+/// Corner of the window kept free of controls for the traffic lights drawn by the host. It is
+/// measured in window points: the host does not scale the lights with the text.
+pub const TRAFFIC_LIGHTS_W_PT: f64 = 78.0
+pub const TRAFFIC_LIGHTS_H_PT: f64 = 52.0
 
 /// Height of the composer capsule with a single-line draft.
-pub const COMPOSER_MIN_HEIGHT_PT: f64 = 52.0
+pub const COMPOSER_MIN_HEIGHT_PT: f64 = 46.0
+
+/// Height of the floating header bar, and what the in-conversation search row adds to it.
+pub const HEADER_BAR_H_PT: f64 = 66.0
+pub const HEADER_BAR_H_FLAT_PT: f64 = 56.0
+pub const HEADER_SEARCH_ROW_H_PT: f64 = 46.0
+
+/// Distance of the floating panes from the window edge.
+priv const PANE_INSET_PT: f64 = 10.0
+
+/// Smallest window, in text-scaled points, in which sheets and menus still fit.
+priv const LAYOUT_MIN_W_PT: f64 = 440.0
+priv const LAYOUT_MIN_H_PT: f64 = 360.0
 
 /// Narrow-viewport modal sheet target dimensions for Details fallback.
 pub const MODAL_SHEET_MAX_W_PT: f64 = 468.0
@@ -53,11 +79,15 @@ pub struct SplitLayoutOptions {
     pub compact_show_sidebar: bool = false
     pub details_open: bool = false
     pub in_chat_search_open: bool = false
-    pub composer_height: f64 = 52.0
+    pub composer_height: f64 = COMPOSER_MIN_HEIGHT_PT
+    /// Desktop text scale: the window is laid out in points of this size.
+    pub text_scale: f64 = 1.0
 }
 
-/// Resolved macOS 27.2 3-pane split-view rectangles and scroll insets.
+/// Resolved macOS 27.2 3-pane split-view rectangles and scroll insets, in text-scaled points:
+/// multiply by `text_scale` to get window points.
 pub struct SplitLayout {
+    pub text_scale: f64
     pub mode: WindowChromeMode
     pub details_presentation: DetailsPresentation
     pub sidebar_visible: bool
@@ -139,6 +169,10 @@ pub struct UiAppState {
     pub sidebar_collapsed: bool = false
     pub compact_show_sidebar: bool = false
     pub dark: bool = true
+    /// Desktop text scale reported by the host, within `TEXT_SCALE_MIN..=TEXT_SCALE_MAX`.
+    pub text_scale: f64 = 1.0
+    /// The compositor blurs what is behind the window, so nothing opaque may be drawn under it.
+    pub compositor_glass: bool = false
     pub visual_style: VisualStyle = VisualStyle.TahoeGlass
     pub quality: QualityPreset = QualityPreset.Ultra
     pub frost_tint: f64 = 0.50
@@ -205,6 +239,10 @@ pub struct UiAppState {
     /// Draw procedural sample pictures on photo cards (demo data only).
     pub demo_artwork: bool = false
     pub composer_focused: bool = true
+    /// Input-method text that is not committed yet, and the byte range of its active part.
+    pub ime_preedit: str = ""
+    pub ime_cursor_begin: u64 = 0
+    pub ime_cursor_end: u64 = 0
     /// Emergency fallback counter used only if OS `getentropy` fails during UUIDv4 minting.
     pub local_msg_seq: u64 = 1
     pub status_banner: str = ""
@@ -255,6 +293,7 @@ pub fn UiAppState.open_auth_modal(mut app: UiAppState) {
     app.new_chat_open = false
     app.auth_confirm_sign_out = false
     app.auth_modal_open = true
+    app.clear_ime_preedit()
     app.auth_modal_busy = false
     app.auth_modal_error = ""
     app.clear_auth_secrets()
@@ -287,19 +326,22 @@ pub fn clamp_window_dims(width: f64, height: f64) -> (f64, f64) {
 ///
 /// - `< 740 pt`: `CompactSingle` (single pane + `<` back chevron; Details is modal sheet)
 /// - `740..1120 pt`: `SplitTwoPane` (sidebar + transcript; Details collapses to modal sheet)
-/// - `>= 1120 pt`: `SplitWithInspector` when Details is open (docks non-blocking `340 pt` right pane)
+/// - `>= 1120 pt`: `SplitWithInspector` when Details is open (docks a non-blocking right pane)
 pub fn compute_split_layout(
     opts: SplitLayoutOptions,
     tokens: ThemeTokens,
 ) -> SplitLayout {
-    let w = max_f64(opts.viewport_w, 320.0)
-    let h = max_f64(opts.viewport_h, 320.0)
+    let text_scale = clamp_text_scale(opts.text_scale)
+    let window_w = max_f64(opts.viewport_w, 320.0)
+    let w = max_f64(window_w / text_scale, 260.0)
+    let h = max_f64(max_f64(opts.viewport_h, 320.0) / text_scale, 260.0)
     let inset = tokens.panel_inset
     let gap = tokens.stage_gap
     let empty = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 
-    let compact = w < COMPACT_BREAKPOINT_PT
-    let can_dock_inspector = !compact && opts.details_open && w >= INSPECTOR_DOCK_BREAKPOINT_PT
+    let compact = window_w < COMPACT_BREAKPOINT_PT || w < COMPACT_MIN_CONTENT_PT
+    let can_dock_inspector = !compact && opts.details_open
+        && window_w >= INSPECTOR_DOCK_BREAKPOINT_PT && w >= INSPECTOR_MIN_CONTENT_PT
     let modal_sheet_open = opts.details_open && !can_dock_inspector
 
     let mode: WindowChromeMode = if compact {
@@ -324,7 +366,7 @@ pub fn compute_split_layout(
         !opts.sidebar_collapsed
     }
 
-    let clamped_sidebar_w = clamp_f64(opts.requested_sidebar_w, SIDEBAR_MIN_WIDTH_PT, SIDEBAR_MAX_WIDTH_PT)
+    let sidebar_w = sidebar_width_for(opts.requested_sidebar_w, w)
     let sidebar_rect = if !sidebar_visible {
         empty
     } else if compact {
@@ -338,16 +380,17 @@ pub fn compute_split_layout(
         Rect {
             x: inset
             y: inset
-            w: clamped_sidebar_w
+            w: sidebar_w
             h: max_f64(h - inset * 2.0, 240.0)
         }
     }
 
+    let inspector_w = inspector_width_for(w)
     let inspector_rect = if can_dock_inspector {
         Rect {
-            x: w - inset - INSPECTOR_DOCK_WIDTH_PT
+            x: w - inset - inspector_w
             y: inset
-            w: INSPECTOR_DOCK_WIDTH_PT
+            w: inspector_w
             h: max_f64(h - inset * 2.0, 240.0)
         }
     } else {
@@ -356,12 +399,16 @@ pub fn compute_split_layout(
 
     let modal_sheet_rect = if modal_sheet_open {
         let sw = min_f64(MODAL_SHEET_MAX_W_PT, max_f64(w - 48.0, 280.0))
-        let sh = min_f64(MODAL_SHEET_MAX_H_PT, max_f64(h - 48.0, 280.0))
+        let sh = min_f64(MODAL_SHEET_MAX_H_PT, max_f64(h - 48.0, 210.0))
+        let sx = (w - sw) * 0.5
+        // A sheet that reaches the corner of the traffic lights starts below them.
+        let lights = traffic_lights_rect(text_scale)
+        let sy = if sx < lights.max_x() { max_f64((h - sh) * 0.5, lights.max_y() + 4.0) } else { (h - sh) * 0.5 }
         Rect {
-            x: (w - sw) * 0.5
-            y: (h - sh) * 0.5
+            x: sx
+            y: sy
             w: sw
-            h: sh
+            h: min_f64(sh, h - sy - 8.0)
         }
     } else {
         empty
@@ -386,11 +433,10 @@ pub fn compute_split_layout(
         h
     }
 
-    let header_h = if opts.in_chat_search_open {
-        104.0
-    } else {
-        56.0
-    }
+    let bar_min_h = if tokens.style is .NativeFlat { HEADER_BAR_H_FLAT_PT } else { HEADER_BAR_H_PT }
+    // The search row below the bar must also clear the traffic lights when there is no sidebar.
+    let bar_h = max_f64(bar_min_h, TRAFFIC_LIGHTS_H_PT / text_scale - tokens.header_margin)
+    let header_h = if opts.in_chat_search_open { bar_h + HEADER_SEARCH_ROW_H_PT } else { bar_h }
     let header_margin = tokens.header_margin
     let header_right_pad = if tokens.style is .NativeFlat { 0.0 } else { header_margin + 4.0 }
     let header_rect = Rect {
@@ -400,7 +446,7 @@ pub fn compute_split_layout(
         h: header_h
     }
 
-    let comp_h = clamp_f64(opts.composer_height, 52.0, 280.0)
+    let comp_h = clamp_f64(opts.composer_height, COMPOSER_MIN_HEIGHT_PT, max_f64(min_f64(280.0, h - header_rect.max_y() - 60.0), COMPOSER_MIN_HEIGHT_PT))
     let comp_margin = tokens.composer_margin
     let comp_right_pad = if tokens.style is .NativeFlat { 0.0 } else { comp_margin + 4.0 }
     let composer_rect = Rect {
@@ -414,6 +460,7 @@ pub fn compute_split_layout(
     let bottom_inset = (stage_rect.max_y() - composer_rect.y) + 14.0
 
     SplitLayout {
+        text_scale
         mode
         details_presentation
         sidebar_visible
@@ -431,6 +478,57 @@ pub fn compute_split_layout(
     }
 }
 
+/// Sidebar width in a window `w` wide: a proportion of the window until the user picks a width.
+priv fn sidebar_width_for(requested: f64, w: f64) -> f64 {
+    let wanted = if requested == SIDEBAR_DEFAULT_WIDTH_PT {
+        min_f64(round_pt(w * SIDEBAR_WINDOW_SHARE), SIDEBAR_DEFAULT_WIDTH_PT)
+    } else {
+        requested
+    }
+    clamp_f64(wanted, SIDEBAR_MIN_WIDTH_PT, SIDEBAR_MAX_WIDTH_PT)
+}
+
+/// Docked inspector width in a window `w` wide.
+priv fn inspector_width_for(w: f64) -> f64 {
+    clamp_f64(round_pt(w * INSPECTOR_WINDOW_SHARE), INSPECTOR_MIN_WIDTH_PT, INSPECTOR_DOCK_WIDTH_PT)
+}
+
+priv fn round_pt(v: f64) -> f64 {
+    (v + 0.5).to_u64().to_f64()
+}
+
+/// Window corner of the traffic lights in text-scaled points, including the inset of the panes, so
+/// it holds whether the host measures the lights from the window or from the sidebar pane.
+pub fn traffic_lights_rect(text_scale: f64) -> Rect {
+    Rect {
+        x: 0.0
+        y: 0.0
+        w: (TRAFFIC_LIGHTS_W_PT + PANE_INSET_PT) / text_scale
+        h: (TRAFFIC_LIGHTS_H_PT + PANE_INSET_PT) / text_scale
+    }
+}
+
+/// Scale the window is laid out with: the desktop text scale, held back in a window that is too
+/// small to keep every control on screen at that size.
+pub fn UiAppState.layout_scale(app: UiAppState) -> f64 {
+    let wanted = clamp_text_scale(app.text_scale)
+    let room = min_f64(app.viewport_w / LAYOUT_MIN_W_PT, app.viewport_h / LAYOUT_MIN_H_PT)
+    if wanted > 1.0 { max_f64(min_f64(wanted, room), 1.0) } else { wanted }
+}
+
+/// Window size in text-scaled points, the unit of every layout rectangle and hit test.
+pub fn UiAppState.layout_viewport(app: UiAppState) -> Rect {
+    let s = app.layout_scale()
+    Rect { x: 0.0, y: 0.0, w: app.viewport_w / s, h: app.viewport_h / s }
+}
+
+/// Forget the uncommitted input-method text.
+pub fn UiAppState.clear_ime_preedit(mut app: UiAppState) {
+    app.ime_preedit = ""
+    app.ime_cursor_begin = 0
+    app.ime_cursor_end = 0
+}
+
 /// Compute the active `SplitLayout` directly from `UiAppState`.
 pub fn UiAppState.current_layout(app: UiAppState) -> SplitLayout {
     let base = app.layout_with_composer(COMPOSER_MIN_HEIGHT_PT)
@@ -446,6 +544,7 @@ priv fn UiAppState.layout_with_composer(app: UiAppState, comp_h: f64) -> SplitLa
     let tokens = theme_tokens(app.dark, app.visual_style)
     compute_split_layout(
         SplitLayoutOptions {
+            text_scale: app.layout_scale()
             viewport_w: app.viewport_w
             viewport_h: app.viewport_h
             requested_sidebar_w: app.requested_sidebar_w
@@ -459,12 +558,21 @@ priv fn UiAppState.layout_with_composer(app: UiAppState, comp_h: f64) -> SplitLa
     )
 }
 
+/// Whether the conversation is on screen. In a narrow window the open list takes its place.
+pub fn SplitLayout.stage_visible(layout: SplitLayout) -> bool {
+    !(layout.mode is .CompactSingle && layout.sidebar_visible)
+}
+
 /// Returns true when `(px, py)` falls in the draggable empty toolbar area (`isMovableByWindowBackground`).
 pub fn is_window_drag_backdrop(layout: SplitLayout, px: f64, py: f64) -> bool {
     if !layout.header_rect.contains_point(px, py) {
         return false
     }
-    let left_reserved = layout.header_rect.x + 120.0
+    let left_reserved = if header_shows_back(layout) {
+        max_f64(layout.header_rect.x + 120.0, header_back_btn_rect(layout).max_x() + 10.0)
+    } else {
+        layout.header_rect.x + 120.0
+    }
     let right_reserved = layout.header_rect.max_x() - 160.0
     px >= left_reserved && px <= right_reserved
 }
@@ -532,7 +640,7 @@ pub fn dispatch_shortcut(
     // Ctrl+Alt shortcuts
     if mods.ctrl && mods.alt && !mods.shift {
         if ch == 's' {
-            if app.viewport_w < COMPACT_BREAKPOINT_PT {
+            if app.current_layout().mode is .CompactSingle {
                 app.compact_show_sidebar = !app.compact_show_sidebar
             } else {
                 app.sidebar_collapsed = !app.sidebar_collapsed

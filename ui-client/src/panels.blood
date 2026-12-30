@@ -11,9 +11,9 @@ pub const MAX_PINNED_CONVERSATIONS: u64 = 9
 pub const RECENTLY_DELETED_RETENTION_SECS: u64 = 30 * 86_400
 
 /// Conversation list row geometry constants (logical points).
-pub const SIDEBAR_ROW_HEIGHT_PT: f64 = 64.0
-pub const SIDEBAR_UNREAD_GUTTER_PT: f64 = 14.0
-pub const SIDEBAR_AVATAR_SIZE_PT: f64 = 44.0
+pub const SIDEBAR_ROW_HEIGHT_PT: f64 = 76.0
+pub const SIDEBAR_UNREAD_GUTTER_PT: f64 = 16.0
+pub const SIDEBAR_AVATAR_SIZE_PT: f64 = 42.0
 
 /// Per-filter counts across all 7 macOS 27.2 inbox screening buckets.
 @derive(Copy, Eq, Show)
@@ -43,7 +43,7 @@ pub struct PinnedGridLayout {
     pub total_height: f64
 }
 
-/// View model for a single rendered 64 pt conversation list row.
+/// View model for a single rendered conversation list row.
 pub struct SidebarRowModel {
     pub chat_id: str
     pub title: str
@@ -451,7 +451,7 @@ pub fn compute_pinned_grid_layout(
     let row_gap = 14.0
     let width = max_f64(avail_width, 120.0)
     let cell_width = max_f64((width - col_gap * 2.0) / 3.0, 48.0)
-    let avatar_size = clamp_f64(cell_width - 8.0, 44.0, 60.0)
+    let avatar_size = clamp_f64(cell_width - 8.0, 40.0, 52.0)
     let cell_height = avatar_size + 28.0
     let rows = if item_count == 0 { 0 } else { (item_count + columns - 1) / columns }
     let grid_h = if rows == 0 {
@@ -531,7 +531,7 @@ pub fn classify_row_swipe(offset_px: f64) -> RowSwipeAction {
     }
 }
 
-/// Build formatted 64 pt sidebar conversation rows with Draft/Audio previews and clean divider suppression.
+/// Build formatted sidebar conversation rows with Draft/Audio previews and clean divider suppression.
 pub fn build_sidebar_rows(
     app: UiAppState,
     list_x: f64,
@@ -826,7 +826,7 @@ pub fn UiAppState.show_in_conversation(
     app.selected_message_guid = .Some(message_guid.clone())
     app.jumped_to_guid = .Some(message_guid.clone())
     // On narrow viewports collapse the modal sheet so the jumped message is immediately visible.
-    if app.viewport_w < INSPECTOR_DOCK_BREAKPOINT_PT {
+    if !app.current_layout().inspector_docked {
         app.details_open = false
     }
 }

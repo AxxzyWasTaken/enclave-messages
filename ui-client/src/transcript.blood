@@ -12,17 +12,17 @@ pub const CLUSTER_GAP_NS: u64 = 2 * 60 * 1_000_000_000
 
 /// Vertical spacing within and between clusters (logical points).
 pub const INTRA_CLUSTER_GAP_PT: f64 = 2.0
-pub const INTER_CLUSTER_GAP_PT: f64 = 12.0
+pub const INTER_CLUSTER_GAP_PT: f64 = 11.0
 
 /// Maximum right-margin reveal width for `Show Times` / swipe-left timestamp peek.
 pub const TIMESTAMP_REVEAL_MAX_PT: f64 = 58.0
 
 /// Horizontal bubble layout metrics.
-pub const TIMELINE_ROW_PAD_X_PT: f64 = 18.0
+pub const TIMELINE_ROW_PAD_X_PT: f64 = 24.0
 pub const GROUP_AVATAR_SIZE_PT: f64 = 28.0
 pub const GROUP_AVATAR_GUTTER_PT: f64 = 36.0
 pub const BUBBLE_MIN_WIDTH_PT: f64 = 220.0
-pub const BUBBLE_MAX_WIDTH_PT: f64 = 520.0
+pub const BUBBLE_MAX_WIDTH_PT: f64 = 490.0
 
 /// macOS 27.2 edit/unsend/schedule timer rules.
 pub const EDIT_WINDOW_SECS: u64 = 15 * 60
@@ -771,7 +771,8 @@ pub fn compute_bubble_row_metrics(input: BubbleRowInput) -> BubbleRowMetrics {
     let needs_group_gutter = input.is_group && !input.is_from_me
     let group_indent = if needs_group_gutter { GROUP_AVATAR_GUTTER_PT } else { 0.0 }
     let group_avatar_size = if needs_group_gutter { GROUP_AVATAR_SIZE_PT } else { 0.0 }
-    let bubble_max_width = clamp_f64((content_w - group_indent) * 0.66, BUBBLE_MIN_WIDTH_PT, BUBBLE_MAX_WIDTH_PT)
+    let room = content_w - group_indent
+    let bubble_max_width = clamp_f64(room * 0.74, min_f64(BUBBLE_MIN_WIDTH_PT, room), BUBBLE_MAX_WIDTH_PT)
     let timestamp_column_x = input.stage_width - reveal + 6.0
 
     BubbleRowMetrics {
@@ -1305,9 +1306,12 @@ pub const BODY_LINE_PT: f64 = 20.0
 
 /// Compute dynamic composer capsule height (`1..=8` wrapped lines + active chrome strips).
 pub fn current_composer_height(app: UiAppState, text_w: f64) -> f64 {
-    let .Some(cid) = app.selected_chat_id.clone() else { return COMPOSER_MIN_HEIGHT_PT }
-    let .Some(d) = app.drafts.get_view(cid) else { return COMPOSER_MIN_HEIGHT_PT }
-    let lines = composer_draft_lines(d.text, text_w).len()
+    let d: DraftState = if app.selected_chat_id is .Some(cid) {
+        app.drafts.get_cloned(cid) ?? DraftState {}
+    } else {
+        DraftState {}
+    }
+    let lines = composer_draft_lines("${d.text}${composer_preedit(app)}", text_w).len()
     let clamped = if lines == 0 { 1 } else if lines > COMPOSER_MAX_LINES { COMPOSER_MAX_LINES } else { lines }
     let h = COMPOSER_MIN_HEIGHT_PT + (clamped - 1).to_f64() * BODY_LINE_PT
     if d.reply_to_guid is .Some(_) || d.editing_guid is .Some(_) { h += 34.0 }
@@ -1315,6 +1319,60 @@ pub fn current_composer_height(app: UiAppState, text_w: f64) -> f64 {
     if d.pending_attachment_path is .Some(_) { h += 30.0 }
     if d.show_rich_toolbar { h += 34.0 }
     h
+}
+
+/// Uncommitted input-method text when it belongs in the composer, else empty.
+priv fn composer_preedit(app: UiAppState) -> str {
+    if !app.ime_preedit.is_empty() && typing_target(app) is .Composer { app.ime_preedit.clone() } else { "" }
+}
+
+/// Position in a wrapped block of text.
+@derive(Copy)
+priv struct LinePos {
+    line: u64
+    byte: u64
+}
+
+/// Position with exactly `after` characters behind it. Spaces are not counted because wrapping
+/// drops the ones at line breaks.
+priv fn wrapped_pos_from_end(lines: [TextLine], after: u64) -> LinePos {
+    let last = if lines.is_empty() { 0 } else { lines.len() - 1 }
+    if after == 0 || lines.is_empty() {
+        return LinePos { line: last, byte: if lines.is_empty() { 0 } else { lines[last].text.len() } }
+    }
+    let left = after
+    loop (li: u64 = last) {
+        let line = lines[li].text
+        let starts: Vec<u64> = []
+        let pos: u64 = 0
+        while pos < line.len() {
+            let dec = std.text.decode_char(line, pos)
+            if dec.len == 0 { break }
+            if dec.c != 0x20u32 { starts.push(pos) }
+            pos += dec.len
+        }
+        if starts.len() >= left {
+            break LinePos { line: li, byte: starts[starts.len() - left] }
+        }
+        left -= starts.len()
+        if li == 0 {
+            break LinePos { line: 0, byte: 0 }
+        }
+        continue(li - 1)
+    }
+}
+
+/// Characters of `s` other than spaces.
+priv fn count_non_space(s: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0 { break }
+        if dec.c != 0x20u32 { n += 1 }
+        pos += dec.len
+    }
+    n
 }
 
 /// Wrap a draft for display inside the composer input well.

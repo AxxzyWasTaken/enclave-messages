@@ -659,6 +659,14 @@ pub struct ThemeTokens {
     pub send_later_fill: Color
     pub destructive_red: Color
     pub chrome_divider: Color
+    /// Hairline between list rows, fainter than `chrome_divider`.
+    pub chrome_divider_subtle: Color
+    /// Resting fill of buttons and other small controls.
+    pub control_fill: Color
+    /// Accent color that stays readable as small text on glass.
+    pub accent_text: Color
+    /// Pane color without translucency, used to cut badges out of what they overlap.
+    pub surface_opaque: Color
     pub card_fill: Color
     pub card_stroke: Color
     pub scrim_color: Color
@@ -917,7 +925,7 @@ pub fn glass_presets_for(
     }
 
     let clamped = clamp_unit(frost_tint)
-    let tint_scale = clamp_f64(0.60 + clamped * 1.15, 0.55, 1.75)
+    let tint_scale = 0.50 + clamped
 
     if quality is .ReducedTransparency {
         let solid_side = if dark { Color.hex(0x1C1C1E).with_alpha(0.95) } else { Color.hex(0xF5F5F7).with_alpha(0.95) }
@@ -1027,7 +1035,7 @@ pub fn glass_presets_for(
         shadow_radius: 34.0
         shadow_offset_y: 14.0
         corner_power: 2.83
-        tint: scale_alpha(t.sidebar_tint, tint_scale * 1.05)
+        tint: scale_alpha(t.header_tint, tint_scale)
     }
 
     GlassPresets {
@@ -1171,12 +1179,12 @@ priv fn tahoe_glass_tokens(dark: bool) -> ThemeTokens {
             dark: false
             style: .TahoeGlass
             canvas_backdrop: Color.hex(0xF2F3F7)
-            stage_ambient_top: Color.hex(0xF7F8FC)
-            stage_ambient_bottom: Color.hex(0xECEEF4)
-            sidebar_tint: Color.rgba(1.0, 1.0, 1.0, 0.14)
-            header_tint: Color.rgba(1.0, 1.0, 1.0, 0.10)
-            compose_tint: Color.rgba(1.0, 1.0, 1.0, 0.12)
-            inspector_tint: Color.rgba(1.0, 1.0, 1.0, 0.16)
+            stage_ambient_top: Color.hex(0xF8F9FD)
+            stage_ambient_bottom: Color.hex(0xECEFF6)
+            sidebar_tint: Color.hex(0xF7F7F9).with_alpha(0.46)
+            header_tint: Color.hex(0xF9F9FB).with_alpha(0.89)
+            compose_tint: Color.hex(0xF9F9FB).with_alpha(0.89)
+            inspector_tint: Color.hex(0xF7F7F9).with_alpha(0.46)
             compose_well_fill: Color.rgba(0.0, 0.0, 0.0, 0.052)
             compose_well_stroke: Color.rgba(0.0, 0.0, 0.0, 0.085)
             imessage_blue_solid: Color.hex(0x007AFF)
@@ -1187,40 +1195,44 @@ priv fn tahoe_glass_tokens(dark: bool) -> ThemeTokens {
             sms_green_grad_bottom: Color.hex(0x24B54A)
             outgoing_text_primary: Color.hex(0xFFFFFF)
             heart_accent: Color.hex(0xFF2D55)
-            incoming_bubble_fill: Color.hex(0xE5E5EA)
+            incoming_bubble_fill: Color.hex(0xE9E9EB)
             incoming_bubble_stroke: Color.rgba(0.0, 0.0, 0.0, 0.0)
-            incoming_text_primary: Color.hex(0x000000)
-            incoming_text_secondary: Color.rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.62)
-            text_tertiary: Color.rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.38)
+            incoming_text_primary: Color.hex(0x1D1D1F)
+            incoming_text_secondary: Color.rgba(0.0, 0.0, 0.0, 0.66)
+            text_tertiary: Color.rgba(0.0, 0.0, 0.0, 0.48)
             unread_dot: Color.hex(0x007AFF)
-            sidebar_row_selected: Color.hex(0x007AFF).with_alpha(0.92)
+            sidebar_row_selected: Color.hex(0x007AFF)
             reply_thread_line: Color.rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.24)
             tapback_mine_bg: Color.hex(0x007AFF)
             tapback_peer_bg: Color.hex(0xF4F4F8)
             pq3_verified_fg: Color.hex(0x248A3D)
             send_later_stroke: Color.hex(0x007AFF).with_alpha(0.75)
             send_later_fill: Color.hex(0x007AFF).with_alpha(0.10)
-            destructive_red: Color.hex(0xFF3B30)
-            chrome_divider: Color.rgba(0.0, 0.0, 0.0, 0.08)
+            destructive_red: Color.hex(0xD70015)
+            chrome_divider: Color.rgba(0.0, 0.0, 0.0, 0.095)
+            chrome_divider_subtle: Color.rgba(0.0, 0.0, 0.0, 0.065)
+            control_fill: Color.rgba(0.0, 0.0, 0.0, 0.075)
+            accent_text: Color.hex(0x005EC4)
+            surface_opaque: Color.hex(0xF2F2F7)
             card_fill: Color.rgba(0.0, 0.0, 0.0, 0.042)
             card_stroke: Color.rgba(0.0, 0.0, 0.0, 0.08)
             scrim_color: Color.rgba(0.0, 0.0, 0.0, 0.35)
             bubble_radius_outer: 18.0
-            bubble_radius_inner: 5.0
+            bubble_radius_inner: 6.0
             bubble_has_tail: true
             panel_radius: 26.0
             panel_inset: 10.0
             stage_gap: 12.0
-            header_radius: 28.0
+            header_radius: 22.0
             header_margin: 12.0
-            composer_radius: 26.0
+            composer_radius: 23.0
             composer_margin: 12.0
             inspector_radius: 26.0
             modal_radius: 30.0
-            row_radius: 14.0
+            row_radius: 12.0
             font_body_pt: 15.0
             font_sidebar_title_pt: 14.0
-            font_sidebar_preview_pt: 13.0
+            font_sidebar_preview_pt: 12.5
             font_header_title_pt: 15.0
             font_timestamp_pt: 11.0
         }
@@ -1229,12 +1241,12 @@ priv fn tahoe_glass_tokens(dark: bool) -> ThemeTokens {
             dark: true
             style: .TahoeGlass
             canvas_backdrop: Color.hex(0x0D0E11)
-            stage_ambient_top: Color.hex(0x121318)
+            stage_ambient_top: Color.hex(0x131419)
             stage_ambient_bottom: Color.hex(0x0B0C0F)
-            sidebar_tint: Color.rgba(24.0 / 255.0, 25.0 / 255.0, 30.0 / 255.0, 0.28)
-            header_tint: Color.rgba(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.24)
-            compose_tint: Color.rgba(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.25)
-            inspector_tint: Color.rgba(24.0 / 255.0, 25.0 / 255.0, 30.0 / 255.0, 0.28)
+            sidebar_tint: Color.hex(0x0C0C0E).with_alpha(0.22)
+            header_tint: Color.hex(0x141416).with_alpha(0.86)
+            compose_tint: Color.hex(0x141416).with_alpha(0.86)
+            inspector_tint: Color.hex(0x0C0C0E).with_alpha(0.22)
             compose_well_fill: Color.rgba(1.0, 1.0, 1.0, 0.092)
             compose_well_stroke: Color.rgba(1.0, 1.0, 1.0, 0.13)
             imessage_blue_solid: Color.hex(0x0A84FF)
@@ -1245,13 +1257,13 @@ priv fn tahoe_glass_tokens(dark: bool) -> ThemeTokens {
             sms_green_grad_bottom: Color.hex(0x22B84A)
             outgoing_text_primary: Color.hex(0xFFFFFF)
             heart_accent: Color.hex(0xFF375F)
-            incoming_bubble_fill: Color.hex(0x262629)
+            incoming_bubble_fill: Color.hex(0x26262A)
             incoming_bubble_stroke: Color.rgba(0.0, 0.0, 0.0, 0.0)
             incoming_text_primary: Color.hex(0xF5F5F7)
-            incoming_text_secondary: Color.rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.62)
-            text_tertiary: Color.rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.38)
+            incoming_text_secondary: Color.rgba(1.0, 1.0, 1.0, 0.64)
+            text_tertiary: Color.rgba(1.0, 1.0, 1.0, 0.46)
             unread_dot: Color.hex(0x0A84FF)
-            sidebar_row_selected: Color.hex(0x0A84FF).with_alpha(0.88)
+            sidebar_row_selected: Color.hex(0x0A84FF)
             reply_thread_line: Color.rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.25)
             tapback_mine_bg: Color.hex(0x0A84FF)
             tapback_peer_bg: Color.hex(0x343438)
@@ -1259,26 +1271,30 @@ priv fn tahoe_glass_tokens(dark: bool) -> ThemeTokens {
             send_later_stroke: Color.hex(0x0A84FF).with_alpha(0.80)
             send_later_fill: Color.hex(0x0A84FF).with_alpha(0.14)
             destructive_red: Color.hex(0xFF453A)
-            chrome_divider: Color.rgba(1.0, 1.0, 1.0, 0.10)
+            chrome_divider: Color.rgba(1.0, 1.0, 1.0, 0.11)
+            chrome_divider_subtle: Color.rgba(1.0, 1.0, 1.0, 0.075)
+            control_fill: Color.rgba(1.0, 1.0, 1.0, 0.11)
+            accent_text: Color.hex(0x5AC8FA)
+            surface_opaque: Color.hex(0x111113)
             card_fill: Color.rgba(1.0, 1.0, 1.0, 0.065)
             card_stroke: Color.rgba(1.0, 1.0, 1.0, 0.11)
             scrim_color: Color.rgba(0.0, 0.0, 0.0, 0.55)
             bubble_radius_outer: 18.0
-            bubble_radius_inner: 5.0
+            bubble_radius_inner: 6.0
             bubble_has_tail: true
             panel_radius: 26.0
             panel_inset: 10.0
             stage_gap: 12.0
-            header_radius: 28.0
+            header_radius: 22.0
             header_margin: 12.0
-            composer_radius: 26.0
+            composer_radius: 23.0
             composer_margin: 12.0
             inspector_radius: 26.0
             modal_radius: 30.0
-            row_radius: 14.0
+            row_radius: 12.0
             font_body_pt: 15.0
             font_sidebar_title_pt: 14.0
-            font_sidebar_preview_pt: 13.0
+            font_sidebar_preview_pt: 12.5
             font_header_title_pt: 15.0
             font_timestamp_pt: 11.0
         }
@@ -1324,6 +1340,10 @@ priv fn native_flat_tokens(dark: bool) -> ThemeTokens {
             send_later_fill: accent.with_alpha(0.08)
             destructive_red: Color.hex(0xDA4453)
             chrome_divider: Color.hex(0xCFD5DA)
+            chrome_divider_subtle: Color.hex(0xE0E4E8)
+            control_fill: Color.rgba(0.0, 0.0, 0.0, 0.055)
+            accent_text: accent
+            surface_opaque: Color.hex(0xEFF0F1)
             card_fill: Color.hex(0xF5F6F7)
             card_stroke: Color.hex(0xD5DADF)
             scrim_color: Color.rgba(0.0, 0.0, 0.0, 0.30)
@@ -1384,6 +1404,10 @@ priv fn native_flat_tokens(dark: bool) -> ThemeTokens {
             send_later_fill: accent.with_alpha(0.14)
             destructive_red: Color.hex(0xDA4453)
             chrome_divider: Color.hex(0x3C4248)
+            chrome_divider_subtle: Color.hex(0x33383D)
+            control_fill: Color.rgba(1.0, 1.0, 1.0, 0.095)
+            accent_text: Color.hex(0x3DAEE9)
+            surface_opaque: Color.hex(0x232629)
             card_fill: Color.hex(0x2A2E32)
             card_stroke: Color.hex(0x3F464D)
             scrim_color: Color.rgba(0.0, 0.0, 0.0, 0.50)

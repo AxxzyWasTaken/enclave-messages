@@ -2,26 +2,50 @@ namespace enclave_ui
 
 // Conversation list pane: title bar, search field, pinned grid, rows and the view-only notice.
 
-const SIDEBAR_LIST_TOP_PT: f64 = 100.0
 const SIDEBAR_NOTICE_H_PT: f64 = 50.0
+const SIDEBAR_TITLE_H_PT: f64 = 34.0
+const SIDEBAR_SEARCH_H_PT: f64 = 32.0
+const SIDEBAR_TITLE_PT: f64 = 22.0
+const SIDEBAR_PREVIEW_LINE_PT: f64 = 17.0
+
+/// Height of the first header row. The traffic lights take its left end; only the round buttons
+/// at its right end share it, and the title and the search field start below.
+priv fn sidebar_controls_row_h(text_scale: f64) -> f64 {
+    max_f64(TRAFFIC_LIGHTS_H_PT / text_scale, 46.0)
+}
+
+/// Distance from the top of the pane to the scrolling list.
+priv fn sidebar_list_top(text_scale: f64) -> f64 {
+    sidebar_controls_row_h(text_scale) + SIDEBAR_TITLE_H_PT + SIDEBAR_SEARCH_H_PT + 10.0
+}
 
 /// Compose, filter and settings buttons, right to left.
-priv fn sidebar_compose_btn_rect(sidebar: Rect) -> Rect {
-    Rect { x: sidebar.max_x() - 12.0 - 32.0, y: sidebar.y + 12.0, w: 32.0, h: 32.0 }
+priv fn sidebar_compose_btn_rect(layout: SplitLayout) -> Rect {
+    let s = layout.sidebar_rect
+    let y = s.y + (sidebar_controls_row_h(layout.text_scale) - 32.0) * 0.5
+    Rect { x: s.max_x() - 12.0 - 32.0, y, w: 32.0, h: 32.0 }
 }
 
-priv fn sidebar_filter_btn_rect(sidebar: Rect) -> Rect {
-    let c = sidebar_compose_btn_rect(sidebar)
-    Rect { x: c.x - 40.0, ..c }
+priv fn sidebar_filter_btn_rect(layout: SplitLayout) -> Rect {
+    let c = sidebar_compose_btn_rect(layout)
+    Rect { x: c.x - 38.0, ..c }
 }
 
-priv fn sidebar_settings_btn_rect(sidebar: Rect) -> Rect {
-    let c = sidebar_compose_btn_rect(sidebar)
-    Rect { x: c.x - 80.0, ..c }
+priv fn sidebar_settings_btn_rect(layout: SplitLayout) -> Rect {
+    let c = sidebar_compose_btn_rect(layout)
+    Rect { x: c.x - 76.0, ..c }
 }
 
-priv fn sidebar_search_rect(sidebar: Rect) -> Rect {
-    Rect { x: sidebar.x + 12.0, y: sidebar.y + 56.0, w: max_f64(sidebar.w - 24.0, 80.0), h: 34.0 }
+/// Large "Messages" title, or the name of the active filter.
+priv fn sidebar_title_rect(layout: SplitLayout) -> Rect {
+    let s = layout.sidebar_rect
+    Rect { x: s.x + 14.0, y: s.y + sidebar_controls_row_h(layout.text_scale), w: max_f64(s.w - 28.0, 80.0), h: SIDEBAR_TITLE_H_PT }
+}
+
+priv fn sidebar_search_rect(layout: SplitLayout) -> Rect {
+    let s = layout.sidebar_rect
+    let t = sidebar_title_rect(layout)
+    Rect { x: s.x + 13.0, y: t.max_y(), w: max_f64(s.w - 26.0, 80.0), h: SIDEBAR_SEARCH_H_PT }
 }
 
 /// Text of the notice under the list: a transient status first, then the state of the iMessage
@@ -44,11 +68,12 @@ priv fn sidebar_notice_text(app: UiAppState) -> str {
 /// Visible part of the scrolling list (pinned grid and rows).
 priv fn sidebar_list_rect(app: UiAppState, sidebar: Rect) -> Rect {
     let bottom = if sidebar_notice_text(app).is_empty() { 4.0 } else { SIDEBAR_NOTICE_H_PT + 14.0 }
+    let top = sidebar_list_top(app.layout_scale())
     Rect {
         x: sidebar.x
-        y: sidebar.y + SIDEBAR_LIST_TOP_PT
+        y: sidebar.y + top
         w: sidebar.w
-        h: max_f64(sidebar.h - SIDEBAR_LIST_TOP_PT - bottom, 40.0)
+        h: max_f64(sidebar.h - top - bottom, 40.0)
     }
 }
 
@@ -58,7 +83,7 @@ priv fn sidebar_pins_shown(app: UiAppState) -> bool {
 }
 
 priv fn sidebar_pin_origin(app: UiAppState, sidebar: Rect) -> Point2D {
-    Point2D { x: sidebar.x + 14.0, y: sidebar.y + SIDEBAR_LIST_TOP_PT + 8.0 - app.sidebar_scroll_y }
+    Point2D { x: sidebar.x + 14.0, y: sidebar.y + sidebar_list_top(app.layout_scale()) + 8.0 - app.sidebar_scroll_y }
 }
 
 priv fn sidebar_pin_grid(app: UiAppState, sidebar: Rect) -> PinnedGridLayout {
@@ -78,8 +103,8 @@ priv fn sidebar_matching_rows(app: UiAppState, sidebar: Rect, now_unix_s: u64) -
     let grid = sidebar_pin_grid(app, sidebar)
     let origin = sidebar_pin_origin(app, sidebar)
     let list_y = origin.y + grid.total_height + (if grid.total_height > 0.0 { 10.0 } else { -4.0 })
-    let list_x = sidebar.x + 8.0
-    let list_w = max_f64(sidebar.w - 16.0, 120.0)
+    let list_x = sidebar.x + 7.0
+    let list_w = max_f64(sidebar.w - 14.0, 120.0)
     let q = app.search_query.trim()
     let out: Vec<SidebarRowModel> = []
     let hide_pinned = grid.item_count > 0
@@ -128,13 +153,14 @@ priv fn emit_sidebar(
     mut cmds: Vec<DrawCmd>,
     mut glass_passes: u32,
     app: UiAppState,
-    sidebar: Rect,
+    layout: SplitLayout,
     tokens: ThemeTokens,
     glass: GlassPresets,
     now_unix_s: u64,
 ) {
+    let sidebar = layout.sidebar_rect
     emit_surface_panel(mut cmds, mut glass_passes, "sidebar", sidebar, tokens.panel_radius, glass.sidebar, tokens, 1)
-    emit_sidebar_bar(mut cmds, app, sidebar, tokens)
+    emit_sidebar_bar(mut cmds, app, layout, tokens)
 
     let clip = sidebar_list_rect(app, sidebar)
     let bottom_feather = if tokens.style is .TahoeGlass { 18.0 } else { 0.0 }
@@ -172,23 +198,22 @@ priv fn emit_sidebar(
     }
 }
 
-priv fn emit_sidebar_bar(mut cmds: Vec<DrawCmd>, app: UiAppState, sidebar: Rect, tokens: ThemeTokens) {
+priv fn emit_sidebar_bar(mut cmds: Vec<DrawCmd>, app: UiAppState, layout: SplitLayout, tokens: ThemeTokens) {
     let filtered = !(app.active_filter is .All)
-    let settings = sidebar_settings_btn_rect(sidebar)
-    let title_pt = if filtered { 16.0 } else { 20.0 }
+    let title = sidebar_title_rect(layout)
     push_text(
         mut cmds,
-        sidebar.x + 18.0,
-        sidebar.y + 28.0 - line_box_height(title_pt) * 0.5,
-        settings.x - sidebar.x - 26.0,
-        TextSpec { pt: title_pt, weight: .Bold, color: tokens.incoming_text_primary },
+        title.x,
+        rect_center_y(title) - line_box_height(SIDEBAR_TITLE_PT) * 0.5,
+        title.w,
+        TextSpec { pt: SIDEBAR_TITLE_PT, weight: .Bold, color: tokens.incoming_text_primary },
         if filtered { app.active_filter.label() } else { "Messages" },
     )
-    push_icon_button(mut cmds, "sidebar_settings_btn", settings, ICON_GEAR, app.settings_open, tokens, 2)
+    push_icon_button(mut cmds, "sidebar_settings_btn", sidebar_settings_btn_rect(layout), ICON_GEAR, app.settings_open, tokens, 2)
     push_icon_button(
         mut cmds,
         "sidebar_filter_btn",
-        sidebar_filter_btn_rect(sidebar),
+        sidebar_filter_btn_rect(layout),
         ICON_FILTER,
         app.filter_menu_open || filtered,
         tokens,
@@ -197,52 +222,67 @@ priv fn emit_sidebar_bar(mut cmds: Vec<DrawCmd>, app: UiAppState, sidebar: Rect,
     push_icon_button(
         mut cmds,
         "sidebar_compose_btn",
-        sidebar_compose_btn_rect(sidebar),
+        sidebar_compose_btn_rect(layout),
         ICON_COMPOSE,
         app.new_chat_open,
         tokens,
         2,
     )
-    let sr = sidebar_search_rect(sidebar)
-    emit_search_field(mut cmds, "sidebar_search", sr, app.search_query, app.search_focused, "Search", tokens)
+    emit_search_field(mut cmds, app, "sidebar_search", sidebar_search_rect(layout), .SidebarSearch, "Search", tokens)
 }
 
-/// Rounded search well with a magnifier, placeholder and caret.
+/// Rounded search well with a magnifier, placeholder and caret. `target` names the text it edits.
 priv fn emit_search_field(
     mut cmds: Vec<DrawCmd>,
+    app: UiAppState,
     role: str,
     r: Rect,
-    query: str,
-    focused: bool,
+    target: TypingTarget,
     placeholder: str,
     tokens: ThemeTokens,
 ) {
+    let query = match target {
+        .NewChat => app.new_chat.query.clone()
+        .InChatSearch => app.in_chat_search_query.clone()
+        _ => app.search_query.clone()
+    }
+    // The field of an open panel shows its focus ring even while the caret is elsewhere.
+    let focused = !(target is .SidebarSearch) || app.search_focused
+    let preedit = if typing_target(app) == target { app.ime_preedit.clone() } else { "" }
+    let glassy = tokens.style is .TahoeGlass
     push_panel(
         mut cmds,
         role,
         r,
-        if tokens.style is .TahoeGlass { r.h * 0.5 } else { 6.0 },
+        if glassy { 9.0 } else { 6.0 },
         PanelPaint {
-            fill: tokens.compose_well_fill
+            fill: if glassy { tokens.control_fill } else { tokens.compose_well_fill }
             stroke: if focused { tokens.imessage_blue_solid } else { tokens.compose_well_stroke }
             stroke_w: if focused { 1.5 } else { 0.75 }
         },
         2,
     )
-    push_icon(mut cmds, r.x + 18.0, rect_center_y(r), 15.0, ICON_SEARCH, tokens.incoming_text_secondary)
-    let empty = query.is_empty()
+    push_icon(mut cmds, r.x + 17.0, rect_center_y(r), 14.0, ICON_SEARCH, tokens.incoming_text_secondary)
+    let empty = query.is_empty() && preedit.is_empty()
+    let tx = r.x + 30.0
+    let ty = rect_center_y(r) - line_box_height(13.5) * 0.5
     push_text(
         mut cmds,
-        r.x + 31.0,
-        rect_center_y(r) - line_box_height(14.0) * 0.5,
-        r.w - 60.0,
+        tx,
+        ty,
+        r.w - 58.0,
         TextSpec {
-            pt: 14.0
+            pt: 13.5
             color: if empty { tokens.text_tertiary } else { tokens.incoming_text_primary }
             caret: focused && !empty
         },
-        if empty { placeholder.clone() } else { query.clone() },
+        if empty { placeholder.clone() } else { "$query$preedit" },
     )
+    if !preedit.is_empty() {
+        let x0 = tx + measure_text(query, 13.5, .Regular)
+        let x1 = min_f64(x0 + measure_text(preedit, 13.5, .Regular), r.max_x() - 28.0)
+        push_ime_underline(mut cmds, x0, x1, ty + line_box_height(13.5) - 0.5, 1.0, tokens)
+    }
     if !empty {
         let c = search_clear_rect(r)
         push_icon(mut cmds, rect_center_x(c), rect_center_y(c), 12.0, ICON_CLOSE, tokens.incoming_text_secondary)
@@ -270,38 +310,50 @@ priv fn emit_pinned_grid(mut cmds: Vec<DrawCmd>, app: UiAppState, sidebar: Rect,
             h: grid.avatar_size
         }
         let selected = app.selected_chat_id is .Some(sc) && sc == pid
+        push_chat_avatar(mut cmds, app, chat, av)
         if selected {
+            // Accent ring, two points away from the picture.
+            let ring = Rect { x: av.x - 4.0, y: av.y - 4.0, w: av.w + 8.0, h: av.h + 8.0 }
             push_panel(
                 mut cmds,
                 "pinned_selected",
-                Rect { x: tile.x, y: tile.y - 6.0, w: tile.w, h: tile.h + 6.0 },
-                tokens.row_radius,
-                PanelPaint { fill: tokens.sidebar_row_selected },
+                ring,
+                ring.w * 0.5,
+                PanelPaint {
+                    fill: Color.rgba(0.0, 0.0, 0.0, 0.0)
+                    stroke: tokens.imessage_blue_solid
+                    stroke_w: 2.0
+                },
                 2,
             )
         }
-        push_chat_avatar(mut cmds, app, chat, av)
         if !chat.active_typers.is_empty() {
             emit_typing_badge(mut cmds, Rect { x: if chat.is_group { av.x - 8.0 } else { av.max_x() - 22.0 }, y: av.y - 3.0, w: 30.0, h: 18.0 }, tokens)
         }
         let title = app.chat_title(chat)
         let label = if chat.is_group { title } else { first_word(title) }
         let unread = chat.unread_count > 0
-        let label_w = min_f64(measure_text(label, 12.0, .Medium), tile.w - 8.0)
         if unread {
-            let dot_x = max_f64(rect_center_x(tile) - label_w * 0.5 - 12.0, tile.x + 2.0)
-            emit_unread_dot(mut cmds, dot_x + 4.0, av.max_y() + 15.0, selected, tokens)
+            // Badge on the corner of the picture, cut out of it by a rim in the pane color.
+            push_panel(
+                mut cmds,
+                "pinned_unread_dot",
+                Rect { x: av.x, y: av.y, w: 12.0, h: 12.0 },
+                6.0,
+                PanelPaint { fill: tokens.unread_dot, stroke: tokens.surface_opaque, stroke_w: 2.0 },
+                3,
+            )
         }
         push_text(
             mut cmds,
-            if unread { tile.x + 10.0 } else { tile.x + 5.0 },
+            tile.x + 2.0,
             av.max_y() + 7.0,
-            if unread { tile.w - 12.0 } else { tile.w - 10.0 },
+            tile.w - 4.0,
             TextSpec {
                 pt: 12.0
-                weight: if unread { .Semibold } else { .Medium }
+                weight: .Semibold
                 align: .Center
-                color: if selected { tokens.outgoing_text_primary } else { tokens.incoming_text_primary }
+                color: if selected { tokens.accent_text } else { tokens.incoming_text_primary }
             },
             label,
         )
@@ -330,8 +382,8 @@ priv fn emit_unread_dot(mut cmds: Vec<DrawCmd>, cx: f64, cy: f64, on_blue: bool,
     push_panel(
         mut cmds,
         "unread_dot",
-        Rect { x: cx - 4.5, y: cy - 4.5, w: 9.0, h: 9.0 },
-        4.5,
+        Rect { x: cx - 3.5, y: cy - 3.5, w: 7.0, h: 7.0 },
+        3.5,
         PanelPaint { fill: if on_blue { tokens.outgoing_text_primary } else { tokens.unread_dot } },
         3,
     )
@@ -389,14 +441,14 @@ priv fn emit_sidebar_row(
     }
     let primary = if row.is_selected { tokens.outgoing_text_primary } else { tokens.incoming_text_primary }
     let secondary = if row.is_selected {
-        tokens.outgoing_text_primary.with_alpha(0.82)
+        tokens.outgoing_text_primary.with_alpha(0.86)
     } else {
         tokens.incoming_text_secondary
     }
     if row.unread_count > 0 {
-        emit_unread_dot(mut cmds, r.x + 7.5, rect_center_y(r), row.is_selected, tokens)
+        emit_unread_dot(mut cmds, r.x + 8.0, rect_center_y(r), row.is_selected, tokens)
     }
-    let av = Rect { x: row.avatar_x, y: r.y + 10.0, w: SIDEBAR_AVATAR_SIZE_PT, h: SIDEBAR_AVATAR_SIZE_PT }
+    let av = Rect { x: row.avatar_x, y: rect_center_y(r) - SIDEBAR_AVATAR_SIZE_PT * 0.5, w: SIDEBAR_AVATAR_SIZE_PT, h: SIDEBAR_AVATAR_SIZE_PT }
     push_chat_avatar(mut cmds, app, chat, av)
 
     let right = r.max_x() - 10.0
@@ -405,36 +457,40 @@ priv fn emit_sidebar_row(
     } else {
         format_list_time(app.local_ns(chat.last_message_ns), app.local_s(now_unix_s))
     }
-    let time_w = measure_text(time, 12.0, .Regular) + 2.0
+    let preview_pt = tokens.font_sidebar_preview_pt
+    let lines = wrap_text(row.preview_line, preview_pt, .Regular, right - row.text_x, 2)
+    // Title and preview are centered as one block, whether the preview has one line or two.
+    let block_h = 20.0 + lines.len().to_f64() * SIDEBAR_PREVIEW_LINE_PT
+    let y = rect_center_y(r) - block_h * 0.5
+    let time_w = measure_text(time, 11.0, .Medium) + 2.0
     push_text(
         mut cmds,
         right - time_w,
-        r.y + 9.0,
+        y + 2.0,
         time_w,
-        TextSpec { pt: 12.0, align: .End, color: secondary, ellipsis: false },
+        TextSpec { pt: 11.0, weight: .Medium, align: .End, color: secondary, ellipsis: false },
         time,
     )
     let title_right = right - time_w - 8.0
     if row.is_muted {
         title_right -= 16.0
-        push_icon(mut cmds, title_right + 8.0, r.y + 17.0, 12.0, ICON_BELL_SLASH, secondary)
+        push_icon(mut cmds, title_right + 8.0, y + 9.0, 12.0, ICON_BELL_SLASH, secondary)
     }
     push_text(
         mut cmds,
         row.text_x,
-        r.y + 8.0,
+        y,
         title_right - row.text_x,
         TextSpec { pt: tokens.font_sidebar_title_pt, weight: .Semibold, color: primary },
         row.title,
     )
-    let lines = wrap_text(row.preview_line, tokens.font_sidebar_preview_pt, .Regular, right - row.text_x, 2)
     for i in 0..lines.len() {
         push_text(
             mut cmds,
             row.text_x,
-            r.y + 26.0 + i.to_f64() * 16.0,
+            y + 20.0 + i.to_f64() * SIDEBAR_PREVIEW_LINE_PT,
             right - row.text_x + 2.0,
-            TextSpec { pt: tokens.font_sidebar_preview_pt, color: secondary },
+            TextSpec { pt: preview_pt, color: secondary },
             lines[i].text,
         )
     }
@@ -443,10 +499,10 @@ priv fn emit_sidebar_row(
             kind: "sidebar_row_inset"
             x0: row.separator_inset_x
             y0: r.max_y()
-            x1: r.max_x() - 8.0
+            x1: r.max_x()
             y1: r.max_y()
             thickness: 0.5
-            color_rgba8: tokens.chrome_divider.to_rgba8()
+            color_rgba8: tokens.chrome_divider_subtle.to_rgba8()
         })
     }
 }
