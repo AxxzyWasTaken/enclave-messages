@@ -1,0 +1,1526 @@
+namespace enclave_ui
+
+// Header, composer and popover menus floating above the timeline.
+
+const HEADER_BAR_H_PT: f64 = 56.0
+const HEADER_ACTIONS_W_PT: f64 = 100.0
+
+priv fn header_back_btn_rect(header: Rect) -> Rect {
+    Rect { x: header.x + 10.0, y: header.y + 11.0, w: 34.0, h: 34.0 }
+}
+
+priv fn header_info_btn_rect(header: Rect) -> Rect {
+    Rect { x: header.max_x() - 12.0 - 34.0, y: header.y + 11.0, w: 34.0, h: 34.0 }
+}
+
+priv fn header_search_btn_rect(header: Rect) -> Rect {
+    Rect { x: header.max_x() - 12.0 - 34.0 - 8.0 - 34.0, y: header.y + 11.0, w: 34.0, h: 34.0 }
+}
+
+/// Search field of the in-conversation search row (second header row).
+priv fn header_search_field_rect(header: Rect) -> Rect {
+    Rect { x: header.x + 14.0, y: header.y + 58.0, w: max_f64(header.w - 28.0 - 150.0, 100.0), h: 34.0 }
+}
+
+priv fn header_search_step_rect(header: Rect, idx: u64) -> Rect {
+    Rect { x: header.max_x() - 14.0 - 34.0 * (2 - idx).to_f64() - (1 - idx).to_f64() * 6.0, y: header.y + 58.0, w: 34.0, h: 34.0 }
+}
+
+priv fn composer_strips_height(app: UiAppState) -> f64 {
+    let h = 0.0
+    if app.selected_chat_id is .Some(cid) {
+        if app.drafts.get_view(cid) is .Some(d) {
+            if d.reply_to_guid is .Some(_) || d.editing_guid is .Some(_) { h += 34.0 }
+            if d.send_later_at_unix_s is .Some(_) { h += 30.0 }
+            if d.pending_attachment_path is .Some(_) { h += 30.0 }
+            if d.show_rich_toolbar { h += 34.0 }
+        }
+    }
+    h
+}
+
+/// Hit-test rectangle for the pending attachment chip's remove (`x`) button, if shown.
+priv fn composer_attachment_remove_rect(app: UiAppState, comp: Rect) -> Option<Rect> {
+    let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+    let .Some(d) = app.drafts.get_view(cid) else { return .None }
+    if d.pending_attachment_path.is_none() {
+        return .None
+    }
+    let y = comp.y + 8.0
+    if d.reply_to_guid is .Some(_) || d.editing_guid is .Some(_) { y += 34.0 }
+    if d.send_later_at_unix_s is .Some(_) { y += 30.0 }
+    let chip_x = comp.x + 51.0
+    let max_w = max_f64(comp.max_x() - 9.0 - chip_x, 90.0)
+    let chip_w = min_f64(max_w, 280.0)
+    .Some(Rect { x: chip_x + chip_w - 24.0, y: y + 1.0, w: 22.0, h: 22.0 })
+}
+
+priv fn composer_plus_btn_rect(comp: Rect) -> Rect {
+    Rect { x: comp.x + 9.0, y: comp.max_y() - 9.0 - 34.0, w: 34.0, h: 34.0 }
+}
+
+priv fn composer_record_cancel_rect(comp: Rect) -> Rect {
+    composer_plus_btn_rect(comp)
+}
+
+/// Input well for a composer whose strips (reply banner, toolbar) take `strips_h` at the top.
+priv fn composer_well_rect(comp: Rect, strips_h: f64) -> Rect {
+    let x = comp.x + 9.0 + 34.0 + 8.0
+    Rect {
+        x
+        y: comp.y + 8.0 + strips_h
+        w: max_f64(comp.max_x() - 9.0 - x, 90.0)
+        h: max_f64(comp.h - 16.0 - strips_h, 36.0)
+    }
+}
+
+priv fn composer_send_btn_rect(comp: Rect) -> Rect {
+    Rect { x: comp.max_x() - 9.0 - 4.0 - 28.0, y: comp.max_y() - 8.0 - 4.0 - 28.0, w: 28.0, h: 28.0 }
+}
+
+/// Width the draft text wraps to.
+priv fn composer_text_width(comp: Rect) -> f64 {
+    max_f64(composer_well_rect(comp, 0.0).w - 14.0 - 40.0, 60.0)
+}
+
+priv fn emit_header(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    app: UiAppState,
+    layout: SplitLayout,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+) {
+    let h = layout.header_rect
+    // Glass style splits the bar into a title capsule and a button capsule, except while the
+    // search row turns it into one larger panel.
+    let split = tokens.style is .TahoeGlass && !app.in_chat_search_open
+    let title_rect = if split { Rect { w: h.w - HEADER_ACTIONS_W_PT - 8.0, ..h } } else { h }
+    emit_surface_panel(mut cmds, mut glass_passes, "header_capsule", title_rect, tokens.header_radius, glass.header_capsule, tokens, 3)
+    if split {
+        let actions = Rect { x: h.max_x() - HEADER_ACTIONS_W_PT, w: HEADER_ACTIONS_W_PT, ..h }
+        emit_surface_panel(mut cmds, mut glass_passes, "header_actions", actions, tokens.header_radius, glass.header_capsule, tokens, 3)
+    }
+
+    let left = h.x + 12.0
+    if header_shows_back(layout) {
+        push_icon_button(mut cmds, "header_back_btn", header_back_btn_rect(h), ICON_CHEVRON_LEFT, false, tokens, 4)
+        left = header_back_btn_rect(h).max_x() + 10.0
+    }
+    push_icon_button(mut cmds, "header_search_btn", header_search_btn_rect(h), ICON_SEARCH, app.in_chat_search_open, tokens, 4)
+    push_icon_button(mut cmds, "header_info_btn", header_info_btn_rect(h), ICON_INFO, app.details_open, tokens, 4)
+
+    let title = "Messages"
+    let title_x = left + 4.0
+    let title_right = header_search_btn_rect(h).x - 20.0
+    let cy = h.y + HEADER_BAR_H_PT * 0.5
+    if app.selected_chat_id is .Some(cid) {
+        if find_chat_view(app.chats, cid) is .Some(chat) {
+            title = app.chat_title(chat)
+            push_chat_avatar(mut cmds, app, chat, Rect { x: left, y: cy - 18.0, w: 36.0, h: 36.0 })
+            title_x = left + 46.0
+            emit_header_subtitle(mut cmds, chat, title_x, cy + 2.0, title_right - title_x, tokens)
+            cy -= 10.0
+        }
+    }
+    push_text(
+        mut cmds,
+        title_x,
+        cy - 9.5,
+        title_right - title_x,
+        TextSpec { pt: tokens.font_header_title_pt, weight: .Semibold, color: tokens.incoming_text_primary },
+        title,
+    )
+    if app.in_chat_search_open {
+        emit_in_chat_search(mut cmds, app, h, tokens)
+    }
+}
+
+/// The back/sidebar chevron is needed whenever the conversation list is not on screen.
+priv fn header_shows_back(layout: SplitLayout) -> bool {
+    !layout.sidebar_visible
+}
+
+/// Service line under the title. Encryption is named only when the store knows the tier.
+priv fn emit_header_subtitle(mut cmds: Vec<DrawCmd>, chat: ChatSummary, x: f64, y: f64, w: f64, tokens: ThemeTokens) {
+    let (tier, icon) = match chat.encryption {
+        .Pq3Tetra => ("PQ3", ICON_SHIELD)
+        .NgmEc | .LegacyPair => ("Encrypted", ICON_LOCK)
+        _ => ("", 0u16)
+    }
+    let color = if chat.encryption is .Pq3Tetra { tokens.pq3_verified_fg } else { tokens.incoming_text_secondary }
+    let tx = x
+    if icon != 0u16 {
+        push_icon(mut cmds, x + 6.0, y + 7.5, 13.0, icon, color)
+        tx = x + 15.0
+    }
+    let members = if chat.is_group && chat.participants.len() > 0 { " · ${chat.participants.len()} people" } else { "" }
+    let label = if tier.is_empty() { chat.service.label() } else { "${chat.service.label()} · $tier" }
+    push_text(
+        mut cmds,
+        tx,
+        y,
+        w - (tx - x),
+        TextSpec { pt: 11.5, weight: .Medium, color },
+        "$label$members",
+    )
+}
+
+/// GUIDs of loaded messages in the open conversation whose text contains the search text.
+priv fn in_chat_matches(app: UiAppState) -> Vec<str> {
+    let out: Vec<str> = []
+    let q = app.in_chat_search_query.trim()
+    let .Some(cid) = app.selected_chat_id.clone() else { return out }
+    if q.is_empty() {
+        return out
+    }
+    for m in app.messages {
+        if m.chat_id == cid && m.unsend_state is .Active && m.text is .Some(t) {
+            if ascii_find_ignore_case(t, q) is .Some(_) {
+                out.push(m.guid.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn emit_in_chat_search(mut cmds: Vec<DrawCmd>, app: UiAppState, h: Rect, tokens: ThemeTokens) {
+    let field = header_search_field_rect(h)
+    emit_search_field(mut cmds, "in_chat_search", field, app.in_chat_search_query, true, "Search in Conversation", tokens)
+    let matches = in_chat_matches(app)
+    if !app.in_chat_search_query.trim().is_empty() {
+        let label = if matches.is_empty() {
+            "No matches"
+        } else if app.jumped_to_guid is .Some(j) && find_str_idx(matches, j) is .Some(i) {
+            // Counted from the newest match, the order in which Enter visits them.
+            "${matches.len() - i} of ${matches.len()}"
+        } else {
+            "${matches.len()} found"
+        }
+        push_text(
+            mut cmds,
+            field.max_x() + 4.0,
+            rect_center_y(field) - 7.5,
+            66.0,
+            TextSpec { pt: 11.5, align: .Center, color: tokens.incoming_text_secondary },
+            label,
+        )
+    }
+    for i in 0..2 {
+        let b = header_search_step_rect(h, i)
+        push_panel(mut cmds, "in_chat_search_step", b, 17.0, PanelPaint { fill: control_fill(tokens, false) }, 4)
+        push_icon(
+            mut cmds,
+            rect_center_x(b),
+            rect_center_y(b),
+            17.0,
+            if i == 0 { ICON_CHEVRON_LEFT } else { ICON_CHEVRON_RIGHT },
+            control_glyph(tokens, false).with_alpha(if matches.is_empty() { 0.35 } else { 0.88 }),
+        )
+    }
+}
+
+priv fn emit_composer(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    app: UiAppState,
+    layout: SplitLayout,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+    now_unix_s: u64,
+) {
+    let comp = layout.composer_rect
+    let mat = if comp.h > COMPOSER_MIN_HEIGHT_PT + 1.0 {
+        // A tall panel looks right with the squarer corner curve of the other panes.
+        GlassMaterial { corner_power: glass.sidebar.corner_power, ..glass.compose_capsule }
+    } else {
+        glass.compose_capsule
+    }
+    let draft: DraftState = if app.selected_chat_id is .Some(cid) {
+        app.drafts.get_cloned(cid) ?? DraftState {}
+    } else {
+        DraftState {}
+    }
+    let is_recording = draft.voice_recorder is .Recording { .. }
+    emit_surface_panel(mut cmds, mut glass_passes, "compose_capsule", comp, tokens.composer_radius, mat, tokens, 3)
+    if is_recording {
+        push_icon_button(mut cmds, "composer_record_cancel_btn", composer_record_cancel_rect(comp), ICON_CLOSE, false, tokens, 4)
+    } else {
+        push_icon_button(mut cmds, "composer_plus_btn", composer_plus_btn_rect(comp), ICON_PLUS, app.send_menu_open, tokens, 4)
+    }
+    let y = comp.y + 8.0
+    if draft.editing_guid is .Some(g) {
+        emit_composer_banner(mut cmds, app, comp, y, ICON_PENCIL, "Editing Message", g, tokens)
+        y += 34.0
+    } else if draft.reply_to_guid is .Some(g) {
+        emit_composer_banner(mut cmds, app, comp, y, ICON_REPLY, "Replying", g, tokens)
+        y += 34.0
+    }
+    let view = build_composer_view(app, now_unix_s)
+    if view.send_later_chip_label is .Some(chip) {
+        push_icon(mut cmds, comp.x + 26.0, y + 12.0, 14.0, ICON_CLOCK, tokens.imessage_blue_solid)
+        push_text(
+            mut cmds,
+            comp.x + 42.0,
+            y + 4.0,
+            comp.w - 60.0,
+            TextSpec { pt: 12.5, weight: .Semibold, color: tokens.imessage_blue_solid },
+            chip,
+        )
+        y += 30.0
+    }
+    if draft.pending_attachment_path is .Some(att_path) {
+        let fname = bare_filename(att_path)
+        let att_icon = if guess_attachment_kind_from_name(fname) is .Photo { ICON_PHOTO } else { ICON_DOCUMENT }
+        let chip_x = comp.x + 51.0
+        let max_w = max_f64(comp.max_x() - 9.0 - chip_x, 90.0)
+        let chip_w = min_f64(max_w, 280.0)
+        let chip_r = Rect { x: chip_x, y, w: chip_w, h: 24.0 }
+        let radius = if tokens.style is .TahoeGlass { 12.0 } else { 6.0 }
+        push_panel(
+            mut cmds,
+            "composer_attachment_chip",
+            chip_r,
+            radius,
+            PanelPaint { fill: control_fill(tokens, false), stroke: tokens.compose_well_stroke, stroke_w: 0.75 },
+            4,
+        )
+        push_icon(mut cmds, chip_r.x + 13.0, rect_center_y(chip_r), 13.5, att_icon, tokens.imessage_blue_solid)
+        push_text(
+            mut cmds,
+            chip_r.x + 24.0,
+            chip_r.y + 4.0,
+            max_f64(chip_r.w - 50.0, 30.0),
+            TextSpec { pt: 12.0, weight: .Medium, color: tokens.incoming_text_primary },
+            fname,
+        )
+        let close_r = Rect { x: chip_r.max_x() - 24.0, y: chip_r.y + 1.0, w: 22.0, h: 22.0 }
+        push_icon(mut cmds, rect_center_x(close_r), rect_center_y(close_r), 12.0, ICON_CLOSE, tokens.incoming_text_secondary)
+        y += 30.0
+    }
+    if draft.show_rich_toolbar {
+        let marks: Vec<(str, bool)> = [("B", draft.style.bold), ("I", draft.style.italic), ("U", draft.style.underline)]
+        for i in 0..marks.len() {
+            let (name, on) = marks[i]
+            let b = Rect { x: comp.x + 51.0 + i.to_f64() * 34.0, y, w: 28.0, h: 26.0 }
+            push_panel(mut cmds, "format_btn", b, 8.0, PanelPaint { fill: control_fill(tokens, on) }, 4)
+            push_text(
+                mut cmds,
+                b.x,
+                b.y + 4.0,
+                b.w,
+                TextSpec { pt: 13.5, weight: .Bold, align: .Center, color: control_glyph(tokens, on) },
+                name,
+            )
+        }
+    }
+
+    let well = composer_well_rect(comp, composer_strips_height(app))
+    push_panel(
+        mut cmds,
+        "composer_input_well",
+        well,
+        if tokens.style is .TahoeGlass { 18.0 } else { 6.0 },
+        PanelPaint { fill: tokens.compose_well_fill, stroke: tokens.compose_well_stroke, stroke_w: 0.75 },
+        4,
+    )
+    let text_x = well.x + 14.0
+    let text_w = composer_text_width(comp)
+    let body = TextSpec { pt: 15.0, color: tokens.incoming_text_primary, ellipsis: false }
+    if draft.voice_recorder is .Recording { elapsed_ms } {
+        let dot = Rect { x: well.x + 14.0, y: well.y + 14.0, w: 8.0, h: 8.0 }
+        push_panel(mut cmds, "voice_rec_dot", dot, 4.0, PanelPaint { fill: Color.hex(0xFF3B30) }, 5)
+        let label = "Recording ${format_duration_mmss(elapsed_ms)}"
+        push_text(
+            mut cmds,
+            well.x + 28.0,
+            well.y + 9.0,
+            130.0,
+            TextSpec { pt: 14.0, weight: .Semibold, color: tokens.incoming_text_primary, ellipsis: false },
+            label,
+        )
+        let bar_x0 = well.x + 162.0
+        let bar_limit = well.max_x() - 48.0
+        let phase = elapsed_ms / 180
+        let bi: u64 = 0
+        while bar_x0 + bi.to_f64() * 5.0 + 3.0 <= bar_limit && bi < 24 {
+            let amp = ((phase + bi * 3) % 5 + 1).to_f64() / 5.0
+            let bh = 6.0 + amp * 14.0
+            push_panel(
+                mut cmds,
+                "voice_rec_bar",
+                Rect { x: bar_x0 + bi.to_f64() * 5.0, y: well.y + 18.0 - bh * 0.5, w: 3.0, h: bh },
+                1.5,
+                PanelPaint { fill: Color.hex(0xFF3B30).with_alpha(0.75) },
+                5,
+            )
+            bi += 1
+        }
+    } else if draft.text.is_empty() {
+        push_text(
+            mut cmds,
+            text_x,
+            well.y + 8.0,
+            text_w,
+            TextSpec { pt: 15.0, color: tokens.text_tertiary },
+            view.placeholder,
+        )
+    } else {
+        // Keep the end of a long draft (where typing happens) in view.
+        let lines = composer_draft_lines(draft.text, text_w)
+        let first = if lines.len() > COMPOSER_MAX_LINES { lines.len() - COMPOSER_MAX_LINES } else { 0 }
+        for i in first..lines.len() {
+            let last = i + 1 == lines.len()
+            push_text(
+                mut cmds,
+                text_x,
+                well.y + 8.0 + (i - first).to_f64() * BODY_LINE_PT,
+                text_w + 6.0,
+                TextSpec { caret: last && app.composer_focused && !app.search_focused, ..body },
+                lines[i].text,
+            )
+        }
+    }
+
+    let send = composer_send_btn_rect(comp)
+    let has_chat = app.selected_chat_id is .Some(_)
+    let has_text = !draft.text.trim().is_empty()
+    let has_attachment = draft.pending_attachment_path is .Some(_)
+    let show_mic = !is_recording && !has_text && !has_attachment && has_chat && draft.editing_guid is .None
+    let ready = has_chat && (has_text || has_attachment || is_recording)
+    let accent = if view.send_button_green { tokens.sms_green_solid } else { tokens.imessage_blue_solid }
+    push_panel(
+        mut cmds,
+        "composer_send_btn",
+        send,
+        14.0,
+        PanelPaint { fill: if ready { accent } else { control_fill(tokens, false) } },
+        5,
+    )
+    let send_icon = if is_recording {
+        ICON_SEND_ARROW
+    } else if show_mic {
+        ICON_MICROPHONE
+    } else if draft.editing_guid is .Some(_) {
+        ICON_CHECK
+    } else {
+        ICON_SEND_ARROW
+    }
+    let icon_color = if ready {
+        tokens.outgoing_text_primary
+    } else if show_mic {
+        control_glyph(tokens, false)
+    } else {
+        tokens.text_tertiary
+    }
+    push_icon(
+        mut cmds,
+        rect_center_x(send),
+        rect_center_y(send),
+        17.0,
+        send_icon,
+        icon_color,
+    )
+}
+
+priv fn composer_banner_close_rect(comp: Rect) -> Rect {
+    Rect { x: comp.max_x() - 41.0, y: comp.y + 6.0, w: 28.0, h: 28.0 }
+}
+
+priv fn emit_composer_banner(
+    mut cmds: Vec<DrawCmd>,
+    app: UiAppState,
+    comp: Rect,
+    y: f64,
+    icon: u16,
+    label: str,
+    guid: str,
+    tokens: ThemeTokens,
+) {
+    let quoted = for m in app.messages {
+        if m.guid == guid {
+            break message_summary(m)
+        }
+    } else {
+        ""
+    }
+    push_icon(mut cmds, comp.x + 26.0, y + 13.0, 16.0, icon, tokens.imessage_blue_solid)
+    let label_w = measure_text(label, 12.5, .Semibold) + 8.0
+    let close = composer_banner_close_rect(comp)
+    push_text(
+        mut cmds,
+        comp.x + 52.0,
+        y + 5.0,
+        label_w,
+        TextSpec { pt: 12.5, weight: .Semibold, color: tokens.imessage_blue_solid, ellipsis: false },
+        label,
+    )
+    push_text(
+        mut cmds,
+        comp.x + 52.0 + label_w,
+        y + 5.0,
+        close.x - comp.x - 58.0 - label_w,
+        TextSpec { pt: 12.5, color: tokens.incoming_text_secondary },
+        quoted,
+    )
+    push_icon(mut cmds, rect_center_x(close), rect_center_y(close), 13.0, ICON_CLOSE, tokens.incoming_text_secondary)
+}
+
+// ---------------------------------------------------------------------------
+// Popovers
+// ---------------------------------------------------------------------------
+
+const MENU_PAD_PT: f64 = 7.0
+const MENU_ITEM_H_PT: f64 = 32.0
+const SETTINGS_ROW_H_PT: f64 = 44.0
+const NEW_CHAT_ROW_H_PT: f64 = 46.0
+const NEW_CHAT_MAX_ROWS: u64 = 6
+
+priv fn filter_menu_rect(sidebar: Rect) -> Rect {
+    let b = sidebar_filter_btn_rect(sidebar)
+    Rect { x: b.x - 92.0, y: b.max_y() + 8.0, w: 236.0, h: MENU_ITEM_H_PT * 7.0 + MENU_PAD_PT * 2.0 }
+}
+
+priv fn menu_item_rect(menu: Rect, idx: u64) -> Rect {
+    Rect {
+        x: menu.x + MENU_PAD_PT
+        y: menu.y + MENU_PAD_PT + idx.to_f64() * MENU_ITEM_H_PT
+        w: menu.w - MENU_PAD_PT * 2.0
+        h: MENU_ITEM_H_PT
+    }
+}
+
+priv fn filter_icon(idx: u64) -> u16 {
+    match idx {
+        0 => ICON_BUBBLE
+        1 => ICON_PERSON
+        2 => ICON_PERSON_QUESTION
+        3 => ICON_ENVELOPE_UNREAD
+        4 => ICON_PENCIL
+        5 => ICON_JUNK
+        _ => ICON_TRASH
+    }
+}
+
+priv fn settings_menu_rect(layout: SplitLayout) -> Rect {
+    let h = SETTINGS_ROW_H_PT * 4.0 + 44.0
+    if layout.sidebar_visible {
+        let b = sidebar_settings_btn_rect(layout.sidebar_rect)
+        Rect { x: b.x - 52.0, y: b.max_y() + 8.0, w: 320.0, h }
+    } else {
+        Rect { x: rect_center_x(layout.stage_rect) - 160.0, y: layout.header_rect.max_y() + 12.0, w: 320.0, h }
+    }
+}
+
+priv fn settings_account_handle_count(app: UiAppState) -> u64 {
+    if app.auth_handles.len() > 4 { 4 } else { app.auth_handles.len() }
+}
+
+priv fn settings_has_account_actions(app: UiAppState) -> bool {
+    (app.auth_state is .SignedIn) || (app.auth_state is .Needs2fa) || !app.auth_apple_id.is_empty()
+}
+
+priv fn settings_shows_auth_error(app: UiAppState) -> bool {
+    !app.auth_error.is_empty() && !(app.auth_state is .SignedIn)
+}
+
+priv fn settings_menu_rect_for(app: UiAppState, layout: SplitLayout) -> Rect {
+    let base = settings_menu_rect(layout)
+    let handles_n = settings_account_handle_count(app)
+    let handles_h = if handles_n > 0 { handles_n.to_f64() * 30.0 + 6.0 } else { 4.0 }
+    let err_h = if settings_shows_auth_error(app) { 22.0 } else { 0.0 }
+    let total_h = 224.0 + 60.0 + handles_h + err_h + 48.0
+    Rect { x: base.x, y: base.y, w: base.w, h: total_h }
+}
+
+priv fn settings_handle_row_rect(menu: Rect, idx: u64) -> Rect {
+    Rect {
+        x: menu.x + 14.0
+        y: menu.y + 224.0 + 60.0 + idx.to_f64() * 30.0
+        w: menu.w - 28.0
+        h: 26.0
+    }
+}
+
+priv fn settings_sign_in_btn_rect(app: UiAppState, menu: Rect) -> Rect {
+    let btn_y = menu.max_y() - 46.0
+    if settings_has_account_actions(app) {
+        Rect { x: menu.x + 14.0, y: btn_y, w: 174.0, h: 34.0 }
+    } else {
+        Rect { x: menu.x + 14.0, y: btn_y, w: menu.w - 28.0, h: 34.0 }
+    }
+}
+
+priv fn settings_sign_out_btn_rect(app: UiAppState, menu: Rect) -> Rect {
+    if !settings_has_account_actions(app) {
+        return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    let btn_y = menu.max_y() - 46.0
+    Rect { x: menu.x + 14.0 + 182.0, y: btn_y, w: menu.w - 28.0 - 182.0, h: 34.0 }
+}
+
+priv fn auth_modal_rect(app: UiAppState) -> Rect {
+    let w = min_f64(420.0, max_f64(app.viewport_w - 48.0, 280.0))
+    let h = if app.auth_modal_step is .Credentials { 336.0 } else { 276.0 }
+    Rect {
+        x: (app.viewport_w - w) * 0.5
+        y: (app.viewport_h - h) * 0.5
+        w
+        h
+    }
+}
+
+priv fn auth_modal_close_rect(modal: Rect) -> Rect {
+    Rect { x: modal.max_x() - 40.0, y: modal.y + 14.0, w: 26.0, h: 26.0 }
+}
+
+priv fn auth_email_field_rect(modal: Rect) -> Rect {
+    Rect { x: modal.x + 24.0, y: modal.y + 102.0, w: modal.w - 48.0, h: 36.0 }
+}
+
+priv fn auth_password_field_rect(modal: Rect) -> Rect {
+    Rect { x: modal.x + 24.0, y: modal.y + 168.0, w: modal.w - 48.0, h: 36.0 }
+}
+
+priv fn auth_2fa_field_rect(modal: Rect) -> Rect {
+    Rect { x: modal.x + 24.0, y: modal.y + 114.0, w: modal.w - 48.0, h: 40.0 }
+}
+
+priv fn auth_cancel_btn_rect(modal: Rect) -> Rect {
+    let bw = (modal.w - 58.0) * 0.5
+    Rect { x: modal.x + 24.0, y: modal.max_y() - 52.0, w: bw, h: 34.0 }
+}
+
+priv fn auth_submit_btn_rect(modal: Rect) -> Rect {
+    let bw = (modal.w - 58.0) * 0.5
+    Rect { x: modal.max_x() - 24.0 - bw, y: modal.max_y() - 52.0, w: bw, h: 34.0 }
+}
+
+/// Mask password characters with bullet (`•`) glyphs without touching raw characters in scenes.
+priv fn mask_password_bullets(pw: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    while pos < pw.len() {
+        let dec = std.text.decode_char(pw, pos)
+        if dec.len == 0 {
+            break
+        }
+        out.push("•")
+        pos += dec.len
+    }
+    out
+}
+
+/// Segment `seg` (0 or 1) of the two-way switch in settings row `row`:
+/// 0 Light/Dark, 1 Glass/Flat, 2 Full/Reduced transparency, 3 message times Off/On.
+priv fn settings_segment_rect(menu: Rect, row: u64, seg: u64) -> Rect {
+    Rect {
+        x: menu.max_x() - 14.0 - 168.0 + seg.to_f64() * 84.0
+        y: menu.y + 40.0 + row.to_f64() * SETTINGS_ROW_H_PT + 6.0
+        w: 84.0
+        h: 32.0
+    }
+}
+
+/// Segment currently chosen in settings row `row`.
+priv fn settings_active_segment(app: UiAppState, row: u64) -> u64 {
+    let second = match row {
+        0 => app.dark
+        1 => app.visual_style is .NativeFlat
+        2 => app.quality is .ReducedTransparency
+        _ => app.show_times_pinned
+    }
+    if second { 1 } else { 0 }
+}
+
+/// Apply a click on segment `seg` of settings row `row`.
+priv fn settings_choose(mut app: UiAppState, row: u64, seg: u64) {
+    let second = seg == 1
+    match row {
+        0 => app.dark = second
+        1 => app.visual_style = if second { .NativeFlat } else { .TahoeGlass }
+        2 => app.quality = if second { .ReducedTransparency } else { .Ultra }
+        _ => {
+            app.show_times_pinned = second
+            app.timestamp_reveal_target_px = if second { TIMESTAMP_REVEAL_MAX_PT } else { 0.0 }
+            app.timestamp_reveal_px = app.timestamp_reveal_target_px
+        }
+    }
+}
+
+priv fn send_menu_rect(layout: SplitLayout) -> Rect {
+    let h = MENU_ITEM_H_PT * 9.0 + MENU_PAD_PT * 2.0 + 26.0
+    let b = composer_plus_btn_rect(layout.composer_rect)
+    Rect { x: b.x - 2.0, y: layout.composer_rect.y - 10.0 - h, w: 232.0, h }
+}
+
+priv fn new_chat_panel_rect(app: UiAppState, layout: SplitLayout, now_unix_s: u64) -> Rect {
+    let rows = new_chat_matches(app, now_unix_s).len() + (if new_chat_address(app, now_unix_s) is .Some(_) { 1 } else { 0 })
+    let body = if rows == 0 { 52.0 } else { rows.to_f64() * NEW_CHAT_ROW_H_PT }
+    let w = 340.0
+    let h = 88.0 + body + 10.0
+    if layout.sidebar_visible {
+        let b = sidebar_compose_btn_rect(layout.sidebar_rect)
+        Rect { x: min_f64(b.x - 8.0, app.viewport_w - w - 12.0), y: b.max_y() + 8.0, w, h }
+    } else {
+        Rect { x: rect_center_x(layout.stage_rect) - w * 0.5, y: layout.header_rect.max_y() + 12.0, w, h }
+    }
+}
+
+priv fn new_chat_field_rect(panel: Rect) -> Rect {
+    Rect { x: panel.x + 14.0, y: panel.y + 42.0, w: panel.w - 28.0, h: 34.0 }
+}
+
+priv fn new_chat_row_rect(panel: Rect, idx: u64) -> Rect {
+    Rect { x: panel.x + 8.0, y: panel.y + 84.0 + idx.to_f64() * NEW_CHAT_ROW_H_PT, w: panel.w - 16.0, h: NEW_CHAT_ROW_H_PT }
+}
+
+/// Existing conversations matching the "To:" text by title, contact name or handle.
+priv fn new_chat_matches(app: UiAppState, now_unix_s: u64) -> Vec<str> {
+    let q = app.new_chat.query.trim()
+    let out: Vec<str> = []
+    for id in app.filtered_chat_ids(.All, now_unix_s) {
+        let .Some(chat) = find_chat_view(app.chats, id) else { continue }
+        let hit = q.is_empty() || ascii_find_ignore_case(app.chat_title(chat), q) is .Some(_)
+        if !hit {
+            for p in chat.participants {
+                if ascii_find_ignore_case(p, q) is .Some(_) || ascii_find_ignore_case(app.display_name_for(p), q) is .Some(_) {
+                    hit = true
+                    break
+                }
+            }
+        }
+        if hit {
+            out.push(id.clone())
+            if out.len() >= NEW_CHAT_MAX_ROWS {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The "To:" text when it can be written to directly: an email address or a phone number. The row
+/// for it comes before the matches. A number that is still short only shows without any match.
+priv fn new_chat_address(app: UiAppState, now_unix_s: u64) -> Option<str> {
+    if app.live_link.is_empty() {
+        return .None
+    }
+    let q = app.new_chat.query.trim()
+    if ascii_find_ignore_case(q, "@") is .Some(at) {
+        let domain = q[at + 1..q.len()]
+        let ok = at > 0
+            && !q.contains(" ")
+            && !domain.contains("@")
+            && domain.contains(".")
+            && !domain.starts_with(".")
+            && !domain.ends_with(".")
+        return if ok { .Some(q) } else { .None }
+    }
+    let digits: u64 = 0
+    for i in 0..q.len() {
+        let b = q.byte(i)
+        if b >= '0' && b <= '9' {
+            digits += 1
+        } else if !(b == ' ' || b == '-' || b == '.' || b == '(' || b == ')' || (b == '+' && digits == 0)) {
+            return .None
+        }
+    }
+    if digits < 7 || digits > 15 || (digits < 9 && !new_chat_matches(app, now_unix_s).is_empty()) {
+        return .None
+    }
+    .Some(q)
+}
+
+/// Glass popover, or an opaque card with a border in flat mode.
+priv fn emit_popover_panel(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    role: str,
+    r: Rect,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+) {
+    let radius = if tokens.style is .TahoeGlass { 20.0 } else { 8.0 }
+    emit_surface_panel(mut cmds, mut glass_passes, role, r, radius, glass.modal_sheet, tokens, 8)
+}
+
+priv fn emit_popovers(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    app: UiAppState,
+    layout: SplitLayout,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+    now_unix_s: u64,
+) {
+    if app.tapback_picker_guid is .Some(_) {
+        let bar = tapback_bar_rect(layout)
+        emit_surface_panel(mut cmds, mut glass_passes, "tapback_bar", bar, 24.0, glass.tapback_bar, tokens, 7)
+        for ti in 0..6 {
+            let c = tapback_by_index(ti)
+            let s = tapback_slot_rect(bar, ti)
+            let color = if c is .Heart { tokens.heart_accent } else { tokens.incoming_text_primary }
+            push_icon(mut cmds, rect_center_x(s), rect_center_y(s), 24.0, tapback_icon(c), color)
+        }
+    }
+    if app.filter_menu_open && layout.sidebar_visible {
+        emit_filter_menu(mut cmds, mut glass_passes, app, filter_menu_rect(layout.sidebar_rect), tokens, glass, now_unix_s)
+    }
+    if app.settings_open {
+        emit_settings_menu(mut cmds, mut glass_passes, app, settings_menu_rect_for(app, layout), tokens, glass)
+    }
+    if app.send_menu_open {
+        emit_send_menu(mut cmds, mut glass_passes, app, send_menu_rect(layout), tokens, glass, now_unix_s)
+    }
+    if app.new_chat_open {
+        emit_new_chat_panel(mut cmds, mut glass_passes, app, layout, tokens, glass, now_unix_s)
+    }
+    if app.message_context_menu is .Some(menu) {
+        emit_message_context_menu(mut cmds, mut glass_passes, app, menu, tokens, glass)
+    }
+}
+
+/// Geometry of the floating glass message context menu, clamped cleanly inside the viewport.
+pub fn message_context_menu_rect(app: UiAppState, menu: MessageContextMenu) -> Rect {
+    let w = 188.0
+    let count = if menu.items.is_empty() { 1 } else { menu.items.len() }
+    let h = count.to_f64() * MENU_ITEM_H_PT + MENU_PAD_PT * 2.0
+    let margin = 12.0
+    let max_x = max_f64(app.viewport_w - w - margin, margin)
+    let max_y = max_f64(app.viewport_h - h - margin, margin)
+    let x = if menu.anchor_x + w + margin > app.viewport_w {
+        menu.anchor_x - w
+    } else {
+        menu.anchor_x
+    }
+    let y = if menu.anchor_y + h + margin > app.viewport_h {
+        menu.anchor_y - h
+    } else {
+        menu.anchor_y
+    }
+    Rect {
+        x: clamp_f64(x, margin, max_x)
+        y: clamp_f64(y, margin, max_y)
+        w
+        h
+    }
+}
+
+priv fn message_context_menu_icon(action: MessageContextMenuAction) -> u16 {
+    match action {
+        .Reply => ICON_REPLY
+        .Tapback => ICON_EMOJI
+        .Copy => ICON_DOCUMENT
+        .Edit => ICON_PENCIL
+        .UndoSend => ICON_TRASH
+    }
+}
+
+priv fn emit_message_context_menu(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    app: UiAppState,
+    menu: MessageContextMenu,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+) {
+    if menu.items.is_empty() {
+        return
+    }
+    let rect = message_context_menu_rect(app, menu)
+    emit_popover_panel(mut cmds, mut glass_passes, "message_context_menu", rect, tokens, glass)
+    for i in 0..menu.items.len() {
+        let action = menu.items[i]
+        let r = menu_item_rect(rect, i)
+        let destructive = action is .UndoSend
+        if destructive && i > 0 {
+            cmds.push(.DividerLine {
+                kind: "context_menu_divider"
+                x0: rect.x + 12.0
+                y0: r.y
+                x1: rect.max_x() - 12.0
+                y1: r.y
+                thickness: 0.75
+                color_rgba8: tokens.chrome_divider.to_rgba8()
+            })
+        }
+        let icon_color = if destructive { tokens.destructive_red } else { tokens.imessage_blue_solid }
+        let text_color = if destructive { tokens.destructive_red } else { tokens.incoming_text_primary }
+        push_icon(mut cmds, r.x + 18.0, rect_center_y(r), 16.0, message_context_menu_icon(action), icon_color)
+        push_text(
+            mut cmds,
+            r.x + 36.0,
+            rect_center_y(r) - 9.0,
+            r.w - 44.0,
+            TextSpec { pt: 13.5, weight: .Medium, color: text_color },
+            action.label(),
+        )
+    }
+}
+
+priv fn emit_filter_menu(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    app: UiAppState,
+    menu: Rect,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+    now_unix_s: u64,
+) {
+    emit_popover_panel(mut cmds, mut glass_passes, "filter_menu", menu, tokens, glass)
+    let c = app.filter_counts(now_unix_s)
+    let counts: Vec<u64> = [c.all, c.known_senders, c.unknown_senders, c.unread, c.drafts, c.spam, c.recently_deleted]
+    for i in 0..7 {
+        let f = sidebar_filter_by_index(i)
+        let r = menu_item_rect(menu, i)
+        let on = app.active_filter == f
+        if on {
+            push_panel(mut cmds, "filter_menu_item", r, min_f64(tokens.row_radius, 13.0), PanelPaint { fill: tokens.sidebar_row_selected }, 9)
+        }
+        let fg = if on { tokens.outgoing_text_primary } else { tokens.incoming_text_primary }
+        let dim = if on { tokens.outgoing_text_primary.with_alpha(0.85) } else { tokens.incoming_text_secondary }
+        push_icon(mut cmds, r.x + 19.0, rect_center_y(r), 17.0, filter_icon(i), if on { fg } else { tokens.imessage_blue_solid })
+        push_text(
+            mut cmds,
+            r.x + 36.0,
+            rect_center_y(r) - 9.0,
+            r.w - 80.0,
+            TextSpec { pt: 13.5, weight: .Medium, color: fg },
+            f.label(),
+        )
+        if counts[i] > 0 {
+            push_text(
+                mut cmds,
+                r.max_x() - 50.0,
+                rect_center_y(r) - 8.0,
+                40.0,
+                TextSpec { pt: 12.5, align: .End, color: dim },
+                "${counts[i]}",
+            )
+        }
+    }
+}
+
+priv fn emit_settings_menu(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    app: UiAppState,
+    menu: Rect,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+) {
+    emit_popover_panel(mut cmds, mut glass_passes, "settings_menu", menu, tokens, glass)
+    push_text(
+        mut cmds,
+        menu.x + 16.0,
+        menu.y + 13.0,
+        menu.w - 32.0,
+        TextSpec { pt: 14.0, weight: .Semibold, color: tokens.incoming_text_primary },
+        "Appearance",
+    )
+    let names: Vec<str> = ["Theme", "Style", "Glass", "Times"]
+    let choices: Vec<str> = ["Light", "Dark", "Glass", "Flat", "Clear", "Frosted", "Hide", "Show"]
+    let icons: Vec<(u16, u16)> = [(ICON_SUN, ICON_MOON), (ICON_GLASS, ICON_FLAT), (ICON_SPARKLES, ICON_EYE), (ICON_CLOCK, ICON_CLOCK)]
+    for row in 0..4 {
+        let (icon_a, icon_b) = icons[row]
+        let s0 = settings_segment_rect(menu, row, 0)
+        let s1 = settings_segment_rect(menu, row, 1)
+        let active = settings_active_segment(app, row)
+        push_icon(
+            mut cmds,
+            menu.x + 25.0,
+            rect_center_y(s0),
+            17.0,
+            if active == 0 { icon_a } else { icon_b },
+            tokens.imessage_blue_solid,
+        )
+        push_text(
+            mut cmds,
+            menu.x + 42.0,
+            rect_center_y(s0) - 9.0,
+            s0.x - menu.x - 48.0,
+            TextSpec { pt: 13.5, weight: .Medium, color: tokens.incoming_text_primary },
+            names[row],
+        )
+        let track = Rect { x: s0.x, y: s0.y, w: s1.max_x() - s0.x, h: s0.h }
+        let radius = if tokens.style is .TahoeGlass { 16.0 } else { 6.0 }
+        push_panel(mut cmds, "settings_track", track, radius, PanelPaint { fill: control_fill(tokens, false) }, 9)
+        for seg in 0..2 {
+            let s = if seg == 0 { s0 } else { s1 }
+            let on = seg == active
+            if on {
+                push_panel(
+                    mut cmds,
+                    "settings_segment",
+                    Rect { x: s.x + 2.0, y: s.y + 2.0, w: s.w - 4.0, h: s.h - 4.0 },
+                    max_f64(radius - 2.0, 2.0),
+                    PanelPaint { fill: tokens.imessage_blue_solid },
+                    9,
+                )
+            }
+            push_text(
+                mut cmds,
+                s.x + 4.0,
+                rect_center_y(s) - 8.0,
+                s.w - 8.0,
+                TextSpec {
+                    pt: 12.5
+                    weight: if on { .Semibold } else { .Medium }
+                    align: .Center
+                    color: if on { tokens.outgoing_text_primary } else { tokens.incoming_text_primary }
+                },
+                choices[row * 2 + seg],
+            )
+        }
+    }
+
+    // iMessage Account section
+    let acct_top = menu.y + 224.0
+    cmds.push(.DividerLine {
+        kind: "settings_account_divider"
+        x0: menu.x + 14.0
+        y0: acct_top
+        x1: menu.max_x() - 14.0
+        y1: acct_top
+        thickness: 1.0
+        color_rgba8: tokens.chrome_divider.to_rgba8()
+    })
+    push_text(
+        mut cmds,
+        menu.x + 16.0,
+        acct_top + 10.0,
+        150.0,
+        TextSpec { pt: 14.0, weight: .Semibold, color: tokens.incoming_text_primary },
+        "iMessage Account",
+    )
+
+    let (badge_label, badge_color) = match app.auth_state {
+        .SignedIn => {
+            if app.auth_apns_connected || app.live_link == "connected" {
+                ("Connected", tokens.pq3_verified_fg)
+            } else {
+                ("Reconnecting", Color.hex(0xFF9F0A))
+            }
+        }
+        .Needs2fa => ("2FA Required", Color.hex(0xFF9F0A))
+        .SignedOut | .Error => ("Sign In Required", tokens.destructive_red)
+        .Unknown => {
+            if app.live_link == "connected" {
+                ("Connected", tokens.pq3_verified_fg)
+            } else if !app.live_link.is_empty() {
+                ("Reconnecting", Color.hex(0xFF9F0A))
+            } else {
+                ("Sign In Required", tokens.incoming_text_secondary)
+            }
+        }
+    }
+    let badge_rect = Rect { x: menu.max_x() - 122.0, y: acct_top + 8.0, w: 108.0, h: 22.0 }
+    push_panel(
+        mut cmds,
+        "auth_status_badge",
+        badge_rect,
+        11.0,
+        PanelPaint { fill: badge_color.with_alpha(0.16), stroke: badge_color.with_alpha(0.45), stroke_w: 0.75 },
+        9,
+    )
+    push_text(
+        mut cmds,
+        badge_rect.x + 4.0,
+        acct_top + 11.0,
+        badge_rect.w - 8.0,
+        TextSpec { pt: 11.0, weight: .Semibold, align: .Center, color: badge_color },
+        badge_label,
+    )
+
+    let id_line = if !app.auth_apple_id.is_empty() {
+        "Apple ID: ${app.auth_apple_id}"
+    } else if app.auth_state is .SignedIn && !app.auth_default_handle.is_empty() {
+        "Account: ${pretty_handle(app.auth_default_handle)}"
+    } else {
+        "Not signed in"
+    }
+    push_text(
+        mut cmds,
+        menu.x + 16.0,
+        acct_top + 36.0,
+        menu.w - 32.0,
+        TextSpec { pt: 12.5, color: tokens.incoming_text_secondary },
+        id_line,
+    )
+
+    let handle_count = settings_account_handle_count(app)
+    for hi in 0..handle_count {
+        let h_raw = app.auth_handles[hi]
+        let is_def = !app.auth_default_handle.is_empty() && ascii_eq_ignore_case(app.auth_default_handle, h_raw)
+        let hr = settings_handle_row_rect(menu, hi)
+        push_panel(
+            mut cmds,
+            "settings_handle_row",
+            hr,
+            min_f64(tokens.row_radius, 9.0),
+            PanelPaint {
+                fill: if is_def { tokens.imessage_blue_solid.with_alpha(0.16) } else { control_fill(tokens, false) }
+                stroke: if is_def { tokens.imessage_blue_solid.with_alpha(0.55) } else { tokens.card_stroke }
+                stroke_w: 0.75
+            },
+            9,
+        )
+        push_icon(
+            mut cmds,
+            hr.x + 15.0,
+            rect_center_y(hr),
+            13.0,
+            if is_def { ICON_CHECK } else { ICON_PERSON },
+            if is_def { tokens.imessage_blue_solid } else { tokens.incoming_text_secondary },
+        )
+        push_text(
+            mut cmds,
+            hr.x + 30.0,
+            rect_center_y(hr) - 8.0,
+            hr.w - 40.0,
+            TextSpec { pt: 12.5, weight: if is_def { .Semibold } else { .Medium }, color: tokens.incoming_text_primary },
+            pretty_handle(h_raw),
+        )
+    }
+
+    if settings_shows_auth_error(app) {
+        let err_y = menu.max_y() - 68.0
+        push_text(
+            mut cmds,
+            menu.x + 16.0,
+            err_y,
+            menu.w - 32.0,
+            TextSpec { pt: 11.5, color: tokens.destructive_red },
+            app.auth_error,
+        )
+    }
+
+    let sign_in_btn = settings_sign_in_btn_rect(app, menu)
+    let has_actions = settings_has_account_actions(app)
+    let btn_r = if tokens.style is .TahoeGlass { 10.0 } else { 6.0 }
+    let primary_label = if app.auth_state is .Needs2fa {
+        "Verify 2FA"
+    } else if has_actions {
+        "Re-Authenticate"
+    } else {
+        "Sign In with Apple ID"
+    }
+    push_panel(
+        mut cmds,
+        "settings_sign_in_btn",
+        sign_in_btn,
+        btn_r,
+        PanelPaint { fill: if has_actions { control_fill(tokens, false) } else { tokens.imessage_blue_solid } },
+        9,
+    )
+    push_text(
+        mut cmds,
+        sign_in_btn.x + 6.0,
+        rect_center_y(sign_in_btn) - 8.5,
+        sign_in_btn.w - 12.0,
+        TextSpec {
+            pt: 12.5
+            weight: .Semibold
+            align: .Center
+            color: if has_actions { tokens.incoming_text_primary } else { tokens.outgoing_text_primary }
+        },
+        primary_label,
+    )
+
+    if has_actions {
+        let sign_out_btn = settings_sign_out_btn_rect(app, menu)
+        let confirming = app.auth_confirm_sign_out
+        push_panel(
+            mut cmds,
+            "settings_sign_out_btn",
+            sign_out_btn,
+            btn_r,
+            PanelPaint {
+                fill: if confirming { tokens.destructive_red } else { tokens.destructive_red.with_alpha(0.14) }
+                stroke: tokens.destructive_red.with_alpha(0.45)
+                stroke_w: 0.75
+            },
+            9,
+        )
+        push_text(
+            mut cmds,
+            sign_out_btn.x + 4.0,
+            rect_center_y(sign_out_btn) - 8.5,
+            sign_out_btn.w - 8.0,
+            TextSpec {
+                pt: 12.5
+                weight: .Semibold
+                align: .Center
+                color: if confirming { tokens.outgoing_text_primary } else { tokens.destructive_red }
+            },
+            if confirming { "Confirm?" } else { "Sign Out" },
+        )
+    }
+}
+
+priv fn emit_auth_field(
+    mut cmds: Vec<DrawCmd>,
+    role: str,
+    r: Rect,
+    display_text: str,
+    placeholder: str,
+    focused: bool,
+    centered: bool,
+    tokens: ThemeTokens,
+) {
+    let radius = if tokens.style is .TahoeGlass { 10.0 } else { 6.0 }
+    push_panel(
+        mut cmds,
+        role,
+        r,
+        radius,
+        PanelPaint {
+            fill: tokens.compose_well_fill
+            stroke: if focused { tokens.imessage_blue_solid } else { tokens.compose_well_stroke }
+            stroke_w: if focused { 1.5 } else { 0.75 }
+        },
+        12,
+    )
+    let align: TextAlign = if centered { .Center } else { .Start }
+    if display_text.is_empty() {
+        if focused {
+            push_text(
+                mut cmds,
+                r.x + 12.0,
+                rect_center_y(r) - line_box_height(14.0) * 0.5,
+                r.w - 24.0,
+                TextSpec { pt: 14.0, align, caret: true, color: tokens.incoming_text_primary },
+                "",
+            )
+        }
+        push_text(
+            mut cmds,
+            r.x + 12.0,
+            rect_center_y(r) - line_box_height(14.0) * 0.5,
+            r.w - 24.0,
+            TextSpec { pt: 14.0, align, color: tokens.text_tertiary },
+            placeholder,
+        )
+    } else {
+        push_text(
+            mut cmds,
+            r.x + 12.0,
+            rect_center_y(r) - line_box_height(14.0) * 0.5,
+            r.w - 24.0,
+            TextSpec {
+                pt: 14.0
+                weight: if centered { .Semibold } else { .Regular }
+                align
+                caret: focused
+                color: tokens.incoming_text_primary
+            },
+            display_text,
+        )
+    }
+}
+
+priv fn emit_auth_modal(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    app: UiAppState,
+    viewport: Rect,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+) {
+    cmds.push(.Scrim { rect: viewport, color_rgba8: tokens.scrim_color.to_rgba8(), layer_z: 10 })
+    let modal = auth_modal_rect(app)
+    let modal_r = if tokens.style is .TahoeGlass { min_f64(tokens.modal_radius, 22.0) } else { 10.0 }
+    emit_surface_panel(mut cmds, mut glass_passes, "auth_modal", modal, modal_r, glass.modal_sheet, tokens, 11)
+
+    let close_r = auth_modal_close_rect(modal)
+    push_panel(mut cmds, "auth_modal_close", close_r, close_r.w * 0.5, PanelPaint { fill: control_fill(tokens, false) }, 12)
+    push_icon(mut cmds, rect_center_x(close_r), rect_center_y(close_r), 13.0, ICON_CLOSE, control_glyph(tokens, false))
+
+    push_icon(mut cmds, modal.x + 36.0, modal.y + 30.0, 20.0, ICON_LOCK, tokens.imessage_blue_solid)
+    let title = if app.auth_modal_step is .Credentials { "Sign In to iMessage" } else { "Two-Factor Authentication" }
+    push_text(
+        mut cmds,
+        modal.x + 54.0,
+        modal.y + 20.0,
+        modal.w - 102.0,
+        TextSpec { pt: 16.0, weight: .Semibold, color: tokens.incoming_text_primary },
+        title,
+    )
+
+    let subtitle = if app.auth_modal_step is .Credentials {
+        "Sign in with your Apple ID to enable iMessage."
+    } else if !app.auth_email_input.is_empty() {
+        "Enter the 6-digit code for ${app.auth_email_input}."
+    } else {
+        "Enter the 6-digit verification code from your trusted device."
+    }
+    push_text(
+        mut cmds,
+        modal.x + 24.0,
+        modal.y + 50.0,
+        modal.w - 48.0,
+        TextSpec { pt: 12.5, color: tokens.incoming_text_secondary },
+        subtitle,
+    )
+
+    if app.auth_modal_step is .Credentials {
+        let email_r = auth_email_field_rect(modal)
+        push_text(
+            mut cmds,
+            email_r.x,
+            email_r.y - 20.0,
+            email_r.w,
+            TextSpec { pt: 12.0, weight: .Medium, color: tokens.incoming_text_secondary },
+            "Apple ID",
+        )
+        emit_auth_field(
+            mut cmds,
+            "auth_email_field",
+            email_r,
+            app.auth_email_input,
+            "name@icloud.com",
+            app.auth_modal_focus is .AppleId,
+            false,
+            tokens,
+        )
+
+        let pw_r = auth_password_field_rect(modal)
+        push_text(
+            mut cmds,
+            pw_r.x,
+            pw_r.y - 20.0,
+            pw_r.w,
+            TextSpec { pt: 12.0, weight: .Medium, color: tokens.incoming_text_secondary },
+            "Password",
+        )
+        // STRICT SECURITY: never emit raw password characters in the scene display list!
+        let masked_pw = mask_password_bullets(app.auth_password_input)
+        emit_auth_field(
+            mut cmds,
+            "auth_password_field",
+            pw_r,
+            masked_pw,
+            "Password",
+            app.auth_modal_focus is .Password,
+            false,
+            tokens,
+        )
+    } else {
+        let code_r = auth_2fa_field_rect(modal)
+        push_text(
+            mut cmds,
+            code_r.x,
+            code_r.y - 22.0,
+            code_r.w,
+            TextSpec { pt: 12.0, weight: .Medium, color: tokens.incoming_text_secondary },
+            "Verification Code",
+        )
+        emit_auth_field(
+            mut cmds,
+            "auth_2fa_field",
+            code_r,
+            app.auth_2fa_input,
+            "000000",
+            true,
+            true,
+            tokens,
+        )
+    }
+
+    if !app.auth_modal_error.is_empty() {
+        push_text(
+            mut cmds,
+            modal.x + 24.0,
+            modal.max_y() - 82.0,
+            modal.w - 48.0,
+            TextSpec { pt: 12.0, color: tokens.destructive_red },
+            app.auth_modal_error,
+        )
+    }
+
+    let btn_r = if tokens.style is .TahoeGlass { 10.0 } else { 6.0 }
+    let cancel_btn = auth_cancel_btn_rect(modal)
+    push_panel(mut cmds, "auth_cancel_btn", cancel_btn, btn_r, PanelPaint { fill: control_fill(tokens, false) }, 12)
+    push_text(
+        mut cmds,
+        cancel_btn.x + 6.0,
+        rect_center_y(cancel_btn) - 8.5,
+        cancel_btn.w - 12.0,
+        TextSpec { pt: 13.5, weight: .Medium, align: .Center, color: tokens.incoming_text_primary },
+        "Cancel",
+    )
+
+    let submit_btn = auth_submit_btn_rect(modal)
+    let submit_label = if app.auth_modal_busy {
+        if app.auth_modal_step is .Credentials { "Signing In…" } else { "Verifying…" }
+    } else if app.auth_modal_step is .Credentials {
+        "Sign In"
+    } else {
+        "Verify"
+    }
+    push_panel(
+        mut cmds,
+        "auth_submit_btn",
+        submit_btn,
+        btn_r,
+        PanelPaint { fill: if app.auth_modal_busy { tokens.imessage_blue_solid.with_alpha(0.55) } else { tokens.imessage_blue_solid } },
+        12,
+    )
+    push_text(
+        mut cmds,
+        submit_btn.x + 6.0,
+        rect_center_y(submit_btn) - 8.5,
+        submit_btn.w - 12.0,
+        TextSpec { pt: 13.5, weight: .Semibold, align: .Center, color: tokens.outgoing_text_primary },
+        submit_label,
+    )
+}
+
+priv fn send_menu_item_label(a: SendMenuAction) -> (str, u16) {
+    match a {
+        .Photos => ("Photos", ICON_PHOTO)
+        .Files => ("Files", ICON_DOCUMENT)
+        .Audio => ("Audio", ICON_MICROPHONE)
+        .SendLater => ("Send Later", ICON_CLOCK)
+        .Polls => ("Polls", ICON_POLL_BARS)
+        .MessageEffects => ("Message Effects", ICON_SPARKLES)
+        .SubjectLine => ("Subject", ICON_PENCIL)
+        .TextFormatting => ("Text Formatting", ICON_TEXT_FORMAT)
+        .Location => ("Location", ICON_MAP_PIN)
+    }
+}
+
+priv fn emit_send_menu(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    app: UiAppState,
+    menu: Rect,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+    now_unix_s: u64,
+) {
+    emit_popover_panel(mut cmds, mut glass_passes, "send_menu", menu, tokens, glass)
+    let items = build_composer_view(app, now_unix_s).send_menu_items
+    for i in 0..items.len() {
+        let (label, icon) = send_menu_item_label(items[i])
+        let enabled = items[i] is .Audio
+        let r = menu_item_rect(menu, i)
+        push_icon(
+            mut cmds,
+            r.x + 19.0,
+            rect_center_y(r),
+            17.0,
+            icon,
+            if enabled { tokens.imessage_blue_solid } else { tokens.imessage_blue_solid.with_alpha(0.55) },
+        )
+        push_text(
+            mut cmds,
+            r.x + 38.0,
+            rect_center_y(r) - 9.0,
+            r.w - 46.0,
+            TextSpec {
+                pt: 13.5
+                weight: if enabled { .Semibold } else { .Medium }
+                color: if enabled { tokens.incoming_text_primary } else { tokens.text_tertiary }
+            },
+            label,
+        )
+    }
+    push_text(
+        mut cmds,
+        menu.x + 14.0,
+        menu.max_y() - 27.0,
+        menu.w - 28.0,
+        TextSpec { pt: 11.0, align: .Center, color: tokens.incoming_text_secondary },
+        "Not available in this version yet",
+    )
+}
+
+priv fn emit_new_chat_panel(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    app: UiAppState,
+    layout: SplitLayout,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+    now_unix_s: u64,
+) {
+    let panel = new_chat_panel_rect(app, layout, now_unix_s)
+    emit_popover_panel(mut cmds, mut glass_passes, "new_chat_panel", panel, tokens, glass)
+    push_text(
+        mut cmds,
+        panel.x + 16.0,
+        panel.y + 13.0,
+        panel.w - 32.0,
+        TextSpec { pt: 14.0, weight: .Semibold, color: tokens.incoming_text_primary },
+        "New Message",
+    )
+    emit_search_field(mut cmds, "new_chat_to", new_chat_field_rect(panel), app.new_chat.query, true, "To: name or number", tokens)
+    let ids = new_chat_matches(app, now_unix_s)
+    let address = new_chat_address(app, now_unix_s)
+    let first: u64 = 0
+    if address is .Some(to) {
+        first = 1
+        let r = new_chat_row_rect(panel, 0)
+        push_panel(mut cmds, "new_chat_address", r, min_f64(tokens.row_radius, 13.0), PanelPaint { fill: control_fill(tokens, false) }, 9)
+        push_icon(mut cmds, r.x + 25.0, rect_center_y(r), 20.0, ICON_COMPOSE, tokens.imessage_blue_solid)
+        push_text(
+            mut cmds,
+            r.x + 52.0,
+            r.y + 6.0,
+            r.w - 62.0,
+            TextSpec { pt: 13.5, weight: .Semibold, color: tokens.incoming_text_primary },
+            "New message",
+        )
+        push_text(
+            mut cmds,
+            r.x + 52.0,
+            r.y + 24.0,
+            r.w - 62.0,
+            TextSpec { pt: 12.0, color: tokens.incoming_text_secondary },
+            "To: $to",
+        )
+    } else if ids.is_empty() {
+        push_text(
+            mut cmds,
+            panel.x + 16.0,
+            panel.y + 98.0,
+            panel.w - 32.0,
+            TextSpec { pt: 12.5, align: .Center, color: tokens.incoming_text_secondary },
+            if app.live_link.is_empty() { "No existing conversation matches" } else { "Enter a full phone number or email address" },
+        )
+    }
+    for i in 0..ids.len() {
+        let .Some(chat) = find_chat_view(app.chats, ids[i]) else { continue }
+        let r = new_chat_row_rect(panel, i + first)
+        push_chat_avatar(mut cmds, app, chat, Rect { x: r.x + 8.0, y: r.y + 6.0, w: 34.0, h: 34.0 })
+        let title = app.chat_title(chat)
+        let sub = if chat.is_group {
+            "${chat.participants.len()} people"
+        } else if chat.participants.is_empty() {
+            pretty_handle(chat.id)
+        } else {
+            pretty_handle(chat.participants[0])
+        }
+        let same = sub == title
+        push_text(
+            mut cmds,
+            r.x + 52.0,
+            if same { r.y + 14.0 } else { r.y + 6.0 },
+            r.w - 62.0,
+            TextSpec { pt: 13.5, weight: .Semibold, color: tokens.incoming_text_primary },
+            title,
+        )
+        if !same {
+            push_text(
+                mut cmds,
+                r.x + 52.0,
+                r.y + 24.0,
+                r.w - 62.0,
+                TextSpec { pt: 12.0, color: tokens.incoming_text_secondary },
+                sub,
+            )
+        }
+    }
+}

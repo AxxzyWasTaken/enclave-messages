@@ -1,0 +1,5 @@
+Package {
+    name: "enclave_ui_client"
+    entry: "enclave_ui.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio]
+}

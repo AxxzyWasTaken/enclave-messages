@@ -1,0 +1,1690 @@
+namespace enclave_ui
+
+// Comprehensive pure VM + native test suite for `enclave_ui_client` covering
+// all 16 macOS 27.2 Messages UI gaps, adversarial error paths, GPU display-list
+// serialization, and line-framed NDJSON v1 IPC round-trips.
+
+test "3-pane adaptive layout docks 340pt inspector at >= 1120pt and collapses to modal sheet below" {
+    let app = build_demo_app_state(DEMO_NOW_UNIX_S)
+    app.details_open = true
+
+    // Wide viewport >= 1120pt -> 3-pane docked Inspector (340pt)
+    app.resize_viewport(1280.0, 800.0)
+    let wide = app.current_layout()
+    assert wide.mode is .SplitWithInspector
+    assert wide.details_presentation is .DockedInspector
+    assert wide.sidebar_visible
+    assert wide.inspector_docked
+    assert !wide.modal_sheet_open
+    assert wide.inspector_rect.w == 340.0
+    assert wide.stage_rect.x > wide.sidebar_rect.max_x()
+    assert wide.stage_rect.max_x() < wide.inspector_rect.x
+    assert is_window_drag_backdrop(wide, wide.header_rect.x + 150.0, wide.header_rect.y + 20.0)
+
+    // Medium viewport 740..1120pt -> 2-pane + modal sheet fallback
+    app.resize_viewport(960.0, 720.0)
+    let mid = app.current_layout()
+    assert mid.mode is .SplitTwoPane
+    assert mid.details_presentation is .ModalSheet
+    assert !mid.inspector_docked
+    assert mid.modal_sheet_open
+    assert mid.modal_sheet_rect.w > 280.0
+
+    // Compact viewport < 740pt -> single pane + back chevron + modal sheet
+    app.resize_viewport(680.0, 720.0)
+    let compact = app.current_layout()
+    assert compact.mode is .CompactSingle
+    assert compact.show_compact_back_chevron
+    assert !compact.sidebar_visible
+    assert compact.modal_sheet_open
+
+    // Minimum window clamp (`680 x 520 pt`) and sidebar width clamp (`240..=380 pt`)
+    let (cw, ch) = clamp_window_dims(400.0, 300.0)
+    assert cw == 680.0 && ch == 520.0
+    app.set_sidebar_width(100.0)
+    assert app.requested_sidebar_w == 240.0
+    app.set_sidebar_width(900.0)
+    assert app.requested_sidebar_w == 380.0
+}
+
+test "macos 27.2 keyboard shortcuts cover navigation, sidebar, show-times, pin/mute/unread, tapback, inspector, up-edit, and layered escape" {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_demo_app_state(now)
+    app.details_open = false
+
+    // Ctrl+Alt+S toggles sidebar collapse at any width
+    let s1 = dispatch_shortcut(mut app, .Char('s'), KeyModifiers { ctrl: true, alt: true }, now)
+    assert s1 is .Handled { .. } && app.sidebar_collapsed
+    let s2 = dispatch_shortcut(mut app, .Char('s'), KeyModifiers { ctrl: true, alt: true }, now)
+    assert s2 is .Handled { .. } && !app.sidebar_collapsed
+
+    // Ctrl+Alt+T toggles Show Times 0 <-> 58pt
+    let t1 = dispatch_shortcut(mut app, .Char('t'), KeyModifiers { ctrl: true, alt: true }, now)
+    assert t1 is .Handled { .. } && app.show_times_pinned && app.timestamp_reveal_px == 58.0
+    let t2 = dispatch_shortcut(mut app, .Char('t'), KeyModifiers { ctrl: true, alt: true }, now)
+    assert t2 is .Handled { .. } && !app.show_times_pinned && app.timestamp_reveal_px == 0.0
+
+    // Ctrl+Shift+P unpins then re-pins selected chat
+    let p1 = dispatch_shortcut(mut app, .Char('p'), KeyModifiers { ctrl: true, shift: true }, now)
+    assert p1 is .Handled { .. } && !app.pinned_chat_ids.contains("chat-aurora-team")
+    let p2 = dispatch_shortcut(mut app, .Char('p'), KeyModifiers { ctrl: true, shift: true }, now)
+    assert p2 is .Handled { .. } && app.pinned_chat_ids.contains("chat-aurora-team")
+
+    // Ctrl+Shift+M toggles mute; Ctrl+Shift+U toggles read/unread bidirectionally
+    let m1 = dispatch_shortcut(mut app, .Char('m'), KeyModifiers { ctrl: true, shift: true }, now)
+    assert m1 is .Handled { .. } && app.chats[0].is_muted
+    let u1 = dispatch_shortcut(mut app, .Char('u'), KeyModifiers { ctrl: true, shift: true }, now)
+    assert u1 is .Handled { .. } && app.chats[0].unread_count == 0
+    let u2 = dispatch_shortcut(mut app, .Char('u'), KeyModifiers { ctrl: true, shift: true }, now)
+    assert u2 is .Handled { .. } && app.chats[0].unread_count == 1
+
+    // Ctrl+T opens Tapback picker; Ctrl+I opens Inspector
+    let tb = dispatch_shortcut(mut app, .Char('t'), KeyModifiers { ctrl: true }, now)
+    assert tb is .Handled { .. } && app.tapback_picker_guid is .Some(_)
+    let ins = dispatch_shortcut(mut app, .Char('i'), KeyModifiers { ctrl: true }, now)
+    assert ins is .Handled { .. } && app.details_open
+
+    // Up Arrow starts editing last sent message within 15-min window
+    let up_ok = dispatch_shortcut(mut app, .Up, KeyModifiers {}, now)
+    assert up_ok is .Handled { .. }
+    assert app.drafts.get_view("chat-aurora-team") is .Some(d) && d.editing_guid is .Some(_)
+
+    // Layered Escape dismisses Tapback -> Edit Banner (clearing edit text) -> Details Inspector
+    let e1 = dispatch_shortcut(mut app, .Escape, KeyModifiers {}, now)
+    assert e1 is .Handled { .. } && app.tapback_picker_guid is .None && app.details_open
+    let e2 = dispatch_shortcut(mut app, .Escape, KeyModifiers {}, now)
+    assert e2 is .Handled { .. } && app.details_open
+    let e3 = dispatch_shortcut(mut app, .Escape, KeyModifiers {}, now)
+    assert e3 is .Handled { .. } && !app.details_open
+
+    // Ctrl+Tab / Ctrl+Shift+Tab cycle chats cleanly; Ctrl+1..9 jumps directly
+    let cur = app.selected_chat_id.clone()
+    let n1 = dispatch_shortcut(mut app, .Tab, KeyModifiers { ctrl: true }, now)
+    assert n1 is .Handled { .. } && app.selected_chat_id != cur
+    let n2 = dispatch_shortcut(mut app, .Tab, KeyModifiers { ctrl: true, shift: true }, now)
+    assert n2 is .Handled { .. } && app.selected_chat_id == cur
+    let j2 = dispatch_shortcut(mut app, .Digit(2), KeyModifiers { ctrl: true }, now)
+    assert j2 is .Handled { .. } && app.selected_chat_id == .Some("chat-sam")
+    let j1 = dispatch_shortcut(mut app, .Digit(1), KeyModifiers { ctrl: true }, now)
+    assert j1 is .Handled { .. } && app.selected_chat_id == .Some("chat-aurora-team")
+
+    // Ctrl+B / Ctrl+Shift+I / Ctrl+U toggle rich text styles; Ctrl+, toggles settings
+    assert dispatch_shortcut(mut app, .Char('b'), KeyModifiers { ctrl: true }, now) is .Handled { .. }
+    assert dispatch_shortcut(mut app, .Char('i'), KeyModifiers { ctrl: true, shift: true }, now) is .Handled { .. }
+    assert dispatch_shortcut(mut app, .Char('u'), KeyModifiers { ctrl: true }, now) is .Handled { .. }
+    assert dispatch_shortcut(mut app, .Comma, KeyModifiers { ctrl: true }, now) is .Handled { .. } && app.settings_open
+    assert dispatch_shortcut(mut app, .Escape, KeyModifiers {}, now) is .Handled { .. } && !app.settings_open
+
+    // Up Arrow rejects editing after 15-min window expires
+    let expired = dispatch_shortcut(mut app, .Up, KeyModifiers {}, now + 3600)
+    assert expired is .Rejected { reason: .EditWindowExpired }
+}
+
+test "7-mode inbox screening, mark-as-known, swipe gestures, sidebar dividers, and 30-day recently deleted recovery/purge" {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_demo_app_state(now)
+
+    let counts = app.filter_counts(now)
+    assert counts.all == 3
+    assert counts.known_senders == 2
+    assert counts.unknown_senders == 1
+    assert counts.unread == 3
+    assert counts.drafts == 1
+    assert counts.spam == 1
+    assert counts.recently_deleted == 1
+
+    assert app.filtered_chat_ids(.UnknownSenders, now) == ["chat-unknown"]
+    assert app.filtered_chat_ids(.Drafts, now) == ["chat-sam"]
+    assert app.filtered_chat_ids(.Spam, now) == ["chat-spam"]
+    assert app.filtered_chat_ids(.RecentlyDeleted, now) == ["chat-deleted"]
+
+    // Sidebar row builder formats "Draft:" prefix and suppresses dividers around selected row
+    let rows = build_sidebar_rows(app, 12.0, 120.0, 276.0, now)
+    assert rows.len() == 3
+    assert rows[0].is_selected && !rows[0].show_bottom_divider
+    assert !rows[1].show_top_divider
+    assert rows[1].has_draft_prefix && rows[1].preview_line.starts_with("Draft: ")
+
+    // Horizontal trackpad swipe actions
+    assert classify_row_swipe(20.0) is .None
+    assert classify_row_swipe(60.0) is .ToggleUnread
+    assert classify_row_swipe(120.0) is .PinChat
+    assert classify_row_swipe(-60.0) is .ToggleMute
+    assert classify_row_swipe(-120.0) is .SoftDelete
+
+    // Mark as Known moves chat-unknown from UnknownSenders -> KnownSenders
+    app.mark_sender_known("chat-unknown")?
+    assert app.filtered_chat_ids(.UnknownSenders, now).is_empty()
+    assert app.filtered_chat_ids(.KnownSenders, now).len() == 3
+
+    // Recently Deleted 30-day recovery & expiry
+    assert recently_deleted_days_remaining(now - 86_400 * 3, now) == 27
+    let expired_res = try app.recover_deleted_chat("chat-deleted", now + 86_400 * 31)
+    assert expired_res is .Err(.RecentlyDeletedExpired)
+
+    app.soft_delete_chat("chat-sam", now)?
+    assert !app.pinned_chat_ids.contains("chat-sam")
+    assert app.filtered_chat_ids(.RecentlyDeleted, now).len() == 2
+    app.recover_deleted_chat("chat-sam", now + 86_400)?
+    assert app.filtered_chat_ids(.RecentlyDeleted, now).len() == 1
+
+    // Permanent delete purges chat and its messages
+    app.permanently_delete_chat("chat-deleted")?
+    assert app.filtered_chat_ids(.RecentlyDeleted, now).is_empty()
+}
+
+test "3x3 pinned grid enforces 9-pin limit, hit-tests Drag here to pin drop target, and supports unified search and To bar" {
+    let app = build_demo_app_state(DEMO_NOW_UNIX_S)
+    app.dragging_unpinned_chat_id = .Some("chat-unknown")
+
+    let grid = compute_pinned_grid_layout(app.pinned_chat_ids.len(), 16.0, 60.0, 268.0, true)
+    assert grid.columns == 3
+    assert grid.rows == 1
+    assert grid.drop_zone_visible
+    assert grid.hit_test_drop_zone(grid.drop_zone_rect.x + 20.0, grid.drop_zone_rect.y + 10.0)
+    assert !grid.hit_test_drop_zone(0.0, 0.0)
+
+    let pinned = app.complete_drag_to_pin(grid, grid.drop_zone_rect.x + 20.0, grid.drop_zone_rect.y + 10.0)?
+    assert pinned
+    assert app.pinned_chat_ids.len() == 3
+    assert app.pinned_chat_ids[2] == "chat-unknown"
+
+    // Reorder pin 2 -> 0
+    app.reorder_pin(2, 0)?
+    assert app.pinned_chat_ids[0] == "chat-unknown"
+
+    // Enforce hard 9-pin limit
+    for i in 0..7 {
+        let cid = "extra-$i"
+        app.chats.push(ChatSummary { id: cid.clone(), display_title: cid.clone(), participants: [cid.clone()] })
+        if i < 6 {
+            app.pin_chat(cid)?
+        } else {
+            let overflow = try app.pin_chat(cid)
+            assert overflow is .Err(.PinLimitReached)
+        }
+    }
+    assert app.pinned_chat_ids.len() == 9
+
+    // Drop zone hides once 9 pins are full
+    let full_grid = compute_pinned_grid_layout(9, 16.0, 60.0, 268.0, true)
+    assert !full_grid.drop_zone_visible
+
+    // Unified Search across Conversations, Messages, Photos, Links, Documents
+    let link_hits = search_unified(app, "aurorasilicon")
+    assert link_hits.len() == 1 && link_hits[0].kind is .Link
+    let doc_hits = search_unified(app, "ui_spec")
+    assert doc_hits.len() == 1 && doc_hits[0].kind is .Document
+    let photo_hits = search_unified(app, "tahoe_frame")
+    assert photo_hits.len() == 3 && photo_hits[0].kind is .Photo
+
+    // New Message "To:" bar backspace-to-select-then-delete
+    app.new_chat.add_token("+15550101234", "Sam", .ReachableRcs)
+    assert app.new_chat.tokens.len() == 1
+    assert !app.new_chat.backspace_empty_query()
+    assert app.new_chat.tokens[0].selected
+    assert app.new_chat.backspace_empty_query()
+    assert app.new_chat.tokens.is_empty()
+}
+
+test "7-tab details inspector covers backgrounds, photos/links/docs/locations/wallet, read receipts, key verification, and show-in-conversation" {
+    let app = build_demo_app_state(DEMO_NOW_UNIX_S)
+
+    // Per-chat Send Read Receipts override wins over global setting
+    assert app.effective_read_receipts("chat-aurora-team")
+    app.set_read_receipts_override("chat-aurora-team", .Some(false))?
+    assert !app.effective_read_receipts("chat-aurora-team")
+
+    // Backgrounds tab: all 8 presets supported
+    app.set_conversation_background("chat-aurora-team", .Glitter)?
+    let bg_grad = background_gradient(.Glitter, true, .TahoeGlass)
+    assert bg_grad.top.to_rgba8() != bg_grad.bottom.to_rgba8()
+    assert ConversationBackground.Playground.label() == "Playground"
+
+    // Contact Key Verification: mismatch sets Issue, valid code verifies devices
+    let bad_kt = try app.verify_contact_key_code("chat-aurora-team", "WRONG-CODE")
+    assert bad_kt is .Err(.VerificationCodeMismatch)
+    app.verify_contact_key_code("chat-aurora-team", "APKT-9421-8831")?
+
+    // Photos tab sub-filters: All(3), Photos(2), Screenshots(1), Videos(0)
+    app.active_details_tab = .Photos
+    app.details_photos_filter = .All
+    let v_all = build_details_inspector(app, "chat-aurora-team")?
+    assert v_all.gallery_items.len() == 3
+    assert v_all.key_verification is .Verified
+    assert v_all.can_leave_group
+    assert v_all.quick_actions.len() == 4
+
+    app.details_photos_filter = .Screenshots
+    assert build_details_inspector(app, "chat-aurora-team")?.gallery_items.len() == 1
+    app.details_photos_filter = .Videos
+    assert build_details_inspector(app, "chat-aurora-team")?.gallery_items.is_empty()
+
+    // Links tab with Grid/List toggle
+    app.active_details_tab = .Links
+    app.details_links_mode = .List
+    let v_links = build_details_inspector(app, "chat-aurora-team")?
+    assert v_links.link_items.len() == 1
+    assert v_links.links_view_mode is .List
+
+    // Documents (All/Collaborations/Files), Locations, Wallet
+    app.active_details_tab = .Documents
+    app.details_docs_filter = .All
+    assert build_details_inspector(app, "chat-aurora-team")?.gallery_items.len() == 2
+    app.details_docs_filter = .Collaborations
+    assert build_details_inspector(app, "chat-aurora-team")?.gallery_items.len() == 1
+    app.details_docs_filter = .Files
+    assert build_details_inspector(app, "chat-aurora-team")?.gallery_items.len() == 1
+    app.active_details_tab = .Locations
+    assert build_details_inspector(app, "chat-aurora-team")?.gallery_items.len() == 1
+    app.active_details_tab = .Wallet
+    assert build_details_inspector(app, "chat-aurora-team")?.gallery_items.len() == 1
+
+    // Show in Conversation jumps to message GUID
+    app.show_in_conversation("chat-aurora-team", "msg-01")?
+    assert app.jumped_to_guid == .Some("msg-01")
+    assert app.selected_message_guid == .Some("msg-01")
+
+    // Leave Conversation allowed on 4-person group, rejected on 1:1 chat
+    assert (try app.leave_group_conversation("chat-sam")) is .Err(.NotGroupLeaveEligible)
+    app.leave_group_conversation("chat-aurora-team")?
+}
+
+test "transcript clustering, ServiceTransition, Show Times, Photo Stack/Grid, Audio, Polls, Thread Focus, Send Later, and edit/unsend timers" {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_demo_app_state(now)
+
+    // Clustering emits ServiceTransition on iMessage -> RCS -> iMessage
+    let rows = build_timeline_rows_for_chat(app, "chat-aurora-team", now)
+    let transition_count: u64 = 0
+    let scheduled_count: u64 = 0
+    let msg1_replies: u64 = 0
+    for r in rows {
+        match r {
+            .ServiceTransition { .. } => { transition_count += 1 }
+            .ScheduledBubble { .. } => { scheduled_count += 1 }
+            .Message { guid, reply_count, .. } => {
+                if guid == "msg-01" { msg1_replies = reply_count }
+            }
+            _ => {}
+        }
+    }
+    assert transition_count == 2
+    assert scheduled_count == 1
+    assert msg1_replies == 2
+
+    // Virtualized O(log N) height index
+    let h_idx = TimelineHeightIndex.from_rows(rows)
+    assert h_idx.total_height > 200.0
+    let vis = h_idx.visible_range(0.0, 200.0, 1)
+    assert vis.start == 0 && vis.end > 0 && vis.end <= rows.len()
+
+    // Show Times right-margin reveal animates smoothly across 0..=58pt
+    app.show_times_pinned = true
+    let mid_px = app.step_timestamp_reveal(45)
+    assert mid_px > 0.0 && mid_px <= 58.0
+    let end_px = app.step_timestamp_reveal(200)
+    assert end_px == 58.0
+
+    // Photo Stack (3 photos) vs Collage Grid (4+ photos)
+    let stack = compute_photo_group_layout(app.messages[0].attachments, 0.0, 0.0, 0)
+    assert stack is .Some(sg) && sg.kind is .Stack && sg.tiles.len() == 3 && sg.tiles[1].rotation_deg != 0.0
+    assert app.cycle_photo_stack("msg-01")? == 1
+
+    let four_photos: Vec<AttachmentSummary> = [
+        AttachmentSummary { guid: "g1", filename: "1.jpg", kind: .Photo, size_bytes: 100 },
+        AttachmentSummary { guid: "g2", filename: "2.jpg", kind: .Photo, size_bytes: 100 },
+        AttachmentSummary { guid: "g3", filename: "3.jpg", kind: .Photo, size_bytes: 100 },
+        AttachmentSummary { guid: "g4", filename: "4.jpg", kind: .Photo, size_bytes: 100 },
+    ]
+    let grid = compute_photo_group_layout(four_photos, 0.0, 0.0, 0)
+    assert grid is .Some(gg) && gg.kind is .Grid && gg.gutter_pt == 2.0 && gg.tiles.len() == 4
+
+    // Audio controls: speed cycle 1x -> 1.25x -> 1.5x -> 2x -> 1x, Keep, collapsible transcript
+    assert app.cycle_audio_speed("msg-02")? is .X125
+    assert app.cycle_audio_speed("msg-02")? is .X15
+    assert app.cycle_audio_speed("msg-02")? is .X2
+    assert app.cycle_audio_speed("msg-02")? is .X1
+    app.keep_audio_message("msg-02")?
+    assert app.toggle_audio_transcript("msg-02")?
+
+    // Native Polls: create, reject <2 options, add choice, vote & proportional vote bars
+    assert (try app.create_poll_message(NewPollSpec {
+        guid: "bad"
+        chat_id: "chat-aurora-team"
+        sender: "me"
+        poll_id: "p0"
+        question: "Only one?"
+        option_labels: ["A"]
+    }, now)) is .Err(.PollTooFewOptions)
+    app.create_poll_message(NewPollSpec {
+        guid: "msg-poll-new"
+        chat_id: "chat-aurora-team"
+        sender: "me"
+        poll_id: "poll-99"
+        question: "Release day?"
+        option_labels: ["Thu", "Fri"]
+    }, now)?
+    app.add_poll_choice("msg-poll-new", "opt_3", "Mon")?
+    assert app.vote_poll_option("msg-poll-new", "opt_1")? == 1
+    let poll_opt = app.messages[app.messages.len() - 1].poll.clone()
+    let .Some(pc) = poll_opt else { fail UiError.MessageNotFound }
+    let pl = compute_poll_bar_layout(pc, 0.0, 0.0, 300.0)
+    assert pl.total_votes == 1 && pl.bars[0].pct == 100 && pl.bars[1].pct == 0
+
+    // Isolated Thread Focus overlay for "2 Replies"
+    let tf = build_thread_focus(app, "msg-01")?
+    assert tf.reply_guids.len() == 2 && tf.spine_curves.len() == 2
+
+    // Send Later actions: reject < 60s lead, Edit Time, Send Now, composer chip & +45deg menu
+    let too_soon = try app.schedule_send_later("s-bad", "chat-aurora-team", "me", .IMessage, "hi", now + 10, now)
+    assert too_soon is .Err(.InvalidScheduleTime)
+    app.apply_scheduled_action("msg-sched-01", .EditTime { new_send_at_unix_s: now + 9000 }, now)?
+    app.apply_scheduled_action("msg-sched-01", .SendNow, now)?
+    assert app.messages[5].send_later is .None && app.messages[5].delivery is .Sending
+
+    app.selected_chat_id = .Some("chat-sam")
+    app.send_menu_open = true
+    let cv = build_composer_view(app, now)
+    assert cv.plus_rotation_deg == 45.0
+    assert cv.send_menu_items.len() == 9
+    assert cv.send_button_green
+    assert cv.send_later_chip_label is .Some(_)
+
+    // 15-min / 5-edit cap and 2-min unsend dissolve timers
+    for k in 0..5 {
+        app.edit_message("msg-03", "Edit #$k", now)?
+    }
+    let sixth = try app.edit_message("msg-03", "Edit #6", now)
+    assert sixth is .Err(.EditLimitReached)
+
+    let late_unsend = try app.unsend_message("msg-03", now + 200)
+    assert late_unsend is .Err(.UnsendWindowExpired)
+    app.unsend_message("msg-03", now)?
+    assert app.step_unsend_dissolves(50) == 1
+    assert app.step_unsend_dissolves(50) == 0
+    assert app.messages[2].unsend_state is .Unsent
+}
+
+test "gpu render-scene emitter emits glass passes in TahoeGlass, zero glass passes in NativeFlat, and round-trips JSON and binary" {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_demo_app_state(now)
+    app.timestamp_reveal_px = 58.0
+    app.tapback_picker_guid = .Some("msg-01")
+
+    // Tahoe Liquid Glass mode
+    let glass_scene = build_render_scene(app, now)
+    assert glass_scene.schema_version == 1
+    assert glass_scene.glass_pass_count >= 5
+    let json_glass = encode_scene_json(glass_scene)
+    let cur_glass = std.json.Cursor.new(json_glass)
+    assert cur_glass.field("schema_version")?.as_u64()? == 1
+    assert cur_glass.field("style")?.as_str()? == "tahoe_glass"
+    assert cur_glass.field("glass_pass_count")?.as_u64()? == glass_scene.glass_pass_count.to_u64()
+
+    let bin_glass = encode_scene_binary(glass_scene)
+    let hdr_glass = decode_scene_binary_header(bin_glass)?
+    assert hdr_glass.version == 1
+    assert hdr_glass.glass_pass_count == glass_scene.glass_pass_count
+    assert hdr_glass.command_count == glass_scene.commands.len().to_u32()
+
+    // Native Flat Breeze mode -> STRICTLY ZERO glass passes!
+    app.visual_style = .NativeFlat
+    let flat_scene = build_render_scene(app, now)
+    assert flat_scene.glass_pass_count == 0
+    for cmd in flat_scene.commands {
+        assert !(cmd is .GlassPanel { .. })
+    }
+    let json_flat = encode_scene_json(flat_scene)
+    let cur_flat = std.json.Cursor.new(json_flat)
+    assert cur_flat.field("style")?.as_str()? == "native_flat"
+    assert cur_flat.field("glass_pass_count")?.as_u64()? == 0
+
+    let bin_flat = encode_scene_binary(flat_scene)
+    let hdr_flat = decode_scene_binary_header(bin_flat)?
+    assert hdr_flat.glass_pass_count == 0
+
+    // TUI preview contains core 3-pane markers
+    let tui = render_tui_preview(app, now)
+    assert tui.contains("Native Flat (Breeze)") && tui.contains("Glass passes: 0")
+
+    // Adversarial: truncated or bad magic binary display list fails closed
+    assert (try decode_scene_binary_header([1u8, 2u8])) is .Err(.TruncatedHeader)
+    let bad_hdr: Vec<u8> = Vec.filled(24, 0u8)
+    assert (try decode_scene_binary_header(bad_hdr)) is .Err(.InvalidMagic)
+}
+
+test "ipc client NDJSON v1 contract round-trips over Memory transport, splits streamed lines, and fails closed on bad frames" {
+    let app = build_demo_app_state(DEMO_NOW_UNIX_S)
+    let bus = MemoryIpcBus.new()
+    bus.push_incoming("{\"v\":1,\"kind\":\"engine_ready\",\"self_handle\":\"me@example.com\",\"pq3_active\":true,\"sep_baa_active\":true,\"sms_relay_available\":true}\n")
+    bus.push_incoming("{\"v\":1,\"kind\":\"incoming_message\",\"guid\":\"wire-99\",\"chat_id\":\"chat-aurora-team\",\"sender\":\"carol@example.com\",\"is_from_me\":false,\"service\":\"rcs\",\"encryption\":\"unencrypted_sms\",\"signature_verified\":true,\"replay_sender_key\":\"rcs:carol@example.com\",\"replay_counter\":1,\"timestamp_ns\":1798574500000000000,\"text\":\"RCS hello over IPC\"}\n")
+    bus.push_incoming("{\"v\":1,\"kind\":\"key_verification_updated\",\"handle_uri\":\"+15550101234\",\"state\":\"verified\",\"fingerprint_prefix\":\"KT-1234\"}\n")
+
+    let sess = IpcSession.new()
+    let id1 = sess.alloc_id()
+    let id2 = sess.alloc_id()
+    bus.send_command(.SendMessage {
+        request_id: id1
+        chat_id: "chat-aurora-team"
+        client_temp_guid: "tmp-1"
+        service: .IMessage
+        text: "Hello \"Tahoe\"!\nLine 2"
+        reply_to_guid: .Some("msg-01")
+    })?
+    bus.send_command(.ScheduleSendLater {
+        request_id: id2
+        chat_id: "chat-aurora-team"
+        client_temp_guid: "tmp-sched"
+        service: .IMessage
+        text: "Morning update"
+        send_at_unix_s: DEMO_NOW_UNIX_S + 3600
+    })?
+
+    while bus.poll_event()? is .Some(ev) {
+        apply_ipc_event(mut sess, mut app, ev)
+    }
+
+    assert sess.engine_ready && sess.pq3_active && sess.sep_baa_active
+    assert app.messages[app.messages.len() - 1].guid == "wire-99"
+    assert app.chats[1].key_verification is .Verified
+
+    assert bus.outgoing_frames.len() == 2
+    let fcur = std.json.Cursor.new(bus.outgoing_frames[0])
+    assert fcur.field("v")?.as_u64()? == 1
+    assert fcur.field("kind")?.as_str()? == "send_message"
+    assert fcur.field("reply_to_guid")?.as_str()? == "msg-01"
+
+    // Streaming NDJSON line splitter handles partial + multi-line socket reads
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("{\"v\":1,\"id\":1,\"kind\":\"response\",\"ok\":true}\n{\"v\":1,\"id\":2,")
+    let line1 = extract_next_line(mut rx)?
+    assert line1 is .Some(l1) && (decode_ipc_event(l1)? is .WorkerResponse { request_id: 1, ok: true })
+    assert extract_next_line(mut rx)? is .None
+    rx.push_str("\"kind\":\"response\",\"ok\":false}\n")
+    let line2 = extract_next_line(mut rx)?
+    assert line2 is .Some(l2) && (decode_ipc_event(l2)? is .WorkerResponse { request_id: 2, ok: false })
+
+    // enclave-imagent client RPC ("op": ...) encode & fail-closed reply decode
+    let rpc_frame = encode_daemon_rpc(.SendMessage {
+        guid: "msg-rpc-1"
+        chat_id: "chat-aurora-team"
+        service: .IMessage
+        text: "Hello daemon"
+        reply_to_guid: .Some("msg-01")
+    })?
+    let rpc_cur = std.json.Cursor.new(rpc_frame)
+    assert rpc_cur.field("op")?.as_str()? == "send_message"
+    assert rpc_cur.field("chat_id")?.as_str()? == "chat-aurora-team"
+    let rpc_rep = decode_daemon_rpc_reply("{\"v\":1,\"ok\":true,\"op\":\"send_message\",\"detail\":\"queued=true\"}")?
+    assert rpc_rep.ok && rpc_rep.op == "send_message" && rpc_rep.detail == "queued=true"
+    assert (try decode_daemon_rpc_reply("{\"v\":2,\"ok\":true,\"op\":\"ping\"}")) is .Err(.UnsupportedVersion)
+
+    // Adversarial fail-closed decoding checks
+    assert (try decode_ipc_event("")) is .Err(.EmptyFrame)
+    assert (try decode_ipc_event("{\"v\":2,\"kind\":\"engine_ready\"}")) is .Err(.UnsupportedVersion)
+    assert (try decode_ipc_event("{\"v\":1,\"kind\":\"bogus_event\"}")) is .Err(.UnknownKind)
+    assert (try decode_ipc_event("{\"v\":1,\"kind\":\"engine_ready\"}")) is .Err(.MissingField)
+}
+
+test "ipc interop: saved receipt, sms reachability, mark_sender_known op, and snapshot hydration to ENCL binary" {
+    let app = build_demo_app_state(DEMO_NOW_UNIX_S)
+    let sess = IpcSession.new()
+
+    // 1. `"status": "saved"` on delivery_updated transitions to `.Saved` and keeps audio.
+    let saved_ev = decode_ipc_event("{\"v\":1,\"kind\":\"delivery_updated\",\"chat_id\":\"chat-aurora-team\",\"guid\":\"msg-02\",\"status\":\"saved\",\"timestamp_ns\":1798574600000000000}\n")?
+    apply_ipc_event(mut sess, mut app, saved_ev)
+    assert app.messages[1].delivery == .Saved
+    assert app.messages[1].audio is .Some(AudioMessageMeta { kept: true, .. })
+
+    // 2. Reachability `"sms"` (matching rust-crypto-bridge) parses cleanly to `.SmsOnly`.
+    let sms_ev = decode_ipc_event("{\"v\":1,\"id\":9,\"kind\":\"reachability_result\",\"handle_uri\":\"+15550199\",\"reachability\":\"sms\"}\n")?
+    assert sms_ev is .ReachabilityResult { reachability: .SmsOnly, .. }
+
+    // 3. `MarkKnown` encodes `"op": "mark_sender_known"` matching `enclave-imagent`.
+    let mk_frame = encode_daemon_rpc(.MarkKnown { chat_id: "chat-unknown" })?
+    let mk_cur = std.json.Cursor.new(mk_frame)
+    assert mk_cur.field("op")?.as_str()? == "mark_sender_known"
+
+    // 4. Snapshot JSON from `enclave-imagent` hydrates `UiAppState` and emits valid ENCL binary + JSON.
+    let snap = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"self_handle\":\"tel:+15550100000\",\"sms_relay_available\":true,\"pinned_chat_ids\":[\"chat-live\"],\"chats\":[{\"id\":\"chat-live\",\"display_title\":\"Live Peer\",\"participants\":[\"tel:+15550109999\"],\"is_group\":false,\"service\":\"imessage\",\"encryption\":\"pq3_tetra\",\"key_verification\":\"verified\",\"last_message_ns\":1798574400000000000,\"unread_count\":0,\"is_muted\":false,\"is_known_sender\":true,\"is_spam\":false,\"focus_silenced\":true,\"focus_mode_id\":\"com.apple.donotdisturb.mode.default\"}],\"messages\":[{\"guid\":\"wire-live-1\",\"chat_id\":\"chat-live\",\"sender\":\"tel:+15550100000\",\"is_from_me\":true,\"service\":\"imessage\",\"text\":\"Live E2E Message\",\"timestamp_ns\":1798574400000000000,\"delivery\":\"saved\",\"send_later_at_unix_s\":0,\"is_edited\":false,\"is_unsent\":false,\"audio_kept\":true,\"reply_to_guid\":\"\",\"reactions\":[{\"sender\":\"tel:+15550100000\",\"is_from_me\":true,\"tag\":\"sticker:stk-1\"}]}]}"
+    let hydrated = hydrate_app_from_snapshot(snap, .Some("chat-live"))?
+    assert hydrated.chats.len() == 1
+    assert hydrated.chats[0].focus_silenced
+    assert hydrated.chats[0].focus_mode_id == .Some("com.apple.donotdisturb.mode.default")
+    assert hydrated.chats[0].key_verification == .Verified
+    assert hydrated.messages.len() == 1
+    assert hydrated.messages[0].delivery == .Saved
+    assert hydrated.messages[0].reactions[0].reaction == .Sticker("stk-1")
+
+    let scene = build_render_scene(hydrated, DEMO_NOW_UNIX_S)
+    let json_out = encode_scene_json(scene)
+    assert json_out.contains("Live E2E Message")
+    let bin_out = encode_scene_binary(scene)
+    let hdr = decode_scene_binary_header(bin_out)?
+    assert hdr.version == 1
+    assert hdr.glass_pass_count == scene.glass_pass_count
+    assert hdr.command_count == scene.commands.len().to_u32()
+}
+
+test "round-2 H-3/H-15/M-17/M-20: strict incoming_wire auth, fail-closed snapshot defaults, preserved fields, and scene text sanitization" {
+    // H-3: incoming_wire rejects unverified signature, missing signature_verified, invalid encryption, and malformed inner payload
+    let unverified = "{\"v\":1,\"kind\":\"incoming_wire\",\"guid\":\"w1\",\"chat_id\":\"c1\",\"sender\":\"alice@example.com\",\"is_from_me\":false,\"service\":\"imessage\",\"encryption\":\"pq3\",\"signature_verified\":false,\"replay_sender_key\":\"imsg:alice\",\"replay_counter\":1,\"timestamp_ns\":100,\"payload_json\":\"{\\\"v\\\":1,\\\"kind\\\":\\\"text\\\",\\\"body\\\":{\\\"text\\\":\\\"forged\\\"}}\"}"
+    assert (try decode_ipc_event(unverified)) is .Err(.InvalidFieldValue)
+
+    let missing_sig = "{\"v\":1,\"kind\":\"incoming_wire\",\"guid\":\"w1\",\"chat_id\":\"c1\",\"sender\":\"alice@example.com\",\"is_from_me\":false,\"service\":\"imessage\",\"encryption\":\"pq3\",\"replay_sender_key\":\"imsg:alice\",\"replay_counter\":1,\"timestamp_ns\":100,\"payload_json\":\"{\\\"v\\\":1,\\\"kind\\\":\\\"text\\\",\\\"body\\\":{\\\"text\\\":\\\"forged\\\"}}\"}"
+    assert (try decode_ipc_event(missing_sig)) is .Err(.MissingField)
+
+    let bad_enc = "{\"v\":1,\"kind\":\"incoming_wire\",\"guid\":\"w1\",\"chat_id\":\"c1\",\"sender\":\"alice@example.com\",\"is_from_me\":false,\"service\":\"imessage\",\"encryption\":\"bogus\",\"signature_verified\":true,\"replay_sender_key\":\"imsg:alice\",\"replay_counter\":1,\"timestamp_ns\":100,\"payload_json\":\"{\\\"v\\\":1,\\\"kind\\\":\\\"text\\\",\\\"body\\\":{\\\"text\\\":\\\"hi\\\"}}\"}"
+    assert (try decode_ipc_event(bad_enc)) is .Err(.InvalidFieldValue)
+
+    let downgraded_imsg = "{\"v\":1,\"kind\":\"incoming_wire\",\"guid\":\"w1\",\"chat_id\":\"c1\",\"sender\":\"alice@example.com\",\"is_from_me\":false,\"service\":\"imessage\",\"encryption\":\"unencrypted_sms\",\"signature_verified\":true,\"replay_sender_key\":\"imsg:alice\",\"replay_counter\":1,\"timestamp_ns\":100,\"payload_json\":\"{\\\"v\\\":1,\\\"kind\\\":\\\"text\\\",\\\"body\\\":{\\\"text\\\":\\\"hi\\\"}}\"}"
+    assert (try decode_ipc_event(downgraded_imsg)) is .Err(.InvalidFieldValue)
+
+    let zero_replay = "{\"v\":1,\"kind\":\"incoming_wire\",\"guid\":\"w1\",\"chat_id\":\"c1\",\"sender\":\"alice@example.com\",\"is_from_me\":false,\"service\":\"imessage\",\"encryption\":\"pq3\",\"signature_verified\":true,\"replay_sender_key\":\"imsg:alice\",\"replay_counter\":0,\"timestamp_ns\":100,\"payload_json\":\"{\\\"v\\\":1,\\\"kind\\\":\\\"text\\\",\\\"body\\\":{\\\"text\\\":\\\"hi\\\"}}\"}"
+    assert (try decode_ipc_event(zero_replay)) is .Err(.InvalidFieldValue)
+
+    let unverified_msg = "{\"v\":1,\"kind\":\"incoming_message\",\"guid\":\"m1\",\"chat_id\":\"c1\",\"sender\":\"alice@example.com\",\"is_from_me\":false,\"service\":\"imessage\",\"encryption\":\"pq3\",\"signature_verified\":false,\"replay_sender_key\":\"imsg:alice\",\"replay_counter\":1,\"timestamp_ns\":100,\"text\":\"forged\"}"
+    assert (try decode_ipc_event(unverified_msg)) is .Err(.InvalidFieldValue)
+
+    let bad_err_ok = "{\"v\":1,\"kind\":\"error\",\"ok\":true,\"code\":\"bad\",\"message\":\"contradictory\"}"
+    assert (try decode_ipc_event(bad_err_ok)) is .Err(.InvalidFieldValue)
+
+    let bad_inner = "{\"v\":1,\"kind\":\"incoming_wire\",\"guid\":\"w1\",\"chat_id\":\"c1\",\"sender\":\"alice@example.com\",\"is_from_me\":false,\"service\":\"imessage\",\"encryption\":\"pq3\",\"signature_verified\":true,\"replay_sender_key\":\"imsg:alice\",\"replay_counter\":1,\"timestamp_ns\":100,\"payload_json\":\"{\\\"v\\\":2,\\\"kind\\\":\\\"text\\\",\\\"body\\\":{\\\"text\\\":\\\"hi\\\"}}\"}"
+    assert (try decode_ipc_event(bad_inner)) is .Err(.UnsupportedVersion)
+
+    let good_wire = "{\"v\":1,\"kind\":\"incoming_wire\",\"guid\":\"w-ok\",\"chat_id\":\"c1\",\"sender\":\"alice@example.com\",\"is_from_me\":false,\"service\":\"imessage\",\"encryption\":\"pq3\",\"signature_verified\":true,\"replay_sender_key\":\"imsg:alice\",\"replay_counter\":1,\"timestamp_ns\":100,\"payload_json\":\"{\\\"v\\\":1,\\\"kind\\\":\\\"text\\\",\\\"body\\\":{\\\"text\\\":\\\"Verified PQ3\\\"}}\"}"
+    let ok_ev = decode_ipc_event(good_wire)?
+    assert ok_ev is .IncomingMessage { guid: "w-ok", text: "Verified PQ3", .. }
+
+    // H-15: fail-closed struct defaults, op=="get_snapshot", duplicate chat/msg ID rejection,
+    // unsent edit scrubbing, and server last_preview preservation.
+    let def_chat = ChatSummary { id: "d1", display_title: "D", participants: [] }
+    assert !def_chat.is_known_sender && def_chat.encryption == .Unknown && !def_chat.shared_with_you
+    let def_msg = MessageItem { guid: "dm1", chat_id: "d1", sender: "a", is_from_me: false, service: .IMessage, text: .None, timestamp_ns: 1 }
+    assert def_msg.delivery == .Sending
+
+    let wrong_op = "{\"v\":1,\"ok\":true,\"op\":\"ping\",\"chats\":[],\"messages\":[]}"
+    assert (try hydrate_app_from_snapshot(wrong_op, .None)) is .Err(.InvalidFieldValue)
+
+    let dup_chat = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"chats\":[{\"id\":\"c1\",\"service\":\"imessage\"},{\"id\":\"c1\",\"service\":\"imessage\"}],\"messages\":[]}"
+    assert (try hydrate_app_from_snapshot(dup_chat, .None)) is .Err(.InvalidFieldValue)
+
+    let dup_msg = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"chats\":[{\"id\":\"c1\",\"service\":\"imessage\"}],\"messages\":[{\"guid\":\"m1\",\"chat_id\":\"c1\",\"service\":\"imessage\",\"delivery\":\"sent\"},{\"guid\":\"m1\",\"chat_id\":\"c1\",\"service\":\"imessage\",\"delivery\":\"sent\"}]}"
+    assert (try hydrate_app_from_snapshot(dup_msg, .None)) is .Err(.InvalidFieldValue)
+
+    let unsent_edited = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"chats\":[{\"id\":\"c1\",\"service\":\"imessage\",\"last_preview\":\"Keep Me\",\"last_message_ns\":200}],\"messages\":[{\"guid\":\"m-un\",\"chat_id\":\"c1\",\"service\":\"imessage\",\"text\":\"LEAKED\",\"timestamp_ns\":100,\"delivery\":\"sent\",\"is_edited\":true,\"is_unsent\":true}]}"
+    let h_un = hydrate_app_from_snapshot(unsent_edited, .Some("c1"))?
+    assert h_un.messages[0].text is .None
+    assert h_un.messages[0].edits.is_empty()
+    assert h_un.chats[0].last_preview == "Keep Me"
+
+    // H-15: hydrate_app_from_snapshot defaults omitted is_known_sender -> false and encryption -> Unknown
+    let minimal_snap = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"self_handle\":\"me@example.com\",\"chats\":[{\"id\":\"c-min\",\"display_title\":\"Min\",\"participants\":[\"p@example.com\"],\"service\":\"imessage\",\"key_verification\":\"verified\",\"key_verification_code\":\"APKT-1111-2222\",\"last_preview\":\"Server Preview\",\"last_message_ns\":500}],\"messages\":[{\"guid\":\"m-fail\",\"chat_id\":\"c-min\",\"sender\":\"me@example.com\",\"is_from_me\":true,\"service\":\"imessage\",\"text\":\"Failed msg\",\"timestamp_ns\":100,\"delivery\":\"failed\",\"failed_reason\":\"APNs unavailable\"}]}"
+    let hmin = hydrate_app_from_snapshot(minimal_snap, .Some("c-min"))?
+    assert !hmin.chats[0].is_known_sender
+    assert hmin.chats[0].encryption == .Unknown
+    assert hmin.chats[0].key_verification_code == "APKT-1111-2222"
+    assert hmin.chats[0].last_preview == "Server Preview"
+    assert hmin.messages[0].failed_reason == .Some("APNs unavailable")
+
+    // M-17: scene renders key_verification_code in Inspector (docked & modal sheet) and failed_reason on failed message
+    hmin.details_open = true
+    let min_scene = build_render_scene(hmin, DEMO_NOW_UNIX_S)
+    let min_json = encode_scene_json(min_scene)
+    assert min_json.contains("APKT-1111-2222")
+    assert min_json.contains("APNs unavailable")
+    hmin.resize_viewport(960.0, 720.0)
+    let modal_scene = build_render_scene(hmin, DEMO_NOW_UNIX_S)
+    assert encode_scene_json(modal_scene).contains("APKT-1111-2222")
+    hmin.resize_viewport(1280.0, 800.0)
+
+    // M-17: KeyVerificationUpdated clears stale key_verification_code when state != Verified
+    let sess = IpcSession.new()
+    let kv_issue = decode_ipc_event("{\"v\":1,\"kind\":\"key_verification_updated\",\"handle_uri\":\"p@example.com\",\"state\":\"issue\",\"fingerprint_prefix\":\"STALE-CODE\"}")?
+    apply_ipc_event(mut sess, mut hmin, kv_issue)
+    assert hmin.chats[0].key_verification == .Issue
+    assert hmin.chats[0].key_verification_code.is_empty()
+
+    // H-15: invalid enum tags & trailing JSON fail closed
+    let bad_svc = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"chats\":[{\"id\":\"c1\",\"service\":\"telegram\"}],\"messages\":[]}"
+    assert (try hydrate_app_from_snapshot(bad_svc, .None)) is .Err(.InvalidFieldValue)
+    let bad_del = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"chats\":[],\"messages\":[{\"guid\":\"m1\",\"chat_id\":\"c1\",\"service\":\"imessage\",\"delivery\":\"teleported\"}]}"
+    assert (try hydrate_app_from_snapshot(bad_del, .None)) is .Err(.InvalidFieldValue)
+    let bad_rx = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"chats\":[],\"messages\":[{\"guid\":\"m1\",\"chat_id\":\"c1\",\"service\":\"imessage\",\"delivery\":\"sent\",\"reactions\":[{\"sender\":\"a\",\"is_from_me\":false,\"tag\":\"classic:bogus\"}]}]}"
+    assert (try hydrate_app_from_snapshot(bad_rx, .None)) is .Err(.InvalidFieldValue)
+    let trailing = "$minimal_snap trailing"
+    assert (try hydrate_app_from_snapshot(trailing, .None)) is .Err(.InvalidJson)
+
+    // M-18/M-19: extract_next_line clears buffer on invalid UTF-8 and oversized frame
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    bad_utf8.push_byte('\n')
+    assert (try extract_next_line(mut bad_utf8)) is .Err(.InvalidJson)
+    assert bad_utf8.is_empty()
+
+    // M-20 & NEW-E: sanitize_scene_text strips ANSI/C0/C1/DEL/BiDi/U+2028/U+2029/ZWSP/BOM and normalizes \n/\t
+    let dirty_bytes = std.bytes.Bytes.new()
+    dirty_bytes.push_str("Hi")
+    dirty_bytes.push_byte(0x1Bu8)
+    dirty_bytes.push_str("[31m\nBob\t")
+    dirty_bytes.push_byte(0x7Fu8)
+    // U+202E RLO (E2 80 AE), U+2028 LINE SEP (E2 80 A8), U+2029 PARA SEP (E2 80 A9),
+    // U+200B ZWSP (E2 80 8B), U+FEFF BOM (EF BB BF)
+    dirty_bytes.push_byte(0xE2u8)
+    dirty_bytes.push_byte(0x80u8)
+    dirty_bytes.push_byte(0xAEu8)
+    dirty_bytes.push_byte(0xE2u8)
+    dirty_bytes.push_byte(0x80u8)
+    dirty_bytes.push_byte(0xA8u8)
+    dirty_bytes.push_byte(0xE2u8)
+    dirty_bytes.push_byte(0x80u8)
+    dirty_bytes.push_byte(0xA9u8)
+    dirty_bytes.push_byte(0xE2u8)
+    dirty_bytes.push_byte(0x80u8)
+    dirty_bytes.push_byte(0x8Bu8)
+    dirty_bytes.push_byte(0xEFu8)
+    dirty_bytes.push_byte(0xBBu8)
+    dirty_bytes.push_byte(0xBFu8)
+    dirty_bytes.push_str("End")
+    let clean = sanitize_scene_text(dirty_bytes.to_str()?)
+    assert clean == "Hi[31m Bob End"
+
+    // M-21: apply_ipc_event enforces chat_id, deduplicates IncomingMessage, and requires audio for saved
+    let app = build_demo_app_state(DEMO_NOW_UNIX_S)
+    let pre_count = app.messages.len()
+    apply_ipc_event(mut sess, mut app, .IncomingMessage {
+        guid: "msg-01"
+        chat_id: "chat-aurora-team"
+        sender: "alice@example.com"
+        is_from_me: false
+        service: .IMessage
+        text: "duplicate guid"
+        timestamp_ns: 999
+    })
+    assert app.messages.len() == pre_count
+
+    // DeliveryUpdated("saved") ignored on non-audio message (msg-03) and wrong chat_id (msg-02)
+    apply_ipc_event(mut sess, mut app, .DeliveryUpdated {
+        chat_id: "chat-aurora-team"
+        guid: "msg-03"
+        status_tag: "saved"
+        timestamp_ns: 999
+    })
+    assert app.messages[2].delivery == .Delivered
+    apply_ipc_event(mut sess, mut app, .DeliveryUpdated {
+        chat_id: "wrong-chat"
+        guid: "msg-02"
+        status_tag: "saved"
+        timestamp_ns: 999
+    })
+    assert app.messages[1].delivery != .Saved
+}
+
+test "round-2 H-14/M-18: write_private_scene_file atomic 0600 and UnixIpcConn fail-closed path checks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("eu")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let priv_dir = std.path.join(tmp.path(), "p")
+        std.sys.Fs.create_dir_mode(priv_dir, 0o700u32)?
+
+        // H-14: atomic mode-0600 write succeeds
+        let out_file = std.path.join(priv_dir, "scene.encl")
+        write_private_scene_file(out_file, [0x45u8, 0x4Eu8, 0x43u8, 0x4Cu8])?
+        let st = std.sys.Fs.lstat(out_file)?
+        assert st.kind == .File
+        assert (st.mode & 0o777u16) == 0o600u16
+        assert std.sys.Fs.read(out_file)? == [0x45u8, 0x4Eu8, 0x43u8, 0x4Cu8]
+
+        // H-14: rejects empty, traversal, forbidden /tmp parent, directory target, and loose-mode pre-existing file
+        assert (try write_private_scene_file("", [1u8])) is .Err(_)
+        assert (try write_private_scene_file("$priv_dir/../escape.encl", [1u8])) is .Err(_)
+        assert (try write_private_scene_file("/tmp/enclave-forbidden-scene.encl", [1u8])) is .Err(_)
+        assert (try write_private_scene_file(priv_dir, [1u8])) is .Err(_)
+
+        let loose_file = std.path.join(priv_dir, "loose.encl")
+        let lfd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(loose_file),
+            std.sys.OpenHow.ReadWriteCreateNew,
+            0o644u32,
+        )?
+        std.sys.Fs.close(move lfd)?
+        assert (try write_private_scene_file(loose_file, [1u8])) is .Err(_)
+
+        // H-14: rejects loose-mode (0755) parent directory even outside /tmp
+        let loose_parent = std.path.join(tmp.path(), "g755")
+        std.sys.Fs.create_dir_mode(loose_parent, 0o755u32)?
+        assert (try write_private_scene_file(std.path.join(loose_parent, "scene.encl"), [1u8])) is .Err(_)
+
+        // M-18: UnixIpcConn.connect rejects relative, traversal, non-socket file, and loose-parent socket
+        assert is_rejected_socket_conn(try UnixIpcConn.connect("relative.sock"))
+        assert is_rejected_socket_conn(try UnixIpcConn.connect("$priv_dir/../x.sock"))
+        assert is_rejected_socket_conn(try UnixIpcConn.connect(out_file))
+
+        let loose_dir = std.path.join(tmp.path(), "d")
+        std.sys.Fs.create_dir_mode(loose_dir, 0o755u32)?
+        let loose_sock = std.path.join(loose_dir, "s")
+        let listener = std.sys.Unix.listen_with_mode(loose_sock, 2, 0o600)?
+        defer std.sys.Fs.close_quiet(move listener)
+        assert is_rejected_socket_conn(try UnixIpcConn.connect(loose_sock))
+    }
+}
+
+priv fn is_rejected_socket_conn(move r: Result<UnixIpcConn, IpcError>) -> bool needs { std.sys.Fs, std.sys.Poll } {
+    match move r {
+        .Err(.SocketError) => true
+        .Ok(c) => {
+            c.close()
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+test "stage-3 host-stdio: event parsing, click hit-testing, typing/send, scroll, resize, framing" {
+    // 1. Parse all 7 event kinds + reject malformed / unknown / oversize inputs
+    let ev_resize = parse_host_event("{\"type\":\"resize\",\"w\":1024,\"h\":768}")?
+    let resize_ok = if ev_resize is .Resize { w, h } { w == 1024.0 && h == 768.0 } else { false }
+    assert resize_ok
+    let ev_click = parse_host_event("{\"type\":\"click\",\"x\":100,\"y\":200,\"button\":0}")?
+    let click_ok = if ev_click is .Click { x, y, button } { x == 100.0 && y == 200.0 && button == 0 } else { false }
+    assert click_ok
+    assert (try parse_host_event("{\"type\":\"scroll\",\"x\":500,\"y\":300,\"dx\":0,\"dy\":-2}")) is .Ok(.Scroll { .. })
+    assert (try parse_host_event("{\"type\":\"key\",\"key\":\"Enter\",\"ctrl\":false,\"alt\":false,\"shift\":false}")) is .Ok(.Key { key: "Enter", .. })
+    assert (try parse_host_event("{\"type\":\"text\",\"s\":\"Hello 👋\"}")) is .Ok(.Text { s: "Hello 👋" })
+    assert (try parse_host_event("{\"type\":\"tick\"}")) is .Ok(.Tick)
+    assert (try parse_host_event("{\"type\":\"quit\"}")) is .Ok(.Quit)
+
+    assert (try parse_host_event("")) is .Err(.EmptyFrame)
+    assert (try parse_host_event("not json")) is .Err(.InvalidJson)
+    assert (try parse_host_event("{\"type\":\"bogus\"}")) is .Err(.UnknownKind)
+    assert (try parse_host_event("{\"type\":\"resize\",\"w\":-5,\"h\":800}")) is .Err(.InvalidFieldValue)
+
+    // 2. Interactive click hit-testing against real rendered layout geometry
+    let app = build_demo_app_state(DEMO_NOW_UNIX_S)
+    let layout = app.current_layout()
+
+    // Appearance popover: gear button opens it, segments switch theme and style, outside click closes.
+    let now = DEMO_NOW_UNIX_S
+    assert app.dark && app.visual_style is .TahoeGlass
+    assert click_center(mut app, sidebar_settings_btn_rect(layout.sidebar_rect)) is .Redraw
+    assert app.settings_open
+    let menu = settings_menu_rect(layout)
+    assert click_center(mut app, settings_segment_rect(menu, 0, 0)) is .Redraw
+    assert !app.dark && app.settings_open
+    assert click_center(mut app, settings_segment_rect(menu, 1, 1)) is .Redraw
+    assert app.visual_style is .NativeFlat
+    let flat_scene = build_render_scene(app, now)
+    assert flat_scene.glass_pass_count == 0
+    // Back to TahoeGlass + Dark, using the NativeFlat geometry that is now on screen.
+    let flat_menu = settings_menu_rect(app.current_layout())
+    assert click_center(mut app, settings_segment_rect(flat_menu, 1, 0)) is .Redraw
+    assert click_center(mut app, settings_segment_rect(menu, 0, 1)) is .Redraw
+    assert app.dark && app.visual_style is .TahoeGlass
+    assert apply_host_event(mut app, .Click { x: 700.0, y: 500.0, button: 0 }, now) is .Redraw
+    assert !app.settings_open
+
+    // Click Inspector tabs (Audio = index 4, Polls = index 5, Backgrounds = index 6)
+    let layout2 = app.current_layout()
+    let audio_tab = inspector_tab_pill_rect(layout2.inspector_rect, 4)
+    assert apply_host_event(mut app, .Click { x: audio_tab.x + 6.0, y: audio_tab.y + 6.0, button: 0 }, DEMO_NOW_UNIX_S) is .Redraw
+    assert app.active_details_tab == .Audio
+    let dv_audio = build_details_inspector(app, "chat-aurora-team")?
+    assert dv_audio.gallery_items.len() == 1
+
+    let polls_tab = inspector_tab_pill_rect(layout2.inspector_rect, 5)
+    assert apply_host_event(mut app, .Click { x: polls_tab.x + 6.0, y: polls_tab.y + 6.0, button: 0 }, DEMO_NOW_UNIX_S) is .Redraw
+    assert app.active_details_tab == .Polls
+    let dv_polls = build_details_inspector(app, "chat-aurora-team")?
+    assert dv_polls.gallery_items.len() == 1
+
+    // Filter popover: Unread = index 3, All = index 0
+    let sidebar = layout2.sidebar_rect
+    assert click_center(mut app, sidebar_filter_btn_rect(sidebar)) is .Redraw
+    assert app.filter_menu_open
+    assert click_center(mut app, menu_item_rect(filter_menu_rect(sidebar), 3)) is .Redraw
+    assert app.active_filter == .Unread && !app.filter_menu_open
+    // A filtered list shows every match as a row, pinned or not.
+    let unread_rows = sidebar_visible_rows(app, sidebar, now)
+    assert unread_rows.len() == 3
+    assert click_center(mut app, unread_rows[2].row_rect) is .Redraw
+    assert app.selected_chat_id == .Some(unread_rows[2].chat_id.clone())
+    assert click_center(mut app, sidebar_filter_btn_rect(sidebar)) is .Redraw
+    assert click_center(mut app, menu_item_rect(filter_menu_rect(sidebar), 0)) is .Redraw
+    assert app.active_filter == .All
+
+    // In the plain inbox pinned conversations live in the grid and are not repeated as rows.
+    let rows = sidebar_visible_rows(app, sidebar, now)
+    assert rows.len() == 1 && rows[0].chat_id == "chat-unknown"
+    let origin = sidebar_pin_origin(app, sidebar)
+    let grid = sidebar_pin_grid(app, sidebar)
+    assert click_center(mut app, grid.tile_rect(origin.x, origin.y, 1)) is .Redraw
+    assert app.selected_chat_id == .Some("chat-sam")
+
+    // 3. Typing, multibyte UTF-8 Backspace, and Enter to send
+    let prev_msg_count = app.messages.len()
+    assert click_center(mut app, grid.tile_rect(origin.x, origin.y, 0)) is .Redraw
+    assert app.selected_chat_id == .Some("chat-aurora-team")
+    assert apply_host_event(mut app, .Text { s: "Stage 3 live!🚀" }, DEMO_NOW_UNIX_S) is .Redraw
+    assert apply_host_event(mut app, .Key { key: "Backspace", ctrl: false, alt: false, shift: false }, DEMO_NOW_UNIX_S) is .Redraw
+    let send_act = apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, DEMO_NOW_UNIX_S)
+    assert send_act is .SendLiveMessage { text: "Stage 3 live!", .. }
+    assert app.messages.len() == prev_msg_count + 1
+
+    // 4. Scroll + Resize
+    // The newest message is in view to start with, so only scrolling up (positive dy) moves.
+    assert app.timeline_scroll_y == 0.0
+    assert apply_host_event(mut app, .Scroll { x: 600.0, y: 400.0, dx: 0.0, dy: -4.0 }, now) is .None
+    assert apply_host_event(mut app, .Scroll { x: 600.0, y: 400.0, dx: 0.0, dy: 4.0 }, now) is .Redraw
+    assert app.timeline_scroll_y == 112.0
+    // The far end is limited by the content, and End returns to the newest message.
+    assert apply_host_event(mut app, .Scroll { x: 600.0, y: 400.0, dx: 0.0, dy: 9000.0 }, now) is .Redraw
+    let top = app.timeline_scroll_y
+    assert top > 112.0 && top < 5000.0
+    assert apply_host_event(mut app, .Scroll { x: 600.0, y: 400.0, dx: 0.0, dy: 1.0 }, now) is .None
+    assert click_center(mut app, jump_to_latest_rect(app.current_layout())) is .Redraw
+    assert app.timeline_scroll_y == 0.0
+    assert apply_host_event(mut app, .Resize { w: 960.0, h: 720.0 }, DEMO_NOW_UNIX_S) is .Redraw
+    assert app.viewport_w == 960.0 && app.viewport_h == 720.0
+
+    // 5. Length-prefixed binary ENCL v1 frame encoding round-trip
+    let scene = build_render_scene(app, DEMO_NOW_UNIX_S)
+    let framed = encode_framed_scene(scene)?
+    assert framed.len() > 28
+    let payload_len = framed[0].to_u32()
+        | (framed[1].to_u32() << 8)
+        | (framed[2].to_u32() << 16)
+        | (framed[3].to_u32() << 24)
+    assert payload_len.to_u64() == framed.len() - 4
+    let payload = framed.slice(4, framed.len())
+    let hdr = decode_scene_binary_header(payload)?
+    assert hdr.version == SCENE_SCHEMA_VERSION
+    assert hdr.command_count == scene.commands.len().to_u32()
+
+    // 6. CLI flag parsing for --host-stdio
+    let parsed = parse_host_stdio_flags(["--demo", "--flat", "--light", "--width", "1024", "--height", "768"], 0)?
+    assert parsed.demo && parsed.initial_flat && parsed.initial_light && parsed.width == 1024.0 && parsed.height == 768.0
+    assert (try parse_host_stdio_flags(["--bogus"], 0)) is .Err(.InvalidFieldValue)
+    let live = parse_host_stdio_flags(["--details", "--notice", "View only", "--utc-offsets", "-100:3600,200:7200"], 0)?
+    assert live.initial_details && live.notice == "View only" && live.utc_offsets.len() == 2
+    assert (try parse_utc_offsets("200:3600,100:7200")) is .Err(.InvalidFieldValue)
+    assert (try parse_utc_offsets("100:999999")) is .Err(.InvalidFieldValue)
+    assert (try parse_utc_offsets("")) is .Err(.InvalidFieldValue)
+}
+
+/// Primary click in the middle of a control.
+priv fn click_center(mut app: UiAppState, r: Rect) -> HostAction {
+    apply_host_event(mut app, .Click { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5, button: 0 }, DEMO_NOW_UNIX_S)
+}
+
+/// Lowest and highest edge of the clip rectangles active while bubbles are drawn, plus the number
+/// of bubbles and whether push/pop pairs balance.
+priv fn bubble_clip_stats(scene: RenderScene) -> (f64, f64, u64, bool) {
+    let stack: Vec<Rect> = []
+    let top = 1_000_000.0
+    let bottom = 0.0
+    let bubbles: u64 = 0
+    let balanced = true
+    for cmd in scene.commands {
+        match cmd {
+            .PushClip { rect, .. } => stack.push(rect)
+            .PopClip => {
+                if stack.is_empty() { balanced = false } else { stack.truncate(stack.len() - 1) }
+            }
+            .MessageBubble { .. } | .PollCardDraw { .. } | .PhotoCard { .. } | .AudioCard { .. } => {
+                bubbles += 1
+                if stack.is_empty() {
+                    balanced = false
+                } else {
+                    let r = stack[stack.len() - 1]
+                    top = min_f64(top, r.y)
+                    bottom = max_f64(bottom, r.max_y())
+                }
+            }
+            _ => {}
+        }
+    }
+    (top, bottom, bubbles, balanced && stack.is_empty())
+}
+
+test "timeline is clipped behind header and composer in glass mode and between the bars in flat mode" {
+    for flat in [false, true] {
+        for scroll in [0.0f64, 150.0, 600.0] {
+            let app = build_demo_app_state(DEMO_NOW_UNIX_S)
+            app.details_open = false
+            app.visual_style = if flat { .NativeFlat } else { .TahoeGlass }
+            app.timeline_scroll_y = clamp_timeline_scroll(app, scroll, DEMO_NOW_UNIX_S)
+            let layout = app.current_layout()
+            let (top, bottom, bubbles, balanced) = bubble_clip_stats(build_render_scene(app, DEMO_NOW_UNIX_S))
+            assert balanced && bubbles > 0
+            if flat {
+                assert top == layout.header_rect.max_y() && bottom == layout.composer_rect.y
+            } else {
+                assert top >= layout.header_rect.y && bottom <= layout.composer_rect.max_y()
+            }
+        }
+    }
+}
+
+test "timeline opens at the newest message, wraps drafts, and finds text in the conversation" {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_showcase_app_state(now)
+    let layout = app.current_layout()
+    let last = "Perfect. I'll bring the good coffee"
+    let last_y = 0.0
+    for cmd in build_render_scene(app, now).commands {
+        if cmd is .StyledText { x, y, text, .. } && x > layout.stage_rect.x && text.starts_with(last) {
+            last_y = y
+        }
+    }
+    // Only the typing bubble follows it.
+    assert last_y > layout.composer_rect.y - 158.0 && last_y < layout.composer_rect.y
+
+    // The composer grows with wrapped text and Shift+Enter breaks, up to its line limit.
+    assert layout.composer_rect.h == COMPOSER_MIN_HEIGHT_PT
+    assert apply_host_event(mut app, .Text { s: "one" }, now) is .Redraw
+    assert apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: true }, now) is .Redraw
+    assert apply_host_event(mut app, .Text { s: "two" }, now) is .Redraw
+    assert app.current_layout().composer_rect.h == COMPOSER_MIN_HEIGHT_PT + BODY_LINE_PT
+    for _ in 0..60 {
+        assert apply_host_event(mut app, .Text { s: " a few more words to wrap" }, now) is .Redraw
+    }
+    assert app.current_layout().composer_rect.h == COMPOSER_MIN_HEIGHT_PT + 7.0 * BODY_LINE_PT
+    let sent = apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, now)
+    let kept_break = if sent is .SendLiveMessage { text, .. } { text.starts_with("one\ntwo a few") } else { false }
+    assert kept_break
+
+    // In-conversation search takes typing, jumps to the match, and gives typing back on Escape.
+    assert click_center(mut app, header_search_btn_rect(app.current_layout().header_rect)) is .Redraw
+    assert apply_host_event(mut app, .Text { s: "ridge by" }, now) is .Redraw
+    assert app.jumped_to_guid == .Some("s-02") && app.timeline_scroll_y > 0.0
+    assert apply_host_event(mut app, .Key { key: "Escape", ctrl: false, alt: false, shift: false }, now) is .Redraw
+    assert !app.in_chat_search_open && app.composer_focused
+}
+
+test "names, handles, list times and local time offsets read naturally" {
+    let app = UiAppState.new()
+    app.contact_names.insert("tel:+15550101234", "Sam Rivera")
+    assert app.display_name_for("tel:+15550101234") == "Sam Rivera"
+    assert app.display_name_for("mailto:Kim@Example.com") == "Kim@Example.com"
+    assert app.display_name_for("tel:+15550109999") == "+1 (555) 010-9999"
+    assert app.display_name_for("tel:+351910000001") == "+351 910 000 001"
+    assert app.display_name_for("tel:+447700900123") == "+44 770 090 0123"
+    assert app.display_name_for("tel:+4512345678") == "+45 1234 5678"
+    assert app.display_name_for("tel:72727") == "72727"
+    assert app.display_name_for("+4915112345678") == "+49 151 123 456 78"
+
+    let day: u64 = 86_400
+    let now = 20_000 * day + 15 * 3600
+    assert format_list_time((now - 3600) * 1_000_000_000, now) == "2:00 PM"
+    assert format_list_time((now - day) * 1_000_000_000, now) == "Yesterday"
+    assert format_list_time(0, now) == ""
+    // 20 000 days after the epoch is Friday 4 October 2024.
+    assert format_list_time((now - 3 * day) * 1_000_000_000, now) == "Tuesday"
+    assert format_list_time((now - 30 * day) * 1_000_000_000, now) == "9/4/24"
+
+    app.utc_offsets = [UtcOffsetSpan { from_unix_s: 0, offset_s: 3600 }, UtcOffsetSpan { from_unix_s: 1000, offset_s: 7200 }]
+    assert app.local_s(500) == 4100 && app.local_s(1000) == 8200
+    assert app.local_ns(0) == 0 && app.local_ns(1_000_000_000_007) == 8_200_000_000_007
+}
+
+test "live snapshots: paged conversation, names, attachments, drafts, and most recent chat first" {
+    let snap = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"chats\":[{\"id\":\"c-old\",\"service\":\"imessage\",\"last_message_ns\":10,\"draft_text\":\"half a thought\"},{\"id\":\"c-gone\",\"service\":\"imessage\",\"last_message_ns\":90,\"deleted_at_unix_s\":1798570000},{\"id\":\"c-new\",\"service\":\"imessage\",\"last_message_ns\":50,\"participants\":[\"tel:+15550101234\"]}],\"loaded_chat_id\":\"c-new\",\"contact_names\":{\"tel:+15550101234\":\"Sam Rivera\"},\"messages\":[{\"guid\":\"m1\",\"chat_id\":\"c-new\",\"sender\":\"tel:+15550101234\",\"service\":\"imessage\",\"delivery\":\"delivered\",\"timestamp_ns\":50,\"attachments\":[{\"guid\":\"a1\",\"filename\":\"lake.jpg\",\"kind\":\"photo\",\"size_bytes\":12}]}],\"truncated\":true,\"etag\":\"77\"}"
+    let app = hydrate_app_from_snapshot(snap, .None)?
+    assert app.selected_chat_id == .Some("c-new")
+    assert app.display_name_for("TEL:+15550101234") == "Sam Rivera"
+    assert app.messages[0].attachments[0].kind == .Photo && app.messages[0].attachments[0].filename == "lake.jpg"
+    assert app.drafts.get_view("c-old") is .Some(_)
+    assert app.snapshot_truncated && app.snapshot_etag == "77"
+    assert app.filtered_chat_ids(.All, 1_798_574_400) == ["c-new", "c-old"]
+    assert app.filtered_chat_ids(.RecentlyDeleted, 1_798_574_400) == ["c-gone"]
+
+    // Refreshes keep what the user is doing, and `unchanged` replies change nothing.
+    app.selected_chat_id = .Some("c-old")
+    app.drafts.insert("c-old", DraftState { text: "a whole thought" })
+    merge_live_snapshot_unless_same(mut app, "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"unchanged\":true}")?
+    assert app.messages.len() == 1
+    merge_live_snapshot(mut app, snap)?
+    assert app.selected_chat_id == .Some("c-old")
+    assert (if app.drafts.get_view("c-old") is .Some(d) { d.text == "a whole thought" } else { false })
+
+    // Without a selection that still exists, the newest conversation opens (never a deleted one).
+    app.selected_chat_id = .Some("c-missing")
+    merge_live_snapshot(mut app, snap)?
+    assert app.selected_chat_id == .Some("c-new")
+}
+
+const LIVE_SNAP: str = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"connection\":\"connected\",\"chats\":[{\"id\":\"tel:+15550101234\",\"service\":\"imessage\",\"last_message_ns\":50,\"unread_count\":2,\"participants\":[\"tel:+15550101234\"],\"typing\":[\"tel:+15550101234\"]}],\"loaded_chat_id\":\"tel:+15550101234\",\"contact_names\":{\"tel:+15550101234\":\"Sam Rivera\"},\"contact_avatars\":{\"tel:+15550101234\":\"avatar_00ff.png\"},\"messages\":[{\"guid\":\"m1\",\"chat_id\":\"tel:+15550101234\",\"sender\":\"tel:+15550101234\",\"service\":\"imessage\",\"delivery\":\"delivered\",\"timestamp_ns\":50,\"attachments\":[{\"guid\":\"a1\",\"filename\":\"lake.jpg\",\"kind\":\"photo\",\"size_bytes\":12,\"width_px\":3000,\"height_px\":4000,\"local_name\":\"m1_0_lake.jpg\"}]},{\"guid\":\"m2\",\"chat_id\":\"tel:+15550101234\",\"sender\":\"me\",\"is_from_me\":true,\"service\":\"imessage\",\"delivery\":\"failed\",\"failed_reason\":\"Could not reach iMessage\",\"text\":\"hello\",\"timestamp_ns\":60}]}"
+
+test "a live link shows no notice while connected, and says what is wrong otherwise" {
+    let app = hydrate_app_from_snapshot(LIVE_SNAP, .None)?
+    app.live_notice = "View only"
+    assert app.live_link == "connected" && sidebar_notice_text(app) == ""
+    app.live_link = "reconnecting"
+    assert sidebar_notice_text(app).starts_with("Reconnecting")
+    app.live_problem = "Reaction not sent"
+    assert sidebar_notice_text(app) == "Reaction not sent"
+    app.live_problem = ""
+    app.live_link = ""
+    assert sidebar_notice_text(app) == "View only"
+    // A refresh brings the current state along.
+    merge_live_snapshot(mut app, LIVE_SNAP)?
+    assert app.live_link == "connected" && app.chats[0].active_typers.len() == 1
+}
+
+test "pictures on disk are drawn in their own shape over the named card" {
+    let app = hydrate_app_from_snapshot(LIVE_SNAP, .None)?
+    app.details_open = false
+    let photo = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let avatars: u64 = 0
+    let card_seen = false
+    for cmd in build_render_scene(app, DEMO_NOW_UNIX_S).commands {
+        if cmd is .PhotoCard { .. } { card_seen = true }
+        if cmd is .Image { source, name, rect, .. } {
+            if source == IMAGE_SOURCE_ATTACHMENTS {
+                assert card_seen && name == "m1_0_lake.jpg"
+                photo = rect
+            } else {
+                assert name == "avatar_00ff.png"
+                avatars += 1
+            }
+        }
+    }
+    assert photo.w > 254.9 && photo.w < 255.1 && photo.h > 339.9 && photo.h < 340.1 && avatars > 0
+
+    // A name that is a path never reaches the host.
+    for bad in ["../secret.png", "/etc/passwd", ".hidden.png", "a\\b.png"] {
+        app.messages[0].attachments[0].local_name = bad.clone()
+        for cmd in build_render_scene(app, DEMO_NOW_UNIX_S).commands {
+            if cmd is .Image { source, .. } { assert source != IMAGE_SOURCE_ATTACHMENTS }
+        }
+    }
+
+    // Without a file only the card with the name stays, at the default size.
+    app.messages[0].attachments[0].local_name = ""
+    for cmd in build_render_scene(app, DEMO_NOW_UNIX_S).commands {
+        if cmd is .Image { source, .. } { assert source != IMAGE_SOURCE_ATTACHMENTS }
+        if cmd is .PhotoCard { rect, .. } { assert rect.w == 280.0 && rect.h == 210.0 }
+    }
+}
+
+test "a typed address starts a conversation, and only with a live link" {
+    let now = DEMO_NOW_UNIX_S
+    let app = hydrate_app_from_snapshot(LIVE_SNAP, .None)?
+    let enter = HostEvent.Key { key: "Enter", ctrl: false, alt: false, shift: false }
+    assert click_center(mut app, sidebar_compose_btn_rect(app.current_layout().sidebar_rect)) is .Redraw
+    assert app.new_chat_open
+    for (typed, wanted) in [("kim@example.com", true), ("kim@example", false), ("+44 7700 900123", true), ("(555) 010-9999", true), ("Sam", false), ("12345", false), ("a1234567", false)] {
+        app.new_chat.query = typed.clone()
+        assert (new_chat_address(app, now) is .Some(_)) == wanted
+    }
+    // A short number that matches a conversation opens that one instead.
+    app.new_chat.query = "5550101"
+    assert new_chat_address(app, now) is .None && new_chat_matches(app, now).len() == 1
+
+    app.new_chat.query = "+15550101234"
+    let row = new_chat_row_rect(new_chat_panel_rect(app, app.current_layout(), now), 0)
+    assert click_center(mut app, row) == .StartLiveConversation { handle: "+15550101234" }
+    let second = new_chat_row_rect(new_chat_panel_rect(app, app.current_layout(), now), 1)
+    assert click_center(mut app, second) is .Redraw
+    assert !app.new_chat_open && app.selected_chat_id == .Some("tel:+15550101234")
+
+    app.new_chat_open = true
+    app.new_chat.query = "kim@example.com"
+    assert apply_host_event(mut app, enter, now) == .StartLiveConversation { handle: "kim@example.com" }
+    app.live_link = ""
+    assert apply_host_event(mut app, enter, now) is .None
+}
+
+test "typing is signalled while it goes on and withdrawn when it stops" {
+    let app = hydrate_app_from_snapshot(LIVE_SNAP, .None)?
+    let cid = "tel:+15550101234"
+    let sig = TypingSignal {}
+    assert next_typing_action(app, mut sig, 100) is .None
+    // First keystroke emits typing=true immediately.
+    app.drafts.insert(cid.clone(), DraftState { text: "h" })
+    assert next_typing_action(app, mut sig, 101) == .Some(.SendLiveTyping { chat_id: cid.clone(), is_typing: true })
+    // Rapid edits within 4s throttle window do not re-emit.
+    app.drafts.insert(cid.clone(), DraftState { text: "he" })
+    assert next_typing_action(app, mut sig, 102) is .None
+    app.drafts.insert(cid.clone(), DraftState { text: "hel" })
+    assert next_typing_action(app, mut sig, 104) is .None
+    // At >=4s since last typing signal, another edit re-emits typing=true.
+    app.drafts.insert(cid.clone(), DraftState { text: "hey" })
+    assert next_typing_action(app, mut sig, 105) == .Some(.SendLiveTyping { chat_id: cid.clone(), is_typing: true })
+    // Idle <6s stays quiet, at >=6s emits typing=false.
+    assert next_typing_action(app, mut sig, 110) is .None
+    assert next_typing_action(app, mut sig, 111) == .Some(.SendLiveTyping { chat_id: cid.clone(), is_typing: false })
+    assert next_typing_action(app, mut sig, 112) is .None
+    // Clearing composer immediately emits typing=false.
+    app.drafts.insert(cid.clone(), DraftState { text: "hey y" })
+    assert next_typing_action(app, mut sig, 120) == .Some(.SendLiveTyping { chat_id: cid.clone(), is_typing: true })
+    app.drafts.insert(cid.clone(), DraftState { text: "" })
+    assert next_typing_action(app, mut sig, 121) == .Some(.SendLiveTyping { chat_id: cid.clone(), is_typing: false })
+    // Switching chats immediately emits typing=false for the previous chat.
+    app.drafts.insert(cid.clone(), DraftState { text: "switching" })
+    assert next_typing_action(app, mut sig, 130) == .Some(.SendLiveTyping { chat_id: cid.clone(), is_typing: true })
+    app.selected_chat_id = .Some("other")
+    assert next_typing_action(app, mut sig, 131) == .Some(.SendLiveTyping { chat_id: cid.clone(), is_typing: false })
+    // Sending a message immediately withdraws typing via stop_typing_on_send.
+    app.selected_chat_id = .Some(cid.clone())
+    assert next_typing_action(app, mut sig, 140) is .None
+    app.drafts.insert(cid.clone(), DraftState { text: "sending now" })
+    assert next_typing_action(app, mut sig, 141) == .Some(.SendLiveTyping { chat_id: cid.clone(), is_typing: true })
+    assert stop_typing_on_send(mut sig, cid) == .Some(.SendLiveTyping { chat_id: cid.clone(), is_typing: false })
+    assert stop_typing_on_send(mut sig, cid) is .None
+    // Correcting a sent message is not typing.
+    app.drafts.insert(cid.clone(), DraftState { text: "fixed", editing_guid: .Some("m2") })
+    assert next_typing_action(app, mut sig, 150) is .None
+    // Daemon RPC encoding uses op=send_typing.
+    let rpc = encode_daemon_rpc(.SendTyping { chat_id: cid.clone(), is_typing: true })?
+    assert rpc.contains("\"op\":\"send_typing\"") && rpc.contains("\"is_typing\":true")
+}
+
+test "focus, retry and conversation shortcuts reach the live session" {
+    let now = DEMO_NOW_UNIX_S
+    let app = hydrate_app_from_snapshot(LIVE_SNAP, .None)?
+    app.details_open = false
+    assert parse_host_event("{\"type\":\"focus\",\"focused\":false}")? is .Focus { focused: false }
+    assert (try parse_host_event("{\"type\":\"focus\"}")) is .Err(.InvalidFieldValue)
+    assert conversation_in_view(app)
+    assert apply_host_event(mut app, .Focus { focused: false }, now) is .PollLive
+    assert !conversation_in_view(app)
+    app.window_focused = true
+
+    // The caption under a failed message sends it again.
+    let caption = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for cmd in build_render_scene(app, now).commands {
+        if cmd is .StyledText { x, y, box_w, text, .. } && text.starts_with("Not Delivered") {
+            caption = Rect { x, y, w: box_w, h: 15.0 }
+        }
+    }
+    assert caption.w > 0.0
+    assert click_center(mut app, caption) == .RetryLiveMessage { chat_id: "tel:+15550101234", guid: "m2" }
+
+    let mute = apply_host_event(mut app, .Key { key: "m", ctrl: true, alt: false, shift: true }, now)
+    assert mute == .LiveChatOp { op: "toggle_mute", chat_id: "tel:+15550101234" }
+    let read = apply_host_event(mut app, .Key { key: "u", ctrl: true, alt: false, shift: true }, now)
+    assert read == .LiveChatOp { op: "mark_read", chat_id: "tel:+15550101234" }
+
+    // A message the daemon never took goes back into an empty composer, never over newer text.
+    restore_unsent_draft(mut app, "tel:+15550101234", "lost", .None)
+    restore_unsent_draft(mut app, "tel:+15550101234", "older", .None)
+    assert (if app.drafts.get_view("tel:+15550101234") is .Some(d) { d.text == "lost" } else { false })
+    assert live_reply_ok(.Ok("{\"v\":1,\"ok\":true}")) && !live_reply_ok(.Ok("{}")) && !live_reply_ok(.Err(.EmptyFrame))
+}
+
+test "composer attachment picker, pending chip, removal, and SendLiveAttachment roundtrip" {
+    let now = DEMO_NOW_UNIX_S
+    let app = hydrate_app_from_snapshot(LIVE_SNAP, .None)?
+    app.details_open = false
+    let cid = "tel:+15550101234"
+
+    // 1. Clicking '+' opens send menu; selecting Photos (item 0) or Files (item 1) emits PickAttachment and encodes an HREQ frame cleanly.
+    let layout = app.current_layout()
+    let plus_r = composer_plus_btn_rect(layout.composer_rect)
+    assert click_center(mut app, plus_r) == .Redraw
+    assert app.send_menu_open
+    let menu = send_menu_rect(app.current_layout())
+    assert click_center(mut app, menu_item_rect(menu, 0)) == .PickAttachment
+    assert !app.send_menu_open
+    let hreq = encode_framed_host_request("pick_attachment")?
+    assert hreq.len() > 8
+    assert hreq[4] == 'H' && hreq[5] == 'R' && hreq[6] == 'E' && hreq[7] == 'Q'
+
+    // 2. HostEvent::AttachFile parsing rejects traversal and accepts valid path.
+    assert (try parse_host_event("{\"type\":\"attach_file\",\"path\":\"/tmp/../secret\"}")) is .Err(.InvalidFieldValue)
+    assert (try parse_host_event("{\"type\":\"attach_file\",\"path\":\"\"}")) is .Err(.InvalidFieldValue)
+    let ev = parse_host_event("{\"type\":\"attach_file\",\"path\":\"/tmp/photo.png\"}")?
+    assert ev is .AttachFile { path: "/tmp/photo.png" }
+
+    // 3. Staging an attachment grows the composer, renders the chip, and enables remove 'x'.
+    let h_before = current_composer_height(app, 400.0)
+    assert apply_host_event(mut app, ev, now) == .Redraw
+    let h_after = current_composer_height(app, 400.0)
+    assert h_after > h_before
+
+    let scene = build_render_scene(app, now)
+    let has_chip = for cmd in scene.commands {
+        if cmd is .FlatPanel { role, .. } && role == "composer_attachment_chip" {
+            break true
+        }
+    } else {
+        false
+    }
+    let has_fname = for cmd in scene.commands {
+        if cmd is .StyledText { text, .. } && text == "photo.png" {
+            break true
+        }
+    } else {
+        false
+    }
+    assert has_chip && has_fname
+
+    // Clicking the chip's remove 'x' clears the pending attachment.
+    let layout2 = app.current_layout()
+    let .Some(rm_r) = composer_attachment_remove_rect(app, layout2.composer_rect) else {
+        assert false
+        return
+    }
+    assert click_center(mut app, rm_r) == .Redraw
+    assert (if app.drafts.get_view(cid) is .Some(d) { d.pending_attachment_path.is_none() } else { true })
+
+    // 4. Re-attach, add caption + reply_to, press Enter -> SendLiveAttachment + draft cleared.
+    assert apply_host_event(mut app, .AttachFile { path: "/tmp/vacation.png" }, now) == .Redraw
+    assert apply_host_event(mut app, .Text { s: "Look at this" }, now) == .Redraw
+    let send_act = apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, now)
+    match send_act {
+        .SendLiveAttachment { chat_id, file_path, caption, .. } => {
+            assert chat_id == cid
+            assert file_path == "/tmp/vacation.png"
+            assert caption == "Look at this"
+        }
+        _ => assert false
+    }
+    assert (if app.drafts.get_view(cid) is .Some(d) { d.pending_attachment_path.is_none() && d.text.is_empty() } else { true })
+
+    // 5. DaemonRpcRequest.SendAttachment encodes valid JSON.
+    let rpc = encode_daemon_rpc(.SendAttachment {
+        guid: "local-1",
+        chat_id: cid,
+        service: .IMessage,
+        file_path: "/tmp/vacation.png",
+        caption: "Look at this",
+        reply_to_guid: .Some("m1"),
+    })?
+    assert rpc.contains("\"op\":\"send_attachment\"")
+    assert rpc.contains("\"file_path\":\"/tmp/vacation.png\"")
+    assert rpc.contains("\"caption\":\"Look at this\"")
+    assert rpc.contains("\"reply_to_guid\":\"m1\"")
+
+    // 6. Attachment-only (empty caption) is also sendable via Enter or Send button click.
+    assert apply_host_event(mut app, .AttachFile { path: "/tmp/notes.pdf" }, now) == .Redraw
+    let send_only = apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, now)
+    assert send_only is .SendLiveAttachment { file_path: "/tmp/notes.pdf", caption: "", .. }
+}
+
+test "stage-2 parity: audio cards, AudioSource commands, pending download hit-test, and voice recording flow" {
+    let now = DEMO_NOW_UNIX_S
+    let snap = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"connection\":\"connected\",\"chats\":[{\"id\":\"chat-aud\",\"service\":\"imessage\",\"last_message_ns\":100,\"participants\":[\"tel:+15550101234\"]}],\"loaded_chat_id\":\"chat-aud\",\"messages\":[{\"guid\":\"m-dl\",\"chat_id\":\"chat-aud\",\"sender\":\"tel:+15550101234\",\"service\":\"imessage\",\"delivery\":\"delivered\",\"timestamp_ns\":90,\"has_audio\":true,\"audio_duration_ms\":4200,\"audio_transcript\":\"Meet at 5\",\"audio_peaks\":[15,45,90],\"attachments\":[{\"guid\":\"m-dl:0\",\"filename\":\"Audio Message.caf\",\"kind\":\"audio\",\"size_bytes\":8192,\"local_name\":\"m_dl_0_voice.caf\"}]},{\"guid\":\"m-pend\",\"chat_id\":\"chat-aud\",\"sender\":\"tel:+15550101234\",\"service\":\"imessage\",\"delivery\":\"delivered\",\"timestamp_ns\":100,\"has_audio\":true,\"audio_duration_ms\":3000,\"attachments\":[{\"guid\":\"m-pend:0\",\"filename\":\"Audio Message.caf\",\"kind\":\"audio\",\"size_bytes\":12300}]}]}"
+    let app = hydrate_app_from_snapshot(snap, .None)?
+    app.details_open = false
+
+    // 1. Hydrated transcript + peaks
+    assert app.messages[0].audio is .Some(AudioMessageMeta { duration_ms: 4200, .. })
+    if app.messages[0].audio is .Some(am) {
+        assert am.transcript == .Some("Meet at 5")
+        assert am.waveform_peaks == [15u8, 45u8, 90u8]
+    }
+
+    // 2. Scene emits AudioSource for downloaded audio and "Tap to Download" for pending audio
+    let scene = build_render_scene(app, now)
+    let saw_audio_src = false
+    let pending_rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let saw_tap_dl = false
+    for cmd in scene.commands {
+        if cmd is .AudioSource { source, name, duration_ms, .. } {
+            if source == IMAGE_SOURCE_ATTACHMENTS && name == "m_dl_0_voice.caf" && duration_ms == 4200 {
+                saw_audio_src = true
+            }
+        }
+        if cmd is .FlatPanel { role, rect, .. } && role == "audio_pending_card" {
+            pending_rect = rect
+        }
+        if cmd is .StyledText { text, .. } && text.contains("Tap to Download") && text.contains("Audio Message") {
+            saw_tap_dl = true
+        }
+    }
+    assert saw_audio_src && saw_tap_dl && pending_rect.w > 0.0
+
+    // Clicking the pending audio card returns FetchLiveAttachment
+    assert click_center(mut app, pending_rect) == .FetchLiveAttachment {
+        msg_guid: "m-pend"
+        attachment_guid: "m-pend:0"
+    }
+
+    // 3. Binary ENCL v1 scene roundtrip preserves AudioSource cleanly
+    let framed = encode_framed_scene(scene)?
+    let payload = framed.slice(4, framed.len())
+    let hdr = decode_scene_binary_header(payload)?
+    assert hdr.command_count == scene.commands.len().to_u32()
+
+    // 4. Empty-composer mic click & + menu Audio start recording; tick updates label; cancel & stop work
+    let comp = app.current_layout().composer_rect
+    assert click_center(mut app, composer_send_btn_rect(comp)) is .StartVoiceRecord
+    assert app.drafts.get_view("chat-aud") is .Some(DraftState { voice_recorder: .Recording { elapsed_ms: 0 }, .. })
+    assert apply_host_event(mut app, parse_host_event("{\"type\":\"voice_record_tick\",\"elapsed_ms\":2500}")?, now) is .Redraw
+    let rec_scene = build_render_scene(app, now)
+    let saw_rec_label = false
+    for cmd in rec_scene.commands {
+        if cmd is .StyledText { text, .. } && text == "Recording 0:02" {
+            saw_rec_label = true
+        }
+    }
+    assert saw_rec_label
+    assert apply_host_event(mut app, .Key { key: "Escape", ctrl: false, alt: false, shift: false }, now) is .CancelVoiceRecord
+    assert app.drafts.get_view("chat-aud") is .Some(DraftState { voice_recorder: .Idle, .. })
+
+    // Re-start via + send menu item 2 (Audio), then stop via Enter and complete via voice_recorded
+    assert click_center(mut app, composer_plus_btn_rect(comp)) is .Redraw
+    assert app.send_menu_open
+    let menu = send_menu_rect(app.current_layout())
+    assert click_center(mut app, menu_item_rect(menu, 2)) is .StartVoiceRecord
+    assert !app.send_menu_open
+    assert apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, now) is .StopVoiceRecord
+    let prev_count = app.messages.len()
+    let rec_ev = parse_host_event("{\"type\":\"voice_recorded\",\"path\":\"/tmp/rec_02.caf\",\"duration_ms\":3100,\"peaks\":[20,55,80]}")?
+    let send_act = apply_host_event(mut app, rec_ev, now)
+    assert send_act is .SendLiveAudio { chat_id: "chat-aud", audio_path: "/tmp/rec_02.caf", duration_ms: 3100, .. }
+    assert app.messages.len() == prev_count + 1
+    assert app.drafts.get_view("chat-aud") is .Some(DraftState { voice_recorder: .Idle, .. })
+
+    // 5. DaemonRpcRequest.SendAudioMessage & HOST control frame encoding
+    let rpc = encode_daemon_rpc(.SendAudioMessage {
+        guid: "local-1"
+        chat_id: "chat-aud"
+        service: .IMessage
+        audio_path: "/tmp/rec_02.caf"
+        duration_ms: 3100
+        peaks: [20u8, 55u8, 80u8]
+        reply_to_guid: .None
+    })?
+    assert rpc.contains("\"op\":\"send_audio_message\"")
+    assert rpc.contains("\"audio_path\":\"/tmp/rec_02.caf\"")
+    assert rpc.contains("\"peaks\":[20,55,80]")
+
+    let host_ctl = encode_framed_host_control("start_voice_record")
+    assert host_ctl.len() > 8 && host_ctl[4] == 'H' && host_ctl[5] == 'O' && host_ctl[6] == 'S' && host_ctl[7] == 'T'
+}
+
+test "unsend state transitions, error banners, and own vs peer unsent timeline labels" {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_demo_app_state(now)
+    app.details_open = false
+
+    // Peer message cannot be unsent; expired own message cannot be unsent.
+    assert (try app.unsend_message("msg-01", now)) is .Err(.NotOutgoingMessage)
+    assert (try app.unsend_message("msg-03", now + 200)) is .Err(.UnsendWindowExpired)
+
+    // Own message within 2-minute window dissolves -> settles and updates chat preview.
+    app.unsend_message("msg-03", now)?
+    let saw_you_unsent = false
+    for cmd in build_render_scene(app, now).commands {
+        if cmd is .StyledText { text, .. } && text == "You unsent a message" {
+            saw_you_unsent = true
+        }
+    }
+    assert saw_you_unsent
+    let _ = app.step_unsend_dissolves(100)
+    let settled = for m in app.messages {
+        if m.guid == "msg-03" { break m.unsend_state is .Unsent }
+    } else { false }
+    assert settled
+
+    // Inbound peer unsent message renders "<sender> unsent a message" (use visible peer msg-04).
+    app.contact_names.insert("bob@example.com", "Bob")
+    for m in mut app.messages {
+        if m.guid == "msg-04" {
+            m.unsend_state = .Unsent
+            m.text = .None
+            m.attachments = []
+            m.link_preview = .None
+            m.reactions = []
+        }
+    }
+    let saw_peer_unsent = false
+    for cmd in build_render_scene(app, now).commands {
+        if cmd is .StyledText { text, .. } && text == "Bob unsent a message" {
+            saw_peer_unsent = true
+        }
+    }
+    assert saw_peer_unsent
+    assert unsend_error_banner("UnsendWindowExpired").contains("2 minutes")
+    assert unsend_error_banner("NotOutgoingMessage").contains("own messages")
+}
+
+test "message context menu items, right-click open, actions, and dismiss without click-through" {
+    let now = DEMO_NOW_UNIX_S
+    let app = build_demo_app_state(now)
+    app.details_open = false
+
+    // 1. Item construction rules: own recent vs own expired-edit vs peer vs scheduled.
+    let own_msg = app.messages[2] // msg-03, own, 90s old
+    let own_items = build_message_context_menu_items(own_msg, now)
+    assert own_items == [.Reply, .Tapback, .Copy, .Edit, .UndoSend]
+    let own_old_items = build_message_context_menu_items(own_msg, now + EDIT_WINDOW_SECS + 10)
+    assert own_old_items == [.Reply, .Tapback, .Copy, .UndoSend]
+    let peer_msg = app.messages[3] // msg-04, peer text
+    let peer_items = build_message_context_menu_items(peer_msg, now)
+    assert peer_items == [.Reply, .Tapback, .Copy]
+    let sched_msg = app.messages[5] // msg-sched-01
+    assert build_message_context_menu_items(sched_msg, now).is_empty()
+
+    // 2. Find rendered bubble rect for own message `msg-03`.
+    let bubble = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for cmd in build_render_scene(app, now).commands {
+        if cmd is .MessageBubble { guid, rect, .. } && guid == "msg-03" {
+            bubble = rect
+        }
+    }
+    assert bubble.w > 0.0
+    assert message_at(app, rect_center_x(bubble), rect_center_y(bubble), now) == .Some("msg-03")
+
+    // 3. Right-click opens glass context menu; Escape dismisses it cleanly.
+    let open_act = apply_host_event(mut app, .Click { x: rect_center_x(bubble), y: rect_center_y(bubble), button: 2 }, now)
+    assert open_act is .Redraw && app.message_context_menu is .Some(_)
+    let saw_menu_panel = false
+    for cmd in build_render_scene(app, now).commands {
+        if cmd is .GlassPanel { role, .. } && role == "message_context_menu" {
+            saw_menu_panel = true
+        }
+    }
+    assert saw_menu_panel
+    let esc_act = apply_host_event(mut app, .Key { key: "Escape", ctrl: false, alt: false, shift: false }, now)
+    assert esc_act is .Redraw && app.message_context_menu is .None
+
+    // 4. Click outside context menu (over sidebar) dismisses menu WITHOUT switching chats.
+    let _ = apply_host_event(mut app, .Click { x: rect_center_x(bubble), y: rect_center_y(bubble), button: 2 }, now)
+    assert app.message_context_menu is .Some(_)
+    let sel_before = app.selected_chat_id.clone()
+    let outside = apply_host_event(mut app, .Click { x: 40.0, y: 200.0, button: 0 }, now)
+    assert outside is .Redraw && app.message_context_menu is .None && app.selected_chat_id == sel_before
+
+    // 5. Clicking Copy returns HostAction.CopyText with the exact message text.
+    let _ = apply_host_event(mut app, .Click { x: rect_center_x(bubble), y: rect_center_y(bubble), button: 2 }, now)
+    let menu = app.message_context_menu.clone() ?? MessageContextMenu { chat_id: "", guid: "", anchor_x: 0.0, anchor_y: 0.0, items: [] }
+    let rect = message_context_menu_rect(app, menu)
+    assert rect.x >= 12.0 && rect.max_x() <= app.viewport_w - 12.0
+    assert click_center(mut app, menu_item_rect(rect, 2)) == .CopyText { text: "Testing reply thread and inline edit window" }
+    assert app.message_context_menu is .None
+    let clip_frame = encode_framed_clipboard("Testing reply thread and inline edit window")?
+    assert clip_frame.len() == 4 + 4 + 43 && clip_frame[4] == 'C' && clip_frame[5] == 'L' && clip_frame[6] == 'I' && clip_frame[7] == 'P'
+
+    // 6. Clicking Reply starts inline reply banner targeting msg-03.
+    let _ = apply_host_event(mut app, .Click { x: rect_center_x(bubble), y: rect_center_y(bubble), button: 2 }, now)
+    let r_reply = message_context_menu_rect(app, app.message_context_menu.clone() ?? menu.clone())
+    assert click_center(mut app, menu_item_rect(r_reply, 0)) is .Redraw
+    assert (if app.drafts.get_view("chat-aurora-team") is .Some(d) { d.reply_to_guid == .Some("msg-03") } else { false })
+    let _ = clear_draft_banner(mut app, "chat-aurora-team")
+
+    // 7. Clicking Tapback opens 6-reaction tapback picker on msg-03.
+    let _ = apply_host_event(mut app, .Click { x: rect_center_x(bubble), y: rect_center_y(bubble), button: 2 }, now)
+    let r_tb = message_context_menu_rect(app, app.message_context_menu.clone() ?? menu.clone())
+    assert click_center(mut app, menu_item_rect(r_tb, 1)) is .Redraw
+    assert app.tapback_picker_guid == .Some("msg-03")
+    app.tapback_picker_guid = .None
+
+    // 8. Clicking Edit pre-fills composer in edit mode.
+    let _ = apply_host_event(mut app, .Click { x: rect_center_x(bubble), y: rect_center_y(bubble), button: 2 }, now)
+    let r_edit = message_context_menu_rect(app, app.message_context_menu.clone() ?? menu.clone())
+    assert click_center(mut app, menu_item_rect(r_edit, 3)) is .Redraw
+    assert (if app.drafts.get_view("chat-aurora-team") is .Some(d) {
+        d.editing_guid == .Some("msg-03") && d.text == "Testing reply thread and inline edit window"
+    } else { false })
+    let _ = clear_draft_banner(mut app, "chat-aurora-team")
+
+    // 9. Clicking Undo Send outside 2-minute window shows graceful error banner without unsending.
+    let _ = apply_host_event(mut app, .Click { x: rect_center_x(bubble), y: rect_center_y(bubble), button: 2 }, now + 200)
+    let late_menu = app.message_context_menu.clone() ?? menu.clone()
+    let r_late = message_context_menu_rect(app, late_menu)
+    let late_item = menu_item_rect(r_late, late_menu.items.len() - 1)
+    assert apply_host_event(mut app, .Click { x: rect_center_x(late_item), y: rect_center_y(late_item), button: 0 }, now + 200) is .Redraw
+    assert app.status_banner.contains("2 minutes")
+
+    // 10. Clicking Undo Send within 2-minute window triggers UnsendLiveMessage and updates local state.
+    let _ = apply_host_event(mut app, .Click { x: rect_center_x(bubble), y: rect_center_y(bubble), button: 2 }, now)
+    let ok_menu = app.message_context_menu.clone() ?? menu.clone()
+    let r_unsend = message_context_menu_rect(app, ok_menu)
+    assert click_center(mut app, menu_item_rect(r_unsend, ok_menu.items.len() - 1)) == .UnsendLiveMessage {
+        chat_id: "chat-aurora-team"
+        guid: "msg-03"
+    }
+}
+
+test "read receipts details toggle, inbound typing bubble, and Delivered / Read <time> / Played labels" {
+    let now = DEMO_NOW_UNIX_S
+    let read_ts_s = now - 600
+    let read_ts_ns = read_ts_s * 1_000_000_000
+    let snap = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"connection\":\"connected\",\"global_send_read_receipts\":true,\"chats\":[{\"id\":\"chat-rr\",\"display_title\":\"Cara\",\"participants\":[\"mailto:cara@example.com\"],\"is_group\":false,\"service\":\"imessage\",\"encryption\":\"pq3_tetra\",\"key_verification\":\"verified\",\"last_message_ns\":$read_ts_ns,\"last_preview\":\"Hi\",\"unread_count\":0,\"is_muted\":false,\"is_known_sender\":true,\"is_spam\":false,\"read_receipts_override\":false,\"typing\":[\"mailto:cara@example.com\"]}],\"messages\":[{\"guid\":\"m-out\",\"chat_id\":\"chat-rr\",\"sender\":\"me\",\"is_from_me\":true,\"service\":\"imessage\",\"text\":\"Hey Cara\",\"timestamp_ns\":$read_ts_ns,\"delivery\":\"read\",\"delivery_ts_ns\":$read_ts_ns,\"send_later_at_unix_s\":0,\"is_edited\":false,\"is_unsent\":false,\"has_audio\":false,\"reply_to_guid\":\"\",\"reactions\":[]}]}"
+    let app = hydrate_app_from_snapshot(snap, .None)?
+    app.details_open = true
+    app.active_details_tab = .Info
+    assert !app.effective_read_receipts("chat-rr")
+
+    // Clicking Read Receipts row in Details -> Info toggles per-chat policy and emits SetLiveReadReceipts.
+    let insp = app.current_layout().inspector_rect
+    let rr_row = inspector_read_receipts_row_rect(app, insp) ?? Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert rr_row.w > 0.0
+    assert click_center(mut app, rr_row) == .SetLiveReadReceipts { chat_id: "chat-rr", enabled: true }
+    assert app.effective_read_receipts("chat-rr")
+
+    // Verify animated 3-dot peer typing bubble and "Read <time>" delivery receipt.
+    let expected_read = "Read ${format_clock_time(app.local_s(read_ts_s))}"
+    let saw_read_time = false
+    let typing_dots: u64 = 0
+    for cmd in build_render_scene(app, now).commands {
+        if cmd is .StyledText { text, .. } && text == expected_read { saw_read_time = true }
+        if cmd is .FlatPanel { role, .. } && role == "typing_dot" { typing_dots += 1 }
+    }
+    assert saw_read_time && typing_dots == 3
+
+    // Verify "Delivered" and "Played" also render crisply on the latest outbound message.
+    app.messages[0].delivery = .Delivered
+    let saw_delivered = for cmd in build_render_scene(app, now).commands {
+        if cmd is .StyledText { text, .. } && text == "Delivered" { break true }
+    } else { false }
+    assert saw_delivered
+
+    app.messages[0].delivery = .Played { timestamp_ns: read_ts_ns }
+    let saw_played = for cmd in build_render_scene(app, now).commands {
+        if cmd is .StyledText { text, .. } && text == "Played" { break true }
+    } else { false }
+    assert saw_played
+}
+
+test "track-4 auth settings: snapshot hydration, account panel, two-click sign out, masked password, 2FA modal, and secret clearing" {
+    let now = DEMO_NOW_UNIX_S
+
+    // 1. Snapshot hydration & auto-prompt guard (view-only suppressed, signed_out prompts once)
+    let snap_out = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"sms_relay_available\":false,\"auth_state\":\"signed_out\",\"auth_apple_id\":\"\",\"auth_handles\":[],\"auth_default_handle\":\"\",\"auth_apns_connected\":false,\"pinned_chat_ids\":[],\"chats\":[],\"messages\":[]}"
+    let view_only_app = hydrate_app_from_snapshot(snap_out, .None)?
+    view_only_app.live_notice = "View-only mode"
+    maybe_auto_prompt_auth(mut view_only_app)
+    assert !view_only_app.auth_modal_open && !view_only_app.auth_auto_prompted
+
+    let app = hydrate_app_from_snapshot(snap_out, .None)?
+    assert app.auth_state is .SignedOut
+    maybe_auto_prompt_auth(mut app)
+    assert app.auth_modal_open && app.auth_auto_prompted
+    assert app.auth_modal_step is .Credentials && app.auth_modal_focus is .AppleId
+
+    // 2. Modal keyboard UX: email + Tab + masked password + zero plaintext leakage in RenderScene!
+    let secret_pw = "My$$ecretP@ss99"
+    assert apply_host_event(mut app, .Text { s: "alice@icloud.com" }, now) is .Redraw
+    // Pressing Enter on AppleId with empty password moves focus to Password
+    assert apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, now) is .Redraw
+    assert app.auth_modal_focus is .Password
+    // Tab back and forward to verify Tab switching
+    assert apply_host_event(mut app, .Key { key: "Tab", ctrl: false, alt: false, shift: true }, now) is .Redraw
+    assert app.auth_modal_focus is .AppleId
+    assert apply_host_event(mut app, .Key { key: "Tab", ctrl: false, alt: false, shift: false }, now) is .Redraw
+    assert app.auth_modal_focus is .Password
+    assert apply_host_event(mut app, .Text { s: "${secret_pw}X" }, now) is .Redraw
+    assert apply_host_event(mut app, .Key { key: "Backspace", ctrl: false, alt: false, shift: false }, now) is .Redraw
+    assert app.auth_password_input == secret_pw
+
+    // Strict bullet masking check on emitted scene JSON & NativeFlat 0-glass invariant
+    let scene = build_render_scene(app, now)
+    let scene_json = encode_scene_json(scene)
+    assert scene_json.contains("Sign In to iMessage")
+    assert scene_json.contains("alice@icloud.com")
+    assert scene_json.contains("••••••••••••••")
+    assert !scene_json.contains(secret_pw)
+    assert !scene_json.contains("My$$ecret")
+
+    app.visual_style = .NativeFlat
+    let flat_modal_scene = build_render_scene(app, now)
+    assert flat_modal_scene.glass_pass_count == 0
+    app.visual_style = .TahoeGlass
+
+    // Escape clears secret buffer immediately and closes modal without auto-reopening
+    assert apply_host_event(mut app, .Key { key: "Escape", ctrl: false, alt: false, shift: false }, now) is .Redraw
+    assert !app.auth_modal_open && app.auth_password_input.is_empty()
+    maybe_auto_prompt_auth(mut app)
+    assert !app.auth_modal_open
+
+    // 3. Re-open from Settings -> Sign In button, submit -> immediate buffer wipe, 2FA transition
+    let layout = app.current_layout()
+    assert click_center(mut app, sidebar_settings_btn_rect(layout.sidebar_rect)) is .Redraw
+    assert app.settings_open
+    let menu_out = settings_menu_rect_for(app, layout)
+    assert encode_scene_json(build_render_scene(app, now)).contains("Sign In Required")
+    app.auth_email_input = ""
+    assert click_center(mut app, settings_sign_in_btn_rect(app, menu_out)) is .Redraw
+    assert !app.settings_open && app.auth_modal_open && (app.auth_modal_focus is .AppleId)
+
+    assert apply_host_event(mut app, .Text { s: "alice@icloud.com" }, now) is .Redraw
+    assert apply_host_event(mut app, .Key { key: "Tab", ctrl: false, alt: false, shift: false }, now) is .Redraw
+    assert apply_host_event(mut app, .Text { s: secret_pw.clone() }, now) is .Redraw
+    let act_signin = click_center(mut app, auth_submit_btn_rect(auth_modal_rect(app)))
+    assert act_signin == .AuthSignIn { apple_id: "alice@icloud.com", password: secret_pw.clone() }
+    assert app.auth_password_input.is_empty()
+    assert app.auth_modal_busy
+
+    // Bridge responds needs_2fa
+    let needs_2fa_reply = "{\"v\":1,\"ok\":true,\"op\":\"auth_sign_in\",\"result\":{\"state\":\"needs_2fa\",\"apple_id\":\"alice@icloud.com\",\"confirmed_handles\":[],\"default_handle\":\"\",\"apns_connected\":false,\"connection\":\"\"}}"
+    assert apply_auth_rpc_reply(mut app, "auth_sign_in", .Ok(needs_2fa_reply))
+    assert app.auth_modal_open && (app.auth_modal_step is .TwoFactor) && !app.auth_modal_busy
+
+    // 2FA input filters non-digits and enforces 6-digit limit, clears on submit
+    assert apply_host_event(mut app, .Text { s: "12ab345678" }, now) is .Redraw
+    assert app.auth_2fa_input == "123456"
+    let act_2fa = apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, now)
+    assert act_2fa == .AuthSubmit2fa { code: "123456" }
+    assert app.auth_2fa_input.is_empty()
+
+    // Bridge responds signed_in with handles -> closes modal
+    let signed_in_reply = "{\"v\":1,\"ok\":true,\"op\":\"auth_submit_2fa\",\"result\":{\"state\":\"signed_in\",\"apple_id\":\"alice@icloud.com\",\"confirmed_handles\":[\"mailto:alice@icloud.com\",\"tel:+15550101234\"],\"default_handle\":\"mailto:alice@icloud.com\",\"apns_connected\":true,\"connection\":\"connected\"}}"
+    assert apply_auth_rpc_reply(mut app, "auth_submit_2fa", .Ok(signed_in_reply))
+    assert !app.auth_modal_open && (app.auth_state is .SignedIn) && app.auth_apns_connected
+    assert app.auth_handles.len() == 2
+
+    // 4. Settings Account section: Connected badge, handle switching, two-click Sign Out confirmation
+    assert click_center(mut app, sidebar_settings_btn_rect(layout.sidebar_rect)) is .Redraw
+    let menu_in = settings_menu_rect_for(app, layout)
+    let settings_json = encode_scene_json(build_render_scene(app, now))
+    assert settings_json.contains("Connected")
+    assert settings_json.contains("alice@icloud.com")
+    assert settings_json.contains("+1 (555) 010-1234")
+    assert click_center(mut app, settings_handle_row_rect(menu_in, 1)) == .AuthSetDefaultHandle { handle: "tel:+15550101234" }
+
+    // First click on Sign Out enters confirmation state instead of signing out immediately!
+    let so_btn = settings_sign_out_btn_rect(app, menu_in)
+    assert click_center(mut app, so_btn) is .Redraw
+    assert app.auth_confirm_sign_out && app.settings_open
+    assert encode_scene_json(build_render_scene(app, now)).contains("Confirm?")
+    // Second click triggers AuthSignOut!
+    assert click_center(mut app, so_btn) == .AuthSignOut
+    assert !app.auth_confirm_sign_out && !app.settings_open
+}

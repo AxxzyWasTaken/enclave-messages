@@ -1,0 +1,122 @@
+namespace enclave_ui
+
+// Sample conversations shown by `--host-stdio --demo`. All people and numbers are fictional.
+
+priv struct ShowcaseChat {
+    id: str
+    title: str
+    people: Vec<str>
+    minutes_ago: u64
+    preview: str
+    unread: u64 = 0
+    service: ServiceKind = ServiceKind.IMessage
+    muted: bool = false
+    known: bool = true
+    typing: bool = false
+}
+
+priv fn showcase_text(
+    guid: str,
+    sender: str,
+    text: str,
+    at_s: u64,
+    delivery: DeliveryStatus,
+) -> MessageItem {
+    MessageItem {
+        guid: guid.clone()
+        chat_id: "chat-weekend"
+        sender: sender.clone()
+        is_from_me: sender == "me"
+        service: .IMessage
+        text: if text.is_empty() { .None } else { .Some(text.clone()) }
+        timestamp_ns: at_s * 1_000_000_000
+        delivery
+    }
+}
+
+/// Sample app state for the demo mode and its screenshots.
+pub fn build_showcase_app_state(now_unix_s: u64) -> UiAppState {
+    let app = UiAppState.new()
+    app.demo_artwork = true
+    let maya = "maya@example.com"
+    let leo = "+15550102277"
+    let ines = "ines@example.com"
+    let names: Vec<(str, str)> = [(maya.clone(), "Maya Chen"), (leo.clone(), "Leo Marsh"), (ines.clone(), "Inês Duarte")]
+    for (handle, name) in names {
+        app.contact_names.insert(handle.clone(), name.clone())
+    }
+    let chats: Vec<ShowcaseChat> = [
+        ShowcaseChat { id: "chat-weekend", title: "Weekend Hikers", people: [maya.clone(), leo.clone(), ines.clone()], minutes_ago: 1, preview: "Perfect. I'll bring the good coffee 🥐", typing: true },
+        ShowcaseChat { id: "chat-maya", title: "Maya Chen", people: [maya.clone()], minutes_ago: 14, preview: "Sent you the final cut!", unread: 1 },
+        ShowcaseChat { id: "chat-dad", title: "Dad", people: ["+15550108810"], minutes_ago: 55, preview: "Call me when you land" },
+        ShowcaseChat { id: "chat-nora", title: "Nora Feld", people: ["nora@example.com"], minutes_ago: 26, preview: "Oh that's a great idea. Let's go through the plan tomorrow morning and book everything then", unread: 2 },
+        ShowcaseChat { id: "chat-studio", title: "Studio Team", people: ["sam@example.com", "ana@example.com", "kofi@example.com"], minutes_ago: 95, preview: "Kofi: The new mixes are in the shared folder, have a listen before the review", muted: true },
+        ShowcaseChat { id: "chat-theo", title: "Theo Lindqvist", people: ["theo@example.com"], minutes_ago: 210, preview: "Haha no way 😂" },
+        ShowcaseChat { id: "chat-parcel", title: "+1 (555) 010-4471", people: ["+15550104471"], minutes_ago: 1_300, preview: "Your parcel is out for delivery and should arrive between 2 and 4 PM today.", service: .Sms, known: false },
+        ShowcaseChat { id: "chat-priya", title: "Priya Raman", people: ["priya@example.com"], minutes_ago: 1_720, preview: "You: Thanks again for dinner, it was lovely to see everyone" },
+        ShowcaseChat { id: "chat-book", title: "Book Club", people: ["nora@example.com", "priya@example.com"], minutes_ago: 3_900, preview: "Nora: Chapter 12 by Thursday?" },
+        ShowcaseChat { id: "chat-jonas", title: "Jonas Weber", people: ["jonas@example.com"], minutes_ago: 11_800, preview: "See you at the station" },
+    ]
+    for c in chats {
+        app.chats.push(ChatSummary {
+            id: c.id.clone()
+            display_title: c.title.clone()
+            participants: c.people.clone()
+            is_group: c.people.len() > 1
+            service: c.service
+            encryption: if c.service is .IMessage { .Pq3Tetra } else { .UnencryptedSms }
+            key_verification: if c.id == "chat-weekend" { .Verified } else { .NotVerified }
+            key_verification_code: if c.id == "chat-weekend" { "DEMO-4821-7730" } else { "" }
+            last_message_ns: (now_unix_s - c.minutes_ago * 60) * 1_000_000_000
+            last_preview: c.preview.clone()
+            unread_count: c.unread
+            is_muted: c.muted
+            is_known_sender: c.known
+            active_typers: if c.typing { [ines.clone()] } else { [] }
+        })
+    }
+    app.pinned_chat_ids = ["chat-weekend", "chat-maya", "chat-dad"]
+    app.selected_chat_id = .Some("chat-weekend")
+
+    let start = now_unix_s - 27 * 3600
+    let recent = now_unix_s - 32 * 60
+    app.messages.push(showcase_text("s-01", leo, "Forecast for Saturday looks clear all morning", start, .Delivered))
+    app.messages.push(showcase_text("s-02", leo, "We could be at the ridge by nine if we leave early", start + 40, .Delivered))
+    app.messages.push(showcase_text("s-03", "me", "Early is fine with me. How long is the loop this time?", start + 260, .Delivered))
+    app.messages.push(showcase_text("s-04", ines, "About 14 km with the lake detour, and the detour is worth it", start + 420, .Delivered))
+    let photos = showcase_text("s-05", maya, "", recent, .Delivered)
+    photos.attachments = [
+        AttachmentSummary { guid: "s-p1", filename: "ridge.jpg", kind: .Photo, size_bytes: 2_400_000 },
+        AttachmentSummary { guid: "s-p2", filename: "lake.jpg", kind: .Photo, size_bytes: 2_100_000 },
+        AttachmentSummary { guid: "s-p3", filename: "sunset.jpg", kind: .Photo, size_bytes: 1_900_000 },
+    ]
+    photos.reactions = [
+        ActiveReaction { sender: "me", is_from_me: true, reaction: .Classic(.Heart) },
+        ActiveReaction { sender: leo.clone(), is_from_me: false, reaction: .Classic(.Heart) },
+    ]
+    app.messages.push(photos)
+    app.messages.push(showcase_text("s-06", maya, "Found these from last autumn 🍂", recent + 20, .Delivered))
+    app.messages.push(showcase_text("s-07", "me", "Wow, the light on that lake", recent + 240, .Delivered))
+    let voice = showcase_text("s-08", ines, "", recent + 420, .Delivered)
+    voice.audio = .Some(AudioMessageMeta {
+        duration_ms: 18_000
+        played_ms: 7_000
+        waveform_peaks: [18, 30, 46, 72, 58, 88, 64, 40, 52, 78, 96, 70, 44, 34, 60, 82, 54, 38, 66, 90, 74, 48, 30, 42, 58, 36, 24, 16]
+    })
+    app.messages.push(voice)
+    let poll = showcase_text("s-09", "me", "", recent + 900, .Delivered)
+    poll.poll = .Some(PollCard {
+        poll_id: "s-poll"
+        question: "Where do we start on Saturday?"
+        options: [
+            PollOption { id: "a", label: "North trailhead", voter_count: 3, voted_by_me: true },
+            PollOption { id: "b", label: "Lake car park", voter_count: 1 },
+        ]
+    })
+    app.messages.push(poll)
+    let vote = showcase_text("s-10", leo, "North, so we get the climb done first", recent + 1_020, .Delivered)
+    vote.reactions = [ActiveReaction { sender: "me", is_from_me: true, reaction: .Classic(.Like) }]
+    app.messages.push(vote)
+    app.messages.push(showcase_text("s-11", "me", "Perfect. I'll bring the good coffee 🥐", now_unix_s - 60, .Read { timestamp_ns: now_unix_s * 1_000_000_000 }))
+    app
+}

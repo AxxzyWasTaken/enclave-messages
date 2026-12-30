@@ -1,0 +1,2060 @@
+namespace enclave_ui
+
+// Thin Unix-Socket / Line-Framed NDJSON v1 IPC Client for `enclave-imagent`.
+//
+// SECURITY BOUNDARY:
+// This UI client NEVER touches APNs, TLS, PQ3/Tetra ratchets, SEP BAA, or any
+// cryptographic keys. Only opaque GUIDs, plaintext UI payloads, schedule times,
+// capability flags, and redacted verification fingerprints cross this IPC socket.
+
+/// Wire protocol version matching `enclave_blood.crypto_bridge`.
+pub const IPC_PROTOCOL_VERSION: u64 = 1
+
+/// Maximum accepted NDJSON frame size (`1 MiB`) to bound memory fail-closed.
+pub const IPC_MAX_FRAME_BYTES: u64 = 1_048_576
+
+/// Typed failure for IPC framing, schema parsing, version checks, and Unix socket I/O.
+@derive(Copy, Eq, Show)
+pub enum IpcError {
+    FrameTooLarge
+    EmptyFrame
+    UnsupportedVersion
+    InvalidJson
+    UnknownKind
+    MissingField
+    InvalidFieldValue
+    Disconnected
+    SocketError
+}
+
+/// Outbound UI -> `enclave-imagent` command envelope (NDJSON v1).
+@derive(Eq, Show)
+pub enum IpcCommand {
+    SessionConnect {
+        request_id: u64
+        self_handle: Option<str>
+    }
+    SessionKeepalive {
+        request_id: u64
+    }
+    SendMessage {
+        request_id: u64
+        chat_id: str
+        client_temp_guid: str
+        service: ServiceKind
+        text: str
+        reply_to_guid: Option<str>
+    }
+    ScheduleSendLater {
+        request_id: u64
+        chat_id: str
+        client_temp_guid: str
+        service: ServiceKind
+        text: str
+        send_at_unix_s: u64
+    }
+    RescheduleSendLater {
+        request_id: u64
+        chat_id: str
+        guid: str
+        new_send_at_unix_s: u64
+    }
+    CancelSendLater {
+        request_id: u64
+        chat_id: str
+        guid: str
+    }
+    EditMessage {
+        request_id: u64
+        chat_id: str
+        target_guid: str
+        new_text: str
+    }
+    UnsendMessage {
+        request_id: u64
+        chat_id: str
+        target_guid: str
+    }
+    ToggleTapback {
+        request_id: u64
+        chat_id: str
+        target_guid: str
+        reaction_tag: str
+        enable: bool
+    }
+    QueryReachability {
+        request_id: u64
+        handle_uri: str
+    }
+    SetReadReceiptPolicy {
+        request_id: u64
+        chat_id: str
+        send_receipts: bool
+    }
+    VerifyContactKey {
+        request_id: u64
+        handle_uri: str
+    }
+    ReportSpam {
+        request_id: u64
+        chat_id: str
+        message_guid: str
+        reported_sender: str
+        block_sender: bool
+    }
+    SyncMarkUnread {
+        request_id: u64
+        chat_id: str
+        unread: bool
+        timestamp_ns: u64
+    }
+    SendAudioSavedReceipt {
+        request_id: u64
+        chat_id: str
+        guid: str
+    }
+}
+
+/// Inbound `enclave-imagent` -> UI event envelope (NDJSON v1).
+@derive(Eq, Show)
+pub enum IpcEvent {
+    EngineReady {
+        self_handle: str
+        pq3_active: bool
+        sep_baa_active: bool
+        sms_relay_available: bool
+    }
+    SendConfirmed {
+        request_id: u64
+        chat_id: str
+        client_temp_guid: str
+        wire_guid: str
+        service: ServiceKind
+    }
+    SendFailed {
+        request_id: u64
+        chat_id: str
+        guid: str
+        reason: str
+        can_fallback_sms: bool
+    }
+    DeliveryUpdated {
+        chat_id: str
+        guid: str
+        status_tag: str
+        timestamp_ns: u64
+    }
+    ReachabilityResult {
+        request_id: u64
+        handle_uri: str
+        reachability: PeerReachability
+    }
+    KeyVerificationUpdated {
+        handle_uri: str
+        state: KeyVerificationState
+        fingerprint_prefix: str
+    }
+    PeerTyping {
+        chat_id: str
+        sender: str
+        is_typing: bool
+    }
+    IncomingMessage {
+        guid: str
+        chat_id: str
+        sender: str
+        is_from_me: bool
+        service: ServiceKind
+        timestamp_ns: u64
+        text: str
+    }
+    WorkerResponse {
+        request_id: u64
+        ok: bool
+    }
+    WorkerError {
+        request_id: Option<u64>
+        code: str
+        message: str
+    }
+}
+
+/// Abstract line-framed NDJSON transport connecting the UI to `enclave-imagent`.
+pub service IpcTransport {
+    fn send_frame(frame: str) fails { IpcError }
+    fn recv_frame() -> Option<str> fails { IpcError }
+    fn is_connected() -> bool
+}
+
+/// Deterministic in-memory IPC bus for VM & native unit/integration tests.
+pub struct MemoryIpcBus {
+    pub connected: bool = true
+    pub outgoing_frames: Vec<str> = []
+    pub incoming_frames: Vec<str> = []
+    pub read_cursor: u64 = 0
+}
+
+/// Create a connected empty in-memory IPC bus.
+pub fn MemoryIpcBus.new() -> MemoryIpcBus {
+    MemoryIpcBus {}
+}
+
+/// Queue a simulated inbound `enclave-imagent` frame.
+pub fn MemoryIpcBus.push_incoming(mut bus: MemoryIpcBus, frame: str) {
+    bus.incoming_frames.push(frame.clone())
+}
+
+/// Encode and enqueue an outbound `IpcCommand` directly onto a pure `MemoryIpcBus` (VM + native).
+pub fn MemoryIpcBus.send_command(mut bus: MemoryIpcBus, cmd: IpcCommand) fails { IpcError } {
+    if !bus.connected {
+        fail .Disconnected
+    }
+    let frame = encode_ipc_command(cmd)?
+    if frame.len() > IPC_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    bus.outgoing_frames.push(frame)
+}
+
+/// Dequeue and decode the next inbound `IpcEvent` directly from a pure `MemoryIpcBus` (VM + native).
+pub fn MemoryIpcBus.poll_event(mut bus: MemoryIpcBus) -> Option<IpcEvent> fails { IpcError } {
+    if !bus.connected {
+        fail .Disconnected
+    }
+    if bus.read_cursor >= bus.incoming_frames.len() {
+        return .None
+    }
+    let raw = bus.incoming_frames[bus.read_cursor].clone()
+    bus.read_cursor += 1
+    .Some(decode_ipc_event(raw)?)
+}
+
+/// In-memory `IpcTransport` layer backed by `Shared<Mutex<MemoryIpcBus>>`.
+pub layer IpcTransport.Memory(move bus: Shared<Mutex<MemoryIpcBus>>): IpcTransport {
+    fn send_frame(frame: str) fails { IpcError } {
+        if frame.len() > IPC_MAX_FRAME_BYTES {
+            fail .FrameTooLarge
+        }
+        let ok = bus.with_mutex { mut b =>
+            if !b.connected {
+                false
+            } else {
+                b.outgoing_frames.push(frame.clone())
+                true
+            }
+        }
+        if !ok {
+            fail .Disconnected
+        }
+    }
+
+    fn recv_frame() -> Option<str> fails { IpcError } {
+        let res: Result<Option<str>, IpcError> = bus.with_mutex { mut b =>
+            if !b.connected {
+                .Err(.Disconnected)
+            } else if b.read_cursor >= b.incoming_frames.len() {
+                .Ok(.None)
+            } else {
+                let next = b.incoming_frames[b.read_cursor].clone()
+                b.read_cursor += 1
+                .Ok(.Some(next))
+            }
+        }
+        match move res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn is_connected() -> bool {
+        bus.with_mutex { b => b.connected }
+    }
+}
+
+/// Live POSIX Unix-domain stream socket connection to `enclave-imagent` (`mode 0600`).
+///
+/// `linear` so callers cannot leak the underlying OS socket descriptor or reusable poller.
+pub linear struct UnixIpcConn {
+    fd: std.os.Fd
+    rx_buf: std.bytes.Bytes
+    rx_offset: u64
+    poisoned: bool
+    poller: Option<std.sys.Poller>
+    poller_registered: bool
+    poller_want_write: bool
+    path: str
+}
+
+/// Default relative daemon socket path inside a private mode-`0700` runtime directory.
+pub const DEFAULT_DAEMON_SOCKET_PATH: str = "enclave/imagent.sock"
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Resolve the default `enclave-imagent` Unix socket path (`$ENCLAVE_IMAGENT_SOCK`,
+/// then `$XDG_RUNTIME_DIR/enclave/imagent.sock`, then `$HOME/.cache/enclave/run/imagent.sock`).
+/// Fails closed (`.None`) when no private absolute base directory is configured (M-18).
+pub fn resolve_default_socket_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("ENCLAVE_IMAGENT_SOCK") is .Some(explicit) && !explicit.is_empty() {
+        .Some(explicit)
+    } else if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
+        .Some(std.path.join(std.path.join(dir, "enclave"), "imagent.sock"))
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        .Some(std.path.join(std.path.join(std.path.join(home, ".cache"), "enclave/run"), "imagent.sock"))
+    } else {
+        .None
+    }
+}
+
+priv fn is_forbidden_socket_parent(dir: str) -> bool {
+    dir == "/" || dir == "/tmp" || dir == "/var/tmp" || dir == "/dev/shm"
+}
+
+/// Validate a Unix socket path before `connect()`: absolute, `sun_path <= 107`, NUL-free,
+/// traversal-free, symlink-free ancestors, safe intermediate dirs (no non-sticky world-writable),
+/// strict mode-`0700` private parent dir, and strict mode-`0600` non-symlink `S_IFSOCK` leaf (M-18).
+priv fn validate_connect_socket_path(path: str) -> str needs { std.sys.Fs } fails { IpcError } {
+    if path.is_empty() || !path.starts_with("/") || path.len() > 107 {
+        fail .SocketError
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0u8 {
+            fail .SocketError
+        }
+    }
+    let segs = path.split("/")
+    let clean_segs: Vec<str> = []
+    for seg in segs {
+        if seg.is_empty() { continue }
+        if seg == "." || seg == ".." {
+            fail .SocketError
+        }
+        clean_segs.push(seg.clone())
+    }
+    if clean_segs.len() < 2 {
+        fail .SocketError
+    }
+    let prefix = ""
+    let last_idx = clean_segs.len() - 1
+    for i in 0..clean_segs.len() {
+        prefix = "$prefix/${clean_segs[i]}"
+        let st = std.sys.Fs.lstat(prefix) catch { _ => fail .SocketError }
+        if st.kind == .Symlink || st.mode == 0u16 {
+            fail .SocketError
+        }
+        if i < last_idx {
+            if st.kind != .Dir {
+                fail .SocketError
+            }
+            if i + 1 == last_idx {
+                if is_forbidden_socket_parent(prefix) {
+                    fail .SocketError
+                }
+                if (st.mode & 0o7777u16) != 0o700u16 {
+                    fail .SocketError
+                }
+            } else {
+                // Reject non-sticky world-writable intermediate ancestors.
+                if (st.mode & 0o002u16) != 0u16 && (st.mode & 0o1000u16) == 0u16 {
+                    fail .SocketError
+                }
+            }
+        } else {
+            if st.kind == .Dir || st.kind == .File {
+                fail .SocketError
+            }
+            if (st.mode & 0xF000u16) != 0xC000u16 {
+                fail .SocketError
+            }
+            if (st.mode & 0o7777u16) != 0o600u16 {
+                fail .SocketError
+            }
+        }
+    }
+    if prefix.len() > 107 {
+        fail .SocketError
+    }
+    prefix
+}
+
+/// Obtain the current process effective UID via a local `socketpair` + `SO_PEERCRED`
+/// (pure `std.sys.Unix`, zero raw FFI).
+priv fn current_effective_uid() -> u32 needs { std.sys.Unix, std.sys.Fs } fails { IpcError } {
+    let (a, b) = std.sys.Unix.pair() catch { _ => fail .SocketError }
+    defer std.sys.Fs.close_quiet(move a)
+    defer std.sys.Fs.close_quiet(move b)
+    let peer = std.sys.Unix.peer(a) catch { _ => fail .SocketError }
+    peer.uid()
+}
+
+/// Connect to a live `enclave-imagent` Unix domain socket in non-blocking mode,
+/// verifying path/parent/mode invariants and kernel `SO_PEERCRED` effective UID.
+pub fn UnixIpcConn.connect(path: str) -> UnixIpcConn needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { IpcError } {
+    let validated = validate_connect_socket_path(path)?
+    let my_uid = current_effective_uid()?
+    let fd = std.sys.Unix.connect(validated) catch { _ => fail .SocketError }
+    let peer_res = try std.sys.Unix.peer(fd)
+    match move peer_res {
+        .Ok(peer) => {
+            if peer.uid() != my_uid {
+                std.sys.Fs.close_quiet(move fd)
+                fail .SocketError
+            }
+        }
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .SocketError
+        }
+    }
+    let nb_res = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_res is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        fail .SocketError
+    }
+    UnixIpcConn {
+        fd
+        rx_buf: std.bytes.Bytes.with_capacity(4096)
+        rx_offset: 0
+        poisoned: false
+        poller: .None
+        poller_registered: false
+        poller_want_write: false
+        path: validated
+    }
+}
+
+/// Send one newline-terminated NDJSON v1 frame to `enclave-imagent`.
+pub fn UnixIpcConn.send_command(
+    mut conn: UnixIpcConn,
+    cmd: IpcCommand,
+) needs { std.sys.Net } fails { IpcError } {
+    let frame = encode_ipc_command(cmd)?
+    conn.send_raw_frame(frame)?
+}
+
+/// Send one `enclave-imagent` client RPC frame (`{"op":...}\n`) over the live Unix socket.
+pub fn UnixIpcConn.send_daemon_rpc(
+    mut conn: UnixIpcConn,
+    req: DaemonRpcRequest,
+) needs { std.sys.Net } fails { IpcError } {
+    let frame = encode_daemon_rpc(req)?
+    conn.send_raw_frame(frame)?
+}
+
+priv fn UnixIpcConn.wait_ready_until(
+    mut conn: UnixIpcConn,
+    flag: std.sys.InterestFlag,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } fails { IpcError } {
+    let poller = match std.mem.take(mut conn.poller) {
+        .Some(p) => p
+        .None => {
+            let opened = std.sys.Poll.open() catch { _ => fail .SocketError }
+            conn.poller_registered = false
+            opened
+        }
+    }
+    let want_write = flag is .Writable
+    let interest = std.sys.Interest.of(flag)
+    if !conn.poller_registered {
+        if (try std.sys.Poll.register_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: 1 }, interest)) is .Err(_) {
+            match try std.sys.Poll.close(mut poller) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            conn.poller_registered = false
+            fail .SocketError
+        }
+        conn.poller_registered = true
+        conn.poller_want_write = want_write
+    } else if conn.poller_want_write != want_write {
+        if (try std.sys.Poll.modify_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: 1 }, interest)) is .Err(_) {
+            match try std.sys.Poll.close(mut poller) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            conn.poller_registered = false
+            fail .SocketError
+        }
+        conn.poller_want_write = want_write
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let ready = loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            break false
+        }
+        let rem = deadline_ns - now
+        match try std.sys.Poll.wait(mut poller, mut evs, .Some(rem)) {
+            .Ok(n) => {
+                if n > 0 {
+                    break true
+                }
+                if !poller.was_interrupted() {
+                    break false
+                }
+            }
+            .Err(_) => {
+                match try std.sys.Poll.close(mut poller) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+                conn.poller_registered = false
+                fail .SocketError
+            }
+        }
+    }
+    conn.poller = .Some(poller)
+    ready
+}
+
+priv fn UnixIpcConn.send_raw_frame(
+    mut conn: UnixIpcConn,
+    frame: str,
+) needs { std.sys.Net } fails { IpcError } {
+    if conn.poisoned {
+        fail .Disconnected
+    }
+    let end = frame.len()
+    if end > 0 && frame.byte(end - 1) == '\n' {
+        end -= 1
+        if end > 0 && frame.byte(end - 1) == '\r' {
+            end -= 1
+        }
+    }
+    if end == 0 {
+        fail .EmptyFrame
+    }
+    if end + 1 > IPC_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    for i in 0..end {
+        let b = frame.byte(i)
+        if b == '\n' || b == '\r' {
+            fail .InvalidJson
+        }
+    }
+    let tx = std.bytes.Bytes.with_capacity(end + 1)
+    tx.push_str(frame[0..end])
+    tx.push_byte('\n')
+    loop (offset: u64 = 0) {
+        if offset >= tx.len() { break }
+        let wrote = std.sys.Net.send_from(conn.fd, tx, offset) catch { e => {
+            conn.poisoned = true
+            if e.kind is std.sys.IoKind.WouldBlock {
+                fail .Disconnected
+            }
+            fail .SocketError
+        } }
+        if wrote == 0 {
+            conn.poisoned = true
+            fail .Disconnected
+        }
+        continue(offset + wrote)
+    }
+}
+
+/// Send one raw NDJSON line with monotonic deadline-tracked `std.sys.Poll` backpressure handling.
+pub fn UnixIpcConn.send_raw_json_line(
+    mut conn: UnixIpcConn,
+    raw_json: str,
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { IpcError } {
+    if conn.poisoned {
+        fail .Disconnected
+    }
+    let end = raw_json.len()
+    if end > 0 && raw_json.byte(end - 1) == '\n' {
+        end -= 1
+        if end > 0 && raw_json.byte(end - 1) == '\r' {
+            end -= 1
+        }
+    }
+    if end == 0 {
+        fail .EmptyFrame
+    }
+    if end + 1 > IPC_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    for i in 0..end {
+        let b = raw_json.byte(i)
+        if b == '\n' || b == '\r' {
+            fail .InvalidJson
+        }
+    }
+    let tx = std.bytes.Bytes.with_capacity(end + 1)
+    tx.push_str(raw_json[0..end])
+    tx.push_byte('\n')
+    let deadline_ns = sat_add_u64(std.sys.Clock.now(), timeout_ns)
+    loop (offset: u64 = 0) {
+        if offset >= tx.len() { break }
+        match try std.sys.Net.send_from(conn.fd, tx, offset) {
+            .Ok(wrote) => {
+                if wrote == 0 {
+                    conn.poisoned = true
+                    fail .Disconnected
+                }
+                continue(offset + wrote)
+            }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    let ready = conn.wait_ready_until(.Writable, deadline_ns) catch { we => {
+                        conn.poisoned = true
+                        fail we
+                    } }
+                    if !ready {
+                        conn.poisoned = true
+                        fail .Disconnected
+                    }
+                    continue(offset)
+                }
+                conn.poisoned = true
+                fail .SocketError
+            }
+        }
+    }
+}
+
+/// Block up to a total monotonic `timeout_ns` deadline via `std.sys.Poll` until
+/// one complete `\n`-delimited NDJSON reply line is read from `enclave-imagent`.
+/// Rejects truncated EOF frames (partial bytes without `\n`) and oversized frames fail-closed.
+pub fn UnixIpcConn.read_raw_line_blocking(
+    mut conn: UnixIpcConn,
+    timeout_ns: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { IpcError } {
+    if conn.poisoned {
+        fail .Disconnected
+    }
+    let deadline_ns = sat_add_u64(std.sys.Clock.now(), timeout_ns)
+    loop {
+        match try extract_next_line_at(mut conn.rx_buf, mut conn.rx_offset) {
+            .Ok(.Some(line)) => return .Some(line)
+            .Ok(.None) => {}
+            .Err(e) => {
+                conn.poisoned = true
+                fail e
+            }
+        }
+        let unread = if conn.rx_offset <= conn.rx_buf.len() { conn.rx_buf.len() - conn.rx_offset } else { 0 }
+        if unread >= IPC_MAX_FRAME_BYTES {
+            conn.rx_buf.clear()
+            conn.rx_offset = 0
+            conn.poisoned = true
+            fail .FrameTooLarge
+        }
+        let room = IPC_MAX_FRAME_BYTES - unread
+        let chunk_cap = if room < 16_384 { room } else { 16_384 }
+        let got_res = try std.sys.Net.recv_upto(conn.fd, mut conn.rx_buf, chunk_cap)
+        match move got_res {
+            .Ok(0) => {
+                let rem_unread = if conn.rx_offset <= conn.rx_buf.len() { conn.rx_buf.len() - conn.rx_offset } else { 0 }
+                if rem_unread > 0 {
+                    conn.rx_buf.clear()
+                    conn.rx_offset = 0
+                    conn.poisoned = true
+                    fail .Disconnected
+                }
+                return .None
+            }
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    let ready = conn.wait_ready_until(.Readable, deadline_ns) catch { we => {
+                        conn.poisoned = true
+                        fail we
+                    } }
+                    if !ready {
+                        return .None
+                    }
+                } else {
+                    conn.poisoned = true
+                    fail .SocketError
+                }
+            }
+        }
+    }
+}
+
+/// Send one raw JSON RPC line to `enclave-imagent` and wait for the raw JSON reply line.
+pub fn UnixIpcConn.call_raw_rpc(
+    mut conn: UnixIpcConn,
+    raw_json: str,
+    timeout_ns: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { IpcError } {
+    conn.send_raw_json_line(raw_json, timeout_ns)?
+    let line_opt = conn.read_raw_line_blocking(timeout_ns)?
+    let .Some(line) = line_opt else {
+        conn.poisoned = true
+        fail .Disconnected
+    }
+    line
+}
+
+/// Send one typed `DaemonRpcRequest` and wait up to `timeout_ns` for its decoded reply.
+pub fn UnixIpcConn.call_daemon_rpc(
+    mut conn: UnixIpcConn,
+    req: DaemonRpcRequest,
+    timeout_ns: u64,
+) -> DaemonRpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { IpcError } {
+    let frame = encode_daemon_rpc(req)?
+    let reply_line = conn.call_raw_rpc(frame, timeout_ns)?
+    decode_daemon_rpc_reply(reply_line)?
+}
+
+/// Poll one raw newline-delimited NDJSON line from the non-blocking Unix socket.
+priv fn UnixIpcConn.poll_raw_line(
+    mut conn: UnixIpcConn,
+) -> Option<str> needs { std.sys.Net } fails { IpcError } {
+    if conn.poisoned {
+        fail .Disconnected
+    }
+    match try extract_next_line_at(mut conn.rx_buf, mut conn.rx_offset) {
+        .Ok(.Some(line)) => return .Some(line)
+        .Ok(.None) => {}
+        .Err(e) => {
+            conn.poisoned = true
+            fail e
+        }
+    }
+    let unread = if conn.rx_offset <= conn.rx_buf.len() { conn.rx_buf.len() - conn.rx_offset } else { 0 }
+    if unread >= IPC_MAX_FRAME_BYTES {
+        conn.rx_buf.clear()
+        conn.rx_offset = 0
+        conn.poisoned = true
+        fail .FrameTooLarge
+    }
+    let room = IPC_MAX_FRAME_BYTES - unread
+    let chunk_cap = if room < 16_384 { room } else { 16_384 }
+    let got = std.sys.Net.recv_upto(conn.fd, mut conn.rx_buf, chunk_cap) catch { e => {
+        if e.kind is std.sys.IoKind.WouldBlock {
+            return .None
+        }
+        conn.poisoned = true
+        fail .SocketError
+    } }
+    if got == 0 {
+        conn.poisoned = true
+        fail .Disconnected
+    }
+    match try extract_next_line_at(mut conn.rx_buf, mut conn.rx_offset) {
+        .Ok(opt) => opt
+        .Err(e) => {
+            conn.poisoned = true
+            fail e
+        }
+    }
+}
+
+/// Poll one complete line-framed NDJSON v1 event from the non-blocking Unix socket.
+pub fn UnixIpcConn.poll_event(
+    mut conn: UnixIpcConn,
+) -> Option<IpcEvent> needs { std.sys.Net } fails { IpcError } {
+    if conn.poll_raw_line()? is .Some(line) {
+        return .Some(decode_ipc_event(line)?)
+    }
+    .None
+}
+
+/// Poll one decoded `enclave-imagent` client RPC reply (`{"v":1,"ok":...,"op":...}`).
+pub fn UnixIpcConn.poll_daemon_rpc_reply(
+    mut conn: UnixIpcConn,
+) -> Option<DaemonRpcReply> needs { std.sys.Net } fails { IpcError } {
+    if conn.poll_raw_line()? is .Some(line) {
+        return .Some(decode_daemon_rpc_reply(line)?)
+    }
+    .None
+}
+
+/// Close the live Unix IPC connection and release its file descriptor and poller.
+pub fn UnixIpcConn.close(move conn: UnixIpcConn) needs { std.sys.Fs, std.sys.Poll } {
+    let UnixIpcConn { fd, poller, .. } = move conn
+    if poller is .Some(p) {
+        match try std.sys.Poll.close(mut p) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Monotonic IPC session controller translating UI actions into NDJSON v1 frames.
+pub struct IpcSession {
+    pub next_request_id: u64 = 1
+    pub engine_ready: bool = false
+    pub pq3_active: bool = false
+    pub sep_baa_active: bool = false
+    pub self_handle: str = ""
+}
+
+/// Construct a fresh `IpcSession`.
+pub fn IpcSession.new() -> IpcSession {
+    IpcSession {}
+}
+
+/// Allocate the next monotonic request ID.
+pub fn IpcSession.alloc_id(mut sess: IpcSession) -> u64 {
+    let id = sess.next_request_id
+    sess.next_request_id += 1
+    id
+}
+
+/// Send an `IpcCommand` over the active `IpcTransport` service.
+pub fn send_ipc_command(cmd: IpcCommand) needs { IpcTransport } fails { IpcError } {
+    let frame = encode_ipc_command(cmd)?
+    IpcTransport.send_frame(frame)?
+}
+
+/// Poll and decode the next `IpcEvent` from the active `IpcTransport` service.
+pub fn poll_ipc_event() -> Option<IpcEvent> needs { IpcTransport } fails { IpcError } {
+    let raw_opt = IpcTransport.recv_frame()?
+    let .Some(raw) = raw_opt else { return .None }
+    .Some(decode_ipc_event(raw)?)
+}
+
+priv fn delivery_status_rank(d: DeliveryStatus) -> i64 {
+    match d {
+        .Scheduled { .. } => 0
+        .Sending => 1
+        .Sent => 2
+        .Delivered => 3
+        .Read { .. } => 4
+        .Played { .. } => 5
+        .Saved => 6
+        .Failed => -1
+    }
+}
+
+/// Apply an inbound `IpcEvent` onto `IpcSession` and `UiAppState` without touching crypto.
+pub fn apply_ipc_event(mut sess: IpcSession, mut app: UiAppState, ev: IpcEvent) {
+    match ev {
+        .EngineReady { self_handle, pq3_active, sep_baa_active, sms_relay_available } => {
+            sess.engine_ready = true
+            sess.self_handle = self_handle.clone()
+            sess.pq3_active = pq3_active
+            sess.sep_baa_active = sep_baa_active
+            app.sms_relay_available = sms_relay_available
+        }
+        .SendConfirmed { chat_id, client_temp_guid, wire_guid, service, .. } => {
+            for msg in mut app.messages {
+                if msg.guid == client_temp_guid && msg.chat_id == chat_id && msg.is_from_me {
+                    if msg.unsend_state != .Active
+                        || (msg.delivery is .Scheduled { .. })
+                        || delivery_status_rank(msg.delivery) >= 2
+                    {
+                        return
+                    }
+                    msg.guid = wire_guid.clone()
+                    msg.service = service
+                    msg.delivery = .Sent
+                    msg.failed_reason = .None
+                    return
+                }
+            }
+        }
+        .SendFailed { chat_id, guid, reason, .. } => {
+            for msg in mut app.messages {
+                if msg.guid == guid && msg.chat_id == chat_id && msg.is_from_me {
+                    if msg.unsend_state != .Active || (msg.delivery is .Scheduled { .. }) {
+                        return
+                    }
+                    if delivery_status_rank(msg.delivery) < 3 {
+                        msg.delivery = .Failed
+                        msg.failed_reason = .Some(reason.clone())
+                    }
+                    return
+                }
+            }
+        }
+        .DeliveryUpdated { chat_id, guid, status_tag, timestamp_ns } => {
+            for msg in mut app.messages {
+                if msg.guid == guid && msg.chat_id == chat_id {
+                    if msg.unsend_state != .Active {
+                        return
+                    }
+                    let cur_rank = delivery_status_rank(msg.delivery)
+                    match status_tag {
+                        "sent" => {
+                            if msg.is_from_me && cur_rank >= 0 && cur_rank < 2 {
+                                msg.delivery = .Sent
+                            }
+                        }
+                        "delivered" => {
+                            if msg.is_from_me && cur_rank >= 0 && cur_rank < 3 {
+                                msg.delivery = .Delivered
+                            }
+                        }
+                        "read" => {
+                            if msg.is_from_me && cur_rank >= 0 && cur_rank < 4 {
+                                msg.delivery = .Read { timestamp_ns }
+                            }
+                        }
+                        "played" => {
+                            if msg.is_from_me && cur_rank >= 0 && cur_rank < 5 {
+                                msg.delivery = .Played { timestamp_ns }
+                            }
+                        }
+                        "saved" => {
+                            if cur_rank >= 0 && msg.audio is .Some(a) {
+                                let kept_audio = a.clone()
+                                kept_audio.kept = true
+                                msg.audio = .Some(kept_audio)
+                                msg.delivery = .Saved
+                            }
+                        }
+                        "failed" => {
+                            if msg.is_from_me && cur_rank >= 0 && cur_rank < 3 {
+                                msg.delivery = .Failed
+                            }
+                        }
+                        _ => {}
+                    }
+                    return
+                }
+            }
+        }
+        .KeyVerificationUpdated { handle_uri, state, fingerprint_prefix } => {
+            for chat in mut app.chats {
+                if !chat.is_group && chat.participants.contains(handle_uri) {
+                    chat.key_verification = state
+                    if state == .Verified && !fingerprint_prefix.is_empty() {
+                        chat.key_verification_code = fingerprint_prefix.clone()
+                    } else {
+                        chat.key_verification_code = ""
+                        if state != .Verified {
+                            for dev in mut chat.device_fingerprints {
+                                dev.verified = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .PeerTyping { chat_id, sender, is_typing } => {
+            for chat in mut app.chats {
+                if chat.id == chat_id {
+                    if is_typing {
+                        if !chat.active_typers.contains(sender) && chat.active_typers.len() < 32 {
+                            chat.active_typers.push(sender.clone())
+                        }
+                    } else {
+                        let kept: Vec<str> = []
+                        for ti in 0..chat.active_typers.len() {
+                            if chat.active_typers[ti] != sender {
+                                kept.push(chat.active_typers[ti].clone())
+                            }
+                        }
+                        chat.active_typers = kept
+                    }
+                    return
+                }
+            }
+        }
+        .IncomingMessage { guid, chat_id, sender, is_from_me, service, timestamp_ns, text } => {
+            let dup = for existing in app.messages {
+                if existing.guid == guid { break true }
+            } else {
+                false
+            }
+            if dup {
+                return
+            }
+            app.messages.push(MessageItem {
+                guid: guid.clone()
+                chat_id: chat_id.clone()
+                sender: sender.clone()
+                is_from_me
+                service
+                text: .Some(text.clone())
+                timestamp_ns
+                delivery: .Delivered
+            })
+            for chat in mut app.chats {
+                if chat.id == chat_id {
+                    if timestamp_ns >= chat.last_message_ns {
+                        chat.last_message_ns = timestamp_ns
+                        chat.last_preview = text.clone()
+                    }
+                    if !is_from_me && chat.unread_count < std.u64.MAX {
+                        chat.unread_count += 1
+                    }
+                    return
+                }
+            }
+        }
+        .ReachabilityResult { .. } | .WorkerResponse { .. } | .WorkerError { .. } => {}
+    }
+}
+
+/// Encode an `IpcCommand` into a strict RFC 8259 NDJSON v1 line (`\n`-terminated).
+pub fn encode_ipc_command(cmd: IpcCommand) -> str fails { IpcError } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("v", IPC_PROTOCOL_VERSION)
+
+    match cmd {
+        .SessionConnect { request_id, self_handle } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "session_connect")
+            if self_handle is .Some(sh) {
+                w.field_str("self_handle", sh)
+            }
+        }
+        .SessionKeepalive { request_id } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "session_keepalive")
+        }
+        .SendMessage { request_id, chat_id, client_temp_guid, service, text, reply_to_guid } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "send_message")
+            w.field_str("chat_id", chat_id)
+            w.field_str("client_temp_guid", client_temp_guid)
+            w.field_str("service", service.wire_tag())
+            w.field_str("text", text)
+            if reply_to_guid is .Some(rg) {
+                w.field_str("reply_to_guid", rg)
+            }
+        }
+        .ScheduleSendLater { request_id, chat_id, client_temp_guid, service, text, send_at_unix_s } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "schedule_send_later")
+            w.field_str("chat_id", chat_id)
+            w.field_str("client_temp_guid", client_temp_guid)
+            w.field_str("service", service.wire_tag())
+            w.field_str("text", text)
+            w.field_u64("send_at_unix_s", send_at_unix_s)
+        }
+        .RescheduleSendLater { request_id, chat_id, guid, new_send_at_unix_s } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "reschedule_send_later")
+            w.field_str("chat_id", chat_id)
+            w.field_str("guid", guid)
+            w.field_u64("new_send_at_unix_s", new_send_at_unix_s)
+        }
+        .CancelSendLater { request_id, chat_id, guid } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "cancel_send_later")
+            w.field_str("chat_id", chat_id)
+            w.field_str("guid", guid)
+        }
+        .EditMessage { request_id, chat_id, target_guid, new_text } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "edit_message")
+            w.field_str("chat_id", chat_id)
+            w.field_str("target_guid", target_guid)
+            w.field_str("new_text", new_text)
+        }
+        .UnsendMessage { request_id, chat_id, target_guid } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "unsend_message")
+            w.field_str("chat_id", chat_id)
+            w.field_str("target_guid", target_guid)
+        }
+        .ToggleTapback { request_id, chat_id, target_guid, reaction_tag, enable } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "toggle_tapback")
+            w.field_str("chat_id", chat_id)
+            w.field_str("target_guid", target_guid)
+            w.field_str("reaction", reaction_tag)
+            w.field_bool("enable", enable)
+        }
+        .QueryReachability { request_id, handle_uri } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "query_reachability")
+            w.field_str("handle_uri", handle_uri)
+        }
+        .SetReadReceiptPolicy { request_id, chat_id, send_receipts } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "set_read_receipt_policy")
+            w.field_str("chat_id", chat_id)
+            w.field_bool("send_receipts", send_receipts)
+        }
+        .VerifyContactKey { request_id, handle_uri } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "verify_contact_key")
+            w.field_str("handle_uri", handle_uri)
+        }
+        .ReportSpam { request_id, chat_id, message_guid, reported_sender, block_sender } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "report_spam")
+            w.field_str("chat_id", chat_id)
+            w.field_str("message_guid", message_guid)
+            w.field_str("reported_sender", reported_sender)
+            w.field_bool("block_sender", block_sender)
+        }
+        .SyncMarkUnread { request_id, chat_id, unread, timestamp_ns } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "sync_mark_unread")
+            w.field_str("chat_id", chat_id)
+            w.field_bool("unread", unread)
+            w.field_u64("timestamp_ns", timestamp_ns)
+        }
+        .SendAudioSavedReceipt { request_id, chat_id, guid } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "send_audio_saved_receipt")
+            w.field_str("chat_id", chat_id)
+            w.field_str("guid", guid)
+        }
+    }
+
+    w.end_object()
+    w.newline()
+    let out = w.finish()
+    if out.len() > IPC_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    out
+}
+
+priv fn validate_no_trailing_json(cur: std.json.Cursor, expected_len: u64) fails { IpcError } {
+    let raw = cur.raw() catch { _ => fail .InvalidJson }
+    if raw.len() != expected_len {
+        fail .InvalidJson
+    }
+}
+
+priv fn validate_delivery_status_tag(tag: str) fails { IpcError } {
+    match tag {
+        "sent" | "delivered" | "read" | "played" | "saved" | "failed" => {}
+        _ => fail .InvalidFieldValue
+    }
+}
+
+/// Strictly decode an NDJSON v1 `IpcEvent` using zero-copy `std.json.Cursor` (fail-closed).
+pub fn decode_ipc_event(raw_frame: str) -> IpcEvent fails { IpcError } {
+    if raw_frame.len() > IPC_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    let trimmed = raw_frame.trim()
+    if trimmed.is_empty() {
+        fail .EmptyFrame
+    }
+
+    let cur = std.json.Cursor.new(trimmed)
+    validate_no_trailing_json(cur, trimmed.len())?
+    let ver = json_u64(cur, "v")?
+    if ver != IPC_PROTOCOL_VERSION {
+        fail .UnsupportedVersion
+    }
+    let kind = json_str(cur, "kind")?
+
+    match kind {
+        "engine_ready" => .EngineReady {
+            self_handle: json_str(cur, "self_handle")?
+            pq3_active: json_bool(cur, "pq3_active")?
+            sep_baa_active: json_bool(cur, "sep_baa_active")?
+            sms_relay_available: json_bool(cur, "sms_relay_available")?
+        }
+        "send_confirmed" => .SendConfirmed {
+            request_id: json_u64(cur, "id")?
+            chat_id: json_str(cur, "chat_id")?
+            client_temp_guid: json_str(cur, "client_temp_guid")?
+            wire_guid: json_str(cur, "wire_guid")?
+            service: parse_service_tag(json_str(cur, "service")?)?
+        }
+        "send_failed" => .SendFailed {
+            request_id: json_u64(cur, "id")?
+            chat_id: json_str(cur, "chat_id")?
+            guid: json_str(cur, "guid")?
+            reason: json_str(cur, "reason")?
+            can_fallback_sms: json_bool(cur, "can_fallback_sms")?
+        }
+        "delivery_updated" => {
+            let st_tag = json_str(cur, "status")?
+            validate_delivery_status_tag(st_tag)?
+            .DeliveryUpdated {
+                chat_id: json_str(cur, "chat_id")?
+                guid: json_str(cur, "guid")?
+                status_tag: st_tag
+                timestamp_ns: json_u64(cur, "timestamp_ns")?
+            }
+        }
+        "reachability_result" => .ReachabilityResult {
+            request_id: json_u64(cur, "id")?
+            handle_uri: json_str(cur, "handle_uri")?
+            reachability: parse_reachability_tag(json_str(cur, "reachability")?)?
+        }
+        "key_verification_updated" => .KeyVerificationUpdated {
+            handle_uri: json_str(cur, "handle_uri")?
+            state: parse_key_verification_tag(json_str(cur, "state")?)?
+            fingerprint_prefix: json_str(cur, "fingerprint_prefix")?
+        }
+        "peer_typing" => .PeerTyping {
+            chat_id: json_str(cur, "chat_id")?
+            sender: json_str(cur, "sender")?
+            is_typing: json_bool(cur, "is_typing")?
+        }
+        "incoming_message" => {
+            // H-3: Require authenticated signature_verified == true, service/encryption parity,
+            // and non-zero Layer 3 replay tuple (never allow an unauthenticated shortcut!).
+            let sig_ok = json_bool(cur, "signature_verified")?
+            if !sig_ok {
+                fail .InvalidFieldValue
+            }
+            let svc = parse_service_tag(json_str(cur, "service")?)?
+            let enc = parse_encryption_tag_strict(json_str(cur, "encryption")?)?
+            validate_service_encryption_pair(svc, enc)?
+            let replay_key = json_str(cur, "replay_sender_key")?
+            let replay_ctr = json_u64(cur, "replay_counter")?
+            if replay_key.trim().is_empty() || replay_ctr == 0 {
+                fail .InvalidFieldValue
+            }
+            .IncomingMessage {
+                guid: json_str(cur, "guid")?
+                chat_id: json_str(cur, "chat_id")?
+                sender: json_str(cur, "sender")?
+                is_from_me: json_bool(cur, "is_from_me")?
+                service: svc
+                timestamp_ns: json_u64(cur, "timestamp_ns")?
+                text: json_str(cur, "text")?
+            }
+        }
+        "incoming_wire" => {
+            // H-3: Require authenticated outer signature_verified == true, service/encryption
+            // parity, non-zero replay tuple, and valid inner v1 text wire payload.
+            let sig_ok = json_bool(cur, "signature_verified")?
+            if !sig_ok {
+                fail .InvalidFieldValue
+            }
+            let svc = parse_service_tag(json_str(cur, "service")?)?
+            let enc = parse_encryption_tag_strict(json_str(cur, "encryption")?)?
+            validate_service_encryption_pair(svc, enc)?
+            let replay_key = json_str(cur, "replay_sender_key")?
+            let replay_ctr = json_u64(cur, "replay_counter")?
+            if replay_key.trim().is_empty() || replay_ctr == 0 {
+                fail .InvalidFieldValue
+            }
+            let pjson = json_str(cur, "payload_json")?
+            let ptrimmed = pjson.trim()
+            if ptrimmed.is_empty() {
+                fail .InvalidJson
+            }
+            let pcur = std.json.Cursor.new(ptrimmed)
+            validate_no_trailing_json(pcur, ptrimmed.len())?
+            if json_u64(pcur, "v")? != IPC_PROTOCOL_VERSION {
+                fail .UnsupportedVersion
+            }
+            if json_str(pcur, "kind")? != "text" {
+                fail .InvalidFieldValue
+            }
+            let bcur = pcur.field("body") catch { _ => fail .MissingField }
+            let extracted_text = json_str(bcur, "text")?
+            .IncomingMessage {
+                guid: json_str(cur, "guid")?
+                chat_id: json_str(cur, "chat_id")?
+                sender: json_str(cur, "sender")?
+                is_from_me: json_bool(cur, "is_from_me")?
+                service: svc
+                timestamp_ns: json_u64(cur, "timestamp_ns")?
+                text: extracted_text
+            }
+        }
+        "response" => .WorkerResponse {
+            request_id: json_u64(cur, "id")?
+            ok: json_bool(cur, "ok")?
+        }
+        "error" => {
+            if (cur.opt_bool("ok") catch { _ => fail .InvalidFieldValue }) is .Some(true) {
+                fail .InvalidFieldValue
+            }
+            .WorkerError {
+                request_id: cur.opt_u64("id") catch { _ => fail .InvalidFieldValue }
+                code: json_str(cur, "code")?
+                message: json_str(cur, "message")?
+            }
+        }
+        _ => fail .UnknownKind
+    }
+}
+
+priv fn extract_next_line_at(mut buf: std.bytes.Bytes, mut offset: u64) -> Option<str> fails { IpcError } {
+    let view = buf.view_of()
+    let unread = if offset <= view.len() { view.len() - offset } else { 0 }
+    if unread == 0 {
+        buf.clear()
+        offset = 0
+        return .None
+    }
+    let nl_pos: Option<u64> = .None
+    for i in offset..view.len() {
+        if view[i] == '\n' {
+            nl_pos = .Some(i)
+            break
+        }
+        if (i - offset) + 1 >= IPC_MAX_FRAME_BYTES {
+            buf.clear()
+            offset = 0
+            fail .FrameTooLarge
+        }
+    }
+    let .Some(idx) = nl_pos else { return .None }
+    if (idx - offset) + 1 > IPC_MAX_FRAME_BYTES {
+        buf.clear()
+        offset = 0
+        fail .FrameTooLarge
+    }
+    let end = if idx > offset && view[idx - 1] == '\r' { idx - 1 } else { idx }
+    let line = std.text.from_utf8_slice(view[offset..end]) catch { _ => {
+        buf.clear()
+        offset = 0
+        fail .InvalidJson
+    } }
+    offset = idx + 1
+    if offset >= view.len() {
+        buf.clear()
+        offset = 0
+    } else if offset >= 4096 && offset * 2 >= view.len() {
+        let rem = std.bytes.Bytes.with_capacity(view.len() - offset)
+        rem.push_bytes(view[offset..view.len()])
+        buf = move rem
+        offset = 0
+    }
+    .Some(line)
+}
+
+/// Extract one complete `\n`-delimited UTF-8 NDJSON frame from a streaming socket buffer,
+/// enforcing `IPC_MAX_FRAME_BYTES` inclusive of the terminating `\n` and stripping trailing `\r`.
+pub fn extract_next_line(mut buf: std.bytes.Bytes) -> Option<str> fails { IpcError } {
+    let off: u64 = 0
+    let res = extract_next_line_at(mut buf, mut off)?
+    if off > 0 && off < buf.len() {
+        let view = buf.view_of()
+        let rem = std.bytes.Bytes.with_capacity(view.len() - off)
+        rem.push_bytes(view[off..view.len()])
+        buf = move rem
+    }
+    res
+}
+
+priv fn json_str(cur: std.json.Cursor, key: str) -> str fails { IpcError } {
+    let field = cur.field(key) catch { _ => fail .MissingField }
+    field.as_str() catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn json_u64(cur: std.json.Cursor, key: str) -> u64 fails { IpcError } {
+    let field = cur.field(key) catch { _ => fail .MissingField }
+    field.as_u64() catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn json_bool(cur: std.json.Cursor, key: str) -> bool fails { IpcError } {
+    let field = cur.field(key) catch { _ => fail .MissingField }
+    field.as_bool() catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn parse_service_tag(tag: str) -> ServiceKind fails { IpcError } {
+    match tag {
+        "imessage" => .IMessage
+        "sms" => .Sms
+        "rcs" => .Rcs
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn parse_reachability_tag(tag: str) -> PeerReachability fails { IpcError } {
+    match tag {
+        "unknown" => .Unknown
+        "pq3" => .ReachablePq3
+        "ngm" => .ReachableNgm
+        "rcs" => .ReachableRcs
+        "sms" | "sms_only" => .SmsOnly
+        "unreachable" => .Unreachable
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn parse_key_verification_tag(tag: str) -> KeyVerificationState fails { IpcError } {
+    match tag {
+        "verified" => .Verified
+        "not_verified" => .NotVerified
+        "turned_off" => .TurnedOff
+        "issue" => .Issue
+        "unavailable" => .Unavailable
+        _ => fail .InvalidFieldValue
+    }
+}
+
+/// Live client RPC request envelope matching `enclave-imagent` (`ImAgentDaemon.handle_client_rpc`).
+@derive(Eq, Show)
+pub enum DaemonRpcRequest {
+    Ping
+    Status
+    Subscribe {
+        role: str
+        chat_id: Option<str>
+    }
+    PollEvents {
+        client_id: u64
+    }
+    SendMessage {
+        guid: str
+        chat_id: str
+        service: ServiceKind
+        text: str
+        reply_to_guid: Option<str>
+    }
+    SendAttachment {
+        guid: str
+        chat_id: str
+        service: ServiceKind
+        file_path: str
+        caption: str
+        reply_to_guid: Option<str>
+    }
+    ScheduleSendLater {
+        guid: str
+        chat_id: str
+        service: ServiceKind
+        text: str
+        send_at_unix_s: u64
+    }
+    SetReadReceipts {
+        chat_id: str
+        enabled: Option<bool>
+    }
+    MarkKnown {
+        chat_id: str
+    }
+    PinChat {
+        chat_id: str
+    }
+    GetSnapshot
+    SearchMessages {
+        query: str
+        chat_id: Option<str>
+    }
+    EditMessage {
+        chat_id: str
+        guid: str
+        new_text: str
+    }
+    UnsendMessage {
+        chat_id: str
+        guid: str
+    }
+    ToggleTapback {
+        chat_id: str
+        guid: str
+        reaction: str
+    }
+    SendTyping {
+        chat_id: str
+        is_typing: bool
+    }
+    KeepAudio {
+        chat_id: str
+        guid: str
+    }
+    SendAudioMessage {
+        guid: str
+        chat_id: str
+        service: ServiceKind
+        audio_path: str
+        duration_ms: u64
+        peaks: Vec<u8>
+        reply_to_guid: Option<str>
+    }
+    VerifyContactKey {
+        handle_uri: str
+    }
+    Shutdown
+}
+
+/// Decoded reply envelope returned by `enclave-imagent` (`{"v":1,"ok":bool,"op":str,...}`).
+@derive(Eq, Show)
+pub struct DaemonRpcReply {
+    pub ok: bool
+    pub op: str
+    pub detail: str
+}
+
+/// Encode a `DaemonRpcRequest` into a single newline-terminated NDJSON frame for `enclave-imagent`.
+pub fn encode_daemon_rpc(req: DaemonRpcRequest) -> str fails { IpcError } {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    match req {
+        .Ping => {
+            w.field_str("op", "ping")
+        }
+        .Status => {
+            w.field_str("op", "status")
+        }
+        .Subscribe { role, chat_id } => {
+            w.field_str("op", "subscribe")
+            w.field_str("role", role)
+            if chat_id is .Some(cid) {
+                w.field_str("chat_id", cid)
+            }
+        }
+        .PollEvents { client_id } => {
+            w.field_str("op", "poll_events")
+            w.field_u64("client_id", client_id)
+        }
+        .SendMessage { guid, chat_id, service, text, reply_to_guid } => {
+            w.field_str("op", "send_message")
+            w.field_str("guid", guid)
+            w.field_str("chat_id", chat_id)
+            w.field_str("service", service.wire_tag())
+            w.field_str("text", text)
+            if reply_to_guid is .Some(rg) {
+                w.field_str("reply_to_guid", rg)
+            }
+        }
+        .SendAttachment { guid, chat_id, service, file_path, caption, reply_to_guid } => {
+            w.field_str("op", "send_attachment")
+            w.field_str("guid", guid)
+            w.field_str("chat_id", chat_id)
+            w.field_str("service", service.wire_tag())
+            w.field_str("file_path", file_path)
+            if !caption.trim().is_empty() {
+                w.field_str("caption", caption)
+            }
+            if reply_to_guid is .Some(rg) {
+                w.field_str("reply_to_guid", rg)
+            }
+        }
+        .ScheduleSendLater { guid, chat_id, service, text, send_at_unix_s } => {
+            w.field_str("op", "schedule_send_later")
+            w.field_str("guid", guid)
+            w.field_str("chat_id", chat_id)
+            w.field_str("service", service.wire_tag())
+            w.field_str("text", text)
+            w.field_u64("send_at_unix_s", send_at_unix_s)
+        }
+        .SetReadReceipts { chat_id, enabled } => {
+            w.field_str("op", "set_read_receipts")
+            w.field_str("chat_id", chat_id)
+            if enabled is .Some(v) {
+                w.field_bool("enabled", v)
+            }
+        }
+        .MarkKnown { chat_id } => {
+            w.field_str("op", "mark_sender_known")
+            w.field_str("chat_id", chat_id)
+        }
+        .PinChat { chat_id } => {
+            w.field_str("op", "pin_chat")
+            w.field_str("chat_id", chat_id)
+        }
+        .GetSnapshot => {
+            w.field_str("op", "get_snapshot")
+        }
+        .SearchMessages { query, chat_id } => {
+            w.field_str("op", "search_messages")
+            w.field_str("query", query)
+            if chat_id is .Some(cid) {
+                w.field_str("chat_id", cid)
+            }
+        }
+        .EditMessage { chat_id, guid, new_text } => {
+            w.field_str("op", "edit_message")
+            w.field_str("chat_id", chat_id)
+            w.field_str("guid", guid)
+            w.field_str("new_text", new_text)
+        }
+        .UnsendMessage { chat_id, guid } => {
+            w.field_str("op", "unsend_message")
+            w.field_str("chat_id", chat_id)
+            w.field_str("guid", guid)
+        }
+        .ToggleTapback { chat_id, guid, reaction } => {
+            w.field_str("op", "toggle_tapback")
+            w.field_str("chat_id", chat_id)
+            w.field_str("guid", guid)
+            w.field_str("reaction", reaction)
+        }
+        .SendTyping { chat_id, is_typing } => {
+            w.field_str("op", "send_typing")
+            w.field_str("chat_id", chat_id)
+            w.field_bool("is_typing", is_typing)
+        }
+        .KeepAudio { chat_id, guid } => {
+            w.field_str("op", "keep_audio")
+            w.field_str("chat_id", chat_id)
+            w.field_str("guid", guid)
+        }
+        .SendAudioMessage { guid, chat_id, service, audio_path, duration_ms, peaks, reply_to_guid } => {
+            w.field_str("op", "send_audio_message")
+            w.field_str("guid", guid)
+            w.field_str("chat_id", chat_id)
+            w.field_str("service", service.wire_tag())
+            w.field_str("audio_path", audio_path)
+            w.field_u64("duration_ms", duration_ms)
+            w.key("peaks")
+            w.begin_array()
+            for p in peaks {
+                w.u64(p.to_u64())
+            }
+            w.end_array()
+            if reply_to_guid is .Some(rg) {
+                w.field_str("reply_to_guid", rg)
+            }
+        }
+        .VerifyContactKey { handle_uri } => {
+            w.field_str("op", "verify_contact_key")
+            w.field_str("handle_uri", handle_uri)
+        }
+        .Shutdown => {
+            w.field_str("op", "shutdown")
+        }
+    }
+    w.end_object()
+    w.newline()
+    let frame = w.finish()
+    if frame.len() > IPC_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    frame
+}
+
+/// Fail-closed decoder for `enclave-imagent` client RPC NDJSON replies (`v == 1`).
+pub fn decode_daemon_rpc_reply(line: str) -> DaemonRpcReply fails { IpcError } {
+    if line.len() > IPC_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        fail .EmptyFrame
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    validate_no_trailing_json(cur, trimmed.len())?
+    let v = json_u64(cur, "v")?
+    if v != IPC_PROTOCOL_VERSION {
+        fail .UnsupportedVersion
+    }
+    let ok = json_bool(cur, "ok")?
+    let op = json_str(cur, "op")?
+    let detail_opt = cur.opt_str("detail") catch { _ => fail .InvalidFieldValue }
+    let err_opt = cur.opt_str("error") catch { _ => fail .InvalidFieldValue }
+    let detail = detail_opt ?? (err_opt ?? "")
+    DaemonRpcReply { ok, op, detail }
+}
+
+priv fn validate_service_encryption_pair(svc: ServiceKind, enc: EncryptionTier) fails { IpcError } {
+    match svc {
+        .IMessage => {
+            if !(enc == .Pq3Tetra || enc == .NgmEc) {
+                fail .InvalidFieldValue
+            }
+        }
+        .Sms | .Rcs => {
+            if enc != .UnencryptedSms {
+                fail .InvalidFieldValue
+            }
+        }
+    }
+}
+
+priv struct SnapshotStrIdx {
+    key: str
+    idx: u64
+}
+
+priv fn cmp_ipc_str_bytes(a: str, b: str) -> Ordering {
+    let min_l = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_l {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn bsearch_snapshot_idx(sorted: Vec<SnapshotStrIdx>, target: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match cmp_ipc_str_bytes(sorted[mid].key, target) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(sorted[mid].idx)
+        }
+    }
+    .None
+}
+
+priv fn parse_encryption_tag_strict(tag: str) -> EncryptionTier fails { IpcError } {
+    match tag {
+        "pq3_tetra" | "pq3" => .Pq3Tetra
+        "ngm_ec" | "ngm" => .NgmEc
+        "legacy_pair" | "legacy" => .LegacyPair
+        "unencrypted_sms" | "sms" => .UnencryptedSms
+        "unknown" => .Unknown
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn parse_reaction_wire_tag(tag: str) -> Reaction fails { IpcError } {
+    match tag {
+        "classic:heart" | "heart" => .Classic(.Heart)
+        "classic:like" | "like" => .Classic(.Like)
+        "classic:dislike" | "dislike" => .Classic(.Dislike)
+        "classic:laugh" | "laugh" => .Classic(.Laugh)
+        "classic:emphasize" | "emphasize" => .Classic(.Emphasize)
+        "classic:question" | "question" => .Classic(.Question)
+        other => {
+            if other.starts_with("emoji:") && other.len() > 6 {
+                .Emoji(other[6..other.len()].clone())
+            } else if other.starts_with("sticker:") && other.len() > 8 {
+                .Sticker(other[8..other.len()].clone())
+            } else {
+                fail .InvalidFieldValue
+            }
+        }
+    }
+}
+
+priv fn parse_attachment_kind_tag(tag: str) -> AttachmentKind {
+    match tag {
+        "photo" => .Photo
+        "screenshot" => .Screenshot
+        "video" => .Video
+        "audio" => .Audio
+        "collaboration" => .Collaboration
+        "location" => .Location
+        "wallet_pass" => .WalletPass
+        _ => .Document
+    }
+}
+
+priv fn parse_auth_state_tag(tag: str) -> AuthStateKind {
+    match tag {
+        "signed_in" => .SignedIn
+        "needs_2fa" => .Needs2fa
+        "signed_out" => .SignedOut
+        "error" => .Error
+        _ => .Unknown
+    }
+}
+
+/// Hydrate a live `UiAppState` from an `enclave-imagent` `get_snapshot` JSON response.
+/// Enforces fail-closed defaults (`is_known_sender = false`, `encryption = .Unknown`) and
+/// rejects unknown enum values instead of silently coercing them (H-15, M-17, M-19).
+pub fn hydrate_app_from_snapshot(
+    snapshot_json: str,
+    preferred_chat_id: Option<str>,
+) -> UiAppState fails { IpcError } {
+    if snapshot_json.len() > IPC_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    let trimmed = snapshot_json.trim()
+    if trimmed.is_empty() {
+        fail .EmptyFrame
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    validate_no_trailing_json(cur, trimmed.len())?
+    let v = json_u64(cur, "v")?
+    if v != IPC_PROTOCOL_VERSION {
+        fail .UnsupportedVersion
+    }
+    let ok = json_bool(cur, "ok")?
+    if !ok {
+        fail .InvalidFieldValue
+    }
+    let op = json_str(cur, "op")?
+    if op != "get_snapshot" {
+        fail .InvalidFieldValue
+    }
+
+    let app = UiAppState.new()
+    app.viewport_w = 1280.0
+    app.viewport_h = 800.0
+    app.dark = true
+    app.visual_style = .TahoeGlass
+
+    let chat_idx_sorted: Vec<SnapshotStrIdx> = []
+    let seen_msg_guids: Vec<str> = []
+    let loaded_chat = ""
+
+    try {
+        app.sms_relay_available = cur.bool_or("sms_relay_available", false)?
+        app.global_send_read_receipts = cur.bool_or("global_send_read_receipts", true)?
+        app.snapshot_truncated = cur.bool_or("truncated", false)?
+        app.snapshot_etag = cur.str_or("etag", "")?
+        loaded_chat = cur.str_or("loaded_chat_id", "")?
+        app.live_link = cur.str_or("connection", "")?
+        app.live_problem = sanitize_scene_text(cur.str_or("problem", "")?)
+        app.auth_state = parse_auth_state_tag(cur.str_or("auth_state", "")?)
+        app.auth_apple_id = cur.str_or("auth_apple_id", "")?
+        if cur.opt_field("auth_handles")? is .Some(hl_raw) {
+            let hl_cur = hl_raw
+            while hl_cur.next_elem()? is .Some(he) {
+                let hs = he.as_str()?
+                if !hs.is_empty() && !app.auth_handles.contains(hs) && app.auth_handles.len() < 32 {
+                    app.auth_handles.push(hs)
+                }
+            }
+        }
+        app.auth_default_handle = cur.str_or("auth_default_handle", "")?
+        app.auth_apns_connected = cur.bool_or("auth_apns_connected", false)?
+        app.auth_error = sanitize_scene_text(cur.str_or("auth_error", "")?)
+
+        if cur.opt_field("contact_names")? is .Some(names_raw) {
+            let names_cur = names_raw
+            while names_cur.next_field()? is .Some(entry) {
+                app.contact_names.insert(entry.key_str()?, entry.value.as_str()?)
+            }
+        }
+        if cur.opt_field("contact_avatars")? is .Some(pics_raw) {
+            let pics_cur = pics_raw
+            while pics_cur.next_field()? is .Some(entry) {
+                app.contact_avatars.insert(entry.key_str()?, entry.value.as_str()?)
+            }
+        }
+
+        if cur.opt_field("pinned_chat_ids")? is .Some(pins_raw) {
+            let pins_cur = pins_raw
+            while pins_cur.next_elem()? is .Some(el) {
+                let pid = el.as_str()?
+                if !pid.is_empty() && app.pinned_chat_ids.len() < MAX_PINNED_CONVERSATIONS && !app.pinned_chat_ids.contains(pid) {
+                    app.pinned_chat_ids.push(pid)
+                }
+            }
+        }
+
+        if cur.opt_field("chats")? is .Some(chats_raw) {
+            let chats_cur = chats_raw
+            while chats_cur.next_elem()? is .Some(cc) {
+                if app.chats.len() >= 4096 {
+                    fail IpcError.FrameTooLarge
+                }
+                let cid = cc.str_or("id", "")?
+                if cid.is_empty() { continue }
+                let parts: Vec<str> = []
+                if cc.opt_field("participants")? is .Some(p_raw) {
+                    let pcur = p_raw
+                    while pcur.next_elem()? is .Some(pel) {
+                        parts.push(pel.as_str()?)
+                    }
+                }
+                let typers: Vec<str> = []
+                if cc.opt_field("typing")? is .Some(t_raw) {
+                    let tcur = t_raw
+                    while tcur.next_elem()? is .Some(tel) {
+                        if typers.len() < 32 {
+                            typers.push(tel.as_str()?)
+                        }
+                    }
+                }
+                let svc_tag = cc.str_or("service", "")?
+                let svc = parse_service_tag(svc_tag)?
+                let enc_tag = cc.str_or("encryption", "unknown")?
+                let enc = parse_encryption_tag_strict(enc_tag)?
+                let kv_tag = cc.str_or("key_verification", "not_verified")?
+                let kv = parse_key_verification_tag(kv_tag)?
+                let raw_kv_code = cc.str_or("key_verification_code", "")?
+                let kv_code = if kv == .Verified || kv == .NotVerified { raw_kv_code } else { "" }
+                let fmode = cc.opt_str("focus_mode_id")?
+                let idx = app.chats.len()
+                chat_idx_sorted.push(SnapshotStrIdx { key: cid.clone(), idx })
+                app.chats.push(ChatSummary {
+                    id: cid
+                    display_title: cc.str_or("display_title", "")?
+                    participants: parts
+                    is_group: cc.bool_or("is_group", false)?
+                    service: svc
+                    encryption: enc
+                    key_verification: kv
+                    key_verification_code: kv_code
+                    last_message_ns: cc.u64_or("last_message_ns", 0)?
+                    last_preview: cc.str_or("last_preview", "")?
+                    unread_count: cc.u64_or("unread_count", 0)?
+                    is_muted: cc.bool_or("is_muted", false)?
+                    is_known_sender: cc.bool_or("is_known_sender", false)?
+                    is_spam: cc.bool_or("is_spam", false)?
+                    read_receipts_override: cc.opt_bool("read_receipts_override")?
+                    focus_silenced: cc.bool_or("focus_silenced", false)?
+                    focus_mode_id: fmode
+                    deleted_at_unix_s: cc.opt_u64("deleted_at_unix_s")?
+                    active_typers: typers
+                })
+                let draft = cc.str_or("draft_text", "")?
+                if !draft.is_empty() {
+                    app.drafts.insert(app.chats[idx].id.clone(), DraftState { text: sanitize_draft_text(draft) })
+                }
+            }
+        }
+
+        // HashDoS-free duplicate chat.id check + O(log N) lookup index (H-15, NEW-M6).
+        chat_idx_sorted.sort_by { a, b => cmp_ipc_str_bytes(a.key, b.key) }
+        for ci in 1..chat_idx_sorted.len() {
+            if chat_idx_sorted[ci].key == chat_idx_sorted[ci - 1].key {
+                fail IpcError.InvalidFieldValue
+            }
+        }
+
+        if cur.opt_field("messages")? is .Some(msgs_raw) {
+            let msgs_cur = msgs_raw
+            while msgs_cur.next_elem()? is .Some(mc) {
+                if app.messages.len() >= 50_000 {
+                    fail IpcError.FrameTooLarge
+                }
+                let guid = mc.str_or("guid", "")?
+                let chat_id = mc.str_or("chat_id", "")?
+                if guid.is_empty() || chat_id.is_empty() { continue }
+                seen_msg_guids.push(guid.clone())
+                let sender = mc.str_or("sender", "")?
+                let is_from_me = mc.bool_or("is_from_me", false)?
+                let svc_tag = mc.str_or("service", "")?
+                let svc = parse_service_tag(svc_tag)?
+                let text_str = mc.str_or("text", "")?
+                let ts_ns = mc.u64_or("timestamp_ns", 0)?
+                let del_tag = mc.str_or("delivery", "")?
+                let del_ts_ns = mc.u64_or("delivery_ts_ns", 0)?
+                let sched_at = mc.u64_or("send_later_at_unix_s", 0)?
+                let is_edited = mc.bool_or("is_edited", false)?
+                let is_unsent = mc.bool_or("is_unsent", false)?
+                let has_audio = mc.bool_or("has_audio", false)?
+                let audio_duration_ms = mc.u64_or("audio_duration_ms", 1000)?
+                let audio_kept = mc.bool_or("audio_kept", false)?
+                let audio_transcript_raw = mc.opt_str("audio_transcript")?
+                let audio_transcript: Option<str> = match audio_transcript_raw {
+                    .Some(t) if !t.is_empty() => .Some(t)
+                    _ => .None
+                }
+                let audio_peaks: Vec<u8> = []
+                if mc.opt_field("audio_peaks")? is .Some(p_raw) {
+                    let pcur = p_raw
+                    while pcur.next_elem()? is .Some(pe) {
+                        if audio_peaks.len() < 128 {
+                            let pv = pe.as_u64() catch { std.json.Bad { .. } => 0 }
+                            audio_peaks.push(if pv > 100 { 100u8 } else { pv.to_u8() })
+                        }
+                    }
+                }
+                let reply_str = mc.str_or("reply_to_guid", "")?
+                let failed_raw = mc.opt_str("failed_reason")?
+                let failed_reason: Option<str> = match failed_raw {
+                    .Some(fr) if !fr.is_empty() => .Some(fr)
+                    _ => .None
+                }
+
+                let delivery: DeliveryStatus = match del_tag {
+                    "sending" => .Sending
+                    "sent" => .Sent
+                    "delivered" => .Delivered
+                    "read" => .Read { timestamp_ns: del_ts_ns }
+                    "played" => .Played { timestamp_ns: del_ts_ns }
+                    "saved" => .Saved
+                    "failed" => .Failed
+                    "scheduled" => .Scheduled { send_at_unix_s: sched_at }
+                    _ => fail IpcError.InvalidFieldValue
+                }
+                let send_later: Option<SendLaterSchedule> = if !is_unsent && del_tag == "scheduled" && sched_at > 0 {
+                    .Some(SendLaterSchedule { send_at_unix_s: sched_at, editable: true })
+                } else {
+                    .None
+                }
+                let reactions: Vec<ActiveReaction> = []
+                if !is_unsent {
+                    if mc.opt_field("reactions")? is .Some(r_raw) {
+                        let rcur = r_raw
+                        while rcur.next_elem()? is .Some(re) {
+                            let r_sender = re.str_or("sender", "")?
+                            let r_me = re.bool_or("is_from_me", false)?
+                            let r_tag = re.str_or("tag", "")?
+                            reactions.push(ActiveReaction {
+                                sender: r_sender
+                                is_from_me: r_me
+                                reaction: parse_reaction_wire_tag(r_tag)?
+                            })
+                        }
+                    }
+                }
+                let edits: Vec<EditRevision> = []
+                if is_edited && !is_unsent {
+                    edits.push(EditRevision { text: text_str.clone(), edited_at_ns: ts_ns })
+                }
+                let atts: Vec<AttachmentSummary> = []
+                if !is_unsent {
+                    if mc.opt_field("attachments")? is .Some(a_raw) {
+                        let acur = a_raw
+                        while acur.next_elem()? is .Some(ae) {
+                            atts.push(AttachmentSummary {
+                                guid: ae.str_or("guid", "")?
+                                filename: ae.str_or("filename", "")?
+                                kind: parse_attachment_kind_tag(ae.str_or("kind", "")?)
+                                size_bytes: ae.u64_or("size_bytes", 0)?
+                                width_px: clamp_u64_to_u32(ae.u64_or("width_px", 0)?)
+                                height_px: clamp_u64_to_u32(ae.u64_or("height_px", 0)?)
+                                local_name: ae.str_or("local_name", "")?
+                            })
+                        }
+                    }
+                }
+                let audio_opt: Option<AudioMessageMeta> = if has_audio && !is_unsent {
+                    .Some(AudioMessageMeta {
+                        duration_ms: audio_duration_ms
+                        kept: audio_kept
+                        waveform_peaks: audio_peaks
+                        transcript: audio_transcript
+                    })
+                } else {
+                    .None
+                }
+                let msg_text: Option<str> = if is_unsent {
+                    .None
+                } else if text_str.is_empty() {
+                    .None
+                } else {
+                    .Some(text_str.clone())
+                }
+                app.messages.push(MessageItem {
+                    guid
+                    chat_id: chat_id.clone()
+                    sender
+                    is_from_me
+                    service: svc
+                    text: msg_text
+                    timestamp_ns: ts_ns
+                    reply_to_guid: if is_unsent || reply_str.is_empty() { .None } else { .Some(reply_str) }
+                    audio: audio_opt
+                    attachments: atts
+                    reactions
+                    delivery
+                    send_later
+                    edits
+                    unsend_state: if is_unsent { .Unsent } else { .Active }
+                    failed_reason: if is_unsent { .None } else { failed_reason }
+                })
+                if !is_unsent && !text_str.is_empty() {
+                    if bsearch_snapshot_idx(chat_idx_sorted, chat_id) is .Some(cidx) {
+                        if (app.chats[cidx].last_preview.is_empty() && app.chats[cidx].last_message_ns == 0)
+                            || ts_ns > app.chats[cidx].last_message_ns
+                        {
+                            app.chats[cidx].last_preview = text_str.clone()
+                            app.chats[cidx].last_message_ns = ts_ns
+                        }
+                    }
+                }
+            }
+        }
+
+        // HashDoS-free duplicate message GUID check (H-15, NEW-M6).
+        seen_msg_guids.sort_by { a, b => cmp_ipc_str_bytes(a, b) }
+        for mi in 1..seen_msg_guids.len() {
+            if seen_msg_guids[mi] == seen_msg_guids[mi - 1] {
+                fail IpcError.InvalidFieldValue
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson
+        _ => ?
+    }
+
+    app.selected_chat_id = if preferred_chat_id is .Some(pcid) && !pcid.is_empty() {
+        .Some(pcid.clone())
+    } else if !loaded_chat.is_empty() {
+        .Some(loaded_chat)
+    } else {
+        most_recent_chat(app.chats)
+    }
+    app
+}

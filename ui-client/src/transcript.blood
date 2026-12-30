@@ -1,0 +1,1615 @@
+namespace enclave_ui
+
+// macOS 27.2 Transcript Clustering, Geometry, Show Times Animation, Photo Stack
+// & Collage Grid, Audio Message Controls, Native Polls, Thread Focus Overlay,
+// Send Later Scheduled Bubbles, Edit/Unsend Timers, Tapbacks & Dynamic Composer.
+
+/// Gap threshold (`15 minutes`) above which a centered Date/Time divider is inserted.
+pub const DATE_DIVIDER_GAP_NS: u64 = 15 * 60 * 1_000_000_000
+
+/// Maximum gap (`2 minutes`) between consecutive same-sender messages in a cluster.
+pub const CLUSTER_GAP_NS: u64 = 2 * 60 * 1_000_000_000
+
+/// Vertical spacing within and between clusters (logical points).
+pub const INTRA_CLUSTER_GAP_PT: f64 = 2.0
+pub const INTER_CLUSTER_GAP_PT: f64 = 12.0
+
+/// Maximum right-margin reveal width for `Show Times` / swipe-left timestamp peek.
+pub const TIMESTAMP_REVEAL_MAX_PT: f64 = 58.0
+
+/// Horizontal bubble layout metrics.
+pub const TIMELINE_ROW_PAD_X_PT: f64 = 18.0
+pub const GROUP_AVATAR_SIZE_PT: f64 = 28.0
+pub const GROUP_AVATAR_GUTTER_PT: f64 = 36.0
+pub const BUBBLE_MIN_WIDTH_PT: f64 = 220.0
+pub const BUBBLE_MAX_WIDTH_PT: f64 = 520.0
+
+/// macOS 27.2 edit/unsend/schedule timer rules.
+pub const EDIT_WINDOW_SECS: u64 = 15 * 60
+pub const MAX_EDITS_PER_MESSAGE: u64 = 5
+pub const UNSEND_WINDOW_SECS: u64 = 2 * 60
+pub const SEND_LATER_MIN_LEAD_SECS: u64 = 60
+
+/// Tapback badge geometry constants.
+pub const TAPBACK_BADGE_SIZE_PT: f64 = 22.0
+pub const TAPBACK_BADGE_STRIDE_PT: f64 = 16.0
+pub const TAPBACK_BADGE_CUTOUT_PT: f64 = 2.0
+
+/// Send Later dashed-stroke pattern (`4 pt` dash, `3 pt` gap).
+pub const SEND_LATER_DASH_LEN_PT: f64 = 4.0
+pub const SEND_LATER_DASH_GAP_PT: f64 = 3.0
+
+/// Resolved per-corner radii and Bezier tail flags for a single timeline bubble.
+@derive(Copy)
+pub struct BubbleShape {
+    pub top_left: f64
+    pub top_right: f64
+    pub bottom_left: f64
+    pub bottom_right: f64
+    pub has_tail: bool
+    pub dashed_stroke: bool
+}
+
+/// 2D point in logical coordinates for cubic-Bezier geometry.
+@derive(Copy)
+pub struct Point2D {
+    pub x: f64
+    pub y: f64
+}
+
+/// Cubic-Bezier curve segment (`p0 -> c1 -> c2 -> p1`) for bubble tails & reply spines.
+@derive(Copy)
+pub struct CubicBezier {
+    pub p0: Point2D
+    pub c1: Point2D
+    pub c2: Point2D
+    pub p1: Point2D
+}
+
+/// Formatted `(bold_date, regular_time)` pair for a centered timeline divider.
+@derive(Eq, Show)
+pub struct DividerLabel {
+    pub bold_date: str
+    pub regular_time: str
+}
+
+/// Flattened virtualized row emitted by the clustering engine.
+pub enum TimelineRow {
+    DateDivider {
+        label_bold: str
+        label_time: str
+    }
+    ServiceTransition {
+        service: ServiceKind
+        label: str
+    }
+    Message {
+        guid: str
+        is_from_me: bool
+        service: ServiceKind
+        cluster: ClusterPos
+        show_sender_label: bool
+        show_avatar: bool
+        show_reply_quote: bool
+        photo_group: Option<PhotoGroupKind>
+        reply_count: u64
+        has_reactions: bool
+        is_edited: bool
+        is_unsent: bool
+        clock_label: str
+    }
+    ScheduledBubble {
+        guid: str
+        service: ServiceKind
+        send_at_unix_s: u64
+        header_label: str
+    }
+    TypingIndicator {
+        senders: Vec<str>
+    }
+}
+
+/// Horizontal metrics for one timeline row including right-margin timestamp reveal.
+@derive(Copy)
+pub struct BubbleRowMetrics {
+    pub content_left: f64
+    pub content_right: f64
+    pub group_indent: f64
+    pub group_avatar_size: f64
+    pub bubble_max_width: f64
+    pub timestamp_reveal_px: f64
+    pub timestamp_column_x: f64
+}
+
+/// Positioned card inside a Single photo, fanned Photo Stack (`2..=3`), or Collage Grid (`4+`).
+@derive(Copy)
+pub struct PhotoTileGeometry {
+    pub index: u64
+    pub rect: Rect
+    pub rotation_deg: f64
+    pub z_order: u64
+    pub corner_radius: f64
+}
+
+/// Full layout for a message's photo group (Single / fanned Stack / Collage Grid).
+pub struct PhotoGroupLayout {
+    pub kind: PhotoGroupKind
+    pub bounds: Rect
+    pub tiles: Vec<PhotoTileGeometry>
+    pub overflow_badge: Option<u64>
+    pub gutter_pt: f64
+}
+
+/// Rendered layout metrics for one Poll option row and its proportional vote bar.
+pub struct PollOptionBar {
+    pub option_id: str
+    pub label: str
+    pub voter_count: u64
+    pub voted_by_me: bool
+    pub pct: u64
+    pub bar_rect: Rect
+}
+
+/// Full rendered layout for a native macOS 27.2 Poll card.
+pub struct PollLayout {
+    pub poll_id: str
+    pub question: str
+    pub total_votes: u64
+    pub card_rect: Rect
+    pub bars: Vec<PollOptionBar>
+}
+
+/// Scheduled bubble action menu items (`Send Now`, `Edit Time`, `Delete`).
+@derive(Copy, Eq, Show)
+pub enum ScheduledAction {
+    SendNow
+    EditTime { new_send_at_unix_s: u64 }
+    Delete
+}
+
+/// Nine macOS 27.2 `+` Send Menu entries (button rotates `45 deg` into `x`).
+@derive(Copy, Eq, Show)
+pub enum SendMenuAction {
+    Photos
+    Files
+    Audio
+    SendLater
+    Polls
+    MessageEffects
+    SubjectLine
+    TextFormatting
+    Location
+}
+
+/// Composer bar snapshot including placeholder, Send Later chip, and `+` button rotation.
+pub struct ComposerView {
+    pub placeholder: str
+    pub send_button_green: bool
+    pub plus_rotation_deg: f64
+    pub send_menu_items: Vec<SendMenuAction>
+    pub send_later_chip_label: Option<str>
+    pub reply_or_edit_banner: Option<str>
+    pub height_pt: f64
+}
+
+/// Isolated `"N Replies"` Thread Focus overlay model.
+pub struct ThreadFocusView {
+    pub originator_guid: str
+    pub scrim_alpha: f64
+    pub reply_guids: Vec<str>
+    pub spine_curves: Vec<CubicBezier>
+}
+
+/// Inclusive-exclusive visible row range `[start, end)` in a virtualized timeline.
+@derive(Copy, Eq, Show)
+pub struct VisibleRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// Prefix-sum vertical height index supporting O(log N) visible-range queries.
+pub struct TimelineHeightIndex {
+    pub row_heights: Vec<f64>
+    pub offsets: Vec<f64>
+    pub total_height: f64
+}
+
+/// Classify consecutive image attachments into Single (`1`), fanned Stack (`2..=3`), or Grid (`4+`).
+pub fn classify_photo_group(attachments: [AttachmentSummary]) -> Option<PhotoGroupKind> {
+    let count: u64 = 0
+    for att in attachments {
+        if att.kind is .Photo | .Screenshot {
+            count += 1
+        }
+    }
+    if count == 0 {
+        .None
+    } else if count == 1 {
+        .Some(.Single)
+    } else if count <= 3 {
+        .Some(.Stack)
+    } else {
+        .Some(.Grid)
+    }
+}
+
+/// Size of one photo: its own shape when the picture is on disk, else the placeholder card.
+priv fn single_photo_size(att: AttachmentSummary) -> (f64, f64) {
+    if att.local_name.is_empty() || att.width_px == 0 || att.height_px == 0 {
+        return (280.0, 210.0)
+    }
+    let iw = att.width_px.to_f64()
+    let ih = att.height_px.to_f64()
+    let scale = min_f64(280.0 / iw, 340.0 / ih)
+    (max_f64(iw * scale, 120.0), max_f64(ih * scale, 80.0))
+}
+
+/// Compute exact geometry for Single photo, fanned Photo Stack (`2..=3`), or Collage Grid (`4+`).
+pub fn compute_photo_group_layout(
+    attachments: [AttachmentSummary],
+    origin_x: f64,
+    origin_y: f64,
+    top_card_index: u64,
+) -> Option<PhotoGroupLayout> {
+    let photo_indices: Vec<u64> = []
+    for i in 0..attachments.len() {
+        if attachments[i].kind is .Photo | .Screenshot {
+            photo_indices.push(i)
+        }
+    }
+    let count = photo_indices.len()
+    if count == 0 {
+        return .None
+    }
+
+    if count == 1 {
+        let (w, h) = single_photo_size(attachments[photo_indices[0]])
+        let r = Rect { x: origin_x, y: origin_y, w, h }
+        let tiles: Vec<PhotoTileGeometry> = [PhotoTileGeometry {
+            index: photo_indices[0]
+            rect: r
+            rotation_deg: 0.0
+            z_order: 0
+            corner_radius: 16.0
+        }]
+        return .Some(PhotoGroupLayout {
+            kind: .Single
+            bounds: r
+            tiles
+            overflow_badge: .None
+            gutter_pt: 0.0
+        })
+    }
+
+    if count <= 3 {
+        // Fanned / tilted interactive Photo Stack (2..=3 photos).
+        let card_w = 228.0
+        let card_h = 200.0
+        let top_slot = top_card_index % count
+        let tiles: Vec<PhotoTileGeometry> = []
+        for i in 0..count {
+            let rel = (i + count - top_slot) % count
+            let rot = match rel {
+                0 => 0.0
+                1 => -5.5
+                _ => 5.5
+            }
+            let dx = match rel {
+                0 => 14.0
+                1 => 2.0
+                _ => 26.0
+            }
+            let dy = match rel {
+                0 => 10.0
+                1 => 4.0
+                _ => 16.0
+            }
+            let z = count - rel
+            tiles.push(PhotoTileGeometry {
+                index: photo_indices[i]
+                rect: Rect { x: origin_x + dx, y: origin_y + dy, w: card_w, h: card_h }
+                rotation_deg: rot
+                z_order: z
+                corner_radius: 16.0
+            })
+        }
+        return .Some(PhotoGroupLayout {
+            kind: .Stack
+            bounds: Rect { x: origin_x, y: origin_y, w: card_w + 32.0, h: card_h + 24.0 }
+            tiles
+            overflow_badge: .Some(count)
+            gutter_pt: 0.0
+        })
+    }
+
+    // 4+ photos: rounded Collage Grid with 2 pt gutter and shared outer corner radius.
+    let gutter = 2.0
+    let cols: u64 = if count == 4 { 2 } else { 3 }
+    let shown = if count > 9 { 9 } else { count }
+    let rows = (shown + cols - 1) / cols
+    let grid_w = 276.0
+    let cell_w = (grid_w - gutter * (cols - 1).to_f64()) / cols.to_f64()
+    let cell_h = cell_w * 0.88
+    let tiles: Vec<PhotoTileGeometry> = []
+    for i in 0..shown {
+        let col = i % cols
+        let row = i / cols
+        let x = origin_x + col.to_f64() * (cell_w + gutter)
+        let y = origin_y + row.to_f64() * (cell_h + gutter)
+        tiles.push(PhotoTileGeometry {
+            index: photo_indices[i]
+            rect: Rect { x, y, w: cell_w, h: cell_h }
+            rotation_deg: 0.0
+            z_order: i
+            corner_radius: 6.0
+        })
+    }
+    let total_h = rows.to_f64() * cell_h + (rows - 1).to_f64() * gutter
+    let overflow: Option<u64> = if count > shown { .Some(count - shown) } else { .None }
+
+    .Some(PhotoGroupLayout {
+        kind: .Grid
+        bounds: Rect { x: origin_x, y: origin_y, w: grid_w, h: total_h }
+        tiles
+        overflow_badge: overflow
+        gutter_pt: gutter
+    })
+}
+
+/// Cycle the top card of a fanned Photo Stack on click or horizontal swipe.
+pub fn UiAppState.cycle_photo_stack(mut app: UiAppState, guid: str) -> u64 fails { UiError } {
+    for msg in mut app.messages {
+        if msg.guid == guid {
+            let photo_count: u64 = 0
+            for j in 0..msg.attachments.len() {
+                if msg.attachments[j].kind is .Photo | .Screenshot {
+                    photo_count += 1
+                }
+            }
+            if photo_count > 1 {
+                msg.stack_top_index = (msg.stack_top_index + 1) % photo_count
+            }
+            return msg.stack_top_index
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Structured inputs for computing bubble corner radii and tail visibility.
+@derive(Copy, Eq, Show)
+pub struct BubbleShapeSpec {
+    pub is_from_me: bool
+    pub cluster: ClusterPos
+    pub is_scheduled: bool
+}
+
+/// Compute per-corner radii and Bezier tail visibility for a timeline bubble.
+pub fn bubble_shape_for(
+    spec: BubbleShapeSpec,
+    tokens: ThemeTokens,
+) -> BubbleShape {
+    let outer = tokens.bubble_radius_outer
+    let inner = tokens.bubble_radius_inner
+    if spec.is_scheduled {
+        return BubbleShape {
+            top_left: outer
+            top_right: outer
+            bottom_left: outer
+            bottom_right: outer
+            has_tail: false
+            dashed_stroke: true
+        }
+    }
+    let tight_top = spec.cluster is .Middle | .Last
+    let tight_bottom = spec.cluster is .First | .Middle
+    let has_tail = tokens.bubble_has_tail && (spec.cluster is .Solo | .Last)
+    if spec.is_from_me {
+        BubbleShape {
+            top_left: outer
+            top_right: if tight_top { inner } else { outer }
+            bottom_left: outer
+            bottom_right: if tight_bottom { inner } else { outer }
+            has_tail
+            dashed_stroke: false
+        }
+    } else {
+        BubbleShape {
+            top_left: if tight_top { inner } else { outer }
+            top_right: outer
+            bottom_left: if tight_bottom { inner } else { outer }
+            bottom_right: outer
+            has_tail
+            dashed_stroke: false
+        }
+    }
+}
+
+/// Compute exact cubic-Bezier tail geometry attached to the lower-outer corner of a bubble.
+pub fn compute_bubble_tail_bezier(bubble_rect: Rect, is_from_me: bool) -> CubicBezier {
+    if is_from_me {
+        let rx = bubble_rect.max_x()
+        let by = bubble_rect.max_y()
+        CubicBezier {
+            p0: Point2D { x: rx - 4.0, y: by - 12.0 }
+            c1: Point2D { x: rx - 2.0, y: by - 3.0 }
+            c2: Point2D { x: rx + 3.0, y: by + 1.0 }
+            p1: Point2D { x: rx + 6.5, y: by }
+        }
+    } else {
+        let lx = bubble_rect.x
+        let by = bubble_rect.max_y()
+        CubicBezier {
+            p0: Point2D { x: lx + 4.0, y: by - 12.0 }
+            c1: Point2D { x: lx + 2.0, y: by - 3.0 }
+            c2: Point2D { x: lx - 3.0, y: by + 1.0 }
+            p1: Point2D { x: lx - 6.5, y: by }
+        }
+    }
+}
+
+/// Compute cubic-Bezier connector spine linking a parent bubble to an inline reply bubble.
+pub fn compute_reply_spine_bezier(parent_rect: Rect, reply_rect: Rect, is_from_me: bool) -> CubicBezier {
+    let start_x = if is_from_me { parent_rect.max_x() - 12.0 } else { parent_rect.x + 12.0 }
+    let end_x = if is_from_me { reply_rect.max_x() - 12.0 } else { reply_rect.x + 12.0 }
+    let start_y = parent_rect.max_y()
+    let end_y = reply_rect.y + 14.0
+    let mid_y = (start_y + end_y) * 0.5
+    CubicBezier {
+        p0: Point2D { x: start_x, y: start_y }
+        c1: Point2D { x: start_x, y: mid_y }
+        c2: Point2D { x: end_x, y: mid_y }
+        p1: Point2D { x: end_x, y: end_y }
+    }
+}
+
+/// Vertical spacing below a bubble based on its cluster position.
+pub fn vertical_gap_after_cluster(cluster: ClusterPos) -> f64 {
+    match cluster {
+        .First | .Middle => INTRA_CLUSTER_GAP_PT
+        .Solo | .Last => INTER_CLUSTER_GAP_PT
+    }
+}
+
+/// Extract the core reply-parent GUID from `r:0:0:39:<GUID>` or `p:0/<GUID>`.
+pub fn reply_thread_key(guid: str) -> str {
+    let s = guid.trim()
+    if s.is_empty() {
+        return ""
+    }
+    let slash: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '/' {
+            slash = .Some(i)
+        }
+    }
+    if slash is .Some(idx) {
+        return s[idx + 1..s.len()].trim()
+    }
+    if s.len() >= 2 && (s.byte(0) == 'r' || s.byte(0) == 'R') && s.byte(1) == ':' {
+        let colon: Option<u64> = .None
+        for i in 0..s.len() {
+            if s.byte(i) == ':' {
+                colon = .Some(i)
+            }
+        }
+        if colon is .Some(idx) {
+            return s[idx + 1..s.len()].trim()
+        }
+    }
+    s
+}
+
+/// Returns true when two optional `reply_to_guid` values belong to the same reply thread.
+pub fn same_reply_thread(a: Option<str>, b: Option<str>) -> bool {
+    let ka = if a is .Some(s) { reply_thread_key(s) } else { "" }
+    let kb = if b is .Some(s) { reply_thread_key(s) } else { "" }
+    if ka.is_empty() && kb.is_empty() {
+        return true
+    }
+    if ka.is_empty() || kb.is_empty() {
+        return false
+    }
+    ascii_eq_ignore_case(ka, kb)
+}
+
+/// Returns true when `curr` should render the inline reply-quote card above its bubble.
+/// Consecutive uninterrupted replies to the same parent message show the quote only once.
+priv fn should_show_reply_quote(prev_reply: Option<str>, prev_active: bool, curr: MessageItem, div_curr: bool) -> bool {
+    if !(curr.unsend_state is .Active) {
+        return false
+    }
+    let .Some(parent) = curr.reply_to_guid else {
+        return false
+    }
+    if reply_thread_key(parent).is_empty() {
+        return false
+    }
+    if div_curr || !prev_active {
+        return true
+    }
+    !same_reply_thread(prev_reply, curr.reply_to_guid)
+}
+
+/// Returns true when two adjacent active non-scheduled messages share a visual cluster.
+pub fn same_cluster(prev: MessageItem, curr: MessageItem) -> bool {
+    if !(prev.unsend_state is .Active) || !(curr.unsend_state is .Active) {
+        return false
+    }
+    if prev.send_later is .Some(_) || curr.send_later is .Some(_) {
+        return false
+    }
+    if !same_reply_thread(prev.reply_to_guid, curr.reply_to_guid) {
+        return false
+    }
+    if prev.is_from_me != curr.is_from_me {
+        return false
+    }
+    if prev.service != curr.service {
+        return false
+    }
+    if !ascii_eq_ignore_case(prev.sender, curr.sender) {
+        return false
+    }
+    abs_diff_u64(prev.timestamp_ns, curr.timestamp_ns) <= CLUSTER_GAP_NS
+}
+
+/// Returns true when a 15-minute gap or calendar-day change requires a DateDivider.
+///
+/// Both timestamps must already be shifted to local time (`UiAppState.local_ns`).
+pub fn needs_date_divider(prev_ns: u64, curr_ns: u64) -> bool {
+    if prev_ns == 0 || curr_ns == 0 {
+        return false
+    }
+    if abs_diff_u64(prev_ns, curr_ns) > DATE_DIVIDER_GAP_NS {
+        return true
+    }
+    let day_a = (prev_ns / 1_000_000_000) / 86_400
+    let day_b = (curr_ns / 1_000_000_000) / 86_400
+    day_a != day_b
+}
+
+/// Build flattened timeline rows for `chat_id`, emitting DateDividers, ServiceTransitions
+/// (`iMessage` / `SMS` / `RCS`), clustered bubbles, Send Later dashed bubbles, and typing indicator.
+pub fn build_timeline_rows_for_chat(
+    app: UiAppState,
+    chat_id: str,
+    now_unix_s: u64,
+) -> Vec<TimelineRow> {
+    let is_group = false
+    let typers: Vec<str> = []
+    for c in app.chats {
+        if c.id == chat_id {
+            is_group = c.is_group
+            for t in c.active_typers {
+                typers.push(t.clone())
+            }
+            break
+        }
+    }
+
+    let reply_counts: Map<str, u64> = Map.new()
+    let regular_indices: Vec<u64> = []
+    let scheduled_indices: Vec<u64> = []
+
+    for i in 0..app.messages.len() {
+        let m = app.messages[i]
+        if m.chat_id != chat_id {
+            continue
+        }
+        if m.reply_to_guid is .Some(parent_guid) {
+            let cur = reply_counts.get_cloned(parent_guid) ?? 0
+            reply_counts.insert(parent_guid.clone(), cur + 1)
+        }
+        if m.send_later is .Some(_) {
+            scheduled_indices.push(i)
+        } else {
+            regular_indices.push(i)
+        }
+    }
+
+    let rows: Vec<TimelineRow> = []
+    let n = regular_indices.len()
+    let div_curr = n > 0 && app.messages[regular_indices[0]].timestamp_ns > 0
+
+    for pos in 0..n {
+        let idx = regular_indices[pos]
+        let msg = app.messages[idx]
+
+        if div_curr && msg.timestamp_ns > 0 {
+            let div = format_divider_label(app.local_ns(msg.timestamp_ns), app.local_s(now_unix_s))
+            rows.push(.DateDivider {
+                label_bold: div.bold_date
+                label_time: div.regular_time
+            })
+        }
+
+        if pos > 0 {
+            let prev = app.messages[regular_indices[pos - 1]]
+            if prev.service != msg.service {
+                rows.push(.ServiceTransition {
+                    service: msg.service
+                    label: msg.service.label()
+                })
+            }
+        }
+
+        let div_next = if pos + 1 < n {
+            needs_date_divider(
+                app.local_ns(msg.timestamp_ns),
+                app.local_ns(app.messages[regular_indices[pos + 1]].timestamp_ns),
+            )
+        } else {
+            false
+        }
+
+        let prev_active = pos > 0 && (app.messages[regular_indices[pos - 1]].unsend_state is .Active)
+        let prev_reply: Option<str> = if pos > 0 { app.messages[regular_indices[pos - 1]].reply_to_guid.clone() } else { .None }
+        let show_reply_quote = should_show_reply_quote(prev_reply, prev_active, msg, div_curr)
+
+        let prev_linked = pos > 0 && !div_curr && same_cluster(app.messages[regular_indices[pos - 1]], msg)
+        let next_linked = pos + 1 < n && !div_next && same_cluster(msg, app.messages[regular_indices[pos + 1]])
+        div_curr = div_next
+
+        let cluster: ClusterPos = if !prev_linked && !next_linked {
+            .Solo
+        } else if !prev_linked && next_linked {
+            .First
+        } else if prev_linked && next_linked {
+            .Middle
+        } else {
+            .Last
+        }
+
+        let is_unsent = !(msg.unsend_state is .Active)
+        let show_sender_label = is_group && !msg.is_from_me && !is_unsent && (cluster is .Solo | .First)
+        let show_avatar = is_group && !msg.is_from_me && !is_unsent && (cluster is .Solo | .Last)
+        let photo_group = classify_photo_group(msg.attachments)
+        let reply_count = reply_counts.get_cloned(msg.guid) ?? 0
+
+        rows.push(.Message {
+            guid: msg.guid.clone()
+            is_from_me: msg.is_from_me
+            service: msg.service
+            cluster
+            show_sender_label
+            show_avatar
+            show_reply_quote
+            photo_group
+            reply_count
+            has_reactions: !msg.reactions.is_empty()
+            is_edited: !msg.edits.is_empty()
+            is_unsent
+            clock_label: format_clock_time(app.local_s(msg.timestamp_ns / 1_000_000_000))
+        })
+    }
+
+    for k in 0..scheduled_indices.len() {
+        let sm = app.messages[scheduled_indices[k]]
+        if sm.send_later is .Some(sched) {
+            let sched_label = format_send_later_header(app.local_s(sched.send_at_unix_s), app.local_s(now_unix_s))
+            rows.push(.ScheduledBubble {
+                guid: sm.guid.clone()
+                service: sm.service
+                send_at_unix_s: sched.send_at_unix_s
+                header_label: sched_label
+            })
+        }
+    }
+
+    if !typers.is_empty() {
+        rows.push(.TypingIndicator { senders: typers })
+    }
+
+    rows
+}
+
+/// Set interactive left-drag `Show Times` peek offset (`0..=58 pt`) and spring step.
+pub fn UiAppState.set_timestamp_reveal_drag(mut app: UiAppState, drag_px: f64) {
+    let clamped = clamp_f64(drag_px, 0.0, TIMESTAMP_REVEAL_MAX_PT)
+    app.timestamp_reveal_px = clamped
+    app.timestamp_reveal_target_px = if app.show_times_pinned { TIMESTAMP_REVEAL_MAX_PT } else { clamped }
+}
+
+/// Advance the `Show Times` right-margin reveal animation smoothly toward target (`0..=58 pt`).
+pub fn UiAppState.step_timestamp_reveal(mut app: UiAppState, dt_ms: u64) -> f64 {
+    let target = if app.show_times_pinned { TIMESTAMP_REVEAL_MAX_PT } else { app.timestamp_reveal_target_px }
+    let alpha = clamp_f64(dt_ms.to_f64() / 90.0, 0.0, 1.0)
+    let next = app.timestamp_reveal_px + (target - app.timestamp_reveal_px) * alpha
+    if (next - target) * (next - target) < 0.04 {
+        app.timestamp_reveal_px = target
+    } else {
+        app.timestamp_reveal_px = clamp_f64(next, 0.0, TIMESTAMP_REVEAL_MAX_PT)
+    }
+    app.timestamp_reveal_px
+}
+
+/// Structured inputs for timeline row horizontal geometry and timestamp reveal.
+@derive(Copy)
+pub struct BubbleRowInput {
+    pub stage_width: f64
+    pub is_group: bool
+    pub is_from_me: bool
+    pub timestamp_reveal_px: f64
+}
+
+/// Compute horizontal bubble bounds and timestamp-reveal column for one timeline row.
+pub fn compute_bubble_row_metrics(input: BubbleRowInput) -> BubbleRowMetrics {
+    let reveal = clamp_f64(input.timestamp_reveal_px, 0.0, TIMESTAMP_REVEAL_MAX_PT)
+    let content_left = TIMELINE_ROW_PAD_X_PT
+    let content_right = max_f64(input.stage_width - TIMELINE_ROW_PAD_X_PT - reveal, content_left + 120.0)
+    let content_w = max_f64(content_right - content_left, 120.0)
+    let needs_group_gutter = input.is_group && !input.is_from_me
+    let group_indent = if needs_group_gutter { GROUP_AVATAR_GUTTER_PT } else { 0.0 }
+    let group_avatar_size = if needs_group_gutter { GROUP_AVATAR_SIZE_PT } else { 0.0 }
+    let bubble_max_width = clamp_f64((content_w - group_indent) * 0.66, BUBBLE_MIN_WIDTH_PT, BUBBLE_MAX_WIDTH_PT)
+    let timestamp_column_x = input.stage_width - reveal + 6.0
+
+    BubbleRowMetrics {
+        content_left
+        content_right
+        group_indent
+        group_avatar_size
+        bubble_max_width
+        timestamp_reveal_px: reveal
+        timestamp_column_x
+    }
+}
+
+/// Build an isolated `"N Replies"` Thread Focus overlay for `originator_guid`.
+pub fn build_thread_focus(app: UiAppState, originator_guid: str) -> ThreadFocusView fails { UiError } {
+    let origin_found = false
+    let origin_from_me = false
+    let reply_guids: Vec<str> = []
+    for m in app.messages {
+        if m.guid == originator_guid {
+            origin_found = true
+            origin_from_me = m.is_from_me
+        } else if m.reply_to_guid is .Some(rg) && rg == originator_guid {
+            reply_guids.push(m.guid.clone())
+        }
+    }
+    if !origin_found {
+        fail .MessageNotFound
+    }
+    let parent_rect = Rect { x: 40.0, y: 80.0, w: 300.0, h: 48.0 }
+    let curves: Vec<CubicBezier> = []
+    for i in 0..reply_guids.len() {
+        let reply_rect = Rect { x: 56.0, y: 148.0 + i.to_f64() * 58.0, w: 280.0, h: 42.0 }
+        curves.push(compute_reply_spine_bezier(parent_rect, reply_rect, origin_from_me))
+    }
+    ThreadFocusView {
+        originator_guid: originator_guid.clone()
+        scrim_alpha: 0.55
+        reply_guids
+        spine_curves: curves
+    }
+}
+
+/// Cycle audio message playback speed (`1x -> 1.25x -> 1.5x -> 2x -> 1x`).
+pub fn UiAppState.cycle_audio_speed(mut app: UiAppState, guid: str) -> AudioPlaybackSpeed fails { UiError } {
+    for msg in mut app.messages {
+        if msg.guid == guid {
+            let .Some(audio) = msg.audio.clone() else { fail .NotAudioMessage }
+            let next_speed = audio.speed.next()
+            let updated = AudioMessageMeta { speed: next_speed, ..audio }
+            msg.audio = .Some(updated)
+            return next_speed
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Mark an audio message as `Keep` (disables 2-minute auto-expire timer and signals Saved receipt).
+pub fn UiAppState.keep_audio_message(mut app: UiAppState, guid: str) fails { UiError } {
+    for msg in mut app.messages {
+        if msg.guid == guid {
+            let .Some(audio) = msg.audio.clone() else { fail .NotAudioMessage }
+            let updated = AudioMessageMeta { kept: true, expires_in_s: 0, ..audio }
+            msg.audio = .Some(updated)
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Toggle collapsible Audio Message transcript expansion (`Show More` / `Show Less`).
+pub fn UiAppState.toggle_audio_transcript(mut app: UiAppState, guid: str) -> bool fails { UiError } {
+    for msg in mut app.messages {
+        if msg.guid == guid {
+            let .Some(audio) = msg.audio.clone() else { fail .NotAudioMessage }
+            let next_exp = !audio.transcript_expanded
+            let updated = AudioMessageMeta { transcript_expanded: next_exp, ..audio }
+            msg.audio = .Some(updated)
+            return next_exp
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Transition inline composer voice recorder (`Idle -> Recording -> Paused -> Previewing -> Idle`).
+pub fn UiAppState.voice_recorder_step(
+    mut app: UiAppState,
+    chat_id: str,
+    next_state: VoiceRecordState,
+) {
+    let draft = app.drafts.get_cloned(chat_id) ?? DraftState {}
+    draft.voice_recorder = next_state
+    app.drafts.insert(chat_id.clone(), move draft)
+}
+
+/// Named payload for creating a native macOS 27.2 Poll message.
+pub struct NewPollSpec {
+    pub guid: str
+    pub chat_id: str
+    pub sender: str
+    pub poll_id: str
+    pub question: str
+    pub option_labels: Vec<str>
+}
+
+/// Create a native macOS 27.2 Poll message (requires question and >= 2 options).
+pub fn UiAppState.create_poll_message(
+    mut app: UiAppState,
+    spec: NewPollSpec,
+    now_unix_s: u64,
+) fails { UiError } {
+    if !has_chat_id(app.chats, spec.chat_id) {
+        fail .ChatNotFound
+    }
+    if spec.question.trim().is_empty() {
+        fail .EmptyText
+    }
+    if spec.option_labels.len() < 2 {
+        fail .PollTooFewOptions
+    }
+    let opts: Vec<PollOption> = []
+    for i in 0..spec.option_labels.len() {
+        opts.push(PollOption {
+            id: "opt_${i + 1}"
+            label: spec.option_labels[i].clone()
+            voter_count: 0
+            voted_by_me: false
+        })
+    }
+    let ts_ns = now_unix_s * 1_000_000_000
+    app.messages.push(MessageItem {
+        guid: spec.guid.clone()
+        chat_id: spec.chat_id.clone()
+        sender: spec.sender.clone()
+        is_from_me: true
+        service: .IMessage
+        text: .Some("Poll: ${spec.question}")
+        timestamp_ns: ts_ns
+        poll: .Some(PollCard {
+            poll_id: spec.poll_id.clone()
+            question: spec.question.clone()
+            options: opts
+        })
+        delivery: .Sent
+    })
+}
+
+/// Add a new choice to an existing Poll (`POLLS_ADD_CHOICE`).
+pub fn UiAppState.add_poll_choice(
+    mut app: UiAppState,
+    message_guid: str,
+    option_id: str,
+    label: str,
+) fails { UiError } {
+    if label.trim().is_empty() {
+        fail .EmptyText
+    }
+    for msg in mut app.messages {
+        if msg.guid == message_guid {
+            let .Some(poll) = msg.poll.clone() else { fail .MessageNotFound }
+            let opts = poll.options
+            opts.push(PollOption {
+                id: option_id.clone()
+                label: label.clone()
+                voter_count: 0
+                voted_by_me: false
+            })
+            msg.poll = .Some(PollCard { options: opts, ..poll })
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Toggle the local user's vote on a Poll option and return updated vote count.
+pub fn UiAppState.vote_poll_option(
+    mut app: UiAppState,
+    message_guid: str,
+    option_id: str,
+) -> u64 fails { UiError } {
+    for msg in mut app.messages {
+        if msg.guid == message_guid {
+            let .Some(poll) = msg.poll.clone() else { fail .MessageNotFound }
+            let opts = poll.options
+            let updated_count: Option<u64> = .None
+            for o in mut opts {
+                if o.id == option_id {
+                    if o.voted_by_me {
+                        o.voted_by_me = false
+                        if o.voter_count > 0 { o.voter_count -= 1 }
+                    } else {
+                        o.voted_by_me = true
+                        o.voter_count += 1
+                    }
+                    updated_count = .Some(o.voter_count)
+                    break
+                }
+            }
+            let .Some(cnt) = updated_count else { fail .PollOptionNotFound }
+            msg.poll = .Some(PollCard { options: opts, ..poll })
+            return cnt
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Compute proportional vote-bar geometry (`0..=100%`) for a native macOS 27.2 Poll card.
+pub fn compute_poll_bar_layout(poll: PollCard, origin_x: f64, origin_y: f64, width: f64) -> PollLayout {
+    let total: u64 = 0
+    for o in poll.options {
+        total += o.voter_count
+    }
+    let inner_w = max_f64(width - 24.0, 140.0)
+    let row_h = 34.0
+    let row_gap = 6.0
+    let header_h = 36.0
+    let bars: Vec<PollOptionBar> = []
+    for i in 0..poll.options.len() {
+        let o = poll.options[i]
+        let pct = if total == 0 { 0 } else { (o.voter_count * 100) / total }
+        let bar_w = if total == 0 { 0.0 } else { inner_w * (o.voter_count.to_f64() / total.to_f64()) }
+        let y = origin_y + header_h + i.to_f64() * (row_h + row_gap)
+        bars.push(PollOptionBar {
+            option_id: o.id.clone()
+            label: o.label.clone()
+            voter_count: o.voter_count
+            voted_by_me: o.voted_by_me
+            pct
+            bar_rect: Rect { x: origin_x + 12.0, y, w: bar_w, h: row_h }
+        })
+    }
+    let total_h = header_h + poll.options.len().to_f64() * (row_h + row_gap) + 12.0
+    PollLayout {
+        poll_id: poll.poll_id.clone()
+        question: poll.question.clone()
+        total_votes: total
+        card_rect: Rect { x: origin_x, y: origin_y, w: width, h: total_h }
+        bars
+    }
+}
+
+/// Schedule a Send Later outgoing message (`send_at_unix_s >= now + 60s`).
+pub fn UiAppState.schedule_send_later(
+    mut app: UiAppState,
+    guid: str,
+    chat_id: str,
+    sender: str,
+    service: ServiceKind,
+    text: str,
+    send_at_unix_s: u64,
+    now_unix_s: u64,
+) fails { UiError } {
+    if !has_chat_id(app.chats, chat_id) {
+        fail .ChatNotFound
+    }
+    if text.trim().is_empty() {
+        fail .EmptyText
+    }
+    if send_at_unix_s < now_unix_s + SEND_LATER_MIN_LEAD_SECS {
+        fail .InvalidScheduleTime
+    }
+    app.messages.push(MessageItem {
+        guid: guid.clone()
+        chat_id: chat_id.clone()
+        sender: sender.clone()
+        is_from_me: true
+        service
+        text: .Some(text.clone())
+        timestamp_ns: now_unix_s * 1_000_000_000
+        delivery: .Scheduled { send_at_unix_s }
+        send_later: .Some(SendLaterSchedule { send_at_unix_s, editable: true })
+    })
+}
+
+/// Execute a dashed scheduled bubble action (`Send Now`, `Edit Time`, or `Delete`).
+pub fn UiAppState.apply_scheduled_action(
+    mut app: UiAppState,
+    guid: str,
+    action: ScheduledAction,
+    now_unix_s: u64,
+) fails { UiError } {
+    match action {
+        .SendNow => {
+            for msg in mut app.messages {
+                if msg.guid == guid {
+                    if msg.send_later is .None { fail .NotScheduledMessage }
+                    msg.send_later = .None
+                    msg.timestamp_ns = now_unix_s * 1_000_000_000
+                    msg.delivery = .Sending
+                    return
+                }
+            }
+            fail .MessageNotFound
+        }
+        .EditTime { new_send_at_unix_s } => {
+            if new_send_at_unix_s < now_unix_s + SEND_LATER_MIN_LEAD_SECS {
+                fail .InvalidScheduleTime
+            }
+            for msg in mut app.messages {
+                if msg.guid == guid {
+                    if msg.send_later is .None { fail .NotScheduledMessage }
+                    msg.send_later = .Some(SendLaterSchedule { send_at_unix_s: new_send_at_unix_s, editable: true })
+                    msg.delivery = .Scheduled { send_at_unix_s: new_send_at_unix_s }
+                    return
+                }
+            }
+            fail .MessageNotFound
+        }
+        .Delete => {
+            let target_idx: Option<u64> = .None
+            for i in 0..app.messages.len() {
+                if app.messages[i].guid == guid {
+                    if app.messages[i].send_later is .None { fail .NotScheduledMessage }
+                    target_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = target_idx else { fail .MessageNotFound }
+            let _ = app.messages.remove(idx) catch { NotFound {} => fail .MessageNotFound }
+        }
+    }
+}
+
+/// Promote all Send Later messages due at or before `now_unix_s`; returns promoted GUIDs.
+pub fn UiAppState.collect_due_scheduled(mut app: UiAppState, now_unix_s: u64) -> Vec<str> {
+    let due: Vec<str> = []
+    for msg in mut app.messages {
+        if msg.send_later is .Some(sched) && sched.send_at_unix_s <= now_unix_s {
+            msg.send_later = .None
+            msg.timestamp_ns = now_unix_s * 1_000_000_000
+            msg.delivery = .Sending
+            due.push(msg.guid.clone())
+        }
+    }
+    due
+}
+
+/// Edit an outgoing message enforcing macOS 27.2's 15-minute window and 5-edit cap.
+pub fn UiAppState.edit_message(
+    mut app: UiAppState,
+    guid: str,
+    new_text: str,
+    now_unix_s: u64,
+) fails { UiError } {
+    if new_text.trim().is_empty() {
+        fail .EmptyText
+    }
+    for msg in mut app.messages {
+        if msg.guid == guid {
+            if !msg.is_from_me { fail .NotOutgoingMessage }
+            if !(msg.unsend_state is .Active) { fail .AlreadyUnsent }
+            let sent_s = msg.timestamp_ns / 1_000_000_000
+            if now_unix_s > sent_s && (now_unix_s - sent_s) > EDIT_WINDOW_SECS {
+                fail .EditWindowExpired
+            }
+            if msg.edits.len() >= MAX_EDITS_PER_MESSAGE {
+                fail .EditLimitReached
+            }
+            let prior = if msg.text is .Some(t) { t.clone() } else { "" }
+            msg.edits.push(EditRevision {
+                text: prior
+                edited_at_ns: now_unix_s * 1_000_000_000
+            })
+            msg.text = .Some(new_text.clone())
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Toggle expandable prior edit history stacked above an edited message (`0.58` opacity).
+pub fn UiAppState.toggle_edit_history(mut app: UiAppState, guid: str) -> bool fails { UiError } {
+    for msg in mut app.messages {
+        if msg.guid == guid {
+            msg.edit_history_expanded = !msg.edit_history_expanded
+            return msg.edit_history_expanded
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Unsend (retract) an outgoing message strictly within the 2-minute window, starting dissolve.
+pub fn UiAppState.unsend_message(
+    mut app: UiAppState,
+    guid: str,
+    now_unix_s: u64,
+) fails { UiError } {
+    for msg in mut app.messages {
+        if msg.guid == guid {
+            if !msg.is_from_me { fail .NotOutgoingMessage }
+            if !(msg.unsend_state is .Active) { fail .AlreadyUnsent }
+            let sent_s = msg.timestamp_ns / 1_000_000_000
+            if now_unix_s > sent_s && (now_unix_s - sent_s) > UNSEND_WINDOW_SECS {
+                fail .UnsendWindowExpired
+            }
+            msg.unsend_state = .Dissolving { progress_pct: 0 }
+            msg.text = .None
+            msg.subject = .None
+            msg.reply_to_guid = .None
+            msg.audio = .None
+            msg.attachments = []
+            msg.link_preview = .None
+            msg.poll = .None
+            msg.reactions = []
+            msg.edits = []
+            msg.edit_history_expanded = false
+            msg.send_later = .None
+            msg.failed_reason = .None
+            let target_chat_id = msg.chat_id.clone()
+            let target_ts = msg.timestamp_ns
+            for chat in mut app.chats {
+                if chat.id == target_chat_id && target_ts >= chat.last_message_ns {
+                    chat.last_preview = "You unsent a message"
+                    chat.last_message_is_audio = false
+                    break
+                }
+            }
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Advance all active unsend dissolve animations by `delta_pct` until settling into `Unsent`.
+pub fn UiAppState.step_unsend_dissolves(mut app: UiAppState, delta_pct: u8) -> u64 {
+    let active_count: u64 = 0
+    for msg in mut app.messages {
+        if msg.unsend_state is .Dissolving { progress_pct } {
+            let next = progress_pct.to_u64() + delta_pct.to_u64()
+            if next >= 100 {
+                msg.unsend_state = .Unsent
+            } else {
+                msg.unsend_state = .Dissolving { progress_pct: next.to_u8() }
+                active_count += 1
+            }
+        }
+    }
+    active_count
+}
+
+/// Toggle or replace one sender's Tapback reaction (classic, emoji, or sticker).
+pub fn UiAppState.toggle_tapback(
+    mut app: UiAppState,
+    guid: str,
+    sender: str,
+    is_from_me: bool,
+    reaction: Reaction,
+) -> bool fails { UiError } {
+    let msg_idx_opt: Option<u64> = .None
+    for i in 0..app.messages.len() {
+        if app.messages[i].guid == guid {
+            msg_idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(m_idx) = msg_idx_opt else { fail .MessageNotFound }
+    if !(app.messages[m_idx].unsend_state is .Active) {
+        fail .AlreadyUnsent
+    }
+
+    let existing_idx: Option<u64> = .None
+    let same_reaction = false
+    for i in 0..app.messages[m_idx].reactions.len() {
+        let same_sender = app.messages[m_idx].reactions[i].sender == sender
+        let same_dir = app.messages[m_idx].reactions[i].is_from_me == is_from_me
+        if same_sender && same_dir {
+            existing_idx = .Some(i)
+            same_reaction = app.messages[m_idx].reactions[i].reaction == reaction
+            break
+        }
+    }
+
+    if existing_idx is .Some(idx) {
+        if same_reaction {
+            let _ = app.messages[m_idx].reactions.remove(idx) catch { NotFound {} => fail .MessageNotFound }
+            false
+        } else {
+            app.messages[m_idx].reactions[idx].reaction = reaction.clone()
+            true
+        }
+    } else {
+        app.messages[m_idx].reactions.push(ActiveReaction {
+            sender: sender.clone()
+            is_from_me
+            reaction: reaction.clone()
+        })
+        true
+    }
+}
+
+/// Group reactions by kind, prioritizing local-user badges first.
+pub fn group_tapbacks(reactions: [ActiveReaction]) -> Vec<GroupedTapback> {
+    let groups: Vec<GroupedTapback> = []
+    for entry in reactions {
+        let matched = for g in mut groups {
+            if g.reaction == entry.reaction {
+                g.count += 1
+                if entry.is_from_me { g.includes_me = true }
+                if !g.senders.contains(entry.sender) {
+                    g.senders.push(entry.sender.clone())
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            groups.push(GroupedTapback {
+                reaction: entry.reaction.clone()
+                count: 1
+                includes_me: entry.is_from_me
+                senders: [entry.sender.clone()]
+            })
+        }
+    }
+    let ordered: Vec<GroupedTapback> = []
+    for g in groups {
+        if g.includes_me { ordered.push(g.clone()) }
+    }
+    for g in groups {
+        if !g.includes_me { ordered.push(g.clone()) }
+    }
+    ordered
+}
+
+/// Maximum draft lines shown before the composer stops growing.
+pub const COMPOSER_MAX_LINES: u64 = 8
+
+/// Line height of composer and bubble body text.
+pub const BODY_LINE_PT: f64 = 20.0
+
+/// Compute dynamic composer capsule height (`1..=8` wrapped lines + active chrome strips).
+pub fn current_composer_height(app: UiAppState, text_w: f64) -> f64 {
+    let .Some(cid) = app.selected_chat_id.clone() else { return COMPOSER_MIN_HEIGHT_PT }
+    let .Some(d) = app.drafts.get_view(cid) else { return COMPOSER_MIN_HEIGHT_PT }
+    let lines = composer_draft_lines(d.text, text_w).len()
+    let clamped = if lines == 0 { 1 } else if lines > COMPOSER_MAX_LINES { COMPOSER_MAX_LINES } else { lines }
+    let h = COMPOSER_MIN_HEIGHT_PT + (clamped - 1).to_f64() * BODY_LINE_PT
+    if d.reply_to_guid is .Some(_) || d.editing_guid is .Some(_) { h += 34.0 }
+    if d.send_later_at_unix_s is .Some(_) { h += 30.0 }
+    if d.pending_attachment_path is .Some(_) { h += 30.0 }
+    if d.show_rich_toolbar { h += 34.0 }
+    h
+}
+
+/// Wrap a draft for display inside the composer input well.
+priv fn composer_draft_lines(text: str, text_w: f64) -> Vec<TextLine> {
+    wrap_text(text, 15.0, .Regular, max_f64(text_w, 60.0), 4096)
+}
+
+/// Build the full composer view model (placeholder, Send Later chip, `+` 45 deg rotation, 9 menu actions).
+pub fn build_composer_view(app: UiAppState, now_unix_s: u64) -> ComposerView {
+    let service: ServiceKind = .IMessage
+    if app.selected_chat_id is .Some(cid) {
+        for c in app.chats {
+            if c.id == cid {
+                service = c.service
+                break
+            }
+        }
+    }
+
+    let chip: Option<str> = .None
+    let banner: Option<str> = .None
+    let placeholder = service.label()
+
+    if app.selected_chat_id is .Some(cid) {
+        if app.drafts.get_view(cid) is .Some(d) {
+            if d.send_later_at_unix_s is .Some(ts) {
+                chip = .Some(format_send_later_header(app.local_s(ts), app.local_s(now_unix_s)))
+                placeholder = "Send Later"
+            }
+            if d.editing_guid is .Some(eg) {
+                banner = .Some("Editing $eg")
+            } else if d.reply_to_guid is .Some(rg) {
+                banner = .Some("Replying to $rg")
+                if chip is .None {
+                    placeholder = "Reply"
+                }
+            }
+        }
+    }
+
+    ComposerView {
+        placeholder
+        send_button_green: service.is_green_bubble()
+        plus_rotation_deg: if app.send_menu_open { 45.0 } else { 0.0 }
+        send_menu_items: [
+            .Photos,
+            .Files,
+            .Audio,
+            .SendLater,
+            .Polls,
+            .MessageEffects,
+            .SubjectLine,
+            .TextFormatting,
+            .Location,
+        ]
+        send_later_chip_label: chip
+        reply_or_edit_banner: banner
+        height_pt: app.current_layout().composer_rect.h
+    }
+}
+
+/// Estimate logical row height for virtualized scrolling.
+pub fn estimate_timeline_row_height(row: TimelineRow) -> f64 {
+    match row {
+        .DateDivider { .. } => 34.0
+        .ServiceTransition { .. } => 26.0
+        .TypingIndicator { .. } => 46.0
+        .ScheduledBubble { .. } => 82.0
+        .Message {
+            cluster
+            show_sender_label
+            show_reply_quote
+            photo_group
+            reply_count
+            has_reactions
+            is_edited
+            is_unsent
+            ..
+        } => {
+            if is_unsent {
+                return 32.0 + vertical_gap_after_cluster(cluster)
+            }
+            let h: f64 = 42.0
+            if show_sender_label { h += 17.0 }
+            if show_reply_quote { h += 48.0 }
+            if has_reactions { h += 14.0 }
+            if is_edited { h += 15.0 }
+            if reply_count > 0 { h += 18.0 }
+            if photo_group is .Some(kind) {
+                match kind {
+                    .Single => h += 210.0
+                    .Stack => h += 224.0
+                    .Grid => h += 256.0
+                }
+            }
+            h + vertical_gap_after_cluster(cluster)
+        }
+    }
+}
+
+/// Build a prefix-sum height index over flattened timeline rows.
+pub fn TimelineHeightIndex.from_rows(rows: [TimelineRow]) -> TimelineHeightIndex {
+    let row_heights: Vec<f64> = []
+    let offsets: Vec<f64> = []
+    let cursor = 0.0
+    for row in rows {
+        offsets.push(cursor)
+        let rh = estimate_timeline_row_height(row)
+        row_heights.push(rh)
+        cursor += rh
+    }
+    TimelineHeightIndex {
+        row_heights
+        offsets
+        total_height: cursor
+    }
+}
+
+/// Return the O(log N) visible row slice `[start, end)` overlapping `[scroll_y, scroll_y + view_h]`.
+pub fn TimelineHeightIndex.visible_range(
+    idx: TimelineHeightIndex,
+    scroll_y: f64,
+    view_h: f64,
+    overscan_rows: u64,
+) -> VisibleRange {
+    let n = idx.offsets.len()
+    if n == 0 {
+        return VisibleRange { start: 0, end: 0 }
+    }
+    let y0 = max_f64(scroll_y, 0.0)
+    let y1 = y0 + max_f64(view_h, 1.0)
+
+    let first = loop (lo: u64 = 0, hi: u64 = n) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        let bottom = idx.offsets[mid] + idx.row_heights[mid]
+        if bottom <= y0 {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+
+    let last = loop (lo: u64 = first, hi: u64 = n) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if idx.offsets[mid] < y1 {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+
+    let start = if first > overscan_rows { first - overscan_rows } else { 0 }
+    let end = if last + overscan_rows < n { last + overscan_rows } else { n }
+    VisibleRange { start, end }
+}
+
+/// Shift a UTC Unix timestamp to local wall-clock seconds using the host's offset table.
+pub fn UiAppState.local_s(app: UiAppState, unix_s: u64) -> u64 {
+    let offset: i64 = 0
+    for span in app.utc_offsets {
+        if span.from_unix_s > unix_s.to_i64() {
+            break
+        }
+        offset = span.offset_s
+    }
+    let shifted = unix_s.to_i64() + offset
+    if shifted < 0 { 0 } else { shifted.to_u64() }
+}
+
+/// `local_s` for nanosecond timestamps; zero stays zero (unknown time).
+pub fn UiAppState.local_ns(app: UiAppState, ts_ns: u64) -> u64 {
+    if ts_ns == 0 {
+        return 0
+    }
+    app.local_s(ts_ns / 1_000_000_000) * 1_000_000_000 + ts_ns % 1_000_000_000
+}
+
+/// Compact chat-list time: clock today, `Yesterday`, weekday within a week, else `M/D/YY`.
+pub fn format_list_time(ts_ns: u64, now_unix_s: u64) -> str {
+    if ts_ns == 0 {
+        return ""
+    }
+    let ts_s = ts_ns / 1_000_000_000
+    let ts_day = ts_s / 86_400
+    let now_day = now_unix_s / 86_400
+    if ts_day >= now_day {
+        return format_clock_time(ts_s)
+    }
+    if now_day == ts_day + 1 {
+        return "Yesterday"
+    }
+    let date = civil_from_days(ts_day.to_i64())
+    if now_day - ts_day < 7 {
+        return weekday_full_name(date.weekday)
+    }
+    let yy = date.year % 100
+    let pad = if yy < 10 { "0" } else { "" }
+    "${date.month}/${date.day}/$pad$yy"
+}
+
+/// Format a centered Apple Messages divider into bold date + regular 12-hour clock time.
+pub fn format_divider_label(ts_ns: u64, now_unix_s: u64) -> DividerLabel {
+    let ts_s = ts_ns / 1_000_000_000
+    let ts_day = ts_s / 86_400
+    let now_day = now_unix_s / 86_400
+    let time_str = format_clock_time(ts_s)
+
+    let date_str = if ts_day == now_day {
+        "Today"
+    } else if now_day == ts_day + 1 {
+        "Yesterday"
+    } else {
+        let date = civil_from_days(ts_day.to_i64())
+        let wd = weekday_name(date.weekday)
+        if now_day > ts_day && now_day - ts_day < 7 {
+            weekday_full_name(date.weekday)
+        } else {
+            let mon = month_name(date.month)
+            let now_year = civil_from_days(now_day.to_i64()).year
+            if date.year == now_year { "$wd, $mon ${date.day}" } else { "$mon ${date.day}, ${date.year}" }
+        }
+    }
+
+    DividerLabel {
+        bold_date: date_str
+        regular_time: time_str
+    }
+}
+
+/// Format a Send Later header pill label (`"Send Today, 9:00 AM"` / `"Send Tomorrow, 9:00 AM"`).
+pub fn format_send_later_header(send_at_unix_s: u64, now_unix_s: u64) -> str {
+    let target_day = send_at_unix_s / 86_400
+    let now_day = now_unix_s / 86_400
+    let clock = format_clock_time(send_at_unix_s)
+    if target_day == now_day {
+        "Send Today, $clock"
+    } else if target_day == now_day + 1 {
+        "Send Tomorrow, $clock"
+    } else {
+        let date = civil_from_days(target_day.to_i64())
+        let wd = weekday_name(date.weekday)
+        let mon = month_name(date.month)
+        "Send $wd, $mon ${date.day}, $clock"
+    }
+}
+
+/// Format a Unix timestamp in seconds into 12-hour clock time (`"10:42 PM"`).
+pub fn format_clock_time(unix_s: u64) -> str {
+    let secs_of_day = unix_s % 86_400
+    let hour24 = secs_of_day / 3600
+    let minute = (secs_of_day % 3600) / 60
+    let hour12 = if hour24 == 0 {
+        12
+    } else if hour24 <= 12 {
+        hour24
+    } else {
+        hour24 - 12
+    }
+    let suffix = if hour24 < 12 { "AM" } else { "PM" }
+    let min_pad = if minute < 10 { "0$minute" } else { "$minute" }
+    "$hour12:$min_pad $suffix"
+}
+
+@derive(Copy)
+priv struct CivilDate {
+    year: u64
+    month: u64
+    day: u64
+    weekday: u64
+}
+
+priv fn civil_from_days(days_since_epoch: i64) -> CivilDate {
+    let z = days_since_epoch + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = (z - era * 146_097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let rem = days_since_epoch % 7
+    let wd = if rem < 0 { (rem + 7).to_u64() } else { rem.to_u64() }
+    let y = (yoe.to_i64() + era * 400) + (if m <= 2 { 1 } else { 0 })
+    CivilDate { year: if y < 0 { 0 } else { y.to_u64() }, month: m, day: d, weekday: wd }
+}
+
+priv fn weekday_full_name(wd: u64) -> str {
+    match wd % 7 {
+        0 => "Thursday"
+        1 => "Friday"
+        2 => "Saturday"
+        3 => "Sunday"
+        4 => "Monday"
+        5 => "Tuesday"
+        _ => "Wednesday"
+    }
+}
+
+priv fn weekday_name(wd: u64) -> str {
+    match wd % 7 {
+        0 => "Thu"
+        1 => "Fri"
+        2 => "Sat"
+        3 => "Sun"
+        4 => "Mon"
+        5 => "Tue"
+        _ => "Wed"
+    }
+}
+
+priv fn month_name(month: u64) -> str {
+    match month {
+        1 => "Jan"
+        2 => "Feb"
+        3 => "Mar"
+        4 => "Apr"
+        5 => "May"
+        6 => "Jun"
+        7 => "Jul"
+        8 => "Aug"
+        9 => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        _ => "Dec"
+    }
+}

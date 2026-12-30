@@ -1,0 +1,2747 @@
+namespace enclave_ui
+
+// Interactive `--host-stdio` event loop for driving Enclave Stage 3 (`enclave-glass-gui`).
+//
+// Wire protocol:
+//   stdin  : bounded newline-delimited JSON UI events (`<= 65536` bytes/line):
+//            {"type":"resize","w":1280,"h":800}
+//            {"type":"click","x":120,"y":200,"button":0}
+//            {"type":"scroll","x":600,"y":400,"dx":0,"dy":-3}
+//            {"type":"key","key":"Enter","ctrl":false,"alt":false,"shift":false}
+//            {"type":"text","s":"hello"}
+//            {"type":"tick"}
+//            {"type":"quit"}
+//   stdout : length-prefixed binary `ENCL` v1 frames:
+//            [u32 LE byte_len (<= 16 MiB)][raw ENCL v1 bytes]
+
+/// Maximum accepted JSON-line UI event length from the host (`64 KiB`).
+pub const HOST_EVENT_MAX_LINE_BYTES: u64 = 65_536
+
+/// Points scrolled per unit of wheel delta.
+const SCROLL_STEP_PT: f64 = 28.0
+
+/// Maximum binary `ENCL` v1 frame size emitted to stdout (`16 MiB`, matches `enclave-glass-host`).
+pub const HOST_MAX_ENCL_FRAME_BYTES: u64 = 16 * 1024 * 1024
+
+/// Single interactive UI event received from the Rust Wayland+Vulkan GUI host over stdin.
+@derive(Show)
+pub enum HostEvent {
+    Resize { w: f64, h: f64 }
+    Click { x: f64, y: f64, button: u8 }
+    Scroll { x: f64, y: f64, dx: f64, dy: f64 }
+    Key { key: str, ctrl: bool, alt: bool, shift: bool }
+    Text { s: str }
+    AttachFile { path: str }
+    Focus { focused: bool }
+    VoiceRecordTick { elapsed_ms: u64 }
+    VoiceRecorded { path: str, duration_ms: u64, peaks: Vec<u8> }
+    VoiceRecordError { reason: str }
+    Tick
+    Quit
+}
+
+/// Side effect produced by applying a `HostEvent` to `UiAppState`.
+@derive(Eq, Show)
+pub enum HostAction {
+    None
+    Redraw
+    /// Ask the GUI host (`enclave-glass-gui`) to open a native file picker dialog.
+    PickAttachment
+    StartVoiceRecord
+    StopVoiceRecord
+    CancelVoiceRecord
+    SendLiveAudio {
+        guid: str
+        chat_id: str
+        service: ServiceKind
+        audio_path: str
+        duration_ms: u64
+        peaks: Vec<u8>
+        reply_to_guid: Option<str>
+    }
+    SendLiveMessage {
+        guid: str
+        chat_id: str
+        service: ServiceKind
+        text: str
+        reply_to_guid: Option<str>
+    }
+    SendLiveAttachment {
+        guid: str
+        chat_id: str
+        service: ServiceKind
+        file_path: str
+        caption: str
+        reply_to_guid: Option<str>
+    }
+    EditLiveMessage {
+        chat_id: str
+        guid: str
+        new_text: str
+    }
+    UnsendLiveMessage {
+        chat_id: str
+        guid: str
+    }
+    CopyText {
+        text: str
+    }
+    SendLiveTyping {
+        chat_id: str
+        is_typing: bool
+    }
+    SetLiveReadReceipts {
+        chat_id: str
+        enabled: bool
+    }
+    ToggleLiveTapback {
+        chat_id: str
+        guid: str
+        reaction: str
+    }
+    /// Open the conversation with a typed phone number or email address, creating it if needed.
+    StartLiveConversation {
+        handle: str
+    }
+    RetryLiveMessage {
+        chat_id: str
+        guid: str
+    }
+    FetchLiveAttachment {
+        msg_guid: str
+        attachment_guid: str
+    }
+    /// A one-word operation on a conversation (`pin_chat`, `toggle_mute`, `mark_unread`, …).
+    LiveChatOp {
+        op: str
+        chat_id: str
+    }
+    AuthSignIn {
+        apple_id: str
+        password: str
+    }
+    AuthSubmit2fa {
+        code: str
+    }
+    AuthSetDefaultHandle {
+        handle: str
+    }
+    AuthSignOut
+    PollLive
+    Quit
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    v == v && v >= -1_000_000.0 && v <= 1_000_000.0
+}
+
+/// Fail-closed parser for one JSON-line host UI event.
+pub fn parse_host_event(line: str) -> HostEvent fails { IpcError } {
+    if line.len() > HOST_EVENT_MAX_LINE_BYTES {
+        fail .FrameTooLarge
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        fail .EmptyFrame
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let ev_type = try {
+        let kind = cur.kind()?
+        if !(kind is std.json.Kind.Object) {
+            fail IpcError.InvalidJson
+        }
+        cur.str_or("type", "")?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson
+        _ => ?
+    }
+
+    match ev_type {
+        "resize" => {
+            let (w, h) = try {
+                (cur.field("w")?.as_f64()?, cur.field("h")?.as_f64()?)
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            if !is_finite_f64(w) || !is_finite_f64(h) || w <= 0.0 || h <= 0.0 {
+                fail .InvalidFieldValue
+            }
+            .Resize { w, h }
+        }
+        "click" => {
+            let (x, y, btn) = try {
+                (
+                    cur.field("x")?.as_f64()?,
+                    cur.field("y")?.as_f64()?,
+                    cur.u64_or("button", 0)?,
+                )
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            if !is_finite_f64(x) || !is_finite_f64(y) || btn > 255 {
+                fail .InvalidFieldValue
+            }
+            .Click { x, y, button: btn.to_u8() }
+        }
+        "scroll" => {
+            let (x, y, dx, dy) = try {
+                (
+                    cur.f64_or("x", 0.0)?,
+                    cur.f64_or("y", 0.0)?,
+                    cur.f64_or("dx", 0.0)?,
+                    cur.f64_or("dy", 0.0)?,
+                )
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            if !is_finite_f64(x) || !is_finite_f64(y) || !is_finite_f64(dx) || !is_finite_f64(dy) {
+                fail .InvalidFieldValue
+            }
+            .Scroll { x, y, dx, dy }
+        }
+        "key" => {
+            let (key, ctrl, alt, shift) = try {
+                (
+                    cur.field("key")?.as_str()?,
+                    cur.bool_or("ctrl", false)?,
+                    cur.bool_or("alt", false)?,
+                    cur.bool_or("shift", false)?,
+                )
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            if key.is_empty() || key.len() > 32 {
+                fail .InvalidFieldValue
+            }
+            .Key { key, ctrl, alt, shift }
+        }
+        "text" => {
+            let s = try {
+                cur.field("s")?.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            if s.len() > 4096 {
+                fail .FrameTooLarge
+            }
+            .Text { s }
+        }
+        "attach_file" => {
+            let path = try {
+                cur.field("path")?.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            let trimmed_p = path.trim()
+            if trimmed_p.is_empty() || trimmed_p.len() > 4096 {
+                fail .InvalidFieldValue
+            }
+            for i in 0..trimmed_p.len() {
+                if trimmed_p.byte(i) == 0 {
+                    fail .InvalidFieldValue
+                }
+            }
+            for seg in trimmed_p.split("/") {
+                if seg == ".." {
+                    fail .InvalidFieldValue
+                }
+            }
+            .AttachFile { path: trimmed_p }
+        }
+        "focus" => {
+            let focused = try {
+                cur.field("focused")?.as_bool()?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            .Focus { focused }
+        }
+        "voice_record_tick" => {
+            let elapsed_ms = try {
+                cur.field("elapsed_ms")?.as_u64()?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            .VoiceRecordTick { elapsed_ms }
+        }
+        "voice_recorded" => {
+            let path = try {
+                cur.field("path")?.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            if path.trim().is_empty() || path.len() > 4096 {
+                fail .InvalidFieldValue
+            }
+            let duration_ms = try {
+                cur.u64_or("duration_ms", 0)?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            let peaks: Vec<u8> = []
+            let p_opt = try {
+                cur.opt_field("peaks")?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            if p_opt is .Some(p_arr) {
+                let pcur = p_arr
+                loop {
+                    let elem = try {
+                        pcur.next_elem()?
+                    } catch {
+                        std.json.Bad { .. } => fail .InvalidFieldValue
+                    }
+                    let .Some(pe) = elem else { break }
+                    if peaks.len() >= 128 {
+                        fail .InvalidFieldValue
+                    }
+                    let pv = try {
+                        pe.as_u64()?
+                    } catch {
+                        std.json.Bad { .. } => fail .InvalidFieldValue
+                    }
+                    peaks.push(if pv > 100 { 100u8 } else { pv.to_u8() })
+                }
+            }
+            .VoiceRecorded { path, duration_ms, peaks }
+        }
+        "voice_record_error" => {
+            let reason = try {
+                cur.str_or("reason", "Voice recording failed")?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            .VoiceRecordError { reason: sanitize_scene_text(reason) }
+        }
+        "tick" => .Tick
+        "quit" => .Quit
+        _ => fail .UnknownKind
+    }
+}
+
+/// Remove the last UTF-8 scalar from `s` without panicking on multibyte boundaries.
+priv fn pop_last_utf8_char(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let cut = s.floor_char_boundary(s.len() - 1)
+    s[0..cut].clone()
+}
+
+/// Select a conversation, clear its unread badge, reset scroll, and exit compact sidebar view.
+/// Returns `true` when switching chats cancelled an active voice recording.
+priv fn select_chat_interactive(mut app: UiAppState, chat_id: str) -> bool {
+    let was_rec = if app.selected_chat_id != .Some(chat_id.clone()) {
+        clear_active_recording(mut app)
+    } else {
+        false
+    }
+    app.selected_chat_id = .Some(chat_id.clone())
+    app.selected_message_guid = .None
+    app.timeline_scroll_y = 0.0
+    app.compact_show_sidebar = false
+    app.tapback_picker_guid = .None
+    app.message_context_menu = .None
+    app.focused_thread_guid = .None
+    app.jumped_to_guid = .None
+    app.search_focused = false
+    app.composer_focused = true
+    close_in_chat_search(mut app)
+    for chat in mut app.chats {
+        if chat.id == chat_id {
+            chat.unread_count = 0
+            break
+        }
+    }
+    was_rec
+}
+
+priv fn close_in_chat_search(mut app: UiAppState) {
+    app.in_chat_search_open = false
+    app.in_chat_search_query = ""
+    app.jumped_to_guid = .None
+    app.composer_focused = true
+}
+
+/// Open the search row and send typing to it.
+priv fn open_in_chat_search(mut app: UiAppState) {
+    app.in_chat_search_open = true
+    app.search_focused = false
+    app.composer_focused = false
+}
+
+/// Move to a match of the in-conversation search: `older` steps back in time, otherwise forward.
+/// With no current match it starts at the newest one.
+priv fn step_in_chat_match(mut app: UiAppState, older: bool, now_unix_s: u64) {
+    let matches = in_chat_matches(app)
+    let n = matches.len()
+    if n == 0 {
+        app.jumped_to_guid = .None
+        return
+    }
+    let cur: Option<u64> = if app.jumped_to_guid is .Some(j) { find_str_idx(matches, j) } else { .None }
+    let next = match cur {
+        .None => n - 1
+        .Some(i) => if older { (i + n - 1) % n } else { (i + 1) % n }
+    }
+    app.jumped_to_guid = .Some(matches[next].clone())
+    if timeline_scroll_for_guid(app, matches[next], now_unix_s) is .Some(y) {
+        app.timeline_scroll_y = y
+    }
+}
+
+/// Sanitize typed or pasted draft text line by line, keeping its line breaks.
+priv fn sanitize_draft_text(raw: str) -> str {
+    let out = ""
+    let first = true
+    for line in raw.split("\n") {
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        out.push(sanitize_scene_text(line))
+    }
+    out
+}
+
+/// Close every popover. Returns false when none was open.
+priv fn close_popovers(mut app: UiAppState) -> bool {
+    let any = app.filter_menu_open
+        || app.settings_open
+        || app.send_menu_open
+        || app.new_chat_open
+        || app.message_context_menu is .Some(_)
+    app.filter_menu_open = false
+    app.settings_open = false
+    app.auth_confirm_sign_out = false
+    app.send_menu_open = false
+    app.new_chat_open = false
+    app.message_context_menu = .None
+    any
+}
+
+/// Execute a chosen message context menu action against `app`.
+priv fn execute_message_context_action(
+    mut app: UiAppState,
+    chat_id: str,
+    guid: str,
+    action: MessageContextMenuAction,
+    now_unix_s: u64,
+) -> HostAction {
+    let msg_opt: Option<MessageItem> = for m in app.messages {
+        if m.guid == guid { break .Some(m.clone()) }
+    } else {
+        .None
+    }
+    match action {
+        .Reply => {
+            set_draft_reply(mut app, chat_id, guid)
+            app.composer_focused = true
+            app.search_focused = false
+            .Redraw
+        }
+        .Tapback => {
+            app.tapback_picker_guid = .Some(guid.clone())
+            .Redraw
+        }
+        .Copy => {
+            if msg_opt is .Some(msg) && message_copyable_text(msg) is .Some(text) {
+                app.status_banner = "Copied"
+                return .CopyText { text }
+            }
+            .Redraw
+        }
+        .Edit => {
+            let .Some(msg) = msg_opt else { return .Redraw }
+            if !msg.is_from_me {
+                app.status_banner = "Only your own messages can be edited."
+                return .Redraw
+            }
+            let sent_s = msg.timestamp_ns / 1_000_000_000
+            if now_unix_s > sent_s && (now_unix_s - sent_s) > EDIT_WINDOW_SECS {
+                app.status_banner = "Messages can only be edited within 15 minutes."
+                return .Redraw
+            }
+            if msg.edits.len() >= MAX_EDITS_PER_MESSAGE {
+                app.status_banner = "Message edit limit reached."
+                return .Redraw
+            }
+            let current_text = if msg.text is .Some(t) { t.clone() } else { "" }
+            let draft = app.drafts.get_cloned(chat_id) ?? DraftState {}
+            draft.editing_guid = .Some(guid.clone())
+            draft.reply_to_guid = .None
+            draft.text = current_text
+            app.drafts.insert(chat_id.clone(), move draft)
+            app.composer_focused = true
+            app.search_focused = false
+            .Redraw
+        }
+        .UndoSend => {
+            match try app.unsend_message(guid, now_unix_s) {
+                .Ok(_) => {
+                    app.status_banner = ""
+                    .UnsendLiveMessage { chat_id: chat_id.clone(), guid: guid.clone() }
+                }
+                .Err(.UnsendWindowExpired) => {
+                    app.status_banner = "Messages can only be unsent within 2 minutes."
+                    .Redraw
+                }
+                .Err(.NotOutgoingMessage) => {
+                    app.status_banner = "Only your own messages can be unsent."
+                    .Redraw
+                }
+                .Err(e) => {
+                    app.status_banner = "Could not unsend message ($e)"
+                    .Redraw
+                }
+            }
+        }
+    }
+}
+
+/// Apply a click while a popover is open. A click outside only closes it.
+priv fn click_popover(mut app: UiAppState, layout: SplitLayout, x: f64, y: f64, now_unix_s: u64) -> HostAction {
+    if app.filter_menu_open {
+        let menu = filter_menu_rect(layout.sidebar_rect)
+        for i in 0..7 {
+            if menu_item_rect(menu, i).contains_point(x, y) {
+                app.active_filter = sidebar_filter_by_index(i)
+                app.sidebar_scroll_y = 0.0
+                app.filter_menu_open = false
+                return .Redraw
+            }
+        }
+        if menu.contains_point(x, y) {
+            return .Redraw
+        }
+    } else if app.settings_open {
+        let menu = settings_menu_rect_for(app, layout)
+        for row in 0..4 {
+            for seg in 0..2 {
+                if settings_segment_rect(menu, row, seg).contains_point(x, y) {
+                    app.auth_confirm_sign_out = false
+                    settings_choose(mut app, row, seg)
+                    return .Redraw
+                }
+            }
+        }
+        let handle_n = settings_account_handle_count(app)
+        for hi in 0..handle_n {
+            if settings_handle_row_rect(menu, hi).contains_point(x, y) {
+                app.auth_confirm_sign_out = false
+                return .AuthSetDefaultHandle { handle: app.auth_handles[hi].clone() }
+            }
+        }
+        if settings_sign_in_btn_rect(app, menu).contains_point(x, y) {
+            app.open_auth_modal()
+            return .Redraw
+        }
+        if settings_has_account_actions(app) && settings_sign_out_btn_rect(app, menu).contains_point(x, y) {
+            if !app.auth_confirm_sign_out {
+                app.auth_confirm_sign_out = true
+                return .Redraw
+            }
+            app.auth_confirm_sign_out = false
+            app.settings_open = false
+            return .AuthSignOut
+        }
+        if menu.contains_point(x, y) {
+            app.auth_confirm_sign_out = false
+            return .Redraw
+        }
+    } else if app.new_chat_open {
+        let panel = new_chat_panel_rect(app, layout, now_unix_s)
+        let ids = new_chat_matches(app, now_unix_s)
+        let first: u64 = 0
+        if new_chat_address(app, now_unix_s) is .Some(to) {
+            first = 1
+            if new_chat_row_rect(panel, 0).contains_point(x, y) {
+                return .StartLiveConversation { handle: to.clone() }
+            }
+        }
+        for i in 0..ids.len() {
+            if new_chat_row_rect(panel, i + first).contains_point(x, y) {
+                let was_rec = open_new_chat_match(mut app, ids[i])
+                return if was_rec { .CancelVoiceRecord } else { .Redraw }
+            }
+        }
+        if panel.contains_point(x, y) {
+            return .Redraw
+        }
+    } else if app.send_menu_open {
+        let menu = send_menu_rect(layout)
+        let items = build_composer_view(app, now_unix_s).send_menu_items
+        for i in 0..items.len() {
+            if menu_item_rect(menu, i).contains_point(x, y) {
+                match items[i] {
+                    .Photos | .Files => {
+                        app.send_menu_open = false
+                        return .PickAttachment
+                    }
+                    .Audio => {
+                        app.send_menu_open = false
+                        return start_voice_record_draft(mut app)
+                    }
+                    _ => return .Redraw
+                }
+            }
+        }
+        if menu.contains_point(x, y) {
+            return .Redraw
+        }
+    }
+    let _ = close_popovers(mut app)
+    .Redraw
+}
+
+priv fn active_recording_chat_id(app: UiAppState) -> Option<str> {
+    if app.selected_chat_id is .Some(cid) {
+        if app.drafts.get_view(cid) is .Some(d) && d.voice_recorder is .Recording { .. } {
+            return .Some(cid.clone())
+        }
+    }
+    let keys = app.drafts.keys_view()
+    for i in 0..keys.len() {
+        if app.drafts.get_view(keys[i]) is .Some(d) && d.voice_recorder is .Recording { .. } {
+            return .Some(keys[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn clear_active_recording(mut app: UiAppState) -> bool {
+    let cleared = false
+    let keys: Vec<str> = []
+    for k in app.drafts.keys_view() {
+        keys.push(k.clone())
+    }
+    for cid in keys {
+        if app.drafts.get_cloned(cid) is .Some(d) && d.voice_recorder is .Recording { .. } {
+            d.voice_recorder = .Idle
+            app.drafts.insert(cid.clone(), move d)
+            cleared = true
+        }
+    }
+    cleared
+}
+
+priv fn start_voice_record_draft(mut app: UiAppState) -> HostAction {
+    let .Some(cid) = app.selected_chat_id.clone() else { return .Redraw }
+    let svc_opt: Option<ServiceKind> = for chat in app.chats {
+        if chat.id == cid {
+            break .Some(chat.service)
+        }
+    } else {
+        .None
+    }
+    let .Some(svc) = svc_opt else {
+        return .Redraw
+    }
+    if !(svc is .IMessage) {
+        app.status_banner = "Voice messages require iMessage."
+        return .Redraw
+    }
+    let draft = app.drafts.get_cloned(cid) ?? DraftState {}
+    if draft.voice_recorder is .Recording { .. } {
+        return .Redraw
+    }
+    let _ = clear_active_recording(mut app)
+    draft.voice_recorder = .Recording { elapsed_ms: 0 }
+    app.drafts.insert(cid, move draft)
+    app.status_banner = ""
+    .StartVoiceRecord
+}
+
+priv fn basename_from_path(path: str) -> str {
+    let last_sep: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    match last_sep {
+        .Some(idx) => path[idx + 1..path.len()].clone()
+        .None => path.clone()
+    }
+}
+
+priv fn open_new_chat_match(mut app: UiAppState, chat_id: str) -> bool {
+    app.new_chat_open = false
+    app.new_chat.query = ""
+    app.active_filter = .All
+    select_chat_interactive(mut app, chat_id)
+}
+
+/// Submit the active chat's composer draft (either committing an inline edit, sending an attachment, or sending a new message).
+priv fn submit_composer_draft(mut app: UiAppState, now_unix_s: u64) -> HostAction {
+    let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+    let draft = app.drafts.get_cloned(cid) ?? DraftState {}
+    let trimmed = sanitize_draft_text(draft.text).trim()
+    let pending_att = draft.pending_attachment_path.clone()
+    if trimmed.is_empty() && pending_att.is_none() {
+        return .None
+    }
+
+    // Inline edit commit path
+    if draft.editing_guid.clone() is .Some(edit_guid) {
+        if trimmed.is_empty() {
+            return .None
+        }
+        if (try app.edit_message(edit_guid, trimmed, now_unix_s)) is .Err(e) {
+            app.status_banner = "Edit failed ($e)"
+            return .Redraw
+        }
+        draft.text = ""
+        draft.editing_guid = .None
+        draft.reply_to_guid = .None
+        app.drafts.insert(cid.clone(), move draft)
+        return .EditLiveMessage {
+            chat_id: cid
+            guid: edit_guid
+            new_text: trimmed
+        }
+    }
+
+    // Resolve active service for the new outgoing message
+    let svc: ServiceKind = .IMessage
+    for chat in app.chats {
+        if chat.id == cid {
+            svc = chat.service
+            break
+        }
+    }
+
+    let seq = app.local_msg_seq
+    app.local_msg_seq += 1
+    let guid = "local-$now_unix_s-$seq"
+    let ts_ns = now_unix_s * 1_000_000_000
+    let reply_to = draft.reply_to_guid.clone()
+
+    if pending_att is .Some(att_path) {
+        let fname = bare_filename(att_path)
+        let att_kind = guess_attachment_kind_from_name(fname)
+        app.messages.push(MessageItem {
+            guid: guid.clone()
+            chat_id: cid.clone()
+            sender: "me"
+            is_from_me: true
+            service: svc
+            text: if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+            timestamp_ns: ts_ns
+            reply_to_guid: reply_to.clone()
+            delivery: .Sending
+            attachments: [AttachmentSummary {
+                guid: "$guid:0"
+                filename: fname
+                kind: att_kind
+                size_bytes: 0
+            }]
+        })
+        for chat in mut app.chats {
+            if chat.id == cid {
+                chat.last_preview = if trimmed.is_empty() { "[Attachment]" } else { trimmed.clone() }
+                chat.last_message_ns = ts_ns
+                chat.last_message_is_audio = false
+                break
+            }
+        }
+        draft.text = ""
+        draft.reply_to_guid = .None
+        draft.pending_attachment_path = .None
+        app.drafts.insert(cid.clone(), move draft)
+        app.timeline_scroll_y = 0.0
+        return .SendLiveAttachment {
+            guid
+            chat_id: cid
+            service: svc
+            file_path: att_path
+            caption: trimmed
+            reply_to_guid: reply_to
+        }
+    }
+
+    app.messages.push(MessageItem {
+        guid: guid.clone()
+        chat_id: cid.clone()
+        sender: "me"
+        is_from_me: true
+        service: svc
+        text: .Some(trimmed.clone())
+        timestamp_ns: ts_ns
+        reply_to_guid: reply_to.clone()
+        delivery: .Sent
+    })
+    for chat in mut app.chats {
+        if chat.id == cid {
+            chat.last_preview = trimmed.clone()
+            chat.last_message_ns = ts_ns
+            chat.last_message_is_audio = false
+            break
+        }
+    }
+
+    draft.text = ""
+    draft.reply_to_guid = .None
+    app.drafts.insert(cid.clone(), move draft)
+    app.timeline_scroll_y = 0.0
+    .SendLiveMessage {
+        guid
+        chat_id: cid
+        service: svc
+        text: trimmed
+        reply_to_guid: reply_to
+    }
+}
+
+priv fn sanitize_auth_password_chunk(raw: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let dec = std.text.decode_char(raw, pos)
+        if dec.len == 0 {
+            break
+        }
+        let cp = dec.c
+        let next_pos = pos + dec.len
+        if cp >= 0x20u32 && !is_forbidden_scene_char(cp) {
+            out.push(raw[pos..next_pos])
+        }
+        pos = next_pos
+    }
+    out
+}
+
+priv fn filter_ascii_digits(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' {
+            let bs = std.bytes.Bytes.with_capacity(1)
+            bs.push_byte(b)
+            if (try bs.to_str()) is .Ok(d) {
+                out.push(d)
+            }
+        }
+    }
+    out
+}
+
+priv fn submit_auth_modal(mut app: UiAppState) -> HostAction {
+    if app.auth_modal_busy {
+        return .None
+    }
+    if app.auth_modal_step is .Credentials {
+        let apple_id = app.auth_email_input.trim()
+        let pw = app.auth_password_input.clone()
+        app.clear_auth_secrets()
+        if apple_id.is_empty() || pw.is_empty() {
+            app.auth_modal_error = "Enter your Apple ID and password."
+            if apple_id.is_empty() {
+                app.auth_modal_focus = .AppleId
+            } else {
+                app.auth_modal_focus = .Password
+            }
+            return .Redraw
+        }
+        app.auth_modal_busy = true
+        app.auth_modal_error = ""
+        .AuthSignIn { apple_id, password: pw }
+    } else {
+        let code = app.auth_2fa_input.trim()
+        app.clear_auth_secrets()
+        if code.len() != 6 {
+            app.auth_modal_error = "Enter the 6-digit verification code."
+            app.auth_modal_focus = .TwoFactorCode
+            return .Redraw
+        }
+        app.auth_modal_busy = true
+        app.auth_modal_error = ""
+        .AuthSubmit2fa { code }
+    }
+}
+
+priv fn apply_auth_modal_event(mut app: UiAppState, ev: HostEvent) -> HostAction {
+    match ev {
+        .Click { x, y, button } => {
+            if button != 0 {
+                return .None
+            }
+            let modal = auth_modal_rect(app)
+            if auth_modal_close_rect(modal).contains_point(x, y) || auth_cancel_btn_rect(modal).contains_point(x, y) {
+                app.close_auth_modal()
+                return .Redraw
+            }
+            if app.auth_modal_busy {
+                return .None
+            }
+            if app.auth_modal_step is .Credentials {
+                if auth_email_field_rect(modal).contains_point(x, y) {
+                    app.auth_modal_focus = .AppleId
+                    return .Redraw
+                }
+                if auth_password_field_rect(modal).contains_point(x, y) {
+                    app.auth_modal_focus = .Password
+                    return .Redraw
+                }
+            } else if auth_2fa_field_rect(modal).contains_point(x, y) {
+                app.auth_modal_focus = .TwoFactorCode
+                return .Redraw
+            }
+            if auth_submit_btn_rect(modal).contains_point(x, y) {
+                return submit_auth_modal(mut app)
+            }
+            if modal.contains_point(x, y) { .Redraw } else { .None }
+        }
+        .Text { s } => {
+            if app.auth_modal_busy {
+                return .None
+            }
+            app.auth_modal_error = ""
+            if app.auth_modal_step is .Credentials {
+                if app.auth_modal_focus is .AppleId {
+                    let clean = sanitize_scene_text(s)
+                    if clean.is_empty() || app.auth_email_input.len() + clean.len() > 254 {
+                        return .None
+                    }
+                    app.auth_email_input.push(clean)
+                    return .Redraw
+                }
+                let pw_chunk = sanitize_auth_password_chunk(s)
+                if pw_chunk.is_empty() || app.auth_password_input.len() + pw_chunk.len() > 256 {
+                    return .None
+                }
+                app.auth_password_input.push(pw_chunk)
+                return .Redraw
+            }
+            let digits = filter_ascii_digits(s)
+            if digits.is_empty() {
+                return .None
+            }
+            let room = if app.auth_2fa_input.len() < 6 { 6 - app.auth_2fa_input.len() } else { 0 }
+            if room == 0 {
+                return .None
+            }
+            let take = if digits.len() > room { digits[0..room].clone() } else { digits }
+            app.auth_2fa_input.push(take)
+            .Redraw
+        }
+        .Key { key, ctrl, alt, shift } => {
+            if key == "Escape" && !ctrl && !alt {
+                app.close_auth_modal()
+                return .Redraw
+            }
+            if app.auth_modal_busy {
+                return .None
+            }
+            if key == "Tab" && !ctrl && !alt {
+                if app.auth_modal_step is .Credentials {
+                    app.auth_modal_focus = if app.auth_modal_focus is .AppleId { .Password } else { .AppleId }
+                    return .Redraw
+                }
+                return .None
+            }
+            if !ctrl && !alt && !shift && (key == "Backspace" || key == "BackSpace") {
+                if app.auth_modal_step is .Credentials {
+                    if app.auth_modal_focus is .AppleId {
+                        app.auth_email_input = pop_last_utf8_char(app.auth_email_input)
+                    } else {
+                        app.auth_password_input = pop_last_utf8_char(app.auth_password_input)
+                    }
+                } else {
+                    app.auth_2fa_input = pop_last_utf8_char(app.auth_2fa_input)
+                }
+                return .Redraw
+            }
+            if !ctrl && !alt && !shift && (key == "Enter" || key == "Return") {
+                if (app.auth_modal_step is .Credentials)
+                    && (app.auth_modal_focus is .AppleId)
+                    && app.auth_password_input.is_empty()
+                {
+                    app.auth_modal_focus = .Password
+                    return .Redraw
+                }
+                return submit_auth_modal(mut app)
+            }
+            let _ = shift
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Apply one interactive `HostEvent` to `app` using shared hit-test geometry from `scene.blood`.
+pub fn apply_host_event(
+    mut app: UiAppState,
+    ev: HostEvent,
+    now_unix_s: u64,
+) -> HostAction {
+    if app.auth_modal_open && (ev is .Click { .. } || ev is .Text { .. } || ev is .Key { .. }) {
+        return apply_auth_modal_event(mut app, ev)
+    }
+    match ev {
+        .Quit => .Quit
+        .Tick => .PollLive
+        .Focus { focused } => {
+            app.window_focused = focused
+            .PollLive
+        }
+        .VoiceRecordTick { elapsed_ms } => {
+            if active_recording_chat_id(app) is .Some(cid) {
+                if app.drafts.get_cloned(cid) is .Some(draft) && draft.voice_recorder is .Recording { .. } {
+                    draft.voice_recorder = .Recording { elapsed_ms }
+                    app.drafts.insert(cid, move draft)
+                    return .Redraw
+                }
+            }
+            .None
+        }
+        .VoiceRecordError { reason } => {
+            let _ = clear_active_recording(mut app)
+            app.status_banner = if reason.is_empty() { "Voice recording failed." } else { reason.clone() }
+            .Redraw
+        }
+        .VoiceRecorded { path, duration_ms, peaks } => {
+            let target_cid = active_recording_chat_id(app) ?? app.selected_chat_id.clone() ?? ""
+            let _ = clear_active_recording(mut app)
+            if target_cid.is_empty() {
+                return .Redraw
+            }
+            let svc: ServiceKind = .IMessage
+            for chat in app.chats {
+                if chat.id == target_cid {
+                    svc = chat.service
+                    break
+                }
+            }
+            if !(svc is .IMessage) {
+                app.status_banner = "Voice messages require iMessage."
+                return .Redraw
+            }
+            let draft = app.drafts.get_cloned(target_cid) ?? DraftState {}
+            let reply_to = draft.reply_to_guid.clone()
+            draft.reply_to_guid = .None
+            draft.voice_recorder = .Idle
+            app.drafts.insert(target_cid.clone(), move draft)
+
+            let seq = app.local_msg_seq
+            app.local_msg_seq += 1
+            let guid = "local-$now_unix_s-$seq"
+            let ts_ns = now_unix_s * 1_000_000_000
+            let fname = basename_from_path(path)
+            app.messages.push(MessageItem {
+                guid: guid.clone()
+                chat_id: target_cid.clone()
+                sender: "me"
+                is_from_me: true
+                service: svc
+                text: .None
+                timestamp_ns: ts_ns
+                reply_to_guid: reply_to.clone()
+                audio: .Some(AudioMessageMeta {
+                    duration_ms
+                    waveform_peaks: peaks.clone()
+                })
+                attachments: [AttachmentSummary {
+                    guid: "$guid:0"
+                    filename: if fname.is_empty() { "Audio Message.caf" } else { fname }
+                    kind: .Audio
+                    size_bytes: 0
+                }]
+                delivery: .Sending
+            })
+            for chat in mut app.chats {
+                if chat.id == target_cid {
+                    chat.last_preview = "Audio Message"
+                    chat.last_message_ns = ts_ns
+                    chat.last_message_is_audio = true
+                    break
+                }
+            }
+            app.timeline_scroll_y = 0.0
+            app.status_banner = ""
+            .SendLiveAudio {
+                guid
+                chat_id: target_cid
+                service: svc
+                audio_path: path.clone()
+                duration_ms
+                peaks: peaks.clone()
+                reply_to_guid: reply_to
+            }
+        }
+        .Resize { w, h } => {
+            app.resize_viewport(w, h)
+            .Redraw
+        }
+        .Scroll { x, y, dy, .. } => {
+            let dismissed_menu = app.message_context_menu is .Some(_)
+            app.message_context_menu = .None
+            // Positive `dy` reveals older content, as in every other list.
+            let layout = app.current_layout()
+            if layout.sidebar_visible && layout.sidebar_rect.contains_point(x, y) {
+                let max = sidebar_max_scroll(app, layout.sidebar_rect, now_unix_s)
+                let next = clamp_f64(app.sidebar_scroll_y - dy * SCROLL_STEP_PT, 0.0, max)
+                if next == app.sidebar_scroll_y {
+                    return if dismissed_menu { .Redraw } else { .None }
+                }
+                app.sidebar_scroll_y = next
+                return .Redraw
+            }
+            let next = clamp_timeline_scroll(app, app.timeline_scroll_y + dy * SCROLL_STEP_PT, now_unix_s)
+            if next == app.timeline_scroll_y {
+                return if dismissed_menu { .Redraw } else { .None }
+            }
+            app.timeline_scroll_y = next
+            .Redraw
+        }
+        .Click { x, y, button } => {
+            // Secondary click (button == 2): open glass context menu on a timeline message bubble.
+            if button == 2 {
+                let had_overlay = close_popovers(mut app) || app.tapback_picker_guid.is_some()
+                app.tapback_picker_guid = .None
+                if message_at(app, x, y, now_unix_s) is .Some(guid) && app.selected_chat_id is .Some(cid) {
+                    let msg_opt: Option<MessageItem> = for m in app.messages {
+                        if m.guid == guid { break .Some(m.clone()) }
+                    } else {
+                        .None
+                    }
+                    if msg_opt is .Some(msg) {
+                        let items = build_message_context_menu_items(msg, now_unix_s)
+                        if !items.is_empty() {
+                            app.selected_message_guid = .Some(guid.clone())
+                            app.message_context_menu = .Some(MessageContextMenu {
+                                chat_id: cid.clone()
+                                guid
+                                anchor_x: x
+                                anchor_y: y
+                                items
+                            })
+                            return .Redraw
+                        }
+                    }
+                }
+                return if had_overlay { .Redraw } else { .None }
+            }
+            // Only act on primary button clicks (button == 0) from here on.
+            if button != 0 {
+                return .None
+            }
+            let layout = app.current_layout()
+
+            // 0. Floating message context menu (highest z-layer; outside click dismisses with no click-through).
+            if app.message_context_menu.clone() is .Some(menu) {
+                let menu_rect = message_context_menu_rect(app, menu)
+                for mi in 0..menu.items.len() {
+                    if menu_item_rect(menu_rect, mi).contains_point(x, y) {
+                        app.message_context_menu = .None
+                        return execute_message_context_action(
+                            mut app,
+                            menu.chat_id,
+                            menu.guid,
+                            menu.items[mi],
+                            now_unix_s,
+                        )
+                    }
+                }
+                if menu_rect.contains_point(x, y) {
+                    return .Redraw
+                }
+                app.message_context_menu = .None
+                return .Redraw
+            }
+
+            // 1. Tapback floating bar (highest z-layer).
+            if app.tapback_picker_guid.clone() is .Some(target_guid) {
+                let tb_rect = tapback_bar_rect(layout)
+                if tb_rect.contains_point(x, y) {
+                    for ti in 0..6 {
+                        if tapback_slot_rect(tb_rect, ti).contains_point(x, y) {
+                            let react = Reaction.Classic(tapback_by_index(ti))
+                            let tag = react.tag()
+                            if (try app.toggle_tapback(target_guid, "me", true, react)) is .Err(e) {
+                                app.status_banner = "Tapback failed ($e)"
+                            }
+                            app.tapback_picker_guid = .None
+                            if app.selected_chat_id is .Some(cid) {
+                                return .ToggleLiveTapback {
+                                    chat_id: cid.clone()
+                                    guid: target_guid
+                                    reaction: tag
+                                }
+                            }
+                            return .Redraw
+                        }
+                    }
+                    return .None
+                }
+                app.tapback_picker_guid = .None
+                return .Redraw
+            }
+
+            if app.filter_menu_open || app.settings_open || app.send_menu_open || app.new_chat_open {
+                return click_popover(mut app, layout, x, y, now_unix_s)
+            }
+
+            // 2. Inspector (docked right pane OR modal sheet).
+            let has_inspector = layout.inspector_docked || layout.modal_sheet_open
+            if has_inspector {
+                let insp_rect = if layout.inspector_docked { layout.inspector_rect } else { layout.modal_sheet_rect }
+                if insp_rect.contains_point(x, y) {
+                    if inspector_close_btn_rect(insp_rect).contains_point(x, y) {
+                        app.details_open = false
+                        return .Redraw
+                    }
+                    for ti in 0..8 {
+                        if inspector_tab_pill_rect(insp_rect, ti).contains_point(x, y) {
+                            app.active_details_tab = inspector_tab_by_index(ti)
+                            return .Redraw
+                        }
+                    }
+                    if app.active_details_tab is .Info {
+                        if inspector_read_receipts_row_rect(app, insp_rect) is .Some(rr_rect)
+                            && rr_rect.contains_point(x, y)
+                        {
+                            if app.selected_chat_id is .Some(cid) {
+                                let next = !app.effective_read_receipts(cid)
+                                if (try app.set_read_receipts_override(cid.clone(), .Some(next))) is .Err(e) {
+                                    app.status_banner = "Read receipts update failed ($e)"
+                                    return .Redraw
+                                }
+                                return .SetLiveReadReceipts { chat_id: cid.clone(), enabled: next }
+                            }
+                        }
+                    }
+                    if app.active_details_tab is .Backgrounds {
+                        if app.selected_chat_id is .Some(cid) {
+                            for bi in 0..8 {
+                                if inspector_bg_pill_rect(insp_rect, bi).contains_point(x, y) {
+                                    if (try app.set_conversation_background(cid, inspector_bg_preset_by_index(bi))) is .Err(e) {
+                                        app.status_banner = "Backdrop failed ($e)"
+                                    }
+                                    return .Redraw
+                                }
+                            }
+                        }
+                    }
+                    return .None
+                } else if layout.modal_sheet_open {
+                    app.details_open = false
+                    return .Redraw
+                }
+            }
+
+            // 3. Header capsule buttons.
+            let header = layout.header_rect
+            if header.contains_point(x, y) {
+                if header_shows_back(layout) && header_back_btn_rect(header).contains_point(x, y) {
+                    app.compact_show_sidebar = true
+                    app.sidebar_collapsed = false
+                    return .Redraw
+                }
+                if header_search_btn_rect(header).contains_point(x, y) {
+                    if app.in_chat_search_open { close_in_chat_search(mut app) } else { open_in_chat_search(mut app) }
+                    return .Redraw
+                }
+                if header_info_btn_rect(header).contains_point(x, y) {
+                    app.details_open = !app.details_open
+                    return .Redraw
+                }
+                if app.in_chat_search_open {
+                    let field = header_search_field_rect(header)
+                    if field.contains_point(x, y) {
+                        if search_clear_rect(field).contains_point(x, y) {
+                            app.in_chat_search_query = ""
+                            app.jumped_to_guid = .None
+                        }
+                        open_in_chat_search(mut app)
+                        return .Redraw
+                    }
+                    for i in 0..2 {
+                        if header_search_step_rect(header, i).contains_point(x, y) {
+                            step_in_chat_match(mut app, i == 0, now_unix_s)
+                            return .Redraw
+                        }
+                    }
+                }
+                return .None
+            }
+
+            // 4. Composer capsule controls.
+            let comp = layout.composer_rect
+            if comp.contains_point(x, y) {
+                let rec_active = if app.selected_chat_id is .Some(cid) {
+                    app.drafts.get_view(cid) is .Some(d) && d.voice_recorder is .Recording { .. }
+                } else {
+                    false
+                }
+                if rec_active {
+                    if composer_record_cancel_rect(comp).contains_point(x, y) {
+                        let _ = clear_active_recording(mut app)
+                        return .CancelVoiceRecord
+                    }
+                    if composer_send_btn_rect(comp).contains_point(x, y) {
+                        return .StopVoiceRecord
+                    }
+                    return .None
+                }
+                if composer_send_btn_rect(comp).contains_point(x, y) {
+                    let has_payload = if app.selected_chat_id is .Some(cid) {
+                        if app.drafts.get_view(cid) is .Some(d) {
+                            !d.text.trim().is_empty() || d.pending_attachment_path is .Some(_)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if has_payload {
+                        return submit_composer_draft(mut app, now_unix_s)
+                    }
+                    if app.selected_chat_id is .Some(cid) {
+                        let editing = if app.drafts.get_view(cid) is .Some(d) { d.editing_guid is .Some(_) } else { false }
+                        if !editing {
+                            return start_voice_record_draft(mut app)
+                        }
+                    }
+                    return .None
+                }
+                if composer_plus_btn_rect(comp).contains_point(x, y) {
+                    app.send_menu_open = true
+                    return .Redraw
+                }
+                if composer_attachment_remove_rect(app, comp) is .Some(rm_r) && rm_r.contains_point(x, y) {
+                    if app.selected_chat_id is .Some(cid) {
+                        let d = app.drafts.get_cloned(cid) ?? DraftState {}
+                        d.pending_attachment_path = .None
+                        app.drafts.insert(cid.clone(), move d)
+                    }
+                    return .Redraw
+                }
+                if composer_strips_height(app) > 0.0 && composer_banner_close_rect(comp).contains_point(x, y) {
+                    if app.selected_chat_id is .Some(cid) {
+                        let _ = clear_draft_banner(mut app, cid.clone())
+                    }
+                    return .Redraw
+                }
+                app.composer_focused = true
+                app.search_focused = false
+                return .Redraw
+            }
+
+            // 5. Sidebar controls (buttons, search, pinned grid, conversation rows).
+            let sidebar = layout.sidebar_rect
+            if layout.sidebar_visible && sidebar.contains_point(x, y) {
+                if sidebar_compose_btn_rect(sidebar).contains_point(x, y) {
+                    app.new_chat_open = true
+                    app.new_chat.query = ""
+                    return .Redraw
+                }
+                if sidebar_filter_btn_rect(sidebar).contains_point(x, y) {
+                    app.filter_menu_open = true
+                    return .Redraw
+                }
+                if sidebar_settings_btn_rect(sidebar).contains_point(x, y) {
+                    app.settings_open = true
+                    app.auth_confirm_sign_out = false
+                    return .Redraw
+                }
+                let search = sidebar_search_rect(sidebar)
+                if search.contains_point(x, y) {
+                    if search_clear_rect(search).contains_point(x, y) {
+                        app.search_query = ""
+                    }
+                    app.search_focused = true
+                    app.composer_focused = false
+                    return .Redraw
+                }
+                if !sidebar_list_rect(app, sidebar).contains_point(x, y) {
+                    return .None
+                }
+                let origin = sidebar_pin_origin(app, sidebar)
+                let grid = sidebar_pin_grid(app, sidebar)
+                for pi in 0..grid.item_count {
+                    if grid.tile_rect(origin.x, origin.y, pi).contains_point(x, y) {
+                        let was_rec = select_chat_interactive(mut app, app.pinned_chat_ids[pi].clone())
+                        return if was_rec { .CancelVoiceRecord } else { .Redraw }
+                    }
+                }
+                let rows = sidebar_visible_rows(app, sidebar, now_unix_s)
+                for row in rows {
+                    if row.row_rect.contains_point(x, y) {
+                        let was_rec = select_chat_interactive(mut app, row.chat_id.clone())
+                        return if was_rec { .CancelVoiceRecord } else { .Redraw }
+                    }
+                }
+                return .None
+            }
+
+            if app.timeline_scroll_y > 0.0 && jump_to_latest_rect(layout).contains_point(x, y) {
+                app.timeline_scroll_y = 0.0
+                return .Redraw
+            }
+
+            if failed_message_at(app, x, y, now_unix_s) is .Some(guid) && app.selected_chat_id is .Some(cid) {
+                return .RetryLiveMessage { chat_id: cid.clone(), guid: guid.clone() }
+            }
+
+            if pending_attachment_at(app, x, y, now_unix_s) is .Some((msg_guid, attachment_guid)) {
+                app.status_banner = "Downloading attachment…"
+                return .FetchLiveAttachment { msg_guid, attachment_guid }
+            }
+
+            // 6. Stage click focuses composer.
+            if layout.stage_rect.contains_point(x, y) {
+                if !app.composer_focused || app.search_focused {
+                    app.composer_focused = true
+                    app.search_focused = false
+                    return .Redraw
+                }
+            }
+            .None
+        }
+        .AttachFile { path } => {
+            let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+            let _ = close_popovers(mut app)
+            let draft = app.drafts.get_cloned(cid) ?? DraftState {}
+            draft.pending_attachment_path = .Some(path.clone())
+            app.drafts.insert(cid, move draft)
+            app.composer_focused = true
+            app.search_focused = false
+            app.status_banner = ""
+            .Redraw
+        }
+        .Text { s } => {
+            let clean = sanitize_scene_text(s)
+            if clean.is_empty() {
+                return .None
+            }
+            if app.new_chat_open {
+                if app.new_chat.query.len() + clean.len() > 128 {
+                    return .None
+                }
+                app.new_chat.query.push(clean)
+                return .Redraw
+            }
+            if app.search_focused {
+                if app.search_query.len() + clean.len() <= 128 {
+                    app.search_query.push(clean)
+                    app.sidebar_scroll_y = 0.0
+                    return .Redraw
+                }
+                return .None
+            }
+            if app.in_chat_search_open && !app.composer_focused {
+                if app.in_chat_search_query.len() + clean.len() > 128 {
+                    return .None
+                }
+                app.in_chat_search_query.push(clean)
+                app.jumped_to_guid = .None
+                step_in_chat_match(mut app, true, now_unix_s)
+                return .Redraw
+            }
+            if app.composer_focused {
+                let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+                let draft = app.drafts.get_cloned(cid) ?? DraftState {}
+                if draft.text.len() + clean.len() <= 4096 {
+                    draft.text.push(clean)
+                    app.drafts.insert(cid, move draft)
+                    return .Redraw
+                }
+            }
+            .None
+        }
+        .Key { key, ctrl, alt, shift } => {
+            // Unmodified editing & navigation keys first.
+            if !ctrl && !alt && !shift {
+                if key == "Backspace" {
+                    if app.new_chat_open {
+                        app.new_chat.query = pop_last_utf8_char(app.new_chat.query)
+                        return .Redraw
+                    }
+                    if app.in_chat_search_open && !app.composer_focused && !app.search_focused {
+                        app.in_chat_search_query = pop_last_utf8_char(app.in_chat_search_query)
+                        app.jumped_to_guid = .None
+                        step_in_chat_match(mut app, true, now_unix_s)
+                        return .Redraw
+                    }
+                    if app.search_focused {
+                        if !app.search_query.is_empty() {
+                            app.search_query = pop_last_utf8_char(app.search_query)
+                            return .Redraw
+                        }
+                        return .None
+                    }
+                    if app.composer_focused {
+                        let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+                        let .Some(draft) = app.drafts.get_cloned(cid) else { return .None }
+                        if !draft.text.is_empty() {
+                            draft.text = pop_last_utf8_char(draft.text)
+                            app.drafts.insert(cid, move draft)
+                            return .Redraw
+                        }
+                    }
+                    return .None
+                }
+                if app.selected_chat_id is .Some(cid) {
+                    if app.drafts.get_view(cid) is .Some(d) && d.voice_recorder is .Recording { .. } {
+                        if key == "Enter" || key == "Return" {
+                            return .StopVoiceRecord
+                        }
+                        if key == "Escape" {
+                            let _ = clear_active_recording(mut app)
+                            return .CancelVoiceRecord
+                        }
+                    }
+                }
+                if key == "Enter" || key == "Return" {
+                    if app.new_chat_open {
+                        if new_chat_address(app, now_unix_s) is .Some(to) {
+                            return .StartLiveConversation { handle: to.clone() }
+                        }
+                        let ids = new_chat_matches(app, now_unix_s)
+                        if ids.is_empty() {
+                            return .None
+                        }
+                        let was_rec = open_new_chat_match(mut app, ids[0])
+                        return if was_rec { .CancelVoiceRecord } else { .Redraw }
+                    }
+                    if app.in_chat_search_open && !app.composer_focused && !app.search_focused {
+                        step_in_chat_match(mut app, true, now_unix_s)
+                        return .Redraw
+                    }
+                    if app.search_focused {
+                        app.search_focused = false
+                        app.composer_focused = true
+                        let layout = app.current_layout()
+                        let rows = sidebar_visible_rows(app, layout.sidebar_rect, now_unix_s)
+                        if !rows.is_empty() {
+                            let was_rec = select_chat_interactive(mut app, rows[0].chat_id.clone())
+                            if was_rec {
+                                return .CancelVoiceRecord
+                            }
+                        }
+                        return .Redraw
+                    }
+                    return submit_composer_draft(mut app, now_unix_s)
+                }
+                let page = timeline_view_height(app.current_layout()) * 0.85
+                let target: Option<f64> = match key {
+                    "PageUp" => .Some(app.timeline_scroll_y + page)
+                    "PageDown" => .Some(app.timeline_scroll_y - page)
+                    "Home" => .Some(1_000_000.0)
+                    "End" => .Some(0.0)
+                    _ => .None
+                }
+                if target is .Some(t) {
+                    app.timeline_scroll_y = clamp_timeline_scroll(app, t, now_unix_s)
+                    return .Redraw
+                }
+                if key == "Escape" && app.search_focused {
+                    app.search_focused = false
+                    app.search_query = ""
+                    app.composer_focused = true
+                    return .Redraw
+                }
+            }
+
+            // Shift+Enter inserts a line break.
+            if shift && !ctrl && !alt && (key == "Enter" || key == "Return") {
+                if !app.composer_focused || app.search_focused || app.new_chat_open {
+                    return .None
+                }
+                let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+                let draft = app.drafts.get_cloned(cid) ?? DraftState {}
+                if draft.text.len() >= 4096 {
+                    return .None
+                }
+                draft.text.push("\n")
+                app.drafts.insert(cid, move draft)
+                return .Redraw
+            }
+
+            // Quick visual toggles: Ctrl+Shift+L (Dark/Light), Ctrl+Shift+G (Glass/Flat).
+            if ctrl && shift && !alt && key.len() == 1 {
+                let c = ascii_lower(key.byte(0))
+                if c == 'l' {
+                    app.dark = !app.dark
+                    return .Redraw
+                }
+                if c == 'g' {
+                    app.visual_style = if app.visual_style is .TahoeGlass { .NativeFlat } else { .TahoeGlass }
+                    return .Redraw
+                }
+            }
+
+            // Map key name to macOS 27.2 KeyCode for dispatch_shortcut.
+            let code_opt: Option<KeyCode> = match key {
+                "Tab" => .Some(.Tab)
+                "Up" | "ArrowUp" => .Some(.Up)
+                "Escape" => .Some(.Escape)
+                "," | "Comma" => .Some(.Comma)
+                other => {
+                    if other.len() == 1 {
+                        let b = other.byte(0)
+                        if b >= '1' && b <= '9' {
+                            .Some(.Digit(b - '0'))
+                        } else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+                            .Some(.Char(b))
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+            }
+            let .Some(code) = code_opt else { return .None }
+            let mods = KeyModifiers { ctrl, alt, shift }
+            match dispatch_shortcut(mut app, code, mods, now_unix_s) {
+                .Handled { action } => {
+                    // Typing goes to whatever the shortcut opened, and back when it closes.
+                    if action == "toggle_in_chat_search" {
+                        if app.in_chat_search_open { open_in_chat_search(mut app) } else { close_in_chat_search(mut app) }
+                    } else if action == "dismiss_in_chat_search" {
+                        close_in_chat_search(mut app)
+                    }
+                    if chat_op_for_shortcut(app, action) is .Some(op) && app.selected_chat_id is .Some(cid) {
+                        return .LiveChatOp { op: op.clone(), chat_id: cid.clone() }
+                    }
+                    .Redraw
+                }
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Daemon operation that stores what a shortcut just changed for the selected conversation.
+priv fn chat_op_for_shortcut(app: UiAppState, action: str) -> Option<str> {
+    match action {
+        "pin_chat" | "unpin_chat" | "toggle_mute" => .Some(action.clone())
+        "toggle_unread" => {
+            let cid = app.selected_chat_id.clone() ?? ""
+            for c in app.chats {
+                if c.id == cid {
+                    return .Some(if c.unread_count > 0 { "mark_unread" } else { "mark_read" })
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Encode a length-prefixed host request frame `[u32 LE len][HREQ + JSON]` for `enclave-glass-gui`.
+pub fn encode_framed_host_request(req_type: str) -> Vec<u8> fails { IpcError } {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("type", req_type)
+    w.end_object()
+    let json = w.finish()
+    let payload_len = 4 + json.len()
+    if payload_len > HOST_EVENT_MAX_LINE_BYTES {
+        fail .FrameTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + payload_len)
+    out.push_u32_le(payload_len.to_u32())
+    out.push_str("HREQ")
+    out.push_str(json)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a `DaemonRpcRequest` / host control command `"HOST<json>"` as `[u32 LE length][HOST + json]`.
+pub fn encode_framed_host_control(cmd: str) -> Vec<u8> {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("cmd", cmd)
+    w.end_object()
+    let json = w.finish()
+    let out = std.bytes.Bytes.with_capacity(4 + 4 + json.len())
+    out.push_u32_le((4 + json.len()).to_u32())
+    out.push_str("HOST")
+    out.push_str(json)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn emit_host_control(cmd: str) -> bool needs { std.sys.Stdio } {
+    let framed = encode_framed_host_control(cmd)
+    std.sys.Stdio.write_out_or_broken_pipe(framed.view_of()) catch { std.sys.IoError { .. } => false }
+}
+/// Encode `RenderScene` as `[u32 LE length][ENCL v1 binary bytes]` bounded by `HOST_MAX_ENCL_FRAME_BYTES`.
+pub fn encode_framed_scene(scene: RenderScene) -> Vec<u8> fails { IpcError } {
+    let payload = encode_scene_binary(scene)
+    if payload.len() > HOST_MAX_ENCL_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + payload.len())
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Most recent conversation that is neither deleted nor spam.
+priv fn most_recent_chat(chats: [ChatSummary]) -> Option<str> {
+    let best: Option<u64> = .None
+    for i in 0..chats.len() {
+        if chats[i].is_spam || chats[i].deleted_at_unix_s is .Some(_) { continue }
+        if best is .Some(b) && chats[b].last_message_ns >= chats[i].last_message_ns { continue }
+        best = .Some(i)
+    }
+    if best is .Some(b) { .Some(chats[b].id.clone()) } else { .None }
+}
+
+/// Merge a fresh `get_snapshot` JSON payload from `enclave-imagent` into `app`,
+/// preserving UI chrome state (theme, style, viewport, scroll, drafts, active tab, filter).
+pub fn merge_live_snapshot(mut app: UiAppState, snapshot_json: str) fails { IpcError } {
+    let fresh = hydrate_app_from_snapshot(snapshot_json, app.selected_chat_id)?
+    app.chats = fresh.chats
+    app.messages = fresh.messages
+    app.pinned_chat_ids = fresh.pinned_chat_ids
+    app.contact_names = fresh.contact_names
+    app.contact_avatars = fresh.contact_avatars
+    app.live_link = fresh.live_link
+    app.live_problem = fresh.live_problem
+    app.global_send_read_receipts = fresh.global_send_read_receipts
+    app.sms_relay_available = fresh.sms_relay_available
+    app.snapshot_truncated = fresh.snapshot_truncated
+    app.snapshot_etag = fresh.snapshot_etag
+    if !(fresh.auth_state is .Unknown) {
+        app.auth_state = fresh.auth_state
+        app.auth_apple_id = fresh.auth_apple_id
+        app.auth_handles = fresh.auth_handles
+        app.auth_default_handle = fresh.auth_default_handle
+        app.auth_apns_connected = fresh.auth_apns_connected
+        app.auth_error = fresh.auth_error
+    }
+    // Keep the selection while the conversation exists.
+    let keep_sel = if app.selected_chat_id is .Some(sc) { has_chat_id(app.chats, sc) } else { false }
+    if !keep_sel {
+        app.selected_chat_id = most_recent_chat(app.chats)
+    }
+}
+
+/// Auto-surface the Sign-In modal at most once when launched live in `signed_out` state.
+pub fn maybe_auto_prompt_auth(mut app: UiAppState) {
+    if app.live_notice.is_empty()
+        && (app.auth_state is .SignedOut)
+        && !app.auth_auto_prompted
+        && !app.auth_modal_open
+        && !app.settings_open
+        && !app.key_verify_modal_open
+    {
+        app.auth_auto_prompted = true
+        app.open_auth_modal()
+    }
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn emit_scene_if_changed(
+    app: UiAppState,
+    now_unix_s: u64,
+    mut last_frame: Vec<u8>,
+    force: bool,
+) -> bool needs { std.sys.Stdio } {
+    let scene = build_render_scene(app, now_unix_s)
+    let framed = match try encode_framed_scene(scene) {
+        .Ok(f) => f
+        .Err(e) => {
+            std.sys.Stdio.eprintln("host-stdio: encode_framed_scene failed ($e)")
+            return true
+        }
+    }
+    if !force && bytes_equal(framed.view_of(), last_frame.view_of()) {
+        return true
+    }
+    let ok = std.sys.Stdio.write_out_or_broken_pipe(framed.view_of()) catch { std.sys.IoError { .. } => return false }
+    if ok {
+        last_frame = framed
+    }
+    ok
+}
+
+/// Messages loaded when a conversation opens, and added each time its oldest one is reached.
+const LIVE_PAGE_MESSAGES: u64 = 200
+/// Messages loaded for a search inside a conversation.
+const LIVE_SEARCH_MESSAGES: u64 = 2000
+/// The next page loads this far before the oldest message.
+const LIVE_PAGE_AHEAD_PT: f64 = 600.0
+const UNREACHABLE_BANNER: str = "Reconnecting to the message service…"
+
+/// Which part of the daemon's history is loaded.
+struct LiveFeed {
+    sock: str
+    chat_id: str = ""
+    limit: u64 = LIVE_PAGE_MESSAGES
+    /// Draft texts the daemon already has.
+    saved_drafts: Map<str, str>
+    /// Open conversation the user marked unread; it stays so until another one is opened.
+    keep_unread: str = ""
+    typing: TypingSignal = TypingSignal {}
+}
+
+/// What the other side was last told about typing here.
+pub struct TypingSignal {
+    pub chat_id: str = ""
+    pub text: str = ""
+    pub active: bool = false
+    pub sent_at_unix_s: u64 = 0
+    pub changed_at_unix_s: u64 = 0
+}
+
+/// A typing signal is repeated at most once every 4 seconds while typing, and withdrawn after 6s idle.
+pub const TYPING_REPEAT_S: u64 = 4
+pub const TYPING_IDLE_S: u64 = 6
+
+/// Typing signal to send now, if any: conversation and whether typing is going on.
+pub fn next_typing_signal(app: UiAppState, mut sig: TypingSignal, now_unix_s: u64) -> Option<(str, bool)> {
+    let cid = app.selected_chat_id.clone() ?? ""
+    let text = if app.drafts.get_view(cid) is .Some(d) && d.editing_guid is .None { d.text.clone() } else { "" }
+    if cid != sig.chat_id {
+        // Text already in the box is not typing.
+        let was: Option<(str, bool)> = if sig.active { .Some((sig.chat_id.clone(), false)) } else { .None }
+        sig = TypingSignal { chat_id: cid, text }
+        return was
+    }
+    if text != sig.text {
+        sig.text = text.clone()
+        sig.changed_at_unix_s = now_unix_s
+        if text.trim().is_empty() {
+            let was_active = sig.active
+            sig.active = false
+            return if was_active { .Some((cid, false)) } else { .None }
+        }
+        if app.live_link == "connected" && (!sig.active || now_unix_s >= sig.sent_at_unix_s + TYPING_REPEAT_S) {
+            sig.active = true
+            sig.sent_at_unix_s = now_unix_s
+            return .Some((cid, true))
+        }
+        return .None
+    }
+    if sig.active && now_unix_s >= sig.changed_at_unix_s + TYPING_IDLE_S {
+        sig.active = false
+        return .Some((cid, false))
+    }
+    .None
+}
+
+/// Return a `HostAction.SendLiveTyping` when outbound typing state transitions.
+pub fn next_typing_action(app: UiAppState, mut sig: TypingSignal, now_unix_s: u64) -> Option<HostAction> {
+    if next_typing_signal(app, mut sig, now_unix_s) is .Some((chat_id, is_typing)) {
+        return .Some(.SendLiveTyping { chat_id, is_typing })
+    }
+    .None
+}
+
+/// Immediately withdraw an active outbound typing indicator when a message is sent.
+pub fn stop_typing_on_send(mut sig: TypingSignal, chat_id: str) -> Option<HostAction> {
+    let was_active = sig.active && sig.chat_id == chat_id
+    sig = TypingSignal { chat_id: chat_id.clone() }
+    if was_active {
+        return .Some(.SendLiveTyping { chat_id: chat_id.clone(), is_typing: false })
+    }
+    .None
+}
+
+priv fn sync_typing(app: UiAppState, mut feed: LiveFeed, now_unix_s: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    if app.live_link.is_empty() {
+        return
+    }
+    if next_typing_action(app, mut feed.typing, now_unix_s) is .Some(.SendLiveTyping { chat_id, is_typing }) {
+        let _ = dispatch_live_rpc_fire(feed.sock, .SendTyping { chat_id, is_typing })
+    }
+}
+
+/// Whether the messages of the selected conversation are on screen in a focused window.
+priv fn conversation_in_view(app: UiAppState) -> bool {
+    app.window_focused && !(app.viewport_w < COMPACT_BREAKPOINT_PT && app.compact_show_sidebar)
+}
+
+/// Clear the badge of the open conversation once its messages are on screen. With a live link the
+/// daemon also sends the read receipt, following the setting of that conversation.
+priv fn acknowledge_open_chat(mut app: UiAppState, mut feed: LiveFeed) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let cid = app.selected_chat_id.clone() ?? ""
+    if feed.keep_unread != cid {
+        feed.keep_unread = ""
+    }
+    if cid.is_empty() || !feed.keep_unread.is_empty() || !conversation_in_view(app) || feed.chat_id != cid {
+        return
+    }
+    for c in mut app.chats {
+        if c.id != cid || c.unread_count == 0 { continue }
+        c.unread_count = 0
+        let w = std.json.Writer.with_capacity(96)
+        w.begin_object()
+        w.field_str("op", "mark_read")
+        w.field_str("chat_id", cid)
+        if app.live_link.is_empty() {
+            w.field_bool("local_only", true)
+        }
+        w.end_object()
+        let _ = call_live_raw(feed.sock, w.finish())
+        break
+    }
+}
+
+/// Whether a reply line of the daemon says the operation worked.
+priv fn live_reply_ok(res: Result<str, IpcError>) -> bool {
+    let .Ok(line) = res else { return false }
+    let cur = std.json.Cursor.new(line.trim())
+    cur.bool_or("ok", false) catch { std.json.Bad { .. } => false }
+}
+
+priv fn call_live_chat_op(sock: str, op: str, chat_id: str, guid: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("op", op)
+    w.field_str("chat_id", chat_id)
+    if !guid.is_empty() {
+        w.field_str("guid", guid)
+    }
+    w.end_object()
+    live_reply_ok(call_live_raw(sock, w.finish()))
+}
+
+/// Conversation id for a typed address, or what to tell the user.
+priv fn start_live_conversation(sock: str, handle: str) -> Result<str, str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("op", "start_conversation")
+    w.field_str("handle", handle)
+    w.end_object()
+    let .Ok(line) = call_live_raw(sock, w.finish()) else {
+        return .Err("Could not reach the message service.")
+    }
+    let cur = std.json.Cursor.new(line.trim())
+    if live_reply_ok(.Ok(line)) && (try cur.str_or("guid", "")) is .Ok(guid) && !guid.is_empty() {
+        return .Ok(guid.clone())
+    }
+    .Err("Enter a phone number with country code, or an email address.")
+}
+
+const LIVE_BRIDGE_AUTH_TIMEOUT_NS: u64 = 35_000_000_000
+
+priv fn call_live_raw_timeout(sock: str, line: str, timeout_ns: u64) -> Result<str, IpcError> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let conn = match try UnixIpcConn.connect(sock) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let res = try conn.call_raw_rpc(line, timeout_ns)
+    conn.close()
+    res
+}
+
+priv fn call_live_raw(sock: str, line: str) -> Result<str, IpcError> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    call_live_raw_timeout(sock, line, 2_000_000_000)
+}
+
+priv fn friendly_auth_error(raw: str) -> str {
+    let clean = sanitize_scene_text(raw.trim())
+    if clean.is_empty() || clean == "bridge_timeout" {
+        return "Authentication timed out. Please try again."
+    }
+    clean
+}
+
+priv struct ParsedAuthReply {
+    ok: bool
+    error: str
+    state: str
+    apple_id: str
+    default_handle: str
+    apns_connected: bool
+    result_error: str
+    handles: Vec<str>
+}
+
+priv fn parse_auth_reply(trimmed: str) -> ParsedAuthReply fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(trimmed)
+    let ok = cur.bool_or("ok", false)?
+    let error = cur.str_or("error", "")?
+    let state = ""
+    let apple_id = ""
+    let default_handle = ""
+    let apns_connected = false
+    let result_error = ""
+    let handles: Vec<str> = []
+    if ok {
+        if cur.opt_field("result")? is .Some(rcur_raw) {
+            let rcur = rcur_raw
+            state = rcur.str_or("state", "")?
+            if !state.is_empty() {
+                apple_id = rcur.str_or("apple_id", "")?
+                default_handle = rcur.str_or("default_handle", "")?
+                apns_connected = rcur.bool_or("apns_connected", false)?
+                result_error = rcur.str_or("error", "")?
+                if rcur.opt_field("confirmed_handles")? is .Some(hcur_raw) {
+                    let hcur = hcur_raw
+                    while hcur.next_elem()? is .Some(he) {
+                        let hs = he.as_str()?
+                        if !hs.is_empty() && handles.len() < 32 {
+                            handles.push(hs)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ParsedAuthReply { ok, error, state, apple_id, default_handle, apns_connected, result_error, handles }
+}
+
+priv fn apply_auth_rpc_reply(mut app: UiAppState, op: str, res: Result<str, IpcError>) -> bool {
+    app.auth_modal_busy = false
+    let .Ok(line) = res else {
+        app.auth_modal_error = "Could not reach the authentication service."
+        return false
+    }
+    let parsed = match try parse_auth_reply(line.trim()) {
+        .Ok(p) => p
+        .Err(_) => {
+            app.auth_modal_error = "Invalid authentication response."
+            return false
+        }
+    }
+    if !parsed.ok {
+        let msg = friendly_auth_error(parsed.error)
+        if op == "auth_sign_in" || op == "auth_submit_2fa" {
+            app.auth_modal_error = msg
+        } else {
+            app.auth_error = msg.clone()
+            app.status_banner = msg
+        }
+        return false
+    }
+    if !parsed.state.is_empty() {
+        app.auth_state = parse_auth_state_tag(parsed.state)
+        app.auth_apple_id = parsed.apple_id
+        app.auth_default_handle = parsed.default_handle
+        app.auth_apns_connected = parsed.apns_connected
+        app.auth_error = sanitize_scene_text(parsed.result_error)
+        app.auth_handles = parsed.handles
+    }
+    match app.auth_state {
+        .SignedIn => {
+            app.close_auth_modal()
+            app.status_banner = ""
+        }
+        .Needs2fa => {
+            app.auth_modal_open = true
+            app.auth_modal_step = .TwoFactor
+            app.auth_modal_focus = .TwoFactorCode
+            app.auth_modal_error = ""
+            app.clear_auth_secrets()
+        }
+        .SignedOut => {
+            app.live_link = ""
+            if op == "auth_sign_out" {
+                app.close_auth_modal()
+            } else if !app.auth_error.is_empty() {
+                app.auth_modal_error = app.auth_error.clone()
+            }
+        }
+        .Error => {
+            app.auth_modal_error = if app.auth_error.is_empty() {
+                "Sign-in failed. Check your Apple ID and password."
+            } else {
+                app.auth_error.clone()
+            }
+        }
+        .Unknown => {}
+    }
+    true
+}
+
+/// Fetch the newest `limit` messages of `chat_id` (`""` = the most recent conversation).
+priv fn fetch_live_snapshot(feed: LiveFeed, chat_id: str, etag: str) -> Result<str, IpcError> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("op", "get_snapshot")
+    w.field_str("chat_id", chat_id)
+    w.field_u64("limit", feed.limit)
+    if !etag.is_empty() {
+        w.field_str("etag", etag)
+    }
+    w.end_object()
+    call_live_raw(feed.sock, w.finish())
+}
+
+/// Store the draft of `chat_id` in the daemon if it changed.
+priv fn save_live_draft(app: UiAppState, mut feed: LiveFeed, chat_id: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    if chat_id.is_empty() {
+        return
+    }
+    let text = if app.drafts.get_view(chat_id) is .Some(d) {
+        if d.editing_guid is .Some(_) { return }
+        d.text.clone()
+    } else {
+        ""
+    }
+    if text == (feed.saved_drafts.get_cloned(chat_id) ?? "") {
+        return
+    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("op", "set_draft")
+    w.field_str("chat_id", chat_id)
+    w.field_str("text", text)
+    w.end_object()
+    if call_live_raw(feed.sock, w.finish()) is .Ok(_) {
+        feed.saved_drafts.insert(chat_id.clone(), text)
+    }
+}
+
+/// Bring `app` up to date with the daemon after an event: load a newly opened conversation, load
+/// older messages when they come into view, and with `poll` pick up anything new.
+priv fn sync_live_view(mut app: UiAppState, mut feed: LiveFeed, poll: bool, now_unix_s: u64) needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let wanted = app.selected_chat_id.clone() ?? ""
+    let opened = wanted != feed.chat_id
+    if opened {
+        save_live_draft(app, mut feed, feed.chat_id.clone())
+        feed.limit = LIVE_PAGE_MESSAGES
+    }
+    let grow = if opened || !app.snapshot_truncated {
+        false
+    } else if app.in_chat_search_open && feed.limit < LIVE_SEARCH_MESSAGES {
+        feed.limit = LIVE_SEARCH_MESSAGES
+        true
+    } else if app.timeline_scroll_y > 0.0 && clamp_timeline_scroll(app, app.timeline_scroll_y + LIVE_PAGE_AHEAD_PT, now_unix_s) < app.timeline_scroll_y + LIVE_PAGE_AHEAD_PT {
+        feed.limit += LIVE_PAGE_MESSAGES * 2
+        true
+    } else {
+        false
+    }
+    if !(opened || grow || poll) {
+        return
+    }
+    // A longer page that hits the frame limit comes back unchanged; stop asking for more then.
+    let before = app.messages.len()
+    let req_etag = if opened { "" } else { app.snapshot_etag }
+    match fetch_live_snapshot(feed, wanted, req_etag) {
+        .Ok(snap) => {
+            if (try merge_live_snapshot_unless_same(mut app, snap)) is .Err(e) {
+                std.sys.Stdio.eprintln("host-stdio: snapshot refresh failed ($e)")
+            }
+            if app.status_banner == UNREACHABLE_BANNER {
+                app.status_banner = ""
+            }
+            if grow && app.messages.len() <= before {
+                app.snapshot_truncated = false
+            }
+            feed.chat_id = wanted
+        }
+        .Err(_) => app.status_banner = UNREACHABLE_BANNER
+    }
+}
+
+/// Load a conversation that was just created. It is not in `app.chats` yet, and a merge drops a
+/// selection it does not know, so the selection is set again afterwards.
+priv fn open_started_chat(mut app: UiAppState, mut feed: LiveFeed, chat_id: str) needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    save_live_draft(app, mut feed, feed.chat_id.clone())
+    feed.limit = LIVE_PAGE_MESSAGES
+    match fetch_live_snapshot(feed, chat_id, "") {
+        .Ok(snap) => {
+            if (try merge_live_snapshot_unless_same(mut app, snap)) is .Err(e) {
+                std.sys.Stdio.eprintln("host-stdio: snapshot refresh failed ($e)")
+            }
+            feed.chat_id = app.selected_chat_id.clone() ?? ""
+        }
+        .Err(_) => app.status_banner = UNREACHABLE_BANNER
+    }
+}
+
+/// Put a message that never reached the daemon back into the composer.
+priv fn restore_unsent_draft(mut app: UiAppState, chat_id: str, text: str, reply_to_guid: Option<str>) {
+    let draft = app.drafts.get_cloned(chat_id) ?? DraftState {}
+    if !draft.text.is_empty() {
+        return
+    }
+    draft.text = text.clone()
+    draft.reply_to_guid = reply_to_guid.clone()
+    app.drafts.insert(chat_id.clone(), move draft)
+}
+
+/// Merge a snapshot reply; an `unchanged` reply leaves `app` alone.
+priv fn merge_live_snapshot_unless_same(mut app: UiAppState, snap: str) fails { IpcError } {
+    if snap.len() < 128 && snap.contains("\"unchanged\":true") {
+        return
+    }
+    merge_live_snapshot(mut app, snap)?
+}
+
+/// Put an attachment that never reached the daemon back into the composer.
+priv fn restore_unsent_attachment(
+    mut app: UiAppState,
+    chat_id: str,
+    file_path: str,
+    caption: str,
+    reply_to_guid: Option<str>,
+) {
+    let draft = app.drafts.get_cloned(chat_id) ?? DraftState {}
+    if draft.pending_attachment_path.is_none() {
+        draft.pending_attachment_path = .Some(file_path.clone())
+    }
+    if draft.text.is_empty() && !caption.is_empty() {
+        draft.text = caption.clone()
+    }
+    if draft.reply_to_guid.is_none() {
+        draft.reply_to_guid = reply_to_guid.clone()
+    }
+    app.drafts.insert(chat_id.clone(), move draft)
+}
+
+priv fn dispatch_live_rpc_reply_timeout(
+    socket_path: str,
+    req: DaemonRpcRequest,
+    timeout_ns: u64,
+) -> Option<DaemonRpcReply> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let conn = match try UnixIpcConn.connect(socket_path) {
+        .Ok(c) => c
+        .Err(_) => return .None
+    }
+    let rep = match try conn.call_daemon_rpc(req, timeout_ns) {
+        .Ok(r) => .Some(r)
+        .Err(_) => .None
+    }
+    conn.close()
+    rep
+}
+
+priv fn dispatch_live_rpc_reply(
+    socket_path: str,
+    req: DaemonRpcRequest,
+) -> Option<DaemonRpcReply> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    dispatch_live_rpc_reply_timeout(socket_path, req, 3_000_000_000)
+}
+
+priv fn dispatch_live_rpc_fire_timeout(
+    socket_path: str,
+    req: DaemonRpcRequest,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    if dispatch_live_rpc_reply_timeout(socket_path, req, timeout_ns) is .Some(rep) {
+        return rep.ok
+    }
+    false
+}
+
+/// Maximum clipboard copy payload emitted to the GUI host (`64 KiB`).
+pub const HOST_MAX_CLIPBOARD_BYTES: u64 = 65_536
+
+/// Encode a `CopyText` sideband frame `[u32 LE len]["CLIP"][UTF-8 bytes]` for `enclave-glass-gui`.
+pub fn encode_framed_clipboard(text: str) -> Vec<u8> fails { IpcError } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() == 0 || raw.len() > HOST_MAX_CLIPBOARD_BYTES {
+        fail .FrameTooLarge
+    }
+    let payload_len = 4 + raw.len()
+    let out = std.bytes.Bytes.with_capacity(4 + payload_len)
+    out.push_u32_le(payload_len.to_u32())
+    out.push_str("CLIP")
+    out.push_bytes(raw.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Format a user-friendly status banner when the daemon rejects an unsend request.
+priv fn unsend_error_banner(detail: str) -> str {
+    if detail.contains("UnsendWindowExpired") {
+        return "Messages can only be unsent within 2 minutes."
+    }
+    if detail.contains("NotOutgoingMessage") {
+        return "Only your own messages can be unsent."
+    }
+    if detail.contains("AlreadyUnsent") {
+        return "This message was already unsent."
+    }
+    "Message could not be unsent."
+}
+
+priv fn dispatch_live_rpc_fire(
+    socket_path: str,
+    req: DaemonRpcRequest,
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    dispatch_live_rpc_fire_timeout(socket_path, req, 3_000_000_000)
+}
+
+priv fn read_stdin_chunk(mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.read_in_max(mut buf, 4096)?
+}
+
+priv fn extract_host_line(mut buf: std.bytes.Bytes, mut offset: u64) -> Option<str> fails { IpcError } {
+    let total = buf.len()
+    if offset > total {
+        buf.clear()
+        offset = 0
+        return .None
+    }
+    let raw = buf.view_of()
+    let nl_pos: Option<u64> = .None
+    for i in offset..total {
+        if raw[i] == '\n' {
+            nl_pos = .Some(i)
+            break
+        }
+        if i - offset >= HOST_EVENT_MAX_LINE_BYTES {
+            buf.clear()
+            offset = 0
+            fail .FrameTooLarge
+        }
+    }
+    let .Some(nl) = nl_pos else { return .None }
+    let end = if nl > offset && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+    let line_len = end - offset
+    let line_bytes = std.bytes.Bytes.with_capacity(line_len)
+    for j in offset..end {
+        line_bytes.push_byte(raw[j])
+    }
+    let next_off = nl + 1
+    if next_off >= total {
+        buf.clear()
+        offset = 0
+    } else if next_off >= 8192 {
+        let rem = total - next_off
+        let compacted = std.bytes.Bytes.with_capacity(rem)
+        for k in next_off..total {
+            compacted.push_byte(raw[k])
+        }
+        buf = compacted
+        offset = 0
+    } else {
+        offset = next_off
+    }
+    let text = line_bytes.to_str() catch { std.Malformed { .. } => fail .InvalidJson }
+    .Some(text)
+}
+
+/// CLI options for `--host-stdio`.
+pub struct HostStdioOptions {
+    pub demo: bool = true
+    pub connect_sock: Option<str> = .None
+    pub initial_flat: bool = false
+    pub initial_light: bool = false
+    pub initial_details: bool = false
+    /// Explanation shown under the chat list (view-only mode).
+    pub notice: str = ""
+    pub utc_offsets: Vec<UtcOffsetSpan> = []
+    pub width: f64 = 1280.0
+    pub height: f64 = 800.0
+}
+
+/// Parse the host's local-time table: `from:offset` pairs in seconds, oldest first, separated by
+/// commas (`-2208988800:3600,1774746000:7200`).
+pub fn parse_utc_offsets(raw: str) -> Vec<UtcOffsetSpan> fails { IpcError } {
+    let out: Vec<UtcOffsetSpan> = []
+    for pair in raw.split(",") {
+        let parts = pair.split(":")
+        if parts.len() != 2 || out.len() >= 512 {
+            fail .InvalidFieldValue
+        }
+        let from_unix_s = std.num.parse_i64(parts[0]) catch { _ => fail .InvalidFieldValue }
+        let offset_s = std.num.parse_i64(parts[1]) catch { _ => fail .InvalidFieldValue }
+        let ordered = out.is_empty() || out[out.len() - 1].from_unix_s < from_unix_s
+        if !ordered || offset_s < -64_800 || offset_s > 64_800 || from_unix_s < -100_000_000_000 || from_unix_s > 100_000_000_000 {
+            fail .InvalidFieldValue
+        }
+        out.push(UtcOffsetSpan { from_unix_s, offset_s })
+    }
+    out
+}
+
+/// Parse trailing flags after `--host-stdio`.
+pub fn parse_host_stdio_flags(args: [str], start_idx: u64) -> HostStdioOptions fails { IpcError } {
+    let opts = HostStdioOptions {}
+    let i = start_idx
+    while i < args.len {
+        let a = args[i]
+        if a == "--demo" {
+            opts.demo = true
+            opts.connect_sock = .None
+            i += 1
+        } else if a == "--flat" {
+            opts.initial_flat = true
+            i += 1
+        } else if a == "--light" {
+            opts.initial_light = true
+            i += 1
+        } else if a == "--details" {
+            opts.initial_details = true
+            i += 1
+        } else if a == "--notice" {
+            if i + 1 >= args.len || args[i + 1].len() > 400 {
+                fail .InvalidFieldValue
+            }
+            opts.notice = sanitize_scene_text(args[i + 1])
+            i += 2
+        } else if a == "--utc-offsets" {
+            if i + 1 >= args.len {
+                fail .InvalidFieldValue
+            }
+            opts.utc_offsets = parse_utc_offsets(args[i + 1])?
+            i += 2
+        } else if a == "--connect" {
+            if i + 1 >= args.len || args[i + 1].is_empty() || args[i + 1].starts_with("-") {
+                fail .InvalidFieldValue
+            }
+            opts.demo = false
+            opts.connect_sock = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--width" || a == "--height" {
+            if i + 1 >= args.len || args[i + 1].is_empty() {
+                fail .InvalidFieldValue
+            }
+            let v = std.num.parse_f64(args[i + 1]) catch { _ => fail .InvalidFieldValue }
+            if !is_finite_f64(v) || v < 320.0 || v > 8192.0 {
+                fail .InvalidFieldValue
+            }
+            if a == "--width" { opts.width = v } else { opts.height = v }
+            i += 2
+        } else {
+            fail .InvalidFieldValue
+        }
+    }
+    opts
+}
+
+/// Run the interactive `--host-stdio` event loop: reads JSON-line events on stdin
+/// and emits length-prefixed binary `ENCL` v1 scenes on stdout.
+pub fn run_host_stdio(
+    opts: HostStdioOptions,
+    now_unix_s: u64,
+) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let live = opts.connect_sock is .Some(_)
+    let feed = LiveFeed { sock: opts.connect_sock.clone() ?? "", saved_drafts: Map.new() }
+    let app = if live {
+        let start = UiAppState.new()
+        match fetch_live_snapshot(feed, "", "") {
+            .Ok(snap) => match try hydrate_app_from_snapshot(snap, .None) {
+                .Ok(hydrated) => {
+                    start = hydrated
+                    feed.chat_id = start.selected_chat_id.clone() ?? ""
+                    for c in start.chats {
+                        if start.drafts.get_view(c.id) is .Some(d) {
+                            feed.saved_drafts.insert(c.id.clone(), d.text.clone())
+                        }
+                    }
+                }
+                .Err(e) => start.status_banner = "Could not read the message store ($e)"
+            }
+            .Err(_) => start.status_banner = UNREACHABLE_BANNER
+        }
+        start
+    } else {
+        build_showcase_app_state(now_unix_s)
+    }
+
+    app.resize_viewport(opts.width, opts.height)
+    app.details_open = opts.initial_details
+    app.live_notice = opts.notice.clone()
+    // The window says when it has the focus; nothing is marked read before that.
+    app.window_focused = !live
+    app.utc_offsets = opts.utc_offsets.clone()
+    if opts.initial_flat {
+        app.visual_style = .NativeFlat
+    }
+    if opts.initial_light {
+        app.dark = false
+    }
+    if live {
+        maybe_auto_prompt_auth(mut app)
+    }
+
+    let last_frame: Vec<u8> = []
+    if !emit_scene_if_changed(app, now_unix_s, mut last_frame, true) {
+        return 0u8
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(4096)
+    let rx_off: u64 = 0
+    let running = true
+
+    while running {
+        // Drain all complete lines already buffered before blocking on stdin.
+        loop {
+            let line_opt: Option<str> = match try extract_host_line(mut rx_buf, mut rx_off) {
+                .Ok(o) => o
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("host-stdio: dropping oversized/malformed line ($e)")
+                    .None
+                }
+            }
+            let .Some(line) = line_opt else { break }
+            if line.trim().is_empty() {
+                continue
+            }
+            let ev = match try parse_host_event(line) {
+                .Ok(e) => e
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("host-stdio: invalid event ($e)")
+                    continue
+                }
+            }
+            let wall_ns = std.sys.Clock.wall().ns
+            let ev_now: u64 = if wall_ns < 0 { now_unix_s } else { (wall_ns / 1_000_000_000).to_u64() }
+            let action_now = if opts.demo { now_unix_s } else { ev_now }
+            let action = apply_host_event(mut app, ev, action_now)
+            match action {
+                .PickAttachment => {
+                    if (try encode_framed_host_request("pick_attachment")) is .Ok(req_frame) {
+                        let ok = std.sys.Stdio.write_out_or_broken_pipe(req_frame.view_of()) catch { std.sys.IoError { .. } => false }
+                        if !ok {
+                            running = false
+                            break
+                        }
+                    }
+                }
+                .StartVoiceRecord => { let _ = emit_host_control("start_voice_record") }
+                .StopVoiceRecord => { let _ = emit_host_control("stop_voice_record") }
+                .CancelVoiceRecord => { let _ = emit_host_control("cancel_voice_record") }
+                .CopyText { text } => {
+                    match try encode_framed_clipboard(text) {
+                        .Ok(framed) => {
+                            let wrote = std.sys.Stdio.write_out_or_broken_pipe(framed.view_of()) catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            if !wrote {
+                                running = false
+                                break
+                            }
+                            app.status_banner = "Copied"
+                        }
+                        .Err(_) => app.status_banner = "Text too large to copy."
+                    }
+                }
+                _ => {}
+            }
+            if live {
+                let poll = match action {
+                    .None | .Redraw | .PickAttachment | .StartVoiceRecord | .StopVoiceRecord | .CancelVoiceRecord | .CopyText { .. } => false
+                    .PollLive => true
+                    .Quit => {
+                        save_live_draft(app, mut feed, app.selected_chat_id ?? "")
+                        false
+                    }
+                    .SendLiveAudio { guid, chat_id, service, audio_path, duration_ms, peaks, reply_to_guid } => {
+                        let sent_ok = dispatch_live_rpc_fire(feed.sock, .SendAudioMessage {
+                            guid: guid.clone()
+                            chat_id: chat_id.clone()
+                            service
+                            audio_path: audio_path.clone()
+                            duration_ms
+                            peaks: peaks.clone()
+                            reply_to_guid: reply_to_guid.clone()
+                        })
+                        app.status_banner = if sent_ok { "" } else { "Not sent. Enclave isn't connected to iMessage." }
+                        feed.typing = TypingSignal { chat_id: chat_id.clone() }
+                        true
+                    }
+                    .SendLiveMessage { guid, chat_id, service, text, reply_to_guid } => {
+                        if stop_typing_on_send(mut feed.typing, chat_id.clone()) is .Some(.SendLiveTyping { chat_id: tcid, is_typing }) {
+                            let _ = dispatch_live_rpc_fire(feed.sock, .SendTyping { chat_id: tcid, is_typing })
+                        }
+                        let sent_ok = dispatch_live_rpc_fire(feed.sock, .SendMessage {
+                            guid: guid.clone()
+                            chat_id: chat_id.clone()
+                            service
+                            text: text.clone()
+                            reply_to_guid: reply_to_guid.clone()
+                        })
+                        app.status_banner = if sent_ok { "" } else { "Not sent. Enclave isn't connected to iMessage." }
+                        if !sent_ok {
+                            restore_unsent_draft(mut app, chat_id, text, reply_to_guid)
+                        }
+                        save_live_draft(app, mut feed, chat_id)
+                        true
+                    }
+                    .SendLiveAttachment { guid, chat_id, service, file_path, caption, reply_to_guid } => {
+                        let sent_ok = dispatch_live_rpc_fire_timeout(
+                            feed.sock,
+                            .SendAttachment {
+                                guid: guid.clone()
+                                chat_id: chat_id.clone()
+                                service
+                                file_path: file_path.clone()
+                                caption: caption.clone()
+                                reply_to_guid: reply_to_guid.clone()
+                            },
+                            15_000_000_000,
+                        )
+                        app.status_banner = if sent_ok { "" } else { "Attachment not sent. Enclave isn't connected to iMessage." }
+                        if !sent_ok {
+                            restore_unsent_attachment(mut app, chat_id, file_path, caption, reply_to_guid)
+                        }
+                        feed.typing = TypingSignal { chat_id: chat_id.clone() }
+                        save_live_draft(app, mut feed, chat_id)
+                        true
+                    }
+                    .EditLiveMessage { chat_id, guid, new_text } => {
+                        let ok = dispatch_live_rpc_fire(feed.sock, .EditMessage { chat_id: chat_id.clone(), guid: guid.clone(), new_text: new_text.clone() })
+                        app.status_banner = if ok { "" } else { "Edit not sent. Enclave isn't connected to iMessage." }
+                        // The new text stays on screen until the daemon confirms or drops it.
+                        !ok
+                    }
+                    .UnsendLiveMessage { chat_id, guid } => {
+                        match dispatch_live_rpc_reply(feed.sock, .UnsendMessage { chat_id: chat_id.clone(), guid: guid.clone() }) {
+                            .Some(rep) if rep.ok => {
+                                app.status_banner = ""
+                                false
+                            }
+                            .Some(rep) => {
+                                app.status_banner = unsend_error_banner(rep.detail)
+                                true
+                            }
+                            .None => {
+                                app.status_banner = "Undo send failed. Enclave isn't connected to iMessage."
+                                true
+                            }
+                        }
+                    }
+                    .SendLiveTyping { chat_id, is_typing } => {
+                        let _ = dispatch_live_rpc_fire(feed.sock, .SendTyping { chat_id: chat_id.clone(), is_typing })
+                        false
+                    }
+                    .SetLiveReadReceipts { chat_id, enabled } => {
+                        let ok = dispatch_live_rpc_fire(feed.sock, .SetReadReceipts {
+                            chat_id: chat_id.clone()
+                            enabled: .Some(enabled)
+                        })
+                        app.status_banner = if ok { "" } else { "Read receipt setting could not be saved." }
+                        true
+                    }
+                    .ToggleLiveTapback { chat_id, guid, reaction } => {
+                        let ok = dispatch_live_rpc_fire(feed.sock, .ToggleTapback { chat_id: chat_id.clone(), guid: guid.clone(), reaction: reaction.clone() })
+                        app.status_banner = if ok { "" } else { "Reaction not sent. Enclave isn't connected to iMessage." }
+                        !ok
+                    }
+                    .StartLiveConversation { handle } => {
+                        match start_live_conversation(feed.sock, handle) {
+                            .Ok(chat_id) => {
+                                if open_new_chat_match(mut app, chat_id) {
+                                    let _ = emit_host_control("cancel_voice_record")
+                                }
+                                app.status_banner = ""
+                                open_started_chat(mut app, mut feed, chat_id)
+                            }
+                            .Err(e) => app.status_banner = e.clone()
+                        }
+                        false
+                    }
+                    .RetryLiveMessage { chat_id, guid } => {
+                        let ok = call_live_chat_op(feed.sock, "retry_message", chat_id, guid)
+                        app.status_banner = if ok { "" } else { "This message could not be sent again." }
+                        true
+                    }
+                    .FetchLiveAttachment { msg_guid, attachment_guid } => {
+                        let w = std.json.Writer.with_capacity(160)
+                        w.begin_object()
+                        w.field_str("op", "fetch_attachment")
+                        w.field_str("msg_guid", msg_guid)
+                        w.field_str("attachment_guid", attachment_guid)
+                        w.end_object()
+                        let ok = live_reply_ok(call_live_raw(feed.sock, w.finish()))
+                        app.status_banner = if ok { "Downloading attachment…" } else { "This attachment could not be downloaded." }
+                        true
+                    }
+                    .LiveChatOp { op, chat_id } => {
+                        feed.keep_unread = if op == "mark_unread" { chat_id.clone() } else { "" }
+                        if !call_live_chat_op(feed.sock, op, chat_id, "") {
+                            app.status_banner = "This change could not be saved."
+                        }
+                        true
+                    }
+                    .AuthSignIn { apple_id, password } => {
+                        let w = std.json.Writer.with_capacity(256)
+                        w.begin_object()
+                        w.field_str("op", "auth_sign_in")
+                        w.field_str("apple_id", apple_id)
+                        w.field_str("password", password)
+                        w.end_object()
+                        apply_auth_rpc_reply(mut app, "auth_sign_in", call_live_raw_timeout(feed.sock, w.finish(), LIVE_BRIDGE_AUTH_TIMEOUT_NS))
+                    }
+                    .AuthSubmit2fa { code } => {
+                        let w = std.json.Writer.with_capacity(128)
+                        w.begin_object()
+                        w.field_str("op", "auth_submit_2fa")
+                        w.field_str("code", code)
+                        w.end_object()
+                        apply_auth_rpc_reply(mut app, "auth_submit_2fa", call_live_raw_timeout(feed.sock, w.finish(), LIVE_BRIDGE_AUTH_TIMEOUT_NS))
+                    }
+                    .AuthSetDefaultHandle { handle } => {
+                        let w = std.json.Writer.with_capacity(128)
+                        w.begin_object()
+                        w.field_str("op", "auth_set_default_handle")
+                        w.field_str("handle", handle)
+                        w.end_object()
+                        apply_auth_rpc_reply(mut app, "auth_set_default_handle", call_live_raw_timeout(feed.sock, w.finish(), LIVE_BRIDGE_AUTH_TIMEOUT_NS))
+                    }
+                    .AuthSignOut => {
+                        let w = std.json.Writer.with_capacity(64)
+                        w.begin_object()
+                        w.field_str("op", "auth_sign_out")
+                        w.end_object()
+                        apply_auth_rpc_reply(mut app, "auth_sign_out", call_live_raw_timeout(feed.sock, w.finish(), 10_000_000_000))
+                    }
+                }
+                if !(action is .Quit) {
+                    // Local changes that did not reach the daemon must not linger.
+                    if poll && !(action is .PollLive) {
+                        app.snapshot_etag = ""
+                    }
+                    sync_live_view(mut app, mut feed, poll, action_now)
+                    maybe_auto_prompt_auth(mut app)
+                    acknowledge_open_chat(mut app, mut feed)
+                    sync_typing(app, mut feed, action_now)
+                }
+            } else {
+                match action {
+                    .AuthSignIn { .. } | .AuthSubmit2fa { .. } => {
+                        app.auth_modal_busy = false
+                        app.auth_modal_error = "Not connected to message daemon."
+                    }
+                    .AuthSetDefaultHandle { .. } | .AuthSignOut => {
+                        app.status_banner = "Not connected to message daemon."
+                    }
+                    _ => {}
+                }
+            }
+            match action {
+                .Quit => {
+                    running = false
+                    break
+                }
+                .None => {}
+                _ => {
+                    if !emit_scene_if_changed(app, action_now, mut last_frame, false) {
+                        running = false
+                        break
+                    }
+                }
+            }
+        }
+        if !running {
+            break
+        }
+        if rx_buf.len() > HOST_EVENT_MAX_LINE_BYTES * 2 {
+            rx_buf.clear()
+            rx_off = 0
+        }
+        let got = read_stdin_chunk(mut rx_buf) catch { std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("host-stdio: stdin stopped ($kind)")
+            0
+        } }
+        if got == 0 {
+            break
+        }
+    }
+    0u8
+}

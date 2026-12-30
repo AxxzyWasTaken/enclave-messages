@@ -1,0 +1,43 @@
+[package]
+name = "enclave-crypto-bridge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+authors = ["AxxzyWasTaken <axxzytte@gmail.com>"]
+description = "Audited Rust cryptography, TLS 1.3, and macOS 27.2 protocol worker bridge for enclave-blood"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+imsg = { git = "https://github.com/AxxzyWasTaken/enclave-imsg.git", rev = "6e9d0929039c0c64be1dbd248d56e09e372409e2" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+base64 = "0.22"
+zeroize = { version = "1", features = ["derive"] }
+thiserror = "1"
+plist = "1"
+ring = "0.17"
+rand = "0.8"
+sha2 = "0.10"
+log = "0.4"
+prost = "0.13"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "fs", "net", "process", "time"] }
+signal-hook = "0.3"
+
+[lib]
+name = "enclave_crypto_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "enclave-crypto-bridge"
+path = "src/main.rs"
+
+[profile.dev]
+opt-level = 1
+debug = false
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true

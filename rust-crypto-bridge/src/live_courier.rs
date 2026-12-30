@@ -1,0 +1,1459 @@
+//! Live APNs/IDS credential loader, exclusive session lock, and crash-safe
+//! ratchet persistence for `enclave-crypto-bridge`.
+//!
+//! The on-disk formats (`messenger_state.json`, `peer_targets_cache.json`,
+//! `push_identity.json`, `session.lock`) are byte-compatible with the previous
+//! Enclave daemon so either program can own `<state_dir>`, one at a time.
+//!
+//! Safety invariants:
+//! 1. `session.lock` is held (`flock(LOCK_EX | LOCK_NB)`) BEFORE any ratchet
+//!    state is read or an APNs connection is opened, because two couriers
+//!    sharing a push token or a PQ3 send chain permanently desynchronise peers.
+//! 2. Ratchet state is written atomically (`0600` temp + fsync + rename + parent
+//!    fsync), only when its digest changed, and always BEFORE the lock is freed.
+//! 3. No message text, handle, token, or key is ever written to a log.
+
+use crate::error::{BridgeError, BridgeResult};
+use imsg::apns::{CourierLifecycle, PushIdentity, PushKey, RsaPrivateKey, DEFAULT_APNS_TOPICS};
+use imsg::csr::{cert_validity_unix, IdsRegistrationRsaKeyPair};
+use imsg::ids::{
+    device_ua, register_all_handles, BaaSigner, IdsAuthMaterial, MultiHandleRegistration,
+    RemoteBaaSigner,
+};
+use imsg::messages::{
+    DeviceTarget, IMMessage, IdSigningKey, IdsMessageIdentity, IdsPublicIdentity, Messenger,
+    NgmDevicePublic, PeerCapabilities,
+};
+use imsg::mmcs_upload::MmcsConfig;
+use imsg::nac::{NacProvider, PureRustNacProvider};
+use imsg::ngm::NgmIdentity;
+use imsg::tetra::TetraPrekeyBundle;
+use rustix::fs::{flock, FlockOperation};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::{Zeroize, Zeroizing};
+
+pub const SESSION_LOCK_FILENAME: &str = "session.lock";
+pub const MESSENGER_STATE_FILENAME: &str = "messenger_state.json";
+pub const PEER_TARGETS_CACHE_FILENAME: &str = "peer_targets_cache.json";
+pub const ATTACHMENTS_DIRNAME: &str = "attachments";
+
+/// Lifetime of a cached IDS device list before it is queried again.
+pub const DEVICE_TARGET_CACHE_TTL_SECS: u64 = 300;
+const PEER_TARGETS_CACHE_VERSION: u32 = 1;
+const MAX_PERSISTED_PEER_URIS: usize = 256;
+const MAX_PERSISTED_DEVICES_PER_URI: usize = 16;
+const RECENT_OUTBOUND_RETRY_CAP: usize = 32;
+const AUTO_REREGISTER_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const IDS_CERT_EXPIRY_MARGIN_SECS: u64 = 24 * 3600;
+/// Boottime-vs-monotonic gap treated as a suspend/resume cycle.
+pub const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
+
+pub(crate) fn unix_now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Canonicalise a handle to the `mailto:` / `tel:+` URI form used by IDS.
+pub fn normalize_handle(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("mailto:") {
+        return lower;
+    }
+    if let Some(rest) = lower.strip_prefix("tel:") {
+        return format!("tel:{rest}");
+    }
+    if trimmed.contains('@') {
+        return format!("mailto:{lower}");
+    }
+    let digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() || trimmed.chars().any(|c| c.is_ascii_alphabetic()) {
+        return trimmed.to_owned();
+    }
+    if !trimmed.starts_with('+') && digits.len() == 10 {
+        return format!("tel:+1{digits}");
+    }
+    format!("tel:+{digits}")
+}
+
+/// `true` for a normalised `tel:` or `mailto:` handle.
+pub(crate) fn is_handle_uri(uri: &str) -> bool {
+    uri.starts_with("tel:") || uri.starts_with("mailto:")
+}
+
+/// Whether two handles name the same person: equal after normalisation, or
+/// phone numbers sharing their last ten digits.
+pub(crate) fn handles_match(a: &str, b: &str) -> bool {
+    fn suffix(uri: &str) -> Option<String> {
+        let rest = uri.strip_prefix("tel:")?;
+        let digits: Vec<char> = rest.chars().filter(char::is_ascii_digit).collect();
+        (digits.len() >= 10).then(|| digits[digits.len() - 10..].iter().collect())
+    }
+    let (na, nb) = (normalize_handle(a), normalize_handle(b));
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    na == nb || matches!((suffix(&na), suffix(&nb)), (Some(x), Some(y)) if x == y)
+}
+
+// ---------------------------------------------------------------------------
+// Private file helpers
+// ---------------------------------------------------------------------------
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically replace `path` with `bytes` (`0600`, fsync, rename, parent fsync).
+pub(crate) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        // The rename is already visible; a parent fsync failure only weakens durability.
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn read_secret(path: &Path) -> BridgeResult<Zeroizing<Vec<u8>>> {
+    std::fs::read(path).map(Zeroizing::new).map_err(|e| {
+        BridgeError::NotConnected(format!(
+            "cannot read {}: {}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("credential"),
+            e.kind()
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Exclusive session lock
+// ---------------------------------------------------------------------------
+
+/// Exclusive ownership of `<state_dir>`'s APNs identity and ratchets.
+/// Dropping the value closes the descriptor, which releases the lock.
+#[derive(Debug)]
+pub struct SessionLock {
+    _file: File,
+}
+
+impl SessionLock {
+    /// Take `<state_dir>/session.lock` without waiting.
+    pub fn acquire(state_dir: &Path) -> BridgeResult<Self> {
+        let path = state_dir.join(SESSION_LOCK_FILENAME);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+            .map_err(|e| BridgeError::Io(format!("open {SESSION_LOCK_FILENAME}: {}", e.kind())))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(BridgeError::SecurityViolation(format!(
+                "{SESSION_LOCK_FILENAME} must be a regular file owned by this user"
+            )));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(rustix::io::Errno::WOULDBLOCK) => Err(BridgeError::SecurityViolation(format!(
+                "{SESSION_LOCK_FILENAME} is held by another Enclave process; stop it before connecting"
+            ))),
+            Err(e) => Err(BridgeError::Io(format!("lock {SESSION_LOCK_FILENAME}: {e}"))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identity resolution
+// ---------------------------------------------------------------------------
+
+/// The subset of `config.json` this worker needs. Unknown keys are preserved on
+/// write through `extra`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct StateConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) apple_id_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) confirmed_handles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) baa_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) baa_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) service_certs: HashMap<String, Vec<u8>>,
+    #[serde(flatten)]
+    pub(crate) extra: BTreeMap<String, serde_json::Value>,
+}
+
+pub(crate) fn load_config(state_dir: &Path) -> StateConfig {
+    std::fs::read(state_dir.join("config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_config(state_dir: &Path, cfg: &StateConfig) -> BridgeResult<()> {
+    let bytes = serde_json::to_vec_pretty(cfg)
+        .map_err(|e| BridgeError::Protocol(format!("encode config.json: {e}")))?;
+    write_atomic_0600(&state_dir.join("config.json"), &bytes)?;
+    Ok(())
+}
+
+/// Own primary handle plus every other handle registered to this account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveIdentity {
+    pub self_handle: String,
+    pub self_aliases: Vec<String>,
+}
+
+/// Placeholder handles used by offline callers; never a real iMessage identity.
+pub(crate) fn is_placeholder_handle(handle: &str) -> bool {
+    let h = handle.trim().to_ascii_lowercase();
+    h.is_empty() || h.ends_with("@local") || h.ends_with("@enclave") || h == "_enclave_local_owner"
+}
+
+/// Resolve the account identity from an explicit handle or `config.json`.
+pub fn resolve_live_identity(state_dir: &Path, explicit: Option<&str>) -> Option<LiveIdentity> {
+    let cfg = load_config(state_dir);
+    let mut known: Vec<String> = Vec::new();
+    let add = |raw: &str, known: &mut Vec<String>| {
+        let n = normalize_handle(raw);
+        if is_handle_uri(&n) && !is_placeholder_handle(&n) && !known.contains(&n) {
+            known.push(n);
+        }
+    };
+    if let Some(h) = explicit {
+        add(h, &mut known);
+    }
+    if let Ok(h) = std::env::var("IMSG_HANDLE") {
+        add(&h, &mut known);
+    }
+    if let Some(h) = cfg.default_handle.as_deref() {
+        add(h, &mut known);
+    }
+    for h in cfg
+        .confirmed_handles
+        .iter()
+        .filter(|h| normalize_handle(h).starts_with("tel:"))
+    {
+        add(h, &mut known);
+    }
+    for h in &cfg.confirmed_handles {
+        add(h, &mut known);
+    }
+    if let Some(h) = cfg.apple_id_email.as_deref() {
+        add(h, &mut known);
+    }
+    if known.is_empty() {
+        return None;
+    }
+    let self_handle = known.remove(0);
+    Some(LiveIdentity {
+        self_handle,
+        self_aliases: known,
+    })
+}
+
+/// Whether `state_dir` holds every credential needed to open a courier.
+pub fn has_live_credentials(state_dir: &Path) -> bool {
+    let has = |n: &str| state_dir.join(n).is_file();
+    (has("push_identity.json") || (has("push_cert.der") && has("push_key.der")))
+        && has("ids_cert.der")
+        && has("ids_key.der")
+        && has("msg_ec.der")
+        && has("msg_rsa.der")
+}
+
+// ---------------------------------------------------------------------------
+// Ratchet persistence (`messenger_state.json`)
+// ---------------------------------------------------------------------------
+
+/// Serialized PQ3 sessions and NGM-EC counters. Zeroized on drop.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedMessengerState {
+    #[serde(default)]
+    pub tetra_sessions: String,
+    #[serde(default)]
+    pub ec_counters: String,
+    #[serde(default)]
+    pub ec_recv_windows: String,
+}
+
+impl std::fmt::Debug for PersistedMessengerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedMessengerState")
+            .field("tetra_sessions_bytes", &self.tetra_sessions.len())
+            .field("ec_counters_bytes", &self.ec_counters.len())
+            .field("ec_recv_windows_bytes", &self.ec_recv_windows.len())
+            .finish()
+    }
+}
+
+impl Drop for PersistedMessengerState {
+    fn drop(&mut self) {
+        self.tetra_sessions.zeroize();
+        self.ec_counters.zeroize();
+        self.ec_recv_windows.zeroize();
+    }
+}
+
+fn hash_canonical_json_map(hasher: &mut Sha256, raw: &str) {
+    let canon = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw)
+        .ok()
+        .and_then(|map| serde_json::to_vec(&map).ok());
+    let bytes: &[u8] = canon.as_deref().unwrap_or(raw.as_bytes());
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+impl PersistedMessengerState {
+    fn snapshot(messenger: &Messenger) -> BridgeResult<Self> {
+        Ok(Self {
+            tetra_sessions: messenger.dump_tetra_sessions()?,
+            ec_counters: messenger.dump_ec_counters(),
+            ec_recv_windows: messenger.dump_ec_recv_windows(),
+        })
+    }
+
+    /// Content digest that ignores hash-map ordering of the public counter maps.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update((self.tetra_sessions.len() as u64).to_le_bytes());
+        hasher.update(self.tetra_sessions.as_bytes());
+        hash_canonical_json_map(&mut hasher, &self.ec_counters);
+        hash_canonical_json_map(&mut hasher, &self.ec_recv_windows);
+        hasher.finalize().into()
+    }
+
+    /// Write to `<state_dir>/messenger_state.json` unless `last_digest` already
+    /// matches. Returns whether a write happened.
+    pub fn save_if_changed(
+        &self,
+        state_dir: &Path,
+        last_digest: &mut Option<[u8; 32]>,
+    ) -> io::Result<bool> {
+        let digest = self.digest();
+        if *last_digest == Some(digest) {
+            return Ok(false);
+        }
+        let bytes = Zeroizing::new(serde_json::to_vec(self).map_err(io::Error::other)?);
+        write_atomic_0600(&state_dir.join(MESSENGER_STATE_FILENAME), &bytes)?;
+        *last_digest = Some(digest);
+        Ok(true)
+    }
+
+    /// Load the saved state. `Ok(None)` when missing, or when corrupt after the
+    /// bad file has been moved aside; other I/O errors propagate so a healthy
+    /// file is never replaced by an empty one.
+    pub fn load(state_dir: &Path) -> io::Result<Option<Self>> {
+        let path = state_dir.join(MESSENGER_STATE_FILENAME);
+        let mut text = Zeroizing::new(String::new());
+        match File::open(&path) {
+            Ok(mut f) => {
+                f.read_to_string(&mut text)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        match serde_json::from_str(&text) {
+            Ok(state) => Ok(Some(state)),
+            Err(_) => {
+                let aside = state_dir.join(format!(
+                    "{MESSENGER_STATE_FILENAME}.corrupt-{}",
+                    unix_now_s()
+                ));
+                std::fs::rename(&path, &aside)?;
+                log::warn!("{MESSENGER_STATE_FILENAME} was corrupt and has been moved aside");
+                Ok(None)
+            }
+        }
+    }
+
+    fn restore(&self, messenger: &mut Messenger) -> BridgeResult<()> {
+        if !self.ec_counters.is_empty() {
+            messenger.load_ec_counters(&self.ec_counters);
+        }
+        if !self.ec_recv_windows.is_empty() {
+            messenger.load_ec_recv_windows(&self.ec_recv_windows)?;
+        }
+        if !self.tetra_sessions.is_empty() {
+            messenger.load_tetra_sessions(&self.tetra_sessions)?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Peer device cache (`peer_targets_cache.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedIdsPublicIdentity {
+    ec_public: Vec<u8>,
+    rsa_public_der: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedNgmDevicePublic {
+    device_public: [u8; 32],
+    prekey_public: [u8; 32],
+    prekey_timestamp_bits: u64,
+    prekey_signature: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tetra_version: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedTetraPrekeyBundle {
+    id_pub: Vec<u8>,
+    ecdh_pre: [u8; 32],
+    kem_pre: Vec<u8>,
+    prekey_sig: Vec<u8>,
+    tetra_version: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedPeerCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ngm_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ec_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kt_version: Option<u64>,
+    supports_ack_v1: bool,
+    supports_emoji_tapbacks: bool,
+    supports_typing: bool,
+    supports_certified_delivery: bool,
+    supports_media_v2: bool,
+    supports_balloons: bool,
+    supports_send_later: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedDeviceTarget {
+    participant: String,
+    push_token: Vec<u8>,
+    session_token: Vec<u8>,
+    identity: PersistedIdsPublicIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ngm: Option<PersistedNgmDevicePublic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tetra: Option<PersistedTetraPrekeyBundle>,
+    #[serde(default)]
+    capabilities: PersistedPeerCapabilities,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    linked_uris: Vec<String>,
+}
+
+impl PersistedDeviceTarget {
+    fn from_target(t: &DeviceTarget) -> Self {
+        let c = &t.capabilities;
+        Self {
+            participant: t.participant.clone(),
+            push_token: t.push_token.clone(),
+            session_token: t.session_token.clone(),
+            identity: PersistedIdsPublicIdentity {
+                ec_public: t.identity.ec_public.clone(),
+                rsa_public_der: t.identity.rsa_public_der.clone(),
+            },
+            ngm: t.ngm.as_ref().map(|n| PersistedNgmDevicePublic {
+                device_public: n.device_public,
+                prekey_public: n.prekey_public,
+                prekey_timestamp_bits: n.prekey_timestamp_bits,
+                prekey_signature: n.prekey_signature.to_vec(),
+                tetra_version: n.tetra_version,
+            }),
+            tetra: t.tetra.as_ref().map(|b| PersistedTetraPrekeyBundle {
+                id_pub: b.id_pub.clone(),
+                ecdh_pre: b.ecdh_pre,
+                kem_pre: b.kem_pre.clone(),
+                prekey_sig: b.prekey_sig.clone(),
+                tetra_version: b.tetra_version,
+            }),
+            capabilities: PersistedPeerCapabilities {
+                ngm_version: c.ngm_version,
+                ec_version: c.ec_version,
+                kt_version: c.kt_version,
+                supports_ack_v1: c.supports_ack_v1,
+                supports_emoji_tapbacks: c.supports_emoji_tapbacks,
+                supports_typing: c.supports_typing,
+                supports_certified_delivery: c.supports_certified_delivery,
+                supports_media_v2: c.supports_media_v2,
+                supports_balloons: c.supports_balloons,
+                supports_send_later: c.supports_send_later,
+            },
+            linked_uris: t.linked_uris.clone(),
+        }
+    }
+
+    fn to_target(&self) -> Option<DeviceTarget> {
+        if self.push_token.is_empty() || self.participant.trim().is_empty() {
+            return None;
+        }
+        let ngm = match &self.ngm {
+            Some(n) => Some(NgmDevicePublic {
+                device_public: n.device_public,
+                prekey_public: n.prekey_public,
+                prekey_timestamp_bits: n.prekey_timestamp_bits,
+                prekey_signature: n.prekey_signature.as_slice().try_into().ok()?,
+                tetra_version: n.tetra_version,
+            }),
+            None => None,
+        };
+        let c = &self.capabilities;
+        Some(DeviceTarget {
+            participant: self.participant.clone(),
+            push_token: self.push_token.clone(),
+            session_token: self.session_token.clone(),
+            identity: IdsPublicIdentity {
+                ec_public: self.identity.ec_public.clone(),
+                rsa_public_der: self.identity.rsa_public_der.clone(),
+            },
+            ngm,
+            tetra: self.tetra.as_ref().map(|b| TetraPrekeyBundle {
+                id_pub: b.id_pub.clone(),
+                ecdh_pre: b.ecdh_pre,
+                kem_pre: b.kem_pre.clone(),
+                prekey_sig: b.prekey_sig.clone(),
+                tetra_version: b.tetra_version,
+            }),
+            capabilities: PeerCapabilities {
+                ngm_version: c.ngm_version,
+                ec_version: c.ec_version,
+                kt_version: c.kt_version,
+                supports_ack_v1: c.supports_ack_v1,
+                supports_emoji_tapbacks: c.supports_emoji_tapbacks,
+                supports_typing: c.supports_typing,
+                supports_certified_delivery: c.supports_certified_delivery,
+                supports_media_v2: c.supports_media_v2,
+                supports_balloons: c.supports_balloons,
+                supports_send_later: c.supports_send_later,
+            },
+            linked_uris: self.linked_uris.clone(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedPeerUriEntry {
+    cached_at_s: u64,
+    devices: Vec<PersistedDeviceTarget>,
+}
+
+/// Bounded cache of public IDS device lists, keyed by normalised handle.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerTargetsCache {
+    version: u32,
+    #[serde(default)]
+    by_uri: HashMap<String, PersistedPeerUriEntry>,
+}
+
+impl Default for PeerTargetsCache {
+    fn default() -> Self {
+        Self {
+            version: PEER_TARGETS_CACHE_VERSION,
+            by_uri: HashMap::new(),
+        }
+    }
+}
+
+impl PeerTargetsCache {
+    pub fn load(state_dir: &Path) -> Self {
+        std::fs::read(state_dir.join(PEER_TARGETS_CACHE_FILENAME))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+            .filter(|c| c.version == PEER_TARGETS_CACHE_VERSION)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, state_dir: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        write_atomic_0600(&state_dir.join(PEER_TARGETS_CACHE_FILENAME), &bytes)
+    }
+
+    /// Replace the cached device list of every handle present in `targets`.
+    pub fn upsert(&mut self, targets: &[DeviceTarget], now_s: u64) {
+        let mut grouped: HashMap<String, Vec<PersistedDeviceTarget>> = HashMap::new();
+        for t in targets.iter().filter(|t| !t.push_token.is_empty()) {
+            let uri = normalize_handle(&t.participant);
+            if uri.is_empty() {
+                continue;
+            }
+            let list = grouped.entry(uri).or_default();
+            if list.len() < MAX_PERSISTED_DEVICES_PER_URI
+                && !list.iter().any(|d| d.push_token == t.push_token)
+            {
+                list.push(PersistedDeviceTarget::from_target(t));
+            }
+        }
+        for (uri, devices) in grouped {
+            self.by_uri.insert(
+                uri,
+                PersistedPeerUriEntry {
+                    cached_at_s: now_s,
+                    devices,
+                },
+            );
+        }
+        while self.by_uri.len() > MAX_PERSISTED_PEER_URIS {
+            let Some(oldest) = self
+                .by_uri
+                .iter()
+                .min_by_key(|(_, e)| e.cached_at_s)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.by_uri.remove(&oldest);
+        }
+    }
+
+    fn is_fresh(entry: &PersistedPeerUriEntry, now_s: u64) -> bool {
+        !entry.devices.is_empty()
+            && entry.cached_at_s >= now_s.saturating_sub(DEVICE_TARGET_CACHE_TTL_SECS)
+            && entry.cached_at_s <= now_s.saturating_add(DEVICE_TARGET_CACHE_TTL_SECS)
+    }
+
+    /// Unexpired devices for `uri`, or `None` when it must be queried again.
+    pub fn fresh_targets(&self, uri: &str, now_s: u64) -> Option<Vec<DeviceTarget>> {
+        let entry = self.by_uri.get(&normalize_handle(uri))?;
+        if !Self::is_fresh(entry, now_s) {
+            return None;
+        }
+        let devs: Vec<DeviceTarget> = entry
+            .devices
+            .iter()
+            .filter_map(PersistedDeviceTarget::to_target)
+            .collect();
+        (!devs.is_empty()).then_some(devs)
+    }
+
+    pub fn all_fresh_targets(&self, now_s: u64) -> Vec<DeviceTarget> {
+        self.by_uri
+            .values()
+            .filter(|e| Self::is_fresh(e, now_s))
+            .flat_map(|e| {
+                e.devices
+                    .iter()
+                    .filter_map(PersistedDeviceTarget::to_target)
+            })
+            .collect()
+    }
+
+    /// Drop a stale device and/or everything cached for `sender`.
+    pub fn evict(&mut self, sender: Option<&str>, token: Option<&[u8]>) -> bool {
+        let mut removed = false;
+        if let Some(tok) = token.filter(|t| !t.is_empty()) {
+            for entry in self.by_uri.values_mut() {
+                let before = entry.devices.len();
+                entry.devices.retain(|d| d.push_token.as_slice() != tok);
+                removed |= entry.devices.len() != before;
+            }
+            self.by_uri.retain(|_, e| !e.devices.is_empty());
+        }
+        if let Some(s) = sender {
+            removed |= self.by_uri.remove(&normalize_handle(s)).is_some();
+        }
+        removed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound retry cache (`c = 120`)
+// ---------------------------------------------------------------------------
+
+/// A single-device resend requested by a peer that could not decrypt.
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceRetryPlan {
+    pub sender: Option<String>,
+    pub token: Vec<u8>,
+    pub msg: IMMessage,
+}
+
+/// Recently sent messages, resent at most once per `(guid, device)`.
+#[derive(Default)]
+pub(crate) struct OutboundRetryCache {
+    entries: VecDeque<(String, IMMessage)>,
+    retried: HashSet<(String, Vec<u8>)>,
+}
+
+impl OutboundRetryCache {
+    pub fn record(&mut self, msg: &IMMessage) {
+        let key = msg.id.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return;
+        }
+        self.entries.retain(|(g, _)| g != &key);
+        self.entries.push_back((key, msg.clone()));
+        while self.entries.len() > RECENT_OUTBOUND_RETRY_CAP {
+            if let Some((evicted, _)) = self.entries.pop_front() {
+                self.retried.retain(|(g, _)| g != &evicted);
+            }
+        }
+    }
+
+    pub fn plan(
+        &mut self,
+        for_uuid: Option<&str>,
+        status: Option<i64>,
+        error: Option<&str>,
+        sender: Option<&str>,
+        token: Option<&[u8]>,
+    ) -> Option<DeviceRetryPlan> {
+        if !Messenger::is_decryption_nack(status, error) {
+            return None;
+        }
+        let guid = for_uuid?.trim().to_ascii_uppercase();
+        let token = token.filter(|t| !t.is_empty())?;
+        let msg = self
+            .entries
+            .iter()
+            .rev()
+            .find(|(g, _)| g == &guid)
+            .map(|(_, m)| m.clone())?;
+        if !self.retried.insert((guid, token.to_vec())) {
+            return None;
+        }
+        Some(DeviceRetryPlan {
+            sender: sender
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            token: token.to_vec(),
+            msg,
+        })
+    }
+}
+
+/// `true` only for a decode error proving that a cached peer key is stale.
+/// Duplicates, replays, and ratchet desyncs are not key problems.
+pub(crate) fn is_peer_key_verification_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    let benign = [
+        "duplicate",
+        "already consumed",
+        "replay",
+        "ratchet desync",
+        "unknown peer",
+    ];
+    !benign.iter().any(|b| lower.contains(b))
+        && (lower.contains("signature") || lower.contains("missing ngm"))
+}
+
+// ---------------------------------------------------------------------------
+// Suspend detection
+// ---------------------------------------------------------------------------
+
+/// Detects suspend by comparing `CLOCK_BOOTTIME` with `CLOCK_MONOTONIC`.
+#[derive(Clone, Debug)]
+pub struct SleepWakeDetector {
+    last_gap: Duration,
+}
+
+impl Default for SleepWakeDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SleepWakeDetector {
+    pub fn new() -> Self {
+        Self {
+            last_gap: Self::suspended_time(),
+        }
+    }
+
+    fn suspended_time() -> Duration {
+        use rustix::time::{clock_gettime, ClockId};
+        let to_dur = |ts: rustix::time::Timespec| {
+            Duration::new(
+                u64::try_from(ts.tv_sec).unwrap_or(0),
+                u32::try_from(ts.tv_nsec).unwrap_or(0),
+            )
+        };
+        to_dur(clock_gettime(ClockId::Boottime))
+            .saturating_sub(to_dur(clock_gettime(ClockId::Monotonic)))
+    }
+
+    /// `Some(gap)` when the machine slept for at least [`WAKE_JUMP_THRESHOLD`]
+    /// since the previous call.
+    pub fn check(&mut self) -> Option<Duration> {
+        self.check_with(Self::suspended_time())
+    }
+
+    fn check_with(&mut self, total: Duration) -> Option<Duration> {
+        let gap = total.saturating_sub(self.last_gap);
+        self.last_gap = total;
+        (gap >= WAKE_JUMP_THRESHOLD).then_some(gap)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Courier assembly
+// ---------------------------------------------------------------------------
+
+/// Everything a live session needs beyond the `Messenger` itself.
+pub struct LiveContext {
+    pub(crate) state_dir: PathBuf,
+    pub(crate) ids_cert: Vec<u8>,
+    pub(crate) ids_key: RsaPrivateKey,
+    pub(crate) peer_targets: PeerTargetsCache,
+    pub(crate) last_persisted_state_sha256: Option<[u8; 32]>,
+    pub(crate) retry_cache: OutboundRetryCache,
+    pub(crate) last_reregister_at: Option<Instant>,
+}
+
+impl std::fmt::Debug for LiveContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveContext").finish_non_exhaustive()
+    }
+}
+
+impl LiveContext {
+    /// Persist ratchets if they changed. Must run after every operation that can
+    /// seal or open an encrypted envelope.
+    pub(crate) fn persist_ratchets(&mut self, messenger: &Messenger) -> BridgeResult<bool> {
+        PersistedMessengerState::snapshot(messenger)?
+            .save_if_changed(&self.state_dir, &mut self.last_persisted_state_sha256)
+            .map_err(|e| BridgeError::Io(format!("write {MESSENGER_STATE_FILENAME}: {}", e.kind())))
+    }
+
+    /// Current device lists for `uris`, asking IDS only for missing or expired
+    /// handles (all of them when `force`).
+    pub(crate) fn query_targets(
+        &mut self,
+        messenger: &mut Messenger,
+        uris: &[String],
+        force: bool,
+    ) -> BridgeResult<Vec<DeviceTarget>> {
+        let now_s = unix_now_s();
+        let mut wanted: Vec<String> = uris
+            .iter()
+            .map(|u| normalize_handle(u))
+            .filter(|u| is_handle_uri(u))
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        let mut out = Vec::new();
+        let mut missing = Vec::new();
+        for uri in wanted {
+            match self
+                .peer_targets
+                .fresh_targets(&uri, now_s)
+                .filter(|_| !force)
+            {
+                Some(devs) => out.extend(devs),
+                None => missing.push(uri),
+            }
+        }
+        if !missing.is_empty() {
+            let signer = IdSigningKey::Rsa {
+                key: &self.ids_key,
+                cert_der: &self.ids_cert,
+            };
+            let fresh = messenger.query_devices(&missing, &signer)?;
+            if !fresh.is_empty() {
+                self.peer_targets.upsert(&fresh, now_s);
+                self.save_peer_targets();
+            }
+            out.extend(fresh);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn save_peer_targets(&self) {
+        if let Err(e) = self.peer_targets.save(&self.state_dir) {
+            log::warn!(
+                "could not write {PEER_TARGETS_CACHE_FILENAME}: {}",
+                e.kind()
+            );
+        }
+    }
+
+    pub(crate) fn evict_peer(&mut self, sender: Option<&str>, token: Option<&[u8]>) {
+        if self.peer_targets.evict(sender, token) {
+            self.save_peer_targets();
+        }
+    }
+}
+
+/// A connected courier that has not been attached to a session yet.
+pub struct OpenedCourier {
+    pub(crate) messenger: Messenger,
+    pub(crate) lifecycle: CourierLifecycle,
+    pub(crate) context: LiveContext,
+    pub(crate) warm_targets: Vec<DeviceTarget>,
+    pub(crate) token_rotated: bool,
+    pub(crate) pq3_ready: bool,
+    pub(crate) sep_baa_active: bool,
+}
+
+pub(crate) fn build_mmcs_config(state_dir: &Path) -> MmcsConfig {
+    let client_info = std::fs::read(state_dir.join("device.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["server_friendly_description"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| {
+            imsg::adi_provision::DeviceHeaders::generate().server_friendly_description
+        });
+    MmcsConfig {
+        mme_client_info: client_info,
+        user_agent: format!("IMTransferAgent/1000 {}", device_ua()),
+        mini_ua: device_ua(),
+        allow_insecure_http: false,
+    }
+}
+
+/// Save a rotated APNs token back to `push_identity.json` (or the legacy file).
+pub(crate) fn persist_push_token(state_dir: &Path, token: &[u8]) {
+    if token.is_empty() {
+        return;
+    }
+    let path = state_dir.join("push_identity.json");
+    let res = match PushIdentity::load_json(&path) {
+        Ok(Some(push)) if push.token == token => return,
+        Ok(Some(mut push)) => {
+            push.token = token.to_vec();
+            // `save_json` picks its own temp path; stage inside a private file and
+            // publish with our fsync + rename so a crash never truncates the identity.
+            let staged = state_dir.join(format!(".push_identity.stage-{}", std::process::id()));
+            let r = push
+                .save_json(&staged)
+                .map_err(|_| io::Error::other("encode push identity"))
+                .and_then(|()| std::fs::read(&staged).map(Zeroizing::new))
+                .and_then(|bytes| write_atomic_0600(&path, &bytes));
+            let _ = std::fs::remove_file(&staged);
+            r
+        }
+        Ok(None) => write_atomic_0600(&state_dir.join("push_token.bin"), token),
+        Err(_) => Err(io::Error::other("push identity unreadable")),
+    };
+    if let Err(e) = res {
+        log::warn!("could not save rotated APNs token: {}", e.kind());
+    }
+}
+
+/// Load credentials and ratchets, then connect to APNs.
+///
+/// `_lock` proves that the caller already owns `session.lock`. Blocks for the
+/// duration of the TLS handshake, so callers must not hold the session mutex.
+pub fn open_live_courier(
+    state_dir: &Path,
+    identity: &LiveIdentity,
+    _lock: &SessionLock,
+) -> BridgeResult<OpenedCourier> {
+    let (push_cert, push_key, push_token) =
+        match PushIdentity::load_json(&state_dir.join("push_identity.json"))? {
+            Some(p) => (p.cert_der, p.key, p.token),
+            None => {
+                let cert = read_secret(&state_dir.join("push_cert.der"))?.to_vec();
+                let key =
+                    RsaPrivateKey::from_pkcs1_der(&read_secret(&state_dir.join("push_key.der"))?)?;
+                let token = std::fs::read(state_dir.join("push_token.bin")).unwrap_or_default();
+                (cert, PushKey::Rsa(key), token)
+            }
+        };
+    let sep_baa_active = matches!(push_key, PushKey::AuroraSepBaa { .. });
+    let ids_cert = read_secret(&state_dir.join("ids_cert.der"))?.to_vec();
+    let ids_key = RsaPrivateKey::from_pkcs1_der(&read_secret(&state_dir.join("ids_key.der"))?)?;
+    let msg_id = IdsMessageIdentity::from_der(
+        &read_secret(&state_dir.join("msg_ec.der"))?,
+        &read_secret(&state_dir.join("msg_rsa.der"))?,
+    )?;
+    let ngm = NgmIdentity::load_json(&state_dir.join("ngm_identity.json"))?;
+    let saved_state = PersistedMessengerState::load(state_dir)
+        .map_err(|e| BridgeError::Io(format!("read {MESSENGER_STATE_FILENAME}: {}", e.kind())))?;
+
+    let mut lifecycle = CourierLifecycle::new_with_push_key(
+        push_cert,
+        push_key,
+        (!push_token.is_empty()).then(|| push_token.clone()),
+    );
+    let mut topics: Vec<String> = vec!["com.apple.private.alloy.sms".into()];
+    for t in DEFAULT_APNS_TOPICS {
+        if !topics.iter().any(|x| x == t) {
+            topics.push((*t).to_owned());
+        }
+    }
+    lifecycle.set_topics(&topics);
+    let (courier, token_rotated) = lifecycle.connect_tracking_rotation()?;
+    if courier.token() != push_token.as_slice() {
+        persist_push_token(state_dir, courier.token());
+    }
+
+    let mut messenger = Messenger::new(courier, msg_id, identity.self_handle.clone())?;
+    messenger.set_self_aliases(identity.self_aliases.clone());
+    messenger.set_mmcs_config(build_mmcs_config(state_dir));
+    let pq3_ready = ngm.is_some();
+    if let Some(ngm) = ngm {
+        messenger.set_ngm(ngm);
+    }
+    let mut last_persisted_state_sha256 = None;
+    if let Some(state) = saved_state {
+        state.restore(&mut messenger)?;
+        last_persisted_state_sha256 = Some(state.digest());
+    }
+
+    let peer_targets = PeerTargetsCache::load(state_dir);
+    let warm_targets = peer_targets.all_fresh_targets(unix_now_s());
+    Ok(OpenedCourier {
+        messenger,
+        lifecycle,
+        context: LiveContext {
+            state_dir: state_dir.to_path_buf(),
+            ids_cert,
+            ids_key,
+            peer_targets,
+            last_persisted_state_sha256,
+            retry_cache: OutboundRetryCache::default(),
+            last_reregister_at: None,
+        },
+        warm_targets,
+        token_rotated,
+        pq3_ready,
+        sep_baa_active,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// IDS re-registration
+// ---------------------------------------------------------------------------
+
+/// Whether the IDS certificate expires within a day.
+pub(crate) fn ids_certificate_due(cert_der: &[u8], now_s: u64) -> bool {
+    cert_validity_unix(cert_der)
+        .map(|(_, not_after)| now_s.saturating_add(IDS_CERT_EXPIRY_MARGIN_SECS) >= not_after)
+        .unwrap_or(false)
+}
+
+/// Whether enough time has passed to attempt another automatic registration.
+pub(crate) fn reregister_allowed(last: Option<Instant>) -> bool {
+    last.is_none_or(|t| t.elapsed() >= AUTO_REREGISTER_COOLDOWN)
+}
+
+pub(crate) fn baa_signer(cfg: &StateConfig) -> BridgeResult<Option<Box<dyn BaaSigner>>> {
+    match (cfg.baa_url.as_deref(), cfg.baa_cmd.as_deref()) {
+        (Some(_), Some(_)) => Err(BridgeError::InvalidFieldValue(
+            "config.json sets both baa_url and baa_cmd".into(),
+        )),
+        (Some(url), None) => Ok(Some(Box::new(RemoteBaaSigner::http(url, None)))),
+        (None, Some(cmd)) => Ok(Some(Box::new(RemoteBaaSigner::from_command_line(cmd)?))),
+        (None, None) => {
+            let aurora = imsg::aurora_baa::AuroraBaaClient::default_socket();
+            Ok(aurora.is_available().then(|| {
+                Box::new(RemoteBaaSigner::aurora_socket(
+                    aurora.socket_path().to_path_buf(),
+                )) as Box<dyn BaaSigner>
+            }))
+        }
+    }
+}
+
+/// Re-register every account handle with IDS after a push-token rotation or
+/// near certificate expiry, using only the saved login (never a password).
+///
+/// Performs several blocking HTTPS requests; call without the session mutex.
+pub(crate) fn reregister_ids(
+    state_dir: &Path,
+    fallback_handle: &str,
+) -> BridgeResult<MultiHandleRegistration> {
+    let cfg = load_config(state_dir);
+    let mut client = imsg::client::Client::new();
+    if !client.load_state(&state_dir.join("client.json"))? {
+        return Err(BridgeError::NotConnected("client.json is missing".into()));
+    }
+    let dsid = client
+        .login_session()
+        .map(|l| l.dsid.clone())
+        .ok_or_else(|| BridgeError::NotConnected("no saved Apple ID login".into()))?;
+
+    let auth_path = state_dir.join("ids_auth.json");
+    let saved_auth = IdsAuthMaterial::load_json(&auth_path)?;
+    let auth_expiring = saved_auth.as_ref().is_none_or(|a| {
+        a.validity_unix()
+            .map(|(_, na)| na <= unix_now_s().saturating_add(86_400))
+            .unwrap_or(false)
+    });
+    let auth = match saved_auth {
+        Some(a) if !auth_expiring => a,
+        _ => {
+            client.ensure_ids_bag()?;
+            let reg_key = IdsRegistrationRsaKeyPair::generate()?;
+            let auth_cert_der = client.authenticate_ds(&reg_key)?;
+            let fresh = IdsAuthMaterial {
+                reg_key,
+                auth_cert_der,
+            };
+            fresh.save_json(&auth_path)?;
+            fresh
+        }
+    };
+    let push = PushIdentity::load_json(&state_dir.join("push_identity.json"))?
+        .filter(|p| !p.token.is_empty())
+        .ok_or_else(|| BridgeError::NotConnected("push_identity.json has no token".into()))?;
+    let msg_id = IdsMessageIdentity::from_der(
+        &read_secret(&state_dir.join("msg_ec.der"))?,
+        &read_secret(&state_dir.join("msg_rsa.der"))?,
+    )?;
+    let ngm = NgmIdentity::load_json(&state_dir.join("ngm_identity.json"))?
+        .ok_or_else(|| BridgeError::NotConnected("ngm_identity.json is missing".into()))?;
+    let signer = baa_signer(&cfg)?;
+
+    use base64::Engine as _;
+    let vd = base64::engine::general_purpose::STANDARD
+        .decode(
+            PureRustNacProvider::new()
+                .generate_validation_data()?
+                .trim(),
+        )
+        .map_err(|_| BridgeError::Protocol("validation data is not base64".into()))?;
+    let reg = register_all_handles(
+        &client,
+        &format!("D:{dsid}"),
+        &auth,
+        &push,
+        &msg_id,
+        &ngm,
+        &vd,
+        signer.as_deref(),
+        &[normalize_handle(fallback_handle)],
+        None,
+        None,
+    )?;
+
+    write_atomic_0600(&state_dir.join("ids_cert.der"), &reg.cert_der)?;
+    write_atomic_0600(&state_dir.join("ids_key.der"), auth.reg_key.pkcs1_der())?;
+    let mut updated = load_config(state_dir);
+    updated.default_handle = Some(reg.default_handle.clone());
+    updated.confirmed_handles = reg.registered_uris.clone();
+    if !reg.service_certs.is_empty() {
+        updated.service_certs = reg.service_certs.clone();
+    }
+    if let Ok(body) = serde_json::to_vec_pretty(&updated) {
+        write_atomic_0600(&state_dir.join("config.json"), &body)?;
+    }
+    Ok(reg)
+}
+
+// ---------------------------------------------------------------------------
+// Attachment storage
+// ---------------------------------------------------------------------------
+
+/// Reduce an untrusted file name to a safe single path component.
+pub(crate) fn sanitize_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut out = String::with_capacity(base.len());
+    for c in base.chars() {
+        let ok = c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ' | '(' | ')' | '+');
+        let c = if ok { c } else { '_' };
+        if c == '.' && out.ends_with('.') {
+            continue;
+        }
+        if out.len() + c.len_utf8() > 120 {
+            break;
+        }
+        out.push(c);
+    }
+    let trimmed = out.trim_matches([' ', '.']);
+    if trimmed.is_empty() {
+        "attachment".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Write decrypted attachment bytes into `<state_dir>/attachments/` (`0600`) and
+/// return the bare file name. Never follows or escapes the directory.
+pub(crate) fn save_attachment(
+    state_dir: &Path,
+    msg_guid: &str,
+    index: usize,
+    original_name: &str,
+    data: &[u8],
+) -> BridgeResult<String> {
+    let dir = state_dir.join(ATTACHMENTS_DIRNAME);
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    if !std::fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(BridgeError::SecurityViolation(
+            "attachments path is not a directory".into(),
+        ));
+    }
+    let safe_id: String = msg_guid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(64)
+        .collect();
+    if safe_id.is_empty() {
+        return Err(BridgeError::InvalidFieldValue(
+            "attachment message id".into(),
+        ));
+    }
+    let name = format!("{safe_id}_{index}_{}", sanitize_filename(original_name));
+    write_atomic_0600(&dir.join(&name), data)?;
+    Ok(name)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) struct TempDir(pub PathBuf);
+    impl TempDir {
+        pub fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "enclave-live-{tag}-{}-{}",
+                std::process::id(),
+                TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&p).expect("create temp dir");
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn target(uri: &str, tok: u8) -> DeviceTarget {
+        DeviceTarget {
+            participant: uri.to_owned(),
+            push_token: vec![tok; 32],
+            session_token: vec![9],
+            identity: IdsPublicIdentity {
+                ec_public: vec![1],
+                rsa_public_der: vec![2],
+            },
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn session_lock_is_mutually_exclusive_and_released_on_drop() {
+        let d = TempDir::new("lock");
+        let first = SessionLock::acquire(&d.0).expect("first lock");
+        let err = SessionLock::acquire(&d.0).expect_err("second lock must fail");
+        assert!(err.to_string().contains("held by another Enclave process"));
+        let mode = std::fs::metadata(d.0.join(SESSION_LOCK_FILENAME))
+            .expect("lock metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(first);
+        SessionLock::acquire(&d.0).expect("lock is free again");
+    }
+
+    #[test]
+    fn messenger_state_round_trips_atomically_and_skips_unchanged_writes() {
+        let d = TempDir::new("state");
+        let state = PersistedMessengerState {
+            tetra_sessions: "{\"a\":1}".into(),
+            ec_counters: "{\"x\":1,\"y\":2}".into(),
+            ec_recv_windows: "{}".into(),
+        };
+        let mut digest = None;
+        assert!(state.save_if_changed(&d.0, &mut digest).expect("write"));
+        assert!(!state.save_if_changed(&d.0, &mut digest).expect("skip"));
+        let reordered = PersistedMessengerState {
+            tetra_sessions: state.tetra_sessions.clone(),
+            ec_counters: "{\"y\":2,\"x\":1}".into(),
+            ec_recv_windows: state.ec_recv_windows.clone(),
+        };
+        assert!(!reordered
+            .save_if_changed(&d.0, &mut digest)
+            .expect("same content"));
+        let path = d.0.join(MESSENGER_STATE_FILENAME);
+        assert_eq!(
+            std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            PersistedMessengerState::load(&d.0).expect("load"),
+            Some(state)
+        );
+        assert_eq!(
+            std::fs::read_dir(&d.0).expect("dir").count(),
+            1,
+            "no temp files left"
+        );
+    }
+
+    #[test]
+    fn corrupt_messenger_state_is_moved_aside() {
+        let d = TempDir::new("corrupt");
+        std::fs::write(d.0.join(MESSENGER_STATE_FILENAME), b"{oops").expect("seed");
+        assert_eq!(PersistedMessengerState::load(&d.0).expect("load"), None);
+        let names: Vec<String> = std::fs::read_dir(&d.0)
+            .expect("dir")
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        assert!(names.iter().any(|n| n.contains(".corrupt-")));
+        assert!(!names.iter().any(|n| n == MESSENGER_STATE_FILENAME));
+    }
+
+    #[test]
+    fn peer_cache_expires_evicts_and_survives_reload() {
+        let d = TempDir::new("peers");
+        let mut cache = PeerTargetsCache::default();
+        cache.upsert(
+            &[target("tel:+15551230001", 1), target("mailto:a@b.co", 2)],
+            1_000,
+        );
+        cache.save(&d.0).expect("save");
+        let mut cache = PeerTargetsCache::load(&d.0);
+        assert_eq!(
+            cache
+                .fresh_targets("+1 (555) 123-0001", 1_100)
+                .map(|v| v.len()),
+            Some(1)
+        );
+        assert!(
+            cache.fresh_targets("tel:+15551230001", 1_301).is_none(),
+            "expired"
+        );
+        assert!(
+            cache.fresh_targets("tel:+15559999999", 1_100).is_none(),
+            "missing"
+        );
+        assert!(cache.evict(None, Some(&[2; 32])));
+        assert!(cache.fresh_targets("mailto:a@b.co", 1_100).is_none());
+        assert!(cache.evict(Some("tel:+15551230001"), None));
+        assert!(!cache.evict(Some("tel:+15551230001"), None));
+    }
+
+    #[test]
+    fn identity_comes_from_config_and_ignores_placeholders() {
+        let d = TempDir::new("ident");
+        assert_eq!(
+            resolve_live_identity(&d.0, Some("mailto:local@enclave")),
+            None
+        );
+        std::fs::write(
+            d.0.join("config.json"),
+            br#"{"apple_id_email":"Me@Example.com","confirmed_handles":["mailto:me@example.com","tel:+15551230001"]}"#,
+        )
+        .expect("config");
+        let id = resolve_live_identity(&d.0, Some("mailto:enclave@local")).expect("identity");
+        assert_eq!(id.self_handle, "tel:+15551230001");
+        assert_eq!(id.self_aliases, vec!["mailto:me@example.com".to_owned()]);
+        let id = resolve_live_identity(&d.0, Some("me@example.com")).expect("explicit");
+        assert_eq!(id.self_handle, "mailto:me@example.com");
+    }
+
+    #[test]
+    fn decryption_retry_is_planned_once_per_device() {
+        let mut cache = OutboundRetryCache::default();
+        let mut msg = IMMessage::new_text("x", Vec::new(), String::new());
+        msg.id = "AAAA-1".into();
+        cache.record(&msg);
+        let nack = Some("MessageProtection.TetraRatchetingErrors-0");
+        assert!(cache
+            .plan(Some("aaaa-1"), Some(200), nack, None, Some(&[1]))
+            .is_some());
+        assert!(cache
+            .plan(Some("aaaa-1"), Some(200), nack, None, Some(&[1]))
+            .is_none());
+        assert!(cache
+            .plan(Some("aaaa-1"), Some(200), nack, None, Some(&[2]))
+            .is_some());
+        assert!(cache
+            .plan(Some("other"), Some(200), nack, None, Some(&[1]))
+            .is_none());
+    }
+
+    #[test]
+    fn handles_compare_by_normal_form_or_phone_suffix() {
+        assert!(handles_match("(555) 123-0001", "tel:+15551230001"));
+        assert!(handles_match("ME@x.co", "mailto:me@x.co"));
+        assert!(!handles_match("tel:+15551230001", "tel:+15551230002"));
+        assert!(!handles_match("", ""));
+        assert_eq!(normalize_handle("chat12345"), "chat12345");
+    }
+
+    #[test]
+    fn attachments_stay_inside_their_directory() {
+        let d = TempDir::new("att");
+        let name =
+            save_attachment(&d.0, "../../ABC-1", 0, "../../etc/pass..wd.png", b"x").expect("save");
+        assert_eq!(name, "ABC-1_0_pass.wd.png");
+        assert!(d.0.join(ATTACHMENTS_DIRNAME).join(&name).is_file());
+        assert_eq!(sanitize_filename(".."), "attachment");
+        assert_eq!(sanitize_filename("a/b\\c\u{202e}d.jpg"), "c_d.jpg");
+    }
+
+    #[test]
+    fn suspend_is_detected_from_the_boottime_gap() {
+        let mut d = SleepWakeDetector {
+            last_gap: Duration::from_secs(10),
+        };
+        assert_eq!(d.check_with(Duration::from_secs(12)), None);
+        assert_eq!(
+            d.check_with(Duration::from_secs(60)),
+            Some(Duration::from_secs(48))
+        );
+        assert_eq!(d.check_with(Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn only_key_errors_invalidate_peer_keys() {
+        assert!(is_peer_key_verification_error("message signature rejected"));
+        assert!(!is_peer_key_verification_error(
+            "duplicate Tetra message signature"
+        ));
+        assert!(!is_peer_key_verification_error("plist: bad"));
+    }
+}

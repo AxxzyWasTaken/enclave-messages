@@ -1,0 +1,19 @@
+[Unit]
+Description=Enclave message service
+After=graphical-session.target enclave-messages.service
+# Only one of the two may use the iMessage account; starting this one stops Stage 1.
+Conflicts=enclave-messages.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/enclave-glass-gui --daemon
+Restart=on-failure
+RestartSec=5
+# SIGTERM goes to the supervisor, which stops imagent and then the bridge, 5 s each at most.
+KillMode=mixed
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

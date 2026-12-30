@@ -1,0 +1,917 @@
+namespace enclave_blood
+
+/// Apple Messages edit window: 15 minutes (900 seconds) from original send time.
+pub const EDIT_WINDOW_SECS: u64 = 15 * 60
+
+/// Maximum number of edits permitted on a single outgoing message.
+pub const MAX_EDITS_PER_MESSAGE: u64 = 5
+
+/// Apple Messages unsend / retract window: 2 minutes (120 seconds) from original send time.
+pub const UNSEND_WINDOW_SECS: u64 = 2 * 60
+
+/// Maximum pinned conversations in the macOS 27 3x3 pinned grid.
+pub const MAX_PINNED_CONVERSATIONS: u64 = 9
+
+/// Retention window for Recently Deleted conversations before permanent purge (30 days).
+pub const RECENTLY_DELETED_RETENTION_SECS: u64 = 30 * 86_400
+
+/// Minimum lead time in seconds when scheduling a Send Later message.
+pub const SEND_LATER_MIN_LEAD_SECS: u64 = 60
+
+/// Typed failure returned by conversation & message state-machine transitions.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    ChatNotFound
+    MessageNotFound
+    NotOutgoingMessage
+    AlreadyUnsent
+    EditWindowExpired
+    EditLimitReached
+    EmptyMessageText
+    UnsendWindowExpired
+    PinLimitReached
+    InvalidScheduleTime
+    CannotRetryMessage
+    NotScheduledMessage
+    SmsRelayUnavailable
+    InvalidPinIndex
+    RecentlyDeletedExpired
+}
+
+/// Root deterministic UI conversation store managed in pure Blood.
+pub struct AppStore {
+    pub chats: Vec<ChatSummary> = []
+    pub messages: Vec<MessageItem> = []
+    pub pinned_chat_ids: Vec<str> = []
+    pub drafts: Map<str, DraftState> = Map.new()
+    pub active_filter: SidebarFilter = SidebarFilter.All
+    pub selected_chat_id: Option<str> = .None
+    pub active_details_tab: DetailsTab = DetailsTab.Info
+    pub details_photos_filter: PhotosSubFilter = PhotosSubFilter.All
+    pub details_links_mode: LinksViewMode = LinksViewMode.Grid
+    pub details_docs_filter: DocsSubFilter = DocsSubFilter.All
+    pub global_send_read_receipts: bool = true
+    pub sms_relay_available: bool = false
+    pub show_times_pinned: bool = false
+}
+
+/// Filter attachments for the redesigned macOS 27 Details `Photos` and `Documents` tabs.
+pub fn AppStore.details_attachments(store: AppStore, chat_id: str) -> Vec<AttachmentSummary> {
+    let out: Vec<AttachmentSummary> = []
+    for msg in store.messages {
+        if msg.chat_id != chat_id || !(msg.unsend_state is .Active) {
+            continue
+        }
+        for att in msg.attachments {
+            let keep = match store.active_details_tab {
+                .Photos => match store.details_photos_filter {
+                    .All => att.kind is .Photo | .Screenshot | .Video
+                    .Photos => att.kind is .Photo
+                    .Screenshots => att.kind is .Screenshot
+                    .Videos => att.kind is .Video
+                }
+                .Documents => match store.details_docs_filter {
+                    .All => att.kind is .Document | .Collaboration
+                    .Collaborations => att.kind is .Collaboration
+                    .Files => att.kind is .Document
+                }
+                .Locations => att.kind is .Location
+                .Wallet => att.kind is .WalletPass
+                _ => false
+            }
+            if keep {
+                out.push(att.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Construct an empty `AppStore`.
+pub fn AppStore.new() -> AppStore {
+    AppStore {}
+}
+
+priv fn sat_s_to_ns(secs: u64) -> u64 {
+    let max_s = std.u64.MAX / 1_000_000_000
+    if secs > max_s { std.u64.MAX } else { secs * 1_000_000_000 }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn delivery_status_rank(d: DeliveryStatus) -> i64 {
+    match d {
+        .Scheduled { .. } => 0
+        .Sending => 1
+        .Sent => 2
+        .Delivered => 3
+        .Read { .. } => 4
+        .Played { .. } => 5
+        .Saved => 6
+        .Failed => -1
+    }
+}
+
+/// Resolve the preferred outgoing messaging service for a peer based on reachability & SMS relay.
+pub fn resolve_outgoing_service(
+    reachability: PeerReachability,
+    sms_relay_available: bool,
+) -> ServiceKind {
+    let _ = sms_relay_available
+    match reachability {
+        .ReachablePq3 | .ReachableNgm => .IMessage
+        .ReachableRcs => .Rcs
+        .SmsOnly => .Sms
+        .Unknown | .Unreachable => .IMessage
+    }
+}
+
+/// Effective Send Read Receipts policy for `chat_id` (per-chat override wins over global setting).
+pub fn AppStore.effective_read_receipts(store: AppStore, chat_id: str) -> bool {
+    for chat in store.chats {
+        if chat.id == chat_id {
+            return chat.read_receipts_override ?? store.global_send_read_receipts
+        }
+    }
+    store.global_send_read_receipts
+}
+
+/// Set or clear the per-conversation Send Read Receipts override.
+pub fn AppStore.set_read_receipts_override(
+    mut store: AppStore,
+    chat_id: str,
+    override_val: Option<bool>,
+) fails { StateError } {
+    for chat in mut store.chats {
+        if chat.id == chat_id {
+            chat.read_receipts_override = override_val
+            return
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Toggle per-conversation Hide Alerts (`is_muted`) and return the new muted state.
+pub fn AppStore.toggle_mute(mut store: AppStore, chat_id: str) -> bool fails { StateError } {
+    for chat in mut store.chats {
+        if chat.id == chat_id {
+            chat.is_muted = !chat.is_muted
+            return chat.is_muted
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Mark an unknown-sender conversation as known (moving it from Unknown Senders into Known Senders).
+pub fn AppStore.mark_sender_known(mut store: AppStore, chat_id: str) fails { StateError } {
+    for chat in mut store.chats {
+        if chat.id == chat_id {
+            chat.is_known_sender = true
+            chat.is_spam = false
+            return
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Pin a conversation (enforcing the macOS 27 hard cap of 9 pinned tiles).
+pub fn AppStore.pin_chat(mut store: AppStore, chat_id: str) fails { StateError } {
+    if !has_chat(store.chats, chat_id) {
+        fail .ChatNotFound
+    }
+    if store.pinned_chat_ids.contains(chat_id) {
+        return
+    }
+    if store.pinned_chat_ids.len() >= MAX_PINNED_CONVERSATIONS {
+        fail .PinLimitReached
+    }
+    store.pinned_chat_ids.push(chat_id.clone())
+}
+
+/// Unpin a conversation if currently pinned.
+pub fn AppStore.unpin_chat(mut store: AppStore, chat_id: str) -> bool {
+    let idx_opt = find_str_index(store.pinned_chat_ids, chat_id)
+    let .Some(idx) = idx_opt else { return false }
+    let _ = store.pinned_chat_ids.remove(idx) catch { NotFound {} => return false }
+    true
+}
+
+/// Reorder a pinned conversation from slot `from_idx` to slot `to_idx`.
+pub fn AppStore.reorder_pin(mut store: AppStore, from_idx: u64, to_idx: u64) fails { StateError } {
+    let n = store.pinned_chat_ids.len()
+    if from_idx >= n || to_idx >= n {
+        fail .InvalidPinIndex
+    }
+    if from_idx == to_idx {
+        return
+    }
+    let moved = store.pinned_chat_ids.remove(from_idx) catch { _ => fail .InvalidPinIndex }
+    let rebuilt: Vec<str> = []
+    for i in 0..store.pinned_chat_ids.len() {
+        if i == to_idx {
+            rebuilt.push(moved.clone())
+        }
+        rebuilt.push(store.pinned_chat_ids[i].clone())
+    }
+    if to_idx >= store.pinned_chat_ids.len() {
+        rebuilt.push(moved)
+    }
+    store.pinned_chat_ids = rebuilt
+}
+
+/// Soft-delete a conversation into `Recently Deleted` (30-day recovery window).
+pub fn AppStore.soft_delete_chat(
+    mut store: AppStore,
+    chat_id: str,
+    now_unix_s: u64,
+) fails { StateError } {
+    let found = for chat in mut store.chats {
+        if chat.id == chat_id {
+            chat.deleted_at_unix_s = .Some(now_unix_s)
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        fail .ChatNotFound
+    }
+    let _ = store.unpin_chat(chat_id)
+}
+
+/// Recover a soft-deleted conversation if still inside the 30-day retention window.
+pub fn AppStore.recover_deleted_chat(
+    mut store: AppStore,
+    chat_id: str,
+    now_unix_s: u64,
+) fails { StateError } {
+    for chat in mut store.chats {
+        if chat.id == chat_id {
+            let .Some(deleted_at) = chat.deleted_at_unix_s else { return }
+            if now_unix_s > deleted_at && now_unix_s - deleted_at > RECENTLY_DELETED_RETENTION_SECS {
+                fail .RecentlyDeletedExpired
+            }
+            chat.deleted_at_unix_s = .None
+            return
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Return conversation IDs matching `filter` (newest-first, excluding expired deleted threads).
+pub fn AppStore.filtered_chat_ids(
+    store: AppStore,
+    filter: SidebarFilter,
+    now_unix_s: u64,
+) -> Vec<str> {
+    let indices: Vec<u64> = []
+    for i in 0..store.chats.len() {
+        let chat = store.chats[i]
+        let is_deleted = chat.deleted_at_unix_s is .Some(_)
+        let keep = match filter {
+            .All => !is_deleted && !chat.is_spam
+            .KnownSenders => !is_deleted && !chat.is_spam && chat.is_known_sender
+            .UnknownSenders => !is_deleted && !chat.is_spam && !chat.is_known_sender
+            .Unread => !is_deleted && !chat.is_spam && chat.unread_count > 0
+            .Drafts => {
+                if is_deleted || chat.is_spam {
+                    false
+                } else if store.drafts.get_view(chat.id) is .Some(d) {
+                    !d.is_empty()
+                } else {
+                    false
+                }
+            }
+            .Spam => !is_deleted && chat.is_spam
+            .RecentlyDeleted => {
+                if chat.deleted_at_unix_s is .Some(deleted_at) {
+                    now_unix_s <= deleted_at || (now_unix_s - deleted_at) <= RECENTLY_DELETED_RETENTION_SECS
+                } else {
+                    false
+                }
+            }
+        }
+        if keep {
+            indices.push(i)
+        }
+    }
+
+    // Insertion-sort indices newest-first by `last_message_ns`, deterministic tie-break by `id`.
+    for i in 1..indices.len() {
+        let key_idx = indices[i]
+        let j = i
+        while j > 0 {
+            let prev_idx = indices[j - 1]
+            let a = store.chats[key_idx]
+            let b = store.chats[prev_idx]
+            let before = a.last_message_ns > b.last_message_ns || (a.last_message_ns == b.last_message_ns && a.id < b.id)
+            if before {
+                indices[j] = prev_idx
+                j -= 1
+            } else {
+                break
+            }
+        }
+        indices[j] = key_idx
+    }
+
+    let out: Vec<str> = []
+    for idx in indices {
+        out.push(store.chats[idx].id.clone())
+    }
+    out
+}
+
+/// Validate preconditions for enqueueing an outgoing message without mutating state.
+pub fn AppStore.validate_enqueue_outgoing(
+    store: AppStore,
+    chat_id: str,
+    text: str,
+) fails { StateError } {
+    if !has_chat(store.chats, chat_id) {
+        fail .ChatNotFound
+    }
+    if text.trim().is_empty() {
+        fail .EmptyMessageText
+    }
+}
+
+/// Validate that a conversation exists before enqueueing an outgoing attachment.
+pub fn AppStore.validate_chat_exists(
+    store: AppStore,
+    chat_id: str,
+) fails { StateError } {
+    if !has_chat(store.chats, chat_id) {
+        fail .ChatNotFound
+    }
+}
+
+/// Queue an optimistic outgoing attachment message (caption may be empty; delivery starts in `Sending`).
+pub fn AppStore.enqueue_outgoing_attachment(
+    mut store: AppStore,
+    guid: str,
+    chat_id: str,
+    sender: str,
+    service: ServiceKind,
+    caption: str,
+    reply_to_guid: Option<str>,
+    now_unix_s: u64,
+) fails { StateError } {
+    store.validate_chat_exists(chat_id)?
+    let ts_ns = sat_s_to_ns(now_unix_s)
+    let trimmed = caption.trim()
+    store.messages.push(MessageItem {
+        guid: guid.clone()
+        chat_id: chat_id.clone()
+        sender: sender.clone()
+        is_from_me: true
+        service
+        text: if trimmed.is_empty() { .None } else { .Some(caption.clone()) }
+        timestamp_ns: ts_ns
+        reply_to_guid: reply_to_guid.clone()
+        delivery: .Sending
+    })
+    update_chat_preview(
+        mut store.chats,
+        chat_id,
+        ts_ns,
+        if trimmed.is_empty() { "[Attachment]" } else { caption },
+    )
+}
+
+/// Queue an optimistic outgoing message (delivery starts strictly in `DeliveryStatus.Sending`).
+pub fn AppStore.enqueue_outgoing_message(
+    mut store: AppStore,
+    guid: str,
+    chat_id: str,
+    sender: str,
+    service: ServiceKind,
+    text: str,
+    now_unix_s: u64,
+) fails { StateError } {
+    store.enqueue_outgoing_message_with_reply(guid, chat_id, sender, service, text, .None, now_unix_s)?
+}
+
+/// Queue an optimistic outgoing message with optional `reply_to_guid`.
+pub fn AppStore.enqueue_outgoing_message_with_reply(
+    mut store: AppStore,
+    guid: str,
+    chat_id: str,
+    sender: str,
+    service: ServiceKind,
+    text: str,
+    reply_to_guid: Option<str>,
+    now_unix_s: u64,
+) fails { StateError } {
+    store.validate_enqueue_outgoing(chat_id, text)?
+    let ts_ns = sat_s_to_ns(now_unix_s)
+    store.messages.push(MessageItem {
+        guid: guid.clone()
+        chat_id: chat_id.clone()
+        sender: sender.clone()
+        is_from_me: true
+        service
+        text: .Some(text.clone())
+        timestamp_ns: ts_ns
+        reply_to_guid: reply_to_guid.clone()
+        delivery: .Sending
+    })
+    update_chat_preview(mut store.chats, chat_id, ts_ns, text)
+}
+
+/// Transition an outgoing message's delivery state honestly and monotonically.
+pub fn AppStore.set_delivery_status(
+    mut store: AppStore,
+    guid: str,
+    status: DeliveryStatus,
+    failure_reason: Option<str>,
+) fails { StateError } {
+    for msg in mut store.messages {
+        if msg.guid == guid {
+            if !msg.is_from_me {
+                fail .NotOutgoingMessage
+            }
+            if !(msg.unsend_state is .Active) {
+                fail .AlreadyUnsent
+            }
+            if (status is .Saved) && msg.audio.is_none() {
+                return
+            }
+            let cur_r = delivery_status_rank(msg.delivery)
+            let next_r = delivery_status_rank(status)
+            let allow = if status is .Failed {
+                cur_r < 3
+            } else if msg.delivery is .Failed {
+                status is .Sending
+            } else {
+                next_r >= cur_r
+            }
+            if !allow {
+                return
+            }
+            msg.delivery = status
+            msg.failed_reason = failure_reason.clone()
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Retry a failed outgoing message in-place without duplicating timeline rows.
+pub fn AppStore.retry_failed_message(
+    mut store: AppStore,
+    guid: str,
+    fallback_to_sms: bool,
+) fails { StateError } {
+    if fallback_to_sms && !store.sms_relay_available {
+        fail .SmsRelayUnavailable
+    }
+    for msg in mut store.messages {
+        if msg.guid == guid {
+            if !msg.is_from_me {
+                fail .NotOutgoingMessage
+            }
+            if !(msg.delivery is .Failed) {
+                fail .CannotRetryMessage
+            }
+            if fallback_to_sms {
+                msg.service = .Sms
+            }
+            msg.delivery = .Sending
+            msg.failed_reason = .None
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Validate preconditions for editing an outgoing message without mutating state.
+pub fn AppStore.validate_edit_message(
+    store: AppStore,
+    guid: str,
+    new_text: str,
+    now_unix_s: u64,
+) fails { StateError } {
+    if new_text.trim().is_empty() {
+        fail .EmptyMessageText
+    }
+    for msg in store.messages {
+        if msg.guid == guid {
+            if !msg.is_from_me {
+                fail .NotOutgoingMessage
+            }
+            if !(msg.unsend_state is .Active) {
+                fail .AlreadyUnsent
+            }
+            let sent_s = msg.timestamp_ns / 1_000_000_000
+            if now_unix_s > sent_s && (now_unix_s - sent_s) > EDIT_WINDOW_SECS {
+                fail .EditWindowExpired
+            }
+            if msg.edits.len() >= MAX_EDITS_PER_MESSAGE {
+                fail .EditLimitReached
+            }
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Edit an outgoing message enforcing Apple's 15-minute window and 5-edit limit.
+pub fn AppStore.edit_message(
+    mut store: AppStore,
+    guid: str,
+    new_text: str,
+    now_unix_s: u64,
+) fails { StateError } {
+    store.validate_edit_message(guid, new_text, now_unix_s)?
+    let target_chat_id = ""
+    let target_ts_ns: u64 = 0
+    for msg in mut store.messages {
+        if msg.guid == guid {
+            let prior = if msg.text is .Some(t) { t.clone() } else { "" }
+            msg.edits.push(EditRevision {
+                text: prior
+                edited_at_ns: sat_s_to_ns(now_unix_s)
+            })
+            msg.text = .Some(new_text.clone())
+            msg.link_preview = .None
+            target_chat_id = msg.chat_id.clone()
+            target_ts_ns = msg.timestamp_ns
+            break
+        }
+    }
+    if !target_chat_id.is_empty() {
+        for chat in mut store.chats {
+            if chat.id == target_chat_id && target_ts_ns >= chat.last_message_ns {
+                chat.last_preview = new_text.clone()
+                break
+            }
+        }
+    }
+}
+
+/// Validate preconditions for unsending an outgoing message without mutating state.
+pub fn AppStore.validate_unsend_message(
+    store: AppStore,
+    guid: str,
+    now_unix_s: u64,
+) fails { StateError } {
+    for msg in store.messages {
+        if msg.guid == guid {
+            if !msg.is_from_me {
+                fail .NotOutgoingMessage
+            }
+            if !(msg.unsend_state is .Active) {
+                fail .AlreadyUnsent
+            }
+            let sent_s = msg.timestamp_ns / 1_000_000_000
+            if now_unix_s > sent_s && (now_unix_s - sent_s) > UNSEND_WINDOW_SECS {
+                fail .UnsendWindowExpired
+            }
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Unsend (retract) an outgoing message within Apple's 2-minute window, starting dissolve state.
+pub fn AppStore.unsend_message(
+    mut store: AppStore,
+    guid: str,
+    now_unix_s: u64,
+) fails { StateError } {
+    store.validate_unsend_message(guid, now_unix_s)?
+    let target_chat_id = ""
+    for msg in mut store.messages {
+        if msg.guid == guid {
+            msg.unsend_state = .Dissolving { progress_pct: 0 }
+            msg.text = .None
+            msg.subject = .None
+            msg.audio = .None
+            msg.attachments = []
+            msg.link_preview = .None
+            msg.poll = .None
+            msg.reactions = []
+            msg.edits = []
+            msg.send_later = .None
+            target_chat_id = msg.chat_id.clone()
+            break
+        }
+    }
+    if !target_chat_id.is_empty() {
+        let best_ts: u64 = 0
+        let best_preview = ""
+        for msg in store.messages {
+            if msg.chat_id == target_chat_id && (msg.unsend_state is .Active) {
+                if msg.timestamp_ns >= best_ts {
+                    best_ts = msg.timestamp_ns
+                    best_preview = msg.text ?? ""
+                }
+            }
+        }
+        for chat in mut store.chats {
+            if chat.id == target_chat_id {
+                chat.last_preview = best_preview.clone()
+                break
+            }
+        }
+    }
+}
+
+/// Advance a dissolving unsent message until it settles into the final `Unsent` ghost state.
+pub fn AppStore.advance_unsend_dissolve(
+    mut store: AppStore,
+    guid: str,
+    progress_pct: u8,
+) fails { StateError } {
+    for msg in mut store.messages {
+        if msg.guid == guid {
+            if msg.unsend_state is .Dissolving { .. } {
+                if progress_pct >= 100 {
+                    msg.unsend_state = .Unsent
+                } else {
+                    msg.unsend_state = .Dissolving { progress_pct }
+                }
+            }
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Validate preconditions for scheduling a Send Later message without mutating state.
+pub fn AppStore.validate_schedule_send_later(
+    store: AppStore,
+    chat_id: str,
+    text: str,
+    send_at_unix_s: u64,
+    now_unix_s: u64,
+) fails { StateError } {
+    if !has_chat(store.chats, chat_id) {
+        fail .ChatNotFound
+    }
+    if text.trim().is_empty() {
+        fail .EmptyMessageText
+    }
+    if send_at_unix_s < sat_add_u64(now_unix_s, SEND_LATER_MIN_LEAD_SECS) {
+        fail .InvalidScheduleTime
+    }
+}
+
+/// Schedule a new Send Later outgoing message (must be at least 60 seconds in the future).
+pub fn AppStore.schedule_send_later(
+    mut store: AppStore,
+    guid: str,
+    chat_id: str,
+    sender: str,
+    service: ServiceKind,
+    text: str,
+    send_at_unix_s: u64,
+    now_unix_s: u64,
+) fails { StateError } {
+    store.validate_schedule_send_later(chat_id, text, send_at_unix_s, now_unix_s)?
+    store.messages.push(MessageItem {
+        guid: guid.clone()
+        chat_id: chat_id.clone()
+        sender: sender.clone()
+        is_from_me: true
+        service
+        text: .Some(text.clone())
+        timestamp_ns: sat_s_to_ns(now_unix_s)
+        delivery: .Scheduled { send_at_unix_s }
+        send_later: .Some(SendLaterSchedule { send_at_unix_s, editable: true })
+    })
+}
+
+/// Validate preconditions for rescheduling a pending Send Later message without mutating state.
+pub fn AppStore.validate_reschedule_send_later(
+    store: AppStore,
+    guid: str,
+    new_send_at_unix_s: u64,
+    now_unix_s: u64,
+) fails { StateError } {
+    if new_send_at_unix_s < sat_add_u64(now_unix_s, SEND_LATER_MIN_LEAD_SECS) {
+        fail .InvalidScheduleTime
+    }
+    for msg in store.messages {
+        if msg.guid == guid {
+            if msg.send_later is .None {
+                fail .NotScheduledMessage
+            }
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Reschedule a pending Send Later message to a new future timestamp.
+pub fn AppStore.reschedule_send_later(
+    mut store: AppStore,
+    guid: str,
+    new_send_at_unix_s: u64,
+    now_unix_s: u64,
+) fails { StateError } {
+    store.validate_reschedule_send_later(guid, new_send_at_unix_s, now_unix_s)?
+    for msg in mut store.messages {
+        if msg.guid == guid {
+            msg.send_later = .Some(SendLaterSchedule { send_at_unix_s: new_send_at_unix_s, editable: true })
+            msg.delivery = .Scheduled { send_at_unix_s: new_send_at_unix_s }
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Promote a Send Later message immediately into `Sending` ("Send Now") or when its due time arrives.
+pub fn AppStore.trigger_scheduled_now(
+    mut store: AppStore,
+    guid: str,
+    now_unix_s: u64,
+) fails { StateError } {
+    for msg in mut store.messages {
+        if msg.guid == guid {
+            if msg.send_later is .None {
+                fail .NotScheduledMessage
+            }
+            msg.send_later = .None
+            msg.timestamp_ns = sat_s_to_ns(now_unix_s)
+            msg.delivery = .Sending
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Validate preconditions for cancelling a pending Send Later message without mutating state.
+pub fn AppStore.validate_cancel_send_later(store: AppStore, guid: str) fails { StateError } {
+    for msg in store.messages {
+        if msg.guid == guid {
+            if msg.send_later is .None {
+                fail .NotScheduledMessage
+            }
+            return
+        }
+    }
+    fail .MessageNotFound
+}
+
+/// Cancel and delete a pending Send Later message before it fires.
+pub fn AppStore.cancel_send_later(mut store: AppStore, guid: str) fails { StateError } {
+    store.validate_cancel_send_later(guid)?
+    let target_idx: Option<u64> = .None
+    for i in 0..store.messages.len() {
+        if store.messages[i].guid == guid {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = target_idx else { fail .MessageNotFound }
+    let _ = store.messages.remove(idx) catch { NotFound {} => fail .MessageNotFound }
+}
+
+/// Promote all Send Later messages whose scheduled time `<= now_unix_s`; returns promoted GUIDs.
+pub fn AppStore.collect_due_scheduled(mut store: AppStore, now_unix_s: u64) -> Vec<str> {
+    let due: Vec<str> = []
+    for msg in mut store.messages {
+        if msg.send_later is .Some(sched) && sched.send_at_unix_s <= now_unix_s {
+            msg.send_later = .None
+            msg.timestamp_ns = sat_s_to_ns(now_unix_s)
+            msg.delivery = .Sending
+            due.push(msg.guid.clone())
+        }
+    }
+    due
+}
+
+/// Explicit Tapback mutation action preventing silent toggles on duplicate adds
+/// or absent removals.
+@derive(Copy, Eq)
+pub enum TapbackAction {
+    Add
+    Remove
+}
+
+/// Explicitly add/replace (`.Add`) or remove (`.Remove`) one sender's Tapback reaction
+/// on a message without flipping on duplicate adds or absent removes.
+pub fn AppStore.set_tapback(
+    mut store: AppStore,
+    guid: str,
+    sender: str,
+    is_from_me: bool,
+    reaction: Reaction,
+    action: TapbackAction,
+) -> bool fails { StateError } {
+    let msg_idx_opt: Option<u64> = .None
+    for i in 0..store.messages.len() {
+        if store.messages[i].guid == guid {
+            msg_idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(m_idx) = msg_idx_opt else { fail .MessageNotFound }
+    if !(store.messages[m_idx].unsend_state is .Active) {
+        fail .AlreadyUnsent
+    }
+
+    let existing_idx: Option<u64> = .None
+    let same_reaction = false
+    for i in 0..store.messages[m_idx].reactions.len() {
+        let same_sender = store.messages[m_idx].reactions[i].sender == sender
+        let same_dir = store.messages[m_idx].reactions[i].is_from_me == is_from_me
+        if same_sender && same_dir {
+            existing_idx = .Some(i)
+            same_reaction = reactions_equal(store.messages[m_idx].reactions[i].reaction, reaction)
+            break
+        }
+    }
+
+    match action {
+        .Add => {
+            if existing_idx is .Some(idx) {
+                store.messages[m_idx].reactions[idx].reaction = reaction.clone()
+            } else {
+                store.messages[m_idx].reactions.push(ActiveReaction {
+                    sender: sender.clone()
+                    is_from_me
+                    reaction: reaction.clone()
+                })
+            }
+            true
+        }
+        .Remove => {
+            if existing_idx is .Some(idx) && same_reaction {
+                let _ = store.messages[m_idx].reactions.remove(idx) catch { NotFound {} => fail .MessageNotFound }
+            }
+            false
+        }
+    }
+}
+
+priv fn reactions_equal(a: Reaction, b: Reaction) -> bool {
+    a == b
+}
+
+/// Group raw reactions by reaction kind, sorting the local user's reaction first for badge priority.
+pub fn group_tapbacks(reactions: [ActiveReaction]) -> Vec<GroupedTapback> {
+    let groups: Vec<GroupedTapback> = []
+    for entry in reactions {
+        let matched = for g in mut groups {
+            if g.reaction == entry.reaction {
+                g.count += 1
+                if entry.is_from_me { g.includes_me = true }
+                if !g.senders.contains(entry.sender) {
+                    g.senders.push(entry.sender.clone())
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            let senders: Vec<str> = []
+            senders.push(entry.sender.clone())
+            groups.push(GroupedTapback {
+                reaction: entry.reaction.clone()
+                count: 1
+                includes_me: entry.is_from_me
+                senders
+            })
+        }
+    }
+
+    // Partition local-user reactions first while preserving relative first-seen order.
+    let ordered: Vec<GroupedTapback> = []
+    for g in groups {
+        if g.includes_me { ordered.push(g.clone()) }
+    }
+    for g in groups {
+        if !g.includes_me { ordered.push(g.clone()) }
+    }
+    ordered
+}
+
+priv fn has_chat(chats: [ChatSummary], chat_id: str) -> bool {
+    for chat in chats {
+        if chat.id == chat_id { return true }
+    }
+    false
+}
+
+priv fn update_chat_preview(mut chats: Vec<ChatSummary>, chat_id: str, ts_ns: u64, preview: str) {
+    for chat in mut chats {
+        if chat.id == chat_id {
+            chat.last_message_ns = ts_ns
+            chat.last_preview = preview.clone()
+            return
+        }
+    }
+}
+
+priv fn find_str_index(items: [str], target: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i] == target { return .Some(i) }
+    }
+    .None
+}

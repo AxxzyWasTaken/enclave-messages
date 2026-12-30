@@ -1,0 +1,1040 @@
+namespace enclave_ui
+
+// 7-Mode Inbox Screening, 3x3 Pinned Conversations Grid + Drag-to-Pin Drop Target,
+// Sidebar Row Formatting & Swipe Actions, Unified Search, New-Chat Token Bar, and
+// 7-Tab Redesigned Conversation Details Inspector with Contact Key Verification.
+
+/// Maximum pinned conversations in the macOS 27.2 3x3 pinned grid.
+pub const MAX_PINNED_CONVERSATIONS: u64 = 9
+
+/// Retention window for Recently Deleted conversations before permanent purge (30 days).
+pub const RECENTLY_DELETED_RETENTION_SECS: u64 = 30 * 86_400
+
+/// Conversation list row geometry constants (logical points).
+pub const SIDEBAR_ROW_HEIGHT_PT: f64 = 64.0
+pub const SIDEBAR_UNREAD_GUTTER_PT: f64 = 14.0
+pub const SIDEBAR_AVATAR_SIZE_PT: f64 = 44.0
+
+/// Per-filter counts across all 7 macOS 27.2 inbox screening buckets.
+@derive(Copy, Eq, Show)
+pub struct FilterCounts {
+    pub all: u64
+    pub known_senders: u64
+    pub unknown_senders: u64
+    pub unread: u64
+    pub drafts: u64
+    pub spam: u64
+    pub recently_deleted: u64
+}
+
+/// Geometry metrics for the 3-column macOS 27.2 Pinned Conversations grid (up to 9 pins)
+/// plus the `"Drag here to pin"` drop-target banner.
+pub struct PinnedGridLayout {
+    pub item_count: u64
+    pub columns: u64
+    pub rows: u64
+    pub cell_width: f64
+    pub cell_height: f64
+    pub avatar_size: f64
+    pub col_gap: f64
+    pub row_gap: f64
+    pub drop_zone_rect: Rect
+    pub drop_zone_visible: bool
+    pub total_height: f64
+}
+
+/// View model for a single rendered 64 pt conversation list row.
+pub struct SidebarRowModel {
+    pub chat_id: str
+    pub title: str
+    pub preview_line: str
+    pub has_draft_prefix: bool
+    pub is_selected: bool
+    pub show_top_divider: bool
+    pub show_bottom_divider: bool
+    pub unread_count: u64
+    pub is_muted: bool
+    pub is_unknown_sender: bool
+    pub days_until_purge: Option<u64>
+    pub row_rect: Rect
+    pub avatar_x: f64
+    pub text_x: f64
+    pub separator_inset_x: f64
+}
+
+/// Horizontal trackpad row-swipe action triggered past threshold.
+@derive(Copy, Eq, Show)
+pub enum RowSwipeAction {
+    None
+    ToggleUnread
+    PinChat
+    ToggleMute
+    SoftDelete
+}
+
+/// Unified Search match category across Conversations, Messages, Photos, Links, Documents.
+@derive(Copy, Eq, Show)
+pub enum SearchResultKind {
+    Conversation
+    Message
+    Photo
+    Link
+    Document
+}
+
+/// Single search result entry with highlight span and target jump coordinates.
+@derive(Eq, Show)
+pub struct UnifiedSearchHit {
+    pub kind: SearchResultKind
+    pub chat_id: str
+    pub target_guid: Option<str>
+    pub title: str
+    pub snippet: str
+    pub match_start: u64
+    pub match_len: u64
+}
+
+/// Details gallery item with `Show in Conversation` jump target GUID.
+@derive(Eq, Show)
+pub struct DetailsGalleryItem {
+    pub message_guid: str
+    pub item_guid: str
+    pub title: str
+    pub subtitle: str
+    pub kind: AttachmentKind
+    pub selected: bool
+}
+
+/// Details link card item with `Show in Conversation` jump target GUID.
+@derive(Eq, Show)
+pub struct DetailsLinkItem {
+    pub message_guid: str
+    pub url: str
+    pub domain: str
+    pub title: str
+    pub has_hero_image: bool
+}
+
+/// Quick action button descriptor for Details -> Info header row.
+@derive(Copy, Eq, Show)
+pub enum DetailsQuickAction {
+    Audio
+    Video
+    Search
+    HideAlerts
+}
+
+/// Snapshot of the 7-tab Redesigned Details Inspector for the active conversation.
+pub struct DetailsInspectorView {
+    pub chat_id: str
+    pub display_title: str
+    pub active_tab: DetailsTab
+    pub is_group: bool
+    pub can_leave_group: bool
+    pub is_muted: bool
+    pub is_blocked: bool
+    pub effective_read_receipts: bool
+    pub read_receipts_override: Option<bool>
+    pub auto_translate: bool
+    pub shared_with_you: bool
+    pub background: ConversationBackground
+    pub encryption: EncryptionTier
+    pub key_verification: KeyVerificationState
+    pub key_verification_code: str
+    pub device_fingerprints: Vec<DeviceKeyFingerprint>
+    pub quick_actions: Vec<DetailsQuickAction>
+    pub gallery_items: Vec<DetailsGalleryItem>
+    pub link_items: Vec<DetailsLinkItem>
+    pub links_view_mode: LinksViewMode
+}
+
+/// Compute exact counts for all 7 macOS 27.2 inbox screening buckets.
+pub fn UiAppState.filter_counts(app: UiAppState, now_unix_s: u64) -> FilterCounts {
+    let all: u64 = 0
+    let known: u64 = 0
+    let unknown: u64 = 0
+    let unread: u64 = 0
+    let drafts: u64 = 0
+    let spam: u64 = 0
+    let deleted: u64 = 0
+
+    for chat in app.chats {
+        if chat.deleted_at_unix_s is .Some(del_at) {
+            if now_unix_s <= del_at || (now_unix_s - del_at) <= RECENTLY_DELETED_RETENTION_SECS {
+                deleted += 1
+            }
+            continue
+        }
+        if chat.is_spam {
+            spam += 1
+            continue
+        }
+        all += 1
+        if chat.is_known_sender {
+            known += 1
+        } else {
+            unknown += 1
+        }
+        if chat.unread_count > 0 {
+            unread += 1
+        }
+        if app.drafts.get_view(chat.id) is .Some(d) && !d.is_empty() {
+            drafts += 1
+        }
+    }
+
+    FilterCounts {
+        all
+        known_senders: known
+        unknown_senders: unknown
+        unread
+        drafts
+        spam
+        recently_deleted: deleted
+    }
+}
+
+/// Return conversation IDs matching `filter` (newest-first, deterministic tie-break by ID).
+pub fn UiAppState.filtered_chat_ids(
+    app: UiAppState,
+    filter: SidebarFilter,
+    now_unix_s: u64,
+) -> Vec<str> {
+    let indices: Vec<u64> = []
+    for i in 0..app.chats.len() {
+        let chat = app.chats[i]
+        let is_deleted = chat.deleted_at_unix_s is .Some(_)
+        let keep = match filter {
+            .All => !is_deleted && !chat.is_spam
+            .KnownSenders => !is_deleted && !chat.is_spam && chat.is_known_sender
+            .UnknownSenders => !is_deleted && !chat.is_spam && !chat.is_known_sender
+            .Unread => !is_deleted && !chat.is_spam && chat.unread_count > 0
+            .Drafts => {
+                if is_deleted || chat.is_spam {
+                    false
+                } else if app.drafts.get_view(chat.id) is .Some(d) {
+                    !d.is_empty()
+                } else {
+                    false
+                }
+            }
+            .Spam => !is_deleted && chat.is_spam
+            .RecentlyDeleted => {
+                if chat.deleted_at_unix_s is .Some(del_at) {
+                    now_unix_s <= del_at || (now_unix_s - del_at) <= RECENTLY_DELETED_RETENTION_SECS
+                } else {
+                    false
+                }
+            }
+        }
+        if keep {
+            indices.push(i)
+        }
+    }
+
+    for i in 1..indices.len() {
+        let key_idx = indices[i]
+        let j = i
+        while j > 0 {
+            let prev_idx = indices[j - 1]
+            let a = app.chats[key_idx]
+            let b = app.chats[prev_idx]
+            let before = a.last_message_ns > b.last_message_ns || (a.last_message_ns == b.last_message_ns && a.id < b.id)
+            if before {
+                indices[j] = prev_idx
+                j -= 1
+            } else {
+                break
+            }
+        }
+        indices[j] = key_idx
+    }
+
+    let out: Vec<str> = []
+    for idx in indices {
+        out.push(app.chats[idx].id.clone())
+    }
+    out
+}
+
+/// Mark an Unknown Sender conversation as Known (moves to Known Senders, clears spam).
+pub fn UiAppState.mark_sender_known(mut app: UiAppState, chat_id: str) fails { UiError } {
+    for chat in mut app.chats {
+        if chat.id == chat_id {
+            chat.is_known_sender = true
+            chat.is_spam = false
+            return
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Report a conversation as Spam / Junk and optionally block the sender.
+pub fn UiAppState.report_spam(mut app: UiAppState, chat_id: str, block_sender: bool) fails { UiError } {
+    let found = for chat in mut app.chats {
+        if chat.id == chat_id {
+            chat.is_spam = true
+            chat.is_known_sender = false
+            if block_sender { chat.is_blocked = true }
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        fail .ChatNotFound
+    }
+    let _ = app.unpin_chat(chat_id)
+}
+
+/// Toggle Hide Alerts (`is_muted`) on a conversation and return new state.
+pub fn UiAppState.toggle_mute(mut app: UiAppState, chat_id: str) -> bool fails { UiError } {
+    for chat in mut app.chats {
+        if chat.id == chat_id {
+            chat.is_muted = !chat.is_muted
+            return chat.is_muted
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Bidirectional Mark Read / Mark Unread toggle on a conversation; returns new unread state.
+pub fn UiAppState.toggle_unread(mut app: UiAppState, chat_id: str) -> bool fails { UiError } {
+    for chat in mut app.chats {
+        if chat.id == chat_id {
+            if chat.unread_count > 0 {
+                chat.unread_count = 0
+                return false
+            } else {
+                chat.unread_count = 1
+                return true
+            }
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Soft-delete a conversation into `Recently Deleted` (30-day recovery window).
+pub fn UiAppState.soft_delete_chat(
+    mut app: UiAppState,
+    chat_id: str,
+    now_unix_s: u64,
+) fails { UiError } {
+    let found = for chat in mut app.chats {
+        if chat.id == chat_id {
+            chat.deleted_at_unix_s = .Some(now_unix_s)
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        fail .ChatNotFound
+    }
+    let _ = app.unpin_chat(chat_id)
+}
+
+/// Restore a soft-deleted conversation if still inside the 30-day retention window.
+pub fn UiAppState.recover_deleted_chat(
+    mut app: UiAppState,
+    chat_id: str,
+    now_unix_s: u64,
+) fails { UiError } {
+    for chat in mut app.chats {
+        if chat.id == chat_id {
+            let .Some(del_at) = chat.deleted_at_unix_s else { return }
+            if now_unix_s > del_at && (now_unix_s - del_at) > RECENTLY_DELETED_RETENTION_SECS {
+                fail .RecentlyDeletedExpired
+            }
+            chat.deleted_at_unix_s = .None
+            return
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Permanently delete a conversation and all its messages (used from Recently Deleted).
+pub fn UiAppState.permanently_delete_chat(mut app: UiAppState, chat_id: str) fails { UiError } {
+    let target_idx: Option<u64> = .None
+    for i in 0..app.chats.len() {
+        if app.chats[i].id == chat_id {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = target_idx else { fail .ChatNotFound }
+    let _ = app.chats.remove(idx) catch { NotFound {} => fail .ChatNotFound }
+    let _ = app.unpin_chat(chat_id)
+    let _ = app.drafts.remove(chat_id)
+    if app.selected_chat_id is .Some(sel) && sel == chat_id {
+        app.selected_chat_id = .None
+    }
+    let prev_msgs = std.mem.take(mut app.messages)
+    let remaining: Vec<MessageItem> = []
+    for m in move prev_msgs {
+        if m.chat_id != chat_id {
+            remaining.push(move m)
+        }
+    }
+    app.messages = remaining
+}
+
+/// Remaining days (0..=30) before a soft-deleted conversation expires.
+pub fn recently_deleted_days_remaining(deleted_at_unix_s: u64, now_unix_s: u64) -> u64 {
+    if now_unix_s <= deleted_at_unix_s {
+        return 30
+    }
+    let elapsed = now_unix_s - deleted_at_unix_s
+    if elapsed >= RECENTLY_DELETED_RETENTION_SECS {
+        return 0
+    }
+    let rem_s = RECENTLY_DELETED_RETENTION_SECS - elapsed
+    (rem_s + 86_399) / 86_400
+}
+
+/// Pin a conversation (hard cap of 9 pinned tiles).
+pub fn UiAppState.pin_chat(mut app: UiAppState, chat_id: str) fails { UiError } {
+    if !has_chat_id(app.chats, chat_id) {
+        fail .ChatNotFound
+    }
+    if app.pinned_chat_ids.contains(chat_id) {
+        return
+    }
+    if app.pinned_chat_ids.len() >= MAX_PINNED_CONVERSATIONS {
+        fail .PinLimitReached
+    }
+    app.pinned_chat_ids.push(chat_id.clone())
+}
+
+/// Unpin a conversation if currently pinned.
+pub fn UiAppState.unpin_chat(mut app: UiAppState, chat_id: str) -> bool {
+    let idx_opt = find_str_idx(app.pinned_chat_ids, chat_id)
+    let .Some(idx) = idx_opt else { return false }
+    let _ = app.pinned_chat_ids.remove(idx) catch { NotFound {} => return false }
+    true
+}
+
+/// Reorder a pinned conversation from `from_idx` to `to_idx`.
+pub fn UiAppState.reorder_pin(mut app: UiAppState, from_idx: u64, to_idx: u64) fails { UiError } {
+    let n = app.pinned_chat_ids.len()
+    if from_idx >= n || to_idx >= n {
+        fail .InvalidPinIndex
+    }
+    if from_idx == to_idx {
+        return
+    }
+    let moved = app.pinned_chat_ids.remove(from_idx) catch { _ => fail .InvalidPinIndex }
+    let rebuilt: Vec<str> = []
+    for i in 0..app.pinned_chat_ids.len() {
+        if i == to_idx {
+            rebuilt.push(moved.clone())
+        }
+        rebuilt.push(app.pinned_chat_ids[i].clone())
+    }
+    if to_idx >= app.pinned_chat_ids.len() {
+        rebuilt.push(moved)
+    }
+    app.pinned_chat_ids = rebuilt
+}
+
+/// Compute 3x3 pinned grid geometry + `"Drag here to pin"` drop-target rectangle.
+pub fn compute_pinned_grid_layout(
+    pinned_count: u64,
+    origin_x: f64,
+    origin_y: f64,
+    avail_width: f64,
+    dragging_unpinned_row: bool,
+) -> PinnedGridLayout {
+    let item_count = if pinned_count > MAX_PINNED_CONVERSATIONS { MAX_PINNED_CONVERSATIONS } else { pinned_count }
+    let columns: u64 = 3
+    let col_gap = 10.0
+    let row_gap = 14.0
+    let width = max_f64(avail_width, 120.0)
+    let cell_width = max_f64((width - col_gap * 2.0) / 3.0, 48.0)
+    let avatar_size = clamp_f64(cell_width - 8.0, 44.0, 60.0)
+    let cell_height = avatar_size + 28.0
+    let rows = if item_count == 0 { 0 } else { (item_count + columns - 1) / columns }
+    let grid_h = if rows == 0 {
+        0.0
+    } else {
+        rows.to_f64() * cell_height + (rows - 1).to_f64() * row_gap
+    }
+
+    let drop_zone_visible = dragging_unpinned_row && item_count < MAX_PINNED_CONVERSATIONS
+    let drop_zone_h = if drop_zone_visible { 42.0 } else { 0.0 }
+    let drop_y = if rows > 0 { origin_y + grid_h + 8.0 } else { origin_y }
+    let drop_zone_rect = if drop_zone_visible {
+        Rect { x: origin_x, y: drop_y, w: width, h: drop_zone_h }
+    } else {
+        Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    let extra_gap = if drop_zone_visible && rows > 0 { 8.0 } else { 0.0 }
+
+    PinnedGridLayout {
+        item_count
+        columns
+        rows
+        cell_width
+        cell_height
+        avatar_size
+        col_gap
+        row_gap
+        drop_zone_rect
+        drop_zone_visible
+        total_height: grid_h + extra_gap + drop_zone_h
+    }
+}
+
+/// Compute the rectangle of pinned tile `index` relative to `(origin_x, origin_y)`.
+pub fn PinnedGridLayout.tile_rect(g: PinnedGridLayout, origin_x: f64, origin_y: f64, index: u64) -> Rect {
+    let cols = if g.columns > 0 { g.columns } else { 1 }
+    let col = index % cols
+    let row = index / cols
+    let x = origin_x + col.to_f64() * (g.cell_width + g.col_gap)
+    let y = origin_y + row.to_f64() * (g.cell_height + g.row_gap)
+    Rect { x, y, w: g.cell_width, h: g.cell_height }
+}
+
+/// Hit test the `"Drag here to pin"` drop target zone.
+pub fn PinnedGridLayout.hit_test_drop_zone(g: PinnedGridLayout, px: f64, py: f64) -> bool {
+    g.drop_zone_visible && g.drop_zone_rect.contains_point(px, py)
+}
+
+/// Complete dragging an unpinned conversation row onto the `"Drag here to pin"` drop target.
+pub fn UiAppState.complete_drag_to_pin(
+    mut app: UiAppState,
+    grid: PinnedGridLayout,
+    drop_x: f64,
+    drop_y: f64,
+) -> bool fails { UiError } {
+    let .Some(cid) = app.dragging_unpinned_chat_id.clone() else { return false }
+    app.dragging_unpinned_chat_id = .None
+    if !grid.hit_test_drop_zone(drop_x, drop_y) {
+        return false
+    }
+    app.pin_chat(cid)?
+    true
+}
+
+/// Evaluate horizontal trackpad row-swipe gesture offset into a concrete action.
+pub fn classify_row_swipe(offset_px: f64) -> RowSwipeAction {
+    if offset_px >= 110.0 {
+        .PinChat
+    } else if offset_px >= 54.0 {
+        .ToggleUnread
+    } else if offset_px <= -110.0 {
+        .SoftDelete
+    } else if offset_px <= -54.0 {
+        .ToggleMute
+    } else {
+        .None
+    }
+}
+
+/// Build formatted 64 pt sidebar conversation rows with Draft/Audio previews and clean divider suppression.
+pub fn build_sidebar_rows(
+    app: UiAppState,
+    list_x: f64,
+    list_y: f64,
+    list_w: f64,
+    now_unix_s: u64,
+) -> Vec<SidebarRowModel> {
+    let ids = app.filtered_chat_ids(app.active_filter, now_unix_s)
+    let selected_pos: Option<u64> = .None
+    if app.selected_chat_id is .Some(sel) {
+        for i in 0..ids.len() {
+            if ids[i] == sel {
+                selected_pos = .Some(i)
+                break
+            }
+        }
+    }
+
+    let rows: Vec<SidebarRowModel> = []
+    let avatar_x = list_x + SIDEBAR_UNREAD_GUTTER_PT
+    let text_x = avatar_x + SIDEBAR_AVATAR_SIZE_PT + 10.0
+
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let chat_opt = find_chat_view(app.chats, cid)
+        let .Some(chat) = chat_opt else { continue }
+        let is_selected = selected_pos is .Some(sp) && sp == i
+        let prev_selected = selected_pos is .Some(sp) && i > 0 && sp == i - 1
+        let next_selected = selected_pos is .Some(sp) && sp == i + 1
+
+        let has_draft = false
+        let preview = chat.last_preview.clone()
+        if app.drafts.get_view(cid) is .Some(d) && !d.is_empty() {
+            has_draft = true
+            preview = "Draft: ${d.text.trim()}"
+        } else if chat.last_message_is_audio {
+            if !preview.is_empty() {
+                preview = if preview == "Audio Message" { preview } else { "Audio Message: $preview" }
+            } else {
+                preview = "Audio Message"
+            }
+        }
+
+        let days_rem: Option<u64> = if chat.deleted_at_unix_s is .Some(del_at) {
+            .Some(recently_deleted_days_remaining(del_at, now_unix_s))
+        } else {
+            .None
+        }
+
+        let y = list_y + i.to_f64() * SIDEBAR_ROW_HEIGHT_PT
+        rows.push(SidebarRowModel {
+            chat_id: chat.id.clone()
+            title: app.chat_title(chat)
+            preview_line: preview
+            has_draft_prefix: has_draft
+            is_selected
+            show_top_divider: i > 0 && !is_selected && !prev_selected
+            show_bottom_divider: !is_selected && !next_selected && i + 1 < ids.len()
+            unread_count: chat.unread_count
+            is_muted: chat.is_muted
+            is_unknown_sender: !chat.is_known_sender
+            days_until_purge: days_rem
+            row_rect: Rect { x: list_x, y, w: list_w, h: SIDEBAR_ROW_HEIGHT_PT }
+            avatar_x
+            text_x
+            separator_inset_x: text_x
+        })
+    }
+
+    rows
+}
+
+/// Unified Search across Conversations, Messages, Photos, Links, and Documents.
+pub fn search_unified(app: UiAppState, query: str) -> Vec<UnifiedSearchHit> {
+    let q = query.trim()
+    let hits: Vec<UnifiedSearchHit> = []
+    if q.is_empty() {
+        return hits
+    }
+
+    for chat in app.chats {
+        if chat.deleted_at_unix_s is .Some(_) { continue }
+        if ascii_find_ignore_case(chat.display_title, q) is .Some(pos) {
+            hits.push(UnifiedSearchHit {
+                kind: .Conversation
+                chat_id: chat.id.clone()
+                target_guid: .None
+                title: chat.display_title.clone()
+                snippet: chat.last_preview.clone()
+                match_start: pos
+                match_len: q.len()
+            })
+        }
+    }
+
+    for msg in app.messages {
+        if !(msg.unsend_state is .Active) { continue }
+        if msg.text is .Some(txt) {
+            if ascii_find_ignore_case(txt, q) is .Some(pos) {
+                hits.push(UnifiedSearchHit {
+                    kind: .Message
+                    chat_id: msg.chat_id.clone()
+                    target_guid: .Some(msg.guid.clone())
+                    title: msg.sender.clone()
+                    snippet: txt.clone()
+                    match_start: pos
+                    match_len: q.len()
+                })
+            }
+        }
+        if msg.link_preview is .Some(lp) {
+            let match_title = ascii_find_ignore_case(lp.title, q)
+            let match_dom = ascii_find_ignore_case(lp.domain, q)
+            if match_title is .Some(pos) {
+                hits.push(UnifiedSearchHit {
+                    kind: .Link
+                    chat_id: msg.chat_id.clone()
+                    target_guid: .Some(msg.guid.clone())
+                    title: lp.title.clone()
+                    snippet: lp.domain.clone()
+                    match_start: pos
+                    match_len: q.len()
+                })
+            } else if match_dom is .Some(pos) {
+                hits.push(UnifiedSearchHit {
+                    kind: .Link
+                    chat_id: msg.chat_id.clone()
+                    target_guid: .Some(msg.guid.clone())
+                    title: lp.title.clone()
+                    snippet: lp.domain.clone()
+                    match_start: pos
+                    match_len: q.len()
+                })
+            }
+        }
+        for att in msg.attachments {
+            if ascii_find_ignore_case(att.filename, q) is .Some(pos) {
+                let kind: SearchResultKind = match att.kind {
+                    .Photo | .Screenshot | .Video => .Photo
+                    .Document | .Collaboration => .Document
+                    _ => .Document
+                }
+                hits.push(UnifiedSearchHit {
+                    kind
+                    chat_id: msg.chat_id.clone()
+                    target_guid: .Some(msg.guid.clone())
+                    title: att.filename.clone()
+                    snippet: msg.sender.clone()
+                    match_start: pos
+                    match_len: q.len()
+                })
+            }
+        }
+    }
+
+    hits
+}
+
+/// Add a recipient token to the New Message `"To:"` bar.
+pub fn NewChatBar.add_token(
+    mut bar: NewChatBar,
+    handle: str,
+    display_name: str,
+    reachability: PeerReachability,
+) {
+    bar.tokens.push(RecipientToken {
+        handle: handle.clone()
+        display_name: display_name.clone()
+        reachability
+        selected: false
+    })
+    bar.query = ""
+}
+
+/// Backspace handling in `"To:"` bar: first press selects last token, second press removes it.
+pub fn NewChatBar.backspace_empty_query(mut bar: NewChatBar) -> bool {
+    if !bar.query.is_empty() || bar.tokens.is_empty() {
+        return false
+    }
+    let last_idx = bar.tokens.len() - 1
+    if bar.tokens[last_idx].selected {
+        bar.tokens.truncate(last_idx)
+        true
+    } else {
+        bar.tokens[last_idx].selected = true
+        false
+    }
+}
+
+/// Effective Send Read Receipts policy for `chat_id` (per-chat override wins over global).
+pub fn UiAppState.effective_read_receipts(app: UiAppState, chat_id: str) -> bool {
+    for chat in app.chats {
+        if chat.id == chat_id {
+            return chat.read_receipts_override ?? app.global_send_read_receipts
+        }
+    }
+    app.global_send_read_receipts
+}
+
+/// Set or clear per-chat `Send Read Receipts` override (`Details -> Info`).
+pub fn UiAppState.set_read_receipts_override(
+    mut app: UiAppState,
+    chat_id: str,
+    override_val: Option<bool>,
+) fails { UiError } {
+    for chat in mut app.chats {
+        if chat.id == chat_id {
+            chat.read_receipts_override = override_val
+            return
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Set per-chat Conversation Background preset (`Details -> Backgrounds`).
+pub fn UiAppState.set_conversation_background(
+    mut app: UiAppState,
+    chat_id: str,
+    bg: ConversationBackground,
+) fails { UiError } {
+    for chat in mut app.chats {
+        if chat.id == chat_id {
+            chat.background = bg
+            return
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Leave a group conversation (macOS 27.2 requires group size >= 4 participants).
+pub fn UiAppState.leave_group_conversation(mut app: UiAppState, chat_id: str) fails { UiError } {
+    let target_idx: Option<u64> = .None
+    for i in 0..app.chats.len() {
+        if app.chats[i].id == chat_id {
+            if !app.chats[i].is_group || app.chats[i].participants.len() < 4 {
+                fail .NotGroupLeaveEligible
+            }
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = target_idx else { fail .ChatNotFound }
+    let _ = app.chats.remove(idx) catch { NotFound {} => fail .ChatNotFound }
+    let _ = app.unpin_chat(chat_id)
+    if app.selected_chat_id is .Some(sel) && sel == chat_id {
+        app.selected_chat_id = .None
+    }
+}
+
+/// Compare a user-entered Contact Key Verification code against the conversation's KT code.
+pub fn UiAppState.verify_contact_key_code(
+    mut app: UiAppState,
+    chat_id: str,
+    entered_code: str,
+) fails { UiError } {
+    for chat in mut app.chats {
+        if chat.id == chat_id {
+            if chat.key_verification_code.is_empty() || !ascii_eq_ignore_case(chat.key_verification_code, entered_code.trim()) {
+                chat.key_verification = .Issue
+                for dev in mut chat.device_fingerprints {
+                    dev.verified = false
+                }
+                fail .VerificationCodeMismatch
+            }
+            chat.key_verification = .Verified
+            for dev in mut chat.device_fingerprints {
+                dev.verified = true
+            }
+            return
+        }
+    }
+    fail .ChatNotFound
+}
+
+/// Jump from a Details gallery item (`Show in Conversation`) back to its timeline message.
+pub fn UiAppState.show_in_conversation(
+    mut app: UiAppState,
+    chat_id: str,
+    message_guid: str,
+) fails { UiError } {
+    let found = for m in app.messages {
+        if m.chat_id == chat_id && m.guid == message_guid {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        fail .MessageNotFound
+    }
+    app.selected_chat_id = .Some(chat_id.clone())
+    app.selected_message_guid = .Some(message_guid.clone())
+    app.jumped_to_guid = .Some(message_guid.clone())
+    // On narrow viewports collapse the modal sheet so the jumped message is immediately visible.
+    if app.viewport_w < INSPECTOR_DOCK_BREAKPOINT_PT {
+        app.details_open = false
+    }
+}
+
+/// Build the complete 7-tab Redesigned Details Inspector view for `chat_id`.
+pub fn build_details_inspector(app: UiAppState, chat_id: str) -> DetailsInspectorView fails { UiError } {
+    let chat_opt = find_chat_view(app.chats, chat_id)
+    let .Some(chat) = chat_opt else { fail .ChatNotFound }
+
+    let gallery: Vec<DetailsGalleryItem> = []
+    let links: Vec<DetailsLinkItem> = []
+
+    for msg in app.messages {
+        if msg.chat_id != chat_id || !(msg.unsend_state is .Active) {
+            continue
+        }
+        if app.active_details_tab is .Links {
+            if msg.link_preview is .Some(lp) {
+                links.push(DetailsLinkItem {
+                    message_guid: msg.guid.clone()
+                    url: lp.url.clone()
+                    domain: lp.domain.clone()
+                    title: lp.title.clone()
+                    has_hero_image: lp.has_hero_image
+                })
+            }
+        }
+        if app.active_details_tab is .Audio {
+            if msg.audio is .Some(aud) {
+                let secs = aud.duration_ms / 1000
+                let transcript_sub = if aud.transcript is .Some(tr) { tr.clone() } else { "${secs}s voice message" }
+                gallery.push(DetailsGalleryItem {
+                    message_guid: msg.guid.clone()
+                    item_guid: "${msg.guid}-audio"
+                    title: "Audio Message (${secs}s · ${aud.speed.label()})"
+                    subtitle: transcript_sub
+                    kind: .Audio
+                    selected: false
+                })
+            }
+        }
+        if app.active_details_tab is .Polls {
+            if msg.poll is .Some(poll) {
+                let total_votes: u64 = 0
+                for opt in poll.options {
+                    total_votes += opt.voter_count
+                }
+                gallery.push(DetailsGalleryItem {
+                    message_guid: msg.guid.clone()
+                    item_guid: poll.poll_id.clone()
+                    title: poll.question.clone()
+                    subtitle: "${poll.options.len()} options · $total_votes votes"
+                    kind: .Document
+                    selected: false
+                })
+            }
+        }
+        for att in msg.attachments {
+            let keep = match app.active_details_tab {
+                .Photos => match app.details_photos_filter {
+                    .All => att.kind is .Photo | .Screenshot | .Video
+                    .Photos => att.kind is .Photo
+                    .Screenshots => att.kind is .Screenshot
+                    .Videos => att.kind is .Video
+                }
+                .Documents => match app.details_docs_filter {
+                    .All => att.kind is .Document | .Collaboration
+                    .Collaborations => att.kind is .Collaboration
+                    .Files => att.kind is .Document
+                }
+                .Audio => att.kind is .Audio
+                .Locations => att.kind is .Location
+                .Wallet => att.kind is .WalletPass
+                _ => false
+            }
+            if keep {
+                gallery.push(DetailsGalleryItem {
+                    message_guid: msg.guid.clone()
+                    item_guid: att.guid.clone()
+                    title: att.filename.clone()
+                    subtitle: "${att.size_bytes} B"
+                    kind: att.kind
+                    selected: app.details_selected_attachment_guids.contains(att.guid)
+                })
+            }
+        }
+    }
+
+    let fps: Vec<DeviceKeyFingerprint> = []
+    for dev in chat.device_fingerprints {
+        fps.push(dev.clone())
+    }
+
+    DetailsInspectorView {
+        chat_id: chat.id.clone()
+        display_title: chat.display_title.clone()
+        active_tab: app.active_details_tab
+        is_group: chat.is_group
+        can_leave_group: chat.is_group && chat.participants.len() >= 4
+        is_muted: chat.is_muted
+        is_blocked: chat.is_blocked
+        effective_read_receipts: chat.read_receipts_override ?? app.global_send_read_receipts
+        read_receipts_override: chat.read_receipts_override
+        auto_translate: chat.auto_translate
+        shared_with_you: chat.shared_with_you
+        background: chat.background
+        encryption: chat.encryption
+        key_verification: chat.key_verification
+        key_verification_code: chat.key_verification_code.clone()
+        device_fingerprints: fps
+        quick_actions: [.Audio, .Video, .Search, .HideAlerts]
+        gallery_items: gallery
+        link_items: links
+        links_view_mode: app.details_links_mode
+    }
+}
+
+priv fn has_chat_id(chats: [ChatSummary], chat_id: str) -> bool {
+    for c in chats {
+        if c.id == chat_id { return true }
+    }
+    false
+}
+
+priv fn find_chat_view(chats: [ChatSummary], chat_id: str) -> Option<view ChatSummary> {
+    for i in 0..chats.len() {
+        if chats[i].id == chat_id {
+            return .Some(chats[i])
+        }
+    }
+    .None
+}
+
+priv fn find_str_idx(items: [str], target: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+/// Action shown in the secondary-click context menu for a timeline message bubble.
+@derive(Copy, Eq, Show)
+pub enum MessageContextMenuAction {
+    Reply
+    Tapback
+    Copy
+    Edit
+    UndoSend
+}
+
+/// Human-readable label for a message context menu item.
+pub fn MessageContextMenuAction.label(action: MessageContextMenuAction) -> str {
+    match action {
+        .Reply => "Reply"
+        .Tapback => "Tapback"
+        .Copy => "Copy"
+        .Edit => "Edit"
+        .UndoSend => "Undo Send"
+    }
+}
+
+/// Active right-click context menu anchored to a specific message bubble.
+@derive(Eq, Show)
+pub struct MessageContextMenu {
+    pub chat_id: str
+    pub guid: str
+    pub anchor_x: f64
+    pub anchor_y: f64
+    pub items: Vec<MessageContextMenuAction>
+}
+
+/// Return copyable text for a message bubble when present and active.
+pub fn message_copyable_text(msg: MessageItem) -> Option<str> {
+    if !(msg.unsend_state is .Active) {
+        return .None
+    }
+    if msg.text is .Some(t) && !t.trim().is_empty() {
+        return .Some(t.clone())
+    }
+    .None
+}
+
+/// Build the ordered context menu items for `msg` at `now_unix_s`:
+/// - Reply and Tapback for any active non-scheduled message
+/// - Copy whenever the message carries non-empty text
+/// - Edit only for own text messages within the 15-minute window and under the 5-edit limit
+/// - Undo Send only for own sent messages
+pub fn build_message_context_menu_items(
+    msg: MessageItem,
+    now_unix_s: u64,
+) -> Vec<MessageContextMenuAction> {
+    let items: Vec<MessageContextMenuAction> = []
+    if !(msg.unsend_state is .Active) || msg.send_later is .Some(_) {
+        return items
+    }
+    items.push(.Reply)
+    items.push(.Tapback)
+    let has_text = message_copyable_text(msg).is_some()
+    if has_text {
+        items.push(.Copy)
+    }
+    if msg.is_from_me {
+        let sent_s = msg.timestamp_ns / 1_000_000_000
+        let in_edit_window = now_unix_s <= sent_s || (now_unix_s - sent_s) <= EDIT_WINDOW_SECS
+        if has_text && in_edit_window && msg.edits.len() < MAX_EDITS_PER_MESSAGE {
+            items.push(.Edit)
+        }
+        items.push(.UndoSend)
+    }
+    items
+}

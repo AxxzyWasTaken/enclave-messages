@@ -1,0 +1,12 @@
+build/
+build-aarch64/
+target/
+*.db
+*.db-wal
+*.db-shm
+*.png
+*.log
+*.o
+*.a
+*.so
+*.dylib

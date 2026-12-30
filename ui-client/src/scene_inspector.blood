@@ -1,0 +1,363 @@
+namespace enclave_ui
+
+// Details pane: identity, tab strip, and the content of the active tab.
+
+const INSPECTOR_BODY_TOP_PT: f64 = 232.0
+
+priv fn inspector_close_btn_rect(rect: Rect) -> Rect {
+    Rect { x: rect.max_x() - 14.0 - 28.0, y: rect.y + 14.0, w: 28.0, h: 28.0 }
+}
+
+/// Icon tab `idx` of 8 in the strip under the name.
+priv fn inspector_tab_pill_rect(rect: Rect, idx: u64) -> Rect {
+    let cell_w = max_f64(rect.w - 28.0, 160.0) / 8.0
+    Rect { x: rect.x + 14.0 + idx.to_f64() * cell_w, y: rect.y + 184.0, w: cell_w, h: 34.0 }
+}
+
+priv fn inspector_bg_pill_rect(rect: Rect, idx: u64) -> Rect {
+    let gap = 10.0
+    let cell_w = (max_f64(rect.w - 32.0, 120.0) - gap) / 2.0
+    Rect {
+        x: rect.x + 16.0 + (idx % 2).to_f64() * (cell_w + gap)
+        y: rect.y + INSPECTOR_BODY_TOP_PT + 30.0 + (idx / 2).to_f64() * 74.0
+        w: cell_w
+        h: 64.0
+    }
+}
+
+priv fn inspector_tab_icon(tab: DetailsTab) -> u16 {
+    match tab {
+        .Info => ICON_INFO
+        .Photos => ICON_PHOTO
+        .Links => ICON_LINK
+        .Documents => ICON_DOCUMENT
+        .Audio => ICON_MICROPHONE
+        .Polls => ICON_POLL_BARS
+        .Backgrounds => ICON_BACKDROP
+        .Wallet => ICON_WALLET
+        _ => ICON_MAP_PIN
+    }
+}
+
+priv fn emit_inspector_details(mut cmds: Vec<DrawCmd>, app: UiAppState, rect: Rect, tokens: ThemeTokens) {
+    push_text(
+        mut cmds,
+        rect.x + 18.0,
+        rect.y + 18.0,
+        rect.w - 80.0,
+        TextSpec { pt: 15.0, weight: .Semibold, color: tokens.incoming_text_primary },
+        "Details",
+    )
+    let close = inspector_close_btn_rect(rect)
+    push_panel(mut cmds, "inspector_close_btn", close, 14.0, PanelPaint { fill: control_fill(tokens, false) }, 5)
+    push_icon(mut cmds, rect_center_x(close), rect_center_y(close), 13.0, ICON_CLOSE, control_glyph(tokens, false))
+
+    let .Some(cid) = app.selected_chat_id.clone() else { return }
+    let .Some(chat) = find_chat_view(app.chats, cid) else { return }
+    let av = 76.0
+    push_chat_avatar(mut cmds, app, chat, Rect { x: rect_center_x(rect) - av * 0.5, y: rect.y + 46.0, w: av, h: av })
+    let title = app.chat_title(chat)
+    push_text(
+        mut cmds,
+        rect.x + 20.0,
+        rect.y + 130.0,
+        rect.w - 40.0,
+        TextSpec { pt: 17.0, weight: .Semibold, align: .Center, color: tokens.incoming_text_primary },
+        title,
+    )
+    let sub = if chat.is_group {
+        "${chat.participants.len()} people"
+    } else if !chat.participants.is_empty() {
+        pretty_handle(chat.participants[0])
+    } else {
+        pretty_handle(chat.id)
+    }
+    if sub != title {
+        push_text(
+            mut cmds,
+            rect.x + 20.0,
+            rect.y + 153.0,
+            rect.w - 40.0,
+            TextSpec { pt: 12.5, align: .Center, color: tokens.incoming_text_secondary },
+            sub,
+        )
+    }
+
+    let t0 = inspector_tab_pill_rect(rect, 0)
+    let strip = Rect { x: t0.x, y: t0.y, w: t0.w * 8.0, h: t0.h }
+    let strip_r = if tokens.style is .TahoeGlass { 17.0 } else { 6.0 }
+    push_panel(mut cmds, "inspector_tabs", strip, strip_r, PanelPaint { fill: control_fill(tokens, false) }, 5)
+    for ti in 0..8 {
+        let tab = inspector_tab_by_index(ti)
+        let r = inspector_tab_pill_rect(rect, ti)
+        let on = app.active_details_tab == tab
+        if on {
+            push_panel(
+                mut cmds,
+                "inspector_tab_pill",
+                Rect { x: r.x + 2.0, y: r.y + 2.0, w: r.w - 4.0, h: r.h - 4.0 },
+                max_f64(strip_r - 2.0, 2.0),
+                PanelPaint { fill: tokens.imessage_blue_solid },
+                5,
+            )
+        }
+        push_icon(mut cmds, rect_center_x(r), rect_center_y(r), 18.0, inspector_tab_icon(tab), control_glyph(tokens, on))
+    }
+
+    let body = Rect {
+        x: rect.x
+        y: rect.y + INSPECTOR_BODY_TOP_PT - 4.0
+        w: rect.w
+        h: max_f64(rect.h - INSPECTOR_BODY_TOP_PT - 6.0, 10.0)
+    }
+    cmds.push(.PushClip { rect: body, feather_top: 0.0, feather_bottom: if tokens.style is .TahoeGlass { 18.0 } else { 0.0 } })
+    let y = rect.y + INSPECTOR_BODY_TOP_PT
+    if app.active_details_tab is .Info {
+        emit_inspector_info(mut cmds, app, chat, rect, y, tokens)
+    } else if app.active_details_tab is .Backgrounds {
+        emit_section_title(mut cmds, rect, y, "Backgrounds", tokens)
+        for bi in 0..8 {
+            emit_background_swatch(mut cmds, inspector_bg_preset_by_index(bi), chat.background, inspector_bg_pill_rect(rect, bi), tokens)
+        }
+    } else {
+        emit_section_title(mut cmds, rect, y, app.active_details_tab.label(), tokens)
+        emit_inspector_items(mut cmds, app, cid, rect, y + 28.0, tokens)
+    }
+    cmds.push(.PopClip)
+}
+
+priv fn emit_section_title(mut cmds: Vec<DrawCmd>, rect: Rect, y: f64, label: str, tokens: ThemeTokens) {
+    push_text(
+        mut cmds,
+        rect.x + 18.0,
+        y + 4.0,
+        rect.w - 36.0,
+        TextSpec { pt: 12.5, weight: .Semibold, color: tokens.incoming_text_secondary },
+        label,
+    )
+}
+
+priv fn emit_card(mut cmds: Vec<DrawCmd>, role: str, r: Rect, tokens: ThemeTokens) {
+    push_panel(
+        mut cmds,
+        role,
+        r,
+        if tokens.style is .TahoeGlass { 14.0 } else { 6.0 },
+        PanelPaint { fill: tokens.card_fill, stroke: tokens.card_stroke, stroke_w: 0.75 },
+        5,
+    )
+}
+
+priv fn emit_background_swatch(
+    mut cmds: Vec<DrawCmd>,
+    bg: ConversationBackground,
+    current: ConversationBackground,
+    r: Rect,
+    tokens: ThemeTokens,
+) {
+    let g = background_gradient(bg, tokens.dark, .TahoeGlass)
+    let on = bg == current
+    push_panel(
+        mut cmds,
+        "inspector_bg_pill",
+        r,
+        if tokens.style is .TahoeGlass { 14.0 } else { 6.0 },
+        PanelPaint {
+            fill: g.top.lerp(g.bottom, 0.5)
+            stroke: if on { tokens.imessage_blue_solid } else { tokens.card_stroke }
+            stroke_w: if on { 2.0 } else { 0.75 }
+        },
+        5,
+    )
+    push_text(
+        mut cmds,
+        r.x + 12.0,
+        r.max_y() - 24.0,
+        r.w - 24.0,
+        TextSpec { pt: 12.5, weight: if on { .Semibold } else { .Medium }, color: tokens.incoming_text_primary },
+        bg.label(),
+    )
+}
+
+/// `label ........ value` line inside a card.
+priv fn emit_info_row(mut cmds: Vec<DrawCmd>, r: Rect, y: f64, label: str, value: str, value_color: Color, tokens: ThemeTokens) {
+    push_text(
+        mut cmds,
+        r.x + 14.0,
+        y,
+        r.w * 0.5,
+        TextSpec { pt: 13.0, color: tokens.incoming_text_primary },
+        label,
+    )
+    push_text(
+        mut cmds,
+        r.x + r.w * 0.45,
+        y,
+        r.w * 0.55 - 14.0,
+        TextSpec { pt: 13.0, align: .End, color: value_color },
+        value,
+    )
+}
+
+priv fn inspector_prefs_card_rect(chat: ChatSummary, rect: Rect) -> Rect {
+    let x = rect.x + 14.0
+    let w = rect.w - 28.0
+    let has_code = !chat.key_verification_code.is_empty()
+        && (chat.key_verification is .Verified || chat.key_verification is .NotVerified)
+    let sec_h = if has_code { 92.0 } else { 66.0 }
+    Rect { x, y: rect.y + INSPECTOR_BODY_TOP_PT + sec_h + 12.0, w, h: 88.0 }
+}
+
+/// Interactive row rectangle for toggling per-chat Read Receipts in Details -> Info.
+pub fn inspector_read_receipts_row_rect(app: UiAppState, rect: Rect) -> Option<Rect> {
+    if !(app.active_details_tab is .Info) {
+        return .None
+    }
+    let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+    let .Some(chat) = find_chat_view(app.chats, cid) else { return .None }
+    let prefs = inspector_prefs_card_rect(chat, rect)
+    .Some(Rect { x: prefs.x + 4.0, y: prefs.y + 30.0, w: prefs.w - 8.0, h: 26.0 })
+}
+
+priv fn emit_inspector_info(mut cmds: Vec<DrawCmd>, app: UiAppState, chat: ChatSummary, rect: Rect, y0: f64, tokens: ThemeTokens) {
+    let x = rect.x + 14.0
+    let w = rect.w - 28.0
+    let y = y0
+    let status_color = match chat.key_verification {
+        .Verified => tokens.pq3_verified_fg
+        .Issue => tokens.destructive_red
+        _ => tokens.incoming_text_secondary
+    }
+    let has_code = !chat.key_verification_code.is_empty()
+        && (chat.key_verification is .Verified || chat.key_verification is .NotVerified)
+    let sec = Rect { x, y, w, h: if has_code { 92.0 } else { 66.0 } }
+    emit_card(mut cmds, "inspector_security_card", sec, tokens)
+    let pq3 = chat.encryption is .Pq3Tetra
+    push_icon(
+        mut cmds,
+        sec.x + 22.0,
+        sec.y + 20.0,
+        17.0,
+        if pq3 { ICON_SHIELD } else { ICON_LOCK },
+        if pq3 { tokens.pq3_verified_fg } else { tokens.incoming_text_secondary },
+    )
+    push_text(
+        mut cmds,
+        sec.x + 38.0,
+        sec.y + 11.0,
+        sec.w - 50.0,
+        TextSpec { pt: 13.5, weight: .Semibold, color: tokens.incoming_text_primary },
+        if chat.encryption is .Unknown { chat.service.label() } else { "${chat.service.label()} · ${chat.encryption.label()}" },
+    )
+    emit_info_row(mut cmds, sec, sec.y + 38.0, "Key Verification", chat.key_verification.label(), status_color, tokens)
+    if has_code {
+        emit_info_row(mut cmds, sec, sec.y + 62.0, "Code", chat.key_verification_code, status_color, tokens)
+    }
+    y = sec.max_y() + 12.0
+
+    let rr = chat.read_receipts_override ?? app.global_send_read_receipts
+    let prefs = inspector_prefs_card_rect(chat, rect)
+    emit_card(mut cmds, "inspector_prefs_card", prefs, tokens)
+    let dim = tokens.incoming_text_secondary
+    emit_info_row(mut cmds, prefs, prefs.y + 11.0, "Alerts", if chat.is_muted { "Hidden" } else { "On" }, dim, tokens)
+    emit_info_row(
+        mut cmds,
+        prefs,
+        prefs.y + 35.0,
+        "Read Receipts",
+        if rr { "On" } else { "Off" },
+        if rr { tokens.imessage_blue_solid } else { dim },
+        tokens,
+    )
+    emit_info_row(mut cmds, prefs, prefs.y + 59.0, "Background", chat.background.label(), dim, tokens)
+    y = prefs.max_y() + 10.0
+
+    let people = "People (${chat.participants.len()})"
+    emit_section_title(mut cmds, rect, y, people, tokens)
+    y += 28.0
+    for p in chat.participants {
+        if y > rect.max_y() {
+            break
+        }
+        let name = app.display_name_for(p)
+        push_person_avatar(mut cmds, p, name, app.avatar_for(p), Rect { x: x + 4.0, y, w: 30.0, h: 30.0 })
+        let handle = pretty_handle(p)
+        let same = handle == name
+        push_text(
+            mut cmds,
+            x + 44.0,
+            if same { y + 6.0 } else { y - 1.0 },
+            w - 54.0,
+            TextSpec { pt: 13.0, weight: .Medium, color: tokens.incoming_text_primary },
+            name,
+        )
+        if !same {
+            push_text(mut cmds, x + 44.0, y + 16.0, w - 54.0, TextSpec { pt: 11.5, color: dim }, handle)
+        }
+        y += 40.0
+    }
+    if chat.device_fingerprints.is_empty() {
+        return
+    }
+    y += 4.0
+    emit_section_title(mut cmds, rect, y, "Devices", tokens)
+    y += 28.0
+    for dev in chat.device_fingerprints {
+        if y > rect.max_y() {
+            break
+        }
+        push_icon(
+            mut cmds,
+            x + 19.0,
+            y + 15.0,
+            18.0,
+            if dev.verified { ICON_CHECK } else { ICON_LOCK },
+            if dev.verified { tokens.pq3_verified_fg } else { dim },
+        )
+        push_text(
+            mut cmds,
+            x + 44.0,
+            y - 1.0,
+            w - 54.0,
+            TextSpec { pt: 13.0, weight: .Medium, color: tokens.incoming_text_primary },
+            "${dev.device_label} · ${dev.protocol_tag}",
+        )
+        push_text(mut cmds, x + 44.0, y + 16.0, w - 54.0, TextSpec { pt: 11.5, color: dim }, dev.fingerprint_prefix)
+        y += 40.0
+    }
+}
+
+priv fn emit_inspector_items(mut cmds: Vec<DrawCmd>, app: UiAppState, cid: str, rect: Rect, y0: f64, tokens: ThemeTokens) {
+    let .Ok(dv) = (try build_details_inspector(app, cid)) else { return }
+    let tab_icon = inspector_tab_icon(app.active_details_tab)
+    if dv.link_items.is_empty() && dv.gallery_items.is_empty() {
+        push_icon(mut cmds, rect_center_x(rect), y0 + 56.0, 34.0, tab_icon, tokens.text_tertiary)
+        push_text(
+            mut cmds,
+            rect.x + 20.0,
+            y0 + 82.0,
+            rect.w - 40.0,
+            TextSpec { pt: 13.0, align: .Center, color: tokens.incoming_text_secondary },
+            "No ${app.active_details_tab.label()} in this conversation",
+        )
+        return
+    }
+    let y = y0
+    let x = rect.x + 14.0
+    let w = rect.w - 28.0
+    for li in dv.link_items {
+        if y > rect.max_y() {
+            return
+        }
+        emit_info_card(mut cmds, "inspector_item_card", Rect { x, y, w, h: 56.0 }, ICON_LINK, li.title, li.domain, tokens)
+        y += 64.0
+    }
+    for gi in dv.gallery_items {
+        if y > rect.max_y() {
+            return
+        }
+        let icon = if app.active_details_tab is .Polls { ICON_POLL_BARS } else { attachment_icon(gi.kind) }
+        emit_info_card(mut cmds, "inspector_item_card", Rect { x, y, w, h: 56.0 }, icon, gi.title, gi.subtitle, tokens)
+        y += 64.0
+    }
+}

@@ -1,0 +1,752 @@
+namespace enclave_blood
+
+/// Visual chrome family matching macOS 27 Tahoe Liquid Glass or Native Flat Linux desktops.
+@derive(Copy, Eq, Show)
+pub enum VisualStyle {
+    TahoeGlass
+    NativeFlat
+}
+
+/// Rendering quality tier controlling Liquid Glass optical refraction and blur cost.
+@derive(Copy, Eq, Show)
+pub enum QualityPreset {
+    Ultra
+    Balanced
+    ReducedTransparency
+}
+
+/// Outgoing / incoming message bubble fill family.
+@derive(Copy, Eq, Show)
+pub enum BubbleStyle {
+    IMessage
+    Sms
+    Rcs
+    Incoming
+}
+
+/// Straight-alpha RGBA color in normalized `[0.0, 1.0]` floating-point channels.
+@derive(Copy)
+pub struct Color {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+/// Construct an opaque color from a 24-bit `0xRRGGBB` hex integer.
+pub fn Color.hex(rgb: u32) -> Color {
+    let r = ((rgb >> 16) & 0xFF).to_f64() / 255.0
+    let g = ((rgb >> 8) & 0xFF).to_f64() / 255.0
+    let b = (rgb & 0xFF).to_f64() / 255.0
+    Color { r, g, b, a: 1.0 }
+}
+
+/// Construct a color with explicit normalized RGBA channels.
+pub fn Color.rgba(r: f64, g: f64, b: f64, a: f64) -> Color {
+    Color {
+        r: clamp_unit(r)
+        g: clamp_unit(g)
+        b: clamp_unit(b)
+        a: clamp_unit(a)
+    }
+}
+
+/// Return a copy of `c` with its alpha channel replaced by `alpha` clamped to `[0.0, 1.0]`.
+pub fn Color.with_alpha(c: Color, alpha: f64) -> Color {
+    Color { a: clamp_unit(alpha), ..c }
+}
+
+/// Linearly interpolate between `a` (`t = 0.0`) and `b` (`t = 1.0`).
+pub fn Color.lerp(a: Color, b: Color, t: f64) -> Color {
+    let u = clamp_unit(t)
+    Color {
+        r: a.r + (b.r - a.r) * u
+        g: a.g + (b.g - a.g) * u
+        b: a.b + (b.b - a.b) * u
+        a: a.a + (b.a - a.a) * u
+    }
+}
+
+/// Pack `c` into a `0xRRGGBBAA` 32-bit unsigned integer for deterministic tests & GPU uploads.
+pub fn Color.to_rgba8(c: Color) -> u32 {
+    let r = (clamp_unit(c.r) * 255.0 + 0.5).to_u64().to_u32() & 0xFF
+    let g = (clamp_unit(c.g) * 255.0 + 0.5).to_u64().to_u32() & 0xFF
+    let b = (clamp_unit(c.b) * 255.0 + 0.5).to_u64().to_u32() & 0xFF
+    let a = (clamp_unit(c.a) * 255.0 + 0.5).to_u64().to_u32() & 0xFF
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+/// Vertical linear gradient stop pair `(top, bottom)`.
+@derive(Copy)
+pub struct GradientPair {
+    pub top: Color
+    pub bottom: Color
+}
+
+/// Viewport-anchored vertical linear gradient shared across outgoing bubbles.
+pub struct ViewportGradient {
+    pub top: Color
+    pub bottom: Color
+    pub viewport_min_y: f64
+    pub viewport_height: f64
+}
+
+/// Sample a viewport-anchored gradient at vertical coordinate `y`.
+pub fn ViewportGradient.sample_y(g: ViewportGradient, y: f64) -> Color {
+    let denom = if g.viewport_height > 1.0 { g.viewport_height } else { 1.0 }
+    let t = clamp_unit((y - g.viewport_min_y) / denom)
+    Color.lerp(g.top, g.bottom, t)
+}
+
+/// Compute top and bottom color stops for a bubble spanning `[min_y, max_y]`.
+pub fn ViewportGradient.bubble_stops(g: ViewportGradient, min_y: f64, max_y: f64) -> GradientPair {
+    GradientPair {
+        top: g.sample_y(min_y)
+        bottom: g.sample_y(max_y)
+    }
+}
+
+/// Optical material parameters for floating Liquid Glass or flat opaque surfaces.
+pub struct GlassMaterial {
+    pub blur_radius: f64
+    pub refraction: f64
+    pub dispersion: f64
+    pub saturation: f64
+    pub rim_strength: f64
+    pub shadow_opacity: f64
+    pub shadow_radius: f64
+    pub shadow_offset_y: f64
+    pub tint: Color
+}
+
+/// Surface material presets for every chrome role in the Messages window.
+pub struct GlassPresets {
+    pub sidebar: GlassMaterial
+    pub header_capsule: GlassMaterial
+    pub compose_capsule: GlassMaterial
+    pub tapback_bar: GlassMaterial
+    pub inspector_pane: GlassMaterial
+    pub modal_sheet: GlassMaterial
+}
+
+/// Complete macOS 27 Tahoe Glass or Native Flat color, typography, and geometry token table.
+pub struct ThemeTokens {
+    pub dark: bool
+    pub style: VisualStyle
+    // Backdrop & chrome glass tints
+    pub canvas_backdrop: Color
+    pub stage_ambient_top: Color
+    pub stage_ambient_bottom: Color
+    pub sidebar_tint: Color
+    pub header_tint: Color
+    pub compose_tint: Color
+    pub inspector_tint: Color
+    pub compose_well_fill: Color
+    pub compose_well_stroke: Color
+    // Message bubble fills & gradients
+    pub imessage_blue_solid: Color
+    pub imessage_grad_top: Color
+    pub imessage_grad_bottom: Color
+    pub sms_green_solid: Color
+    pub sms_green_grad_top: Color
+    pub sms_green_grad_bottom: Color
+    pub outgoing_text_primary: Color
+    pub outgoing_text_secondary: Color
+    pub incoming_bubble_fill: Color
+    pub incoming_bubble_hover: Color
+    pub incoming_bubble_stroke: Color
+    pub incoming_text_primary: Color
+    pub incoming_text_secondary: Color
+    pub text_tertiary: Color
+    // Semantic accents & chrome markers
+    pub unread_dot: Color
+    pub sidebar_row_selected: Color
+    pub sidebar_row_hover: Color
+    pub reply_thread_line: Color
+    pub tapback_mine_bg: Color
+    pub tapback_peer_bg: Color
+    pub tapback_heart_accent: Color
+    pub pq3_verified_bg: Color
+    pub pq3_verified_fg: Color
+    pub send_later_stroke: Color
+    pub send_later_fill: Color
+    pub status_warning: Color
+    pub destructive_red: Color
+    pub chrome_divider: Color
+    pub timestamp_pill_bg: Color
+    pub card_fill: Color
+    pub card_stroke: Color
+    // Geometry metrics (logical points)
+    pub bubble_radius_outer: f64
+    pub bubble_radius_inner: f64
+    pub bubble_has_tail: bool
+    pub panel_radius: f64
+    pub panel_inset: f64
+    pub stage_gap: f64
+    pub header_radius: f64
+    pub header_margin: f64
+    pub composer_radius: f64
+    pub composer_margin: f64
+    pub inspector_radius: f64
+    pub modal_radius: f64
+    pub card_radius: f64
+    pub row_radius: f64
+    pub pill_radius: f64
+    // Typography scale (logical points)
+    pub font_body_pt: f64
+    pub font_sidebar_title_pt: f64
+    pub font_sidebar_preview_pt: f64
+    pub font_header_title_pt: f64
+    pub font_caption_pt: f64
+    pub font_timestamp_pt: f64
+}
+
+/// Return the default macOS 27 Tahoe Glass tokens for `dark` polarity.
+pub fn theme_tokens(dark: bool, style: VisualStyle) -> ThemeTokens {
+    match style {
+        .TahoeGlass => tahoe_glass_tokens(dark)
+        .NativeFlat => native_flat_tokens(dark)
+    }
+}
+
+/// Resolve the active bubble fill style for a message based on direction and transport service.
+pub fn bubble_style_for(is_from_me: bool, service: ServiceKind) -> BubbleStyle {
+    if !is_from_me {
+        return .Incoming
+    }
+    match service {
+        .IMessage => .IMessage
+        .Sms => .Sms
+        .Rcs => .Rcs
+    }
+}
+
+/// Build the viewport-anchored vertical gradient for an outgoing bubble style.
+pub fn viewport_gradient_for(
+    tokens: ThemeTokens,
+    style: BubbleStyle,
+    viewport_min_y: f64,
+    viewport_height: f64,
+) -> ViewportGradient {
+    let pair = match style {
+        .IMessage => GradientPair { top: tokens.imessage_grad_top, bottom: tokens.imessage_grad_bottom }
+        .Sms | .Rcs => GradientPair { top: tokens.sms_green_grad_top, bottom: tokens.sms_green_grad_bottom }
+        .Incoming => GradientPair { top: tokens.incoming_bubble_fill, bottom: tokens.incoming_bubble_fill }
+    }
+    ViewportGradient {
+        top: pair.top
+        bottom: pair.bottom
+        viewport_min_y
+        viewport_height
+    }
+}
+
+/// Resolve the solid accent color for an outgoing message or composer send button.
+pub fn outgoing_accent_for(tokens: ThemeTokens, service: ServiceKind) -> Color {
+    if service.is_green_bubble() {
+        tokens.sms_green_solid
+    } else {
+        tokens.imessage_blue_solid
+    }
+}
+
+/// Compute optical material presets for every chrome surface.
+pub fn glass_presets_for(
+    dark: bool,
+    quality: QualityPreset,
+    frost_tint: f64,
+    style: VisualStyle,
+) -> GlassPresets {
+    let t = theme_tokens(dark, style)
+    if style is .NativeFlat {
+        let popup_tint = if dark { Color.hex(0x2A2E32) } else { Color.hex(0xFFFFFF) }
+        let modal_tint = if dark { Color.hex(0x232629) } else { Color.hex(0xEFF0F1) }
+        return GlassPresets {
+            sidebar: flat_material(t.sidebar_tint, 0.0, 0.0, 0.0)
+            header_capsule: flat_material(t.header_tint, 0.0, 0.0, 0.0)
+            compose_capsule: flat_material(t.compose_tint, 0.0, 0.0, 0.0)
+            tapback_bar: flat_material(popup_tint, if dark { 0.28 } else { 0.16 }, 12.0, 4.0)
+            inspector_pane: flat_material(t.inspector_tint, 0.0, 0.0, 0.0)
+            modal_sheet: flat_material(modal_tint, if dark { 0.36 } else { 0.20 }, 18.0, 6.0)
+        }
+    }
+
+    let clamped = clamp_unit(frost_tint)
+    let tint_scale = clamp_f64(0.60 + clamped * 1.15, 0.55, 1.75)
+
+    if quality is .ReducedTransparency {
+        let solid_side = if dark { Color.hex(0x1C1C1E).with_alpha(0.95) } else { Color.hex(0xF5F5F7).with_alpha(0.95) }
+        let solid_bar = if dark { Color.hex(0x222327).with_alpha(0.94) } else { Color.hex(0xF8F9FC).with_alpha(0.94) }
+        let solid_pop = if dark { Color.hex(0x2A2B30).with_alpha(0.96) } else { Color.hex(0xFFFFFF).with_alpha(0.96) }
+        let rim = if dark { 0.42 } else { 0.55 }
+        return GlassPresets {
+            sidebar: reduced_material(solid_side, rim, 0.18, 22.0, 8.0)
+            header_capsule: reduced_material(solid_bar, rim, 0.14, 16.0, 5.0)
+            compose_capsule: reduced_material(solid_bar, rim, 0.14, 16.0, 5.0)
+            tapback_bar: reduced_material(solid_pop, rim, 0.20, 18.0, 6.0)
+            inspector_pane: reduced_material(solid_side, rim, 0.18, 22.0, 8.0)
+            modal_sheet: reduced_material(solid_pop, rim, 0.26, 28.0, 12.0)
+        }
+    }
+
+    let blur_scale = if quality is .Ultra { 1.0 } else { 0.96 }
+    let refract_scale = if quality is .Ultra { 1.0 } else { 0.94 }
+    let disp_scale = if quality is .Ultra { 1.0 } else { 0.85 }
+    let sat_boost = if quality is .Ultra { 1.0 } else { 0.97 }
+    let rim_pol = if dark { 0.88 } else { 1.0 }
+
+    let sidebar = GlassMaterial {
+        blur_radius: 14.0 * blur_scale
+        refraction: 26.0 * refract_scale
+        dispersion: 0.08 * disp_scale
+        saturation: 1.55 * sat_boost
+        rim_strength: 0.78 * rim_pol
+        shadow_opacity: if dark { 0.28 } else { 0.20 }
+        shadow_radius: 28.0
+        shadow_offset_y: 10.0
+        tint: scale_alpha(t.sidebar_tint, tint_scale)
+    }
+    let header_capsule = GlassMaterial {
+        blur_radius: 9.5 * blur_scale
+        refraction: 20.0 * refract_scale
+        dispersion: 0.11 * disp_scale
+        saturation: 1.60 * sat_boost
+        rim_strength: 0.82 * rim_pol
+        shadow_opacity: if dark { 0.22 } else { 0.15 }
+        shadow_radius: 18.0
+        shadow_offset_y: 6.0
+        tint: scale_alpha(t.header_tint, tint_scale)
+    }
+    let compose_capsule = GlassMaterial {
+        blur_radius: 10.0 * blur_scale
+        refraction: 20.0 * refract_scale
+        dispersion: 0.11 * disp_scale
+        saturation: 1.60 * sat_boost
+        rim_strength: 0.82 * rim_pol
+        shadow_opacity: if dark { 0.22 } else { 0.15 }
+        shadow_radius: 18.0
+        shadow_offset_y: 6.0
+        tint: scale_alpha(t.compose_tint, tint_scale)
+    }
+    let tapback_bar = GlassMaterial {
+        blur_radius: 7.5 * blur_scale
+        refraction: 23.0 * refract_scale
+        dispersion: 0.16 * disp_scale
+        saturation: 1.50 * sat_boost
+        rim_strength: 0.88 * rim_pol
+        shadow_opacity: if dark { 0.28 } else { 0.20 }
+        shadow_radius: 20.0
+        shadow_offset_y: 7.0
+        tint: Color.rgba(0.0, 0.0, 0.0, 0.0)
+    }
+    let inspector_pane = GlassMaterial {
+        blur_radius: 14.0 * blur_scale
+        refraction: 26.0 * refract_scale
+        dispersion: 0.08 * disp_scale
+        saturation: 1.55 * sat_boost
+        rim_strength: 0.78 * rim_pol
+        shadow_opacity: if dark { 0.28 } else { 0.20 }
+        shadow_radius: 28.0
+        shadow_offset_y: 10.0
+        tint: scale_alpha(t.inspector_tint, tint_scale)
+    }
+    let modal_sheet = GlassMaterial {
+        blur_radius: 16.0 * blur_scale
+        refraction: 30.0 * refract_scale
+        dispersion: 0.09 * disp_scale
+        saturation: 1.55 * sat_boost
+        rim_strength: 0.80 * rim_pol
+        shadow_opacity: if dark { 0.34 } else { 0.24 }
+        shadow_radius: 34.0
+        shadow_offset_y: 14.0
+        tint: scale_alpha(t.sidebar_tint, tint_scale * 1.05)
+    }
+
+    GlassPresets {
+        sidebar
+        header_capsule
+        compose_capsule
+        tapback_bar
+        inspector_pane
+        modal_sheet
+    }
+}
+
+priv fn flat_material(tint: Color, shadow_opacity: f64, shadow_radius: f64, shadow_offset_y: f64) -> GlassMaterial {
+    GlassMaterial {
+        blur_radius: 0.0
+        refraction: 0.0
+        dispersion: 0.0
+        saturation: 1.0
+        rim_strength: 0.0
+        shadow_opacity
+        shadow_radius
+        shadow_offset_y
+        tint
+    }
+}
+
+priv fn reduced_material(
+    tint: Color,
+    rim_strength: f64,
+    shadow_opacity: f64,
+    shadow_radius: f64,
+    shadow_offset_y: f64,
+) -> GlassMaterial {
+    GlassMaterial {
+        blur_radius: 22.0
+        refraction: 0.0
+        dispersion: 0.0
+        saturation: 1.0
+        rim_strength
+        shadow_opacity
+        shadow_radius
+        shadow_offset_y
+        tint
+    }
+}
+
+/// Deterministic 7-palette avatar monogram vertical gradient from a contact handle or URI.
+pub fn monogram_gradient(seed_key: str) -> GradientPair {
+    let idx = fnv1a_hash(seed_key) % 7
+    match idx {
+        0 => GradientPair { top: Color.hex(0x8E8E93), bottom: Color.hex(0x636366) }
+        1 => GradientPair { top: Color.hex(0x5AC8FA), bottom: Color.hex(0x007AFF) }
+        2 => GradientPair { top: Color.hex(0x4CD964), bottom: Color.hex(0x28CD41) }
+        3 => GradientPair { top: Color.hex(0x7D7AFF), bottom: Color.hex(0x5856D6) }
+        4 => GradientPair { top: Color.hex(0xFFB340), bottom: Color.hex(0xFF9500) }
+        5 => GradientPair { top: Color.hex(0xFF6482), bottom: Color.hex(0xFF2D55) }
+        _ => GradientPair { top: Color.hex(0xDA8FFF), bottom: Color.hex(0xAF52DE) }
+    }
+}
+
+/// Ambient stage backdrop gradient for a macOS 27 Conversation Background preset.
+pub fn background_gradient(bg: ConversationBackground, dark: bool) -> GradientPair {
+    let t = theme_tokens(dark, .TahoeGlass)
+    match bg {
+        .None | .Photo | .Playground => GradientPair { top: t.stage_ambient_top, bottom: t.stage_ambient_bottom }
+        .Color => if dark {
+            GradientPair { top: Color.hex(0x161E2E), bottom: Color.hex(0x0E131F) }
+        } else {
+            GradientPair { top: Color.hex(0xEAF2FF), bottom: Color.hex(0xDCE8FF) }
+        }
+        .Sky => if dark {
+            GradientPair { top: Color.hex(0x10223D), bottom: Color.hex(0x1A1B33) }
+        } else {
+            GradientPair { top: Color.hex(0xD6EEFF), bottom: Color.hex(0xF1F7FF) }
+        }
+        .Water => if dark {
+            GradientPair { top: Color.hex(0x0A2630), bottom: Color.hex(0x0C1A24) }
+        } else {
+            GradientPair { top: Color.hex(0xD4F4FA), bottom: Color.hex(0xE8F6FB) }
+        }
+        .Aurora => if dark {
+            GradientPair { top: Color.hex(0x102B2B), bottom: Color.hex(0x1C1536) }
+        } else {
+            GradientPair { top: Color.hex(0xDCFCEB), bottom: Color.hex(0xEAE4FF) }
+        }
+        .Glitter => if dark {
+            GradientPair { top: Color.hex(0x231730), bottom: Color.hex(0x12101A) }
+        } else {
+            GradientPair { top: Color.hex(0xF9E8FF), bottom: Color.hex(0xF0F2FF) }
+        }
+    }
+}
+
+priv fn tahoe_glass_tokens(dark: bool) -> ThemeTokens {
+    if !dark {
+        ThemeTokens {
+            dark: false
+            style: .TahoeGlass
+            canvas_backdrop: Color.hex(0xF2F3F7)
+            stage_ambient_top: Color.hex(0xF8F9FD)
+            stage_ambient_bottom: Color.hex(0xECEFF6)
+            sidebar_tint: Color.rgba(1.0, 1.0, 1.0, 0.16)
+            header_tint: Color.rgba(1.0, 1.0, 1.0, 0.12)
+            compose_tint: Color.rgba(1.0, 1.0, 1.0, 0.14)
+            inspector_tint: Color.rgba(1.0, 1.0, 1.0, 0.16)
+            compose_well_fill: Color.rgba(0.0, 0.0, 0.0, 0.052)
+            compose_well_stroke: Color.rgba(0.0, 0.0, 0.0, 0.085)
+            imessage_blue_solid: Color.hex(0x007AFF)
+            imessage_grad_top: Color.hex(0x2898FF)
+            imessage_grad_bottom: Color.hex(0x006CE6)
+            sms_green_solid: Color.hex(0x34C759)
+            sms_green_grad_top: Color.hex(0x46DA6B)
+            sms_green_grad_bottom: Color.hex(0x24B54A)
+            outgoing_text_primary: Color.hex(0xFFFFFF)
+            outgoing_text_secondary: Color.rgba(1.0, 1.0, 1.0, 0.80)
+            incoming_bubble_fill: Color.hex(0xE8E8ED)
+            incoming_bubble_hover: Color.hex(0xDDDDE4)
+            incoming_bubble_stroke: Color.rgba(0.0, 0.0, 0.0, 0.0)
+            incoming_text_primary: Color.hex(0x000000)
+            incoming_text_secondary: Color.rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.62)
+            text_tertiary: Color.rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.38)
+            unread_dot: Color.hex(0x007AFF)
+            sidebar_row_selected: Color.hex(0x007AFF).with_alpha(0.92)
+            sidebar_row_hover: Color.rgba(0.0, 0.0, 0.0, 0.055)
+            reply_thread_line: Color.rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.24)
+            tapback_mine_bg: Color.hex(0x007AFF)
+            tapback_peer_bg: Color.hex(0xF4F4F8)
+            tapback_heart_accent: Color.hex(0xFF2D55)
+            pq3_verified_bg: Color.rgba(52.0 / 255.0, 199.0 / 255.0, 89.0 / 255.0, 0.14)
+            pq3_verified_fg: Color.hex(0x248A3D)
+            send_later_stroke: Color.hex(0x007AFF).with_alpha(0.75)
+            send_later_fill: Color.hex(0x007AFF).with_alpha(0.10)
+            status_warning: Color.hex(0xFF9500)
+            destructive_red: Color.hex(0xFF3B30)
+            chrome_divider: Color.rgba(0.0, 0.0, 0.0, 0.08)
+            timestamp_pill_bg: Color.rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.065)
+            card_fill: Color.rgba(0.0, 0.0, 0.0, 0.042)
+            card_stroke: Color.rgba(0.0, 0.0, 0.0, 0.08)
+            bubble_radius_outer: 18.0
+            bubble_radius_inner: 5.0
+            bubble_has_tail: true
+            panel_radius: 26.0
+            panel_inset: 10.0
+            stage_gap: 12.0
+            header_radius: 28.0
+            header_margin: 12.0
+            composer_radius: 26.0
+            composer_margin: 12.0
+            inspector_radius: 26.0
+            modal_radius: 30.0
+            card_radius: 16.0
+            row_radius: 14.0
+            pill_radius: 999.0
+            font_body_pt: 14.0
+            font_sidebar_title_pt: 14.0
+            font_sidebar_preview_pt: 12.5
+            font_header_title_pt: 15.0
+            font_caption_pt: 11.5
+            font_timestamp_pt: 11.0
+        }
+    } else {
+        ThemeTokens {
+            dark: true
+            style: .TahoeGlass
+            canvas_backdrop: Color.hex(0x0D0E11)
+            stage_ambient_top: Color.hex(0x131419)
+            stage_ambient_bottom: Color.hex(0x0B0C0F)
+            sidebar_tint: Color.rgba(24.0 / 255.0, 25.0 / 255.0, 30.0 / 255.0, 0.28)
+            header_tint: Color.rgba(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.24)
+            compose_tint: Color.rgba(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.25)
+            inspector_tint: Color.rgba(24.0 / 255.0, 25.0 / 255.0, 30.0 / 255.0, 0.28)
+            compose_well_fill: Color.rgba(1.0, 1.0, 1.0, 0.092)
+            compose_well_stroke: Color.rgba(1.0, 1.0, 1.0, 0.13)
+            imessage_blue_solid: Color.hex(0x0A84FF)
+            imessage_grad_top: Color.hex(0x2E9BFF)
+            imessage_grad_bottom: Color.hex(0x006DF0)
+            sms_green_solid: Color.hex(0x30D158)
+            sms_green_grad_top: Color.hex(0x42DE6B)
+            sms_green_grad_bottom: Color.hex(0x22B84A)
+            outgoing_text_primary: Color.hex(0xFFFFFF)
+            outgoing_text_secondary: Color.rgba(1.0, 1.0, 1.0, 0.82)
+            incoming_bubble_fill: Color.hex(0x26262A)
+            incoming_bubble_hover: Color.hex(0x303035)
+            incoming_bubble_stroke: Color.rgba(0.0, 0.0, 0.0, 0.0)
+            incoming_text_primary: Color.hex(0xF5F5F7)
+            incoming_text_secondary: Color.rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.62)
+            text_tertiary: Color.rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.38)
+            unread_dot: Color.hex(0x0A84FF)
+            sidebar_row_selected: Color.hex(0x0A84FF).with_alpha(0.88)
+            sidebar_row_hover: Color.rgba(1.0, 1.0, 1.0, 0.08)
+            reply_thread_line: Color.rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.25)
+            tapback_mine_bg: Color.hex(0x0A84FF)
+            tapback_peer_bg: Color.hex(0x343438)
+            tapback_heart_accent: Color.hex(0xFF375F)
+            pq3_verified_bg: Color.rgba(48.0 / 255.0, 209.0 / 255.0, 88.0 / 255.0, 0.18)
+            pq3_verified_fg: Color.hex(0x30D158)
+            send_later_stroke: Color.hex(0x0A84FF).with_alpha(0.80)
+            send_later_fill: Color.hex(0x0A84FF).with_alpha(0.14)
+            status_warning: Color.hex(0xFF9F0A)
+            destructive_red: Color.hex(0xFF453A)
+            chrome_divider: Color.rgba(1.0, 1.0, 1.0, 0.10)
+            timestamp_pill_bg: Color.rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.075)
+            card_fill: Color.rgba(1.0, 1.0, 1.0, 0.065)
+            card_stroke: Color.rgba(1.0, 1.0, 1.0, 0.11)
+            bubble_radius_outer: 18.0
+            bubble_radius_inner: 5.0
+            bubble_has_tail: true
+            panel_radius: 26.0
+            panel_inset: 10.0
+            stage_gap: 12.0
+            header_radius: 28.0
+            header_margin: 12.0
+            composer_radius: 26.0
+            composer_margin: 12.0
+            inspector_radius: 26.0
+            modal_radius: 30.0
+            card_radius: 16.0
+            row_radius: 14.0
+            pill_radius: 999.0
+            font_body_pt: 14.0
+            font_sidebar_title_pt: 14.0
+            font_sidebar_preview_pt: 12.5
+            font_header_title_pt: 15.0
+            font_caption_pt: 11.5
+            font_timestamp_pt: 11.0
+        }
+    }
+}
+
+priv fn native_flat_tokens(dark: bool) -> ThemeTokens {
+    if !dark {
+        let accent = Color.hex(0x1E78C8)
+        let green = Color.hex(0x218C4A)
+        ThemeTokens {
+            dark: false
+            style: .NativeFlat
+            canvas_backdrop: Color.hex(0xFCFCFC)
+            stage_ambient_top: Color.hex(0xFCFCFC)
+            stage_ambient_bottom: Color.hex(0xFCFCFC)
+            sidebar_tint: Color.hex(0xEFF0F1)
+            header_tint: Color.hex(0xF6F7F8)
+            compose_tint: Color.hex(0xF6F7F8)
+            inspector_tint: Color.hex(0xEFF0F1)
+            compose_well_fill: Color.hex(0xFFFFFF)
+            compose_well_stroke: Color.hex(0xBDC3C7)
+            imessage_blue_solid: accent
+            imessage_grad_top: accent
+            imessage_grad_bottom: accent
+            sms_green_solid: green
+            sms_green_grad_top: green
+            sms_green_grad_bottom: green
+            outgoing_text_primary: Color.hex(0xFFFFFF)
+            outgoing_text_secondary: Color.rgba(1.0, 1.0, 1.0, 0.84)
+            incoming_bubble_fill: Color.hex(0xEBEEF1)
+            incoming_bubble_hover: Color.hex(0xE1E6EA)
+            incoming_bubble_stroke: Color.hex(0xD2D8DE)
+            incoming_text_primary: Color.hex(0x232629)
+            incoming_text_secondary: Color.hex(0x5C646C)
+            text_tertiary: Color.hex(0x7F8C8D)
+            unread_dot: Color.hex(0x2980B9)
+            sidebar_row_selected: Color.hex(0x2980B9)
+            sidebar_row_hover: Color.rgba(41.0 / 255.0, 128.0 / 255.0, 185.0 / 255.0, 0.11)
+            reply_thread_line: Color.hex(0xBDC3C7)
+            tapback_mine_bg: accent
+            tapback_peer_bg: Color.hex(0xFFFFFF)
+            tapback_heart_accent: Color.hex(0xDA4453)
+            pq3_verified_bg: Color.rgba(39.0 / 255.0, 174.0 / 255.0, 96.0 / 255.0, 0.14)
+            pq3_verified_fg: Color.hex(0x1E8449)
+            send_later_stroke: accent.with_alpha(0.75)
+            send_later_fill: accent.with_alpha(0.08)
+            status_warning: Color.hex(0xD68910)
+            destructive_red: Color.hex(0xDA4453)
+            chrome_divider: Color.hex(0xCFD5DA)
+            timestamp_pill_bg: Color.hex(0xEFF0F1)
+            card_fill: Color.hex(0xF5F6F7)
+            card_stroke: Color.hex(0xD5DADF)
+            bubble_radius_outer: 8.0
+            bubble_radius_inner: 3.0
+            bubble_has_tail: false
+            panel_radius: 0.0
+            panel_inset: 0.0
+            stage_gap: 0.0
+            header_radius: 0.0
+            header_margin: 0.0
+            composer_radius: 0.0
+            composer_margin: 0.0
+            inspector_radius: 0.0
+            modal_radius: 10.0
+            card_radius: 8.0
+            row_radius: 6.0
+            pill_radius: 6.0
+            font_body_pt: 14.0
+            font_sidebar_title_pt: 14.0
+            font_sidebar_preview_pt: 12.5
+            font_header_title_pt: 15.0
+            font_caption_pt: 11.5
+            font_timestamp_pt: 11.0
+        }
+    } else {
+        let accent = Color.hex(0x2980B9)
+        let green = Color.hex(0x27AE60)
+        ThemeTokens {
+            dark: true
+            style: .NativeFlat
+            canvas_backdrop: Color.hex(0x1B1E20)
+            stage_ambient_top: Color.hex(0x1B1E20)
+            stage_ambient_bottom: Color.hex(0x1B1E20)
+            sidebar_tint: Color.hex(0x232629)
+            header_tint: Color.hex(0x2A2E32)
+            compose_tint: Color.hex(0x2A2E32)
+            inspector_tint: Color.hex(0x232629)
+            compose_well_fill: Color.hex(0x1B1E20)
+            compose_well_stroke: Color.hex(0x4D545C)
+            imessage_blue_solid: accent
+            imessage_grad_top: accent
+            imessage_grad_bottom: accent
+            sms_green_solid: green
+            sms_green_grad_top: green
+            sms_green_grad_bottom: green
+            outgoing_text_primary: Color.hex(0xFFFFFF)
+            outgoing_text_secondary: Color.rgba(1.0, 1.0, 1.0, 0.82)
+            incoming_bubble_fill: Color.hex(0x31363B)
+            incoming_bubble_hover: Color.hex(0x3A4046)
+            incoming_bubble_stroke: Color.hex(0x454C54)
+            incoming_text_primary: Color.hex(0xEFF0F1)
+            incoming_text_secondary: Color.hex(0xA6AEB6)
+            text_tertiary: Color.hex(0x7F8992)
+            unread_dot: Color.hex(0x3DAEE9)
+            sidebar_row_selected: Color.hex(0x2980B9)
+            sidebar_row_hover: Color.rgba(61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0, 0.14)
+            reply_thread_line: Color.hex(0x4D545C)
+            tapback_mine_bg: accent
+            tapback_peer_bg: Color.hex(0x31363B)
+            tapback_heart_accent: Color.hex(0xF15B6C)
+            pq3_verified_bg: Color.rgba(39.0 / 255.0, 174.0 / 255.0, 96.0 / 255.0, 0.20)
+            pq3_verified_fg: Color.hex(0x2ECC71)
+            send_later_stroke: accent.with_alpha(0.80)
+            send_later_fill: accent.with_alpha(0.14)
+            status_warning: Color.hex(0xF67400)
+            destructive_red: Color.hex(0xDA4453)
+            chrome_divider: Color.hex(0x3C4248)
+            timestamp_pill_bg: Color.hex(0x2A2E32)
+            card_fill: Color.hex(0x2A2E32)
+            card_stroke: Color.hex(0x3F464D)
+            bubble_radius_outer: 8.0
+            bubble_radius_inner: 3.0
+            bubble_has_tail: false
+            panel_radius: 0.0
+            panel_inset: 0.0
+            stage_gap: 0.0
+            header_radius: 0.0
+            header_margin: 0.0
+            composer_radius: 0.0
+            composer_margin: 0.0
+            inspector_radius: 0.0
+            modal_radius: 10.0
+            card_radius: 8.0
+            row_radius: 6.0
+            pill_radius: 6.0
+            font_body_pt: 14.0
+            font_sidebar_title_pt: 14.0
+            font_sidebar_preview_pt: 12.5
+            font_header_title_pt: 15.0
+            font_caption_pt: 11.5
+            font_timestamp_pt: 11.0
+        }
+    }
+}
+
+priv fn scale_alpha(c: Color, factor: f64) -> Color {
+    c.with_alpha(clamp_f64(c.a * factor, 0.0, 0.96))
+}
+
+priv fn clamp_unit(v: f64) -> f64 {
+    clamp_f64(v, 0.0, 1.0)
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@overflow(wrap)
+priv fn fnv1a_hash(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= 0x0000_0100_0000_01b3
+    }
+    h
+}

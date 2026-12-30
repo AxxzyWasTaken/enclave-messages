@@ -1,0 +1,1483 @@
+namespace enclave_ui
+
+// Shared clean-room UI data models, macOS 27.2 Tahoe Liquid Glass & Native Flat
+// Breeze design tokens, optical material parameters (aligned with rust-glass
+// Vulkan), and conversation/message domain types.
+//
+// SECURITY BOUNDARY: Zero std.crypto or pkg/tls usage anywhere in this package.
+
+/// Visual chrome family: floating Tahoe Liquid Glass or flush Native Flat Breeze.
+@derive(Copy, Eq, Show)
+pub enum VisualStyle {
+    TahoeGlass
+    NativeFlat
+}
+
+/// Liquid Glass optical quality tier controlling blur and refraction cost.
+@derive(Copy, Eq, Show)
+pub enum QualityPreset {
+    Ultra
+    Balanced
+    ReducedTransparency
+}
+
+/// Messaging transport service for a conversation or individual message.
+@derive(Copy, Eq, Show)
+pub enum ServiceKind {
+    IMessage
+    Sms
+    Rcs
+}
+
+/// Highest verified end-to-end encryption tier for a conversation.
+@derive(Copy, Eq, Show)
+pub enum EncryptionTier {
+    Pq3Tetra
+    NgmEc
+    LegacyPair
+    UnencryptedSms
+    Unknown
+}
+
+/// Contact Key Verification (Key Transparency) status in Advanced Message Security.
+@derive(Copy, Eq, Show)
+pub enum KeyVerificationState {
+    Verified
+    NotVerified
+    TurnedOff
+    Issue
+    Unavailable
+}
+
+/// Peer reachability classification returned by enclave-imagent over IPC.
+@derive(Copy, Eq, Show)
+pub enum PeerReachability {
+    Unknown
+    ReachablePq3
+    ReachableNgm
+    ReachableRcs
+    SmsOnly
+    Unreachable
+}
+
+/// Account authentication state reported by `enclave-imagent`.
+@derive(Copy, Eq, Show)
+pub enum AuthStateKind {
+    Unknown
+    SignedIn
+    Needs2fa
+    SignedOut
+    Error
+}
+
+/// Active step inside the Apple ID Sign-In / 2FA modal dialog.
+@derive(Copy, Eq, Show)
+pub enum AuthModalStep {
+    Credentials
+    TwoFactor
+}
+
+/// Active input field inside the Apple ID Sign-In / 2FA modal dialog.
+@derive(Copy, Eq, Show)
+pub enum AuthModalField {
+    AppleId
+    Password
+    TwoFactorCode
+}
+
+/// Seven-mode macOS 27.2 conversation list filter & inbox screening modes.
+@derive(Copy, Eq, Show)
+pub enum SidebarFilter {
+    All
+    KnownSenders
+    UnknownSenders
+    Unread
+    Drafts
+    Spam
+    RecentlyDeleted
+}
+
+/// Redesigned macOS 27.2 Conversation Details categories.
+@derive(Copy, Eq, Show)
+pub enum DetailsTab {
+    Info
+    Backgrounds
+    Photos
+    Links
+    Documents
+    Locations
+    Wallet
+    Audio
+    Polls
+}
+
+/// Sub-filter inside Details -> Photos.
+@derive(Copy, Eq, Show)
+pub enum PhotosSubFilter {
+    All
+    Photos
+    Screenshots
+    Videos
+}
+
+/// View layout toggle inside Details -> Links.
+@derive(Copy, Eq, Show)
+pub enum LinksViewMode {
+    Grid
+    List
+}
+
+/// Sub-filter inside Details -> Documents.
+@derive(Copy, Eq, Show)
+pub enum DocsSubFilter {
+    All
+    Collaborations
+    Files
+}
+
+/// Conversation background preset matching macOS 27.2 Details -> Backgrounds.
+@derive(Copy, Eq, Show)
+pub enum ConversationBackground {
+    None
+    Photo
+    Color
+    Sky
+    Water
+    Aurora
+    Glitter
+    Playground
+}
+
+/// Visual position of a message inside a consecutive same-sender, same-service cluster.
+@derive(Copy, Eq, Show)
+pub enum ClusterPos {
+    Solo
+    First
+    Middle
+    Last
+}
+
+/// Delivery and receipt lifecycle state for an outgoing message.
+@derive(Copy, Eq, Show)
+pub enum DeliveryStatus {
+    Scheduled { send_at_unix_s: u64 }
+    Sending
+    Sent
+    Delivered
+    Read { timestamp_ns: u64 }
+    Played { timestamp_ns: u64 }
+    Saved
+    Failed
+}
+
+/// The six classic Tapback reactions in canonical floating-pill order.
+@derive(Copy, Eq, Show)
+pub enum ClassicTapback {
+    Heart
+    Like
+    Dislike
+    Laugh
+    Emphasize
+    Question
+}
+
+/// Tapback reaction attached to a message (classic 6, custom emoji, or sticker).
+@derive(Eq, Show)
+pub enum Reaction {
+    Classic(ClassicTapback)
+    Emoji(str)
+    Sticker(str)
+}
+
+/// Single reduced Tapback reaction from one sender.
+@derive(Eq, Show)
+pub struct ActiveReaction {
+    pub sender: str
+    pub is_from_me: bool
+    pub reaction: Reaction
+}
+
+/// Grouped Tapback summary for rendering bubble-corner reaction badges.
+@derive(Eq, Show)
+pub struct GroupedTapback {
+    pub reaction: Reaction
+    pub count: u64
+    pub includes_me: bool
+    pub senders: Vec<str>
+}
+
+/// Bubble-level expressive send effect.
+@derive(Copy, Eq, Show)
+pub enum BubbleEffect {
+    Slam
+    Loud
+    Gentle
+    InvisibleInk
+}
+
+/// Full-screen expressive send effect.
+@derive(Copy, Eq, Show)
+pub enum ScreenEffect {
+    Echo
+    Spotlight
+    Balloons
+    Confetti
+    Love
+    Lasers
+    Fireworks
+    ShootingStar
+    Celebration
+}
+
+/// Combined expressive send effect attached to a message.
+@derive(Copy, Eq, Show)
+pub enum MessageEffect {
+    Bubble(BubbleEffect)
+    Screen(ScreenEffect)
+}
+
+/// Per-span animated text effect (macOS 27.2 rich text).
+@derive(Copy, Eq, Show)
+pub enum TextEffect {
+    None
+    Big
+    Small
+    Shake
+    Nod
+    Explode
+    Ripple
+    Bloom
+    Jitter
+}
+
+/// Active rich-text formatting flags for composer spans.
+@derive(Copy, Eq, Show)
+pub struct RichTextStyle {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strikethrough: bool = false
+    pub effect: TextEffect = TextEffect.None
+}
+
+/// Audio message playback speed steps (`1x`, `1.25x`, `1.5x`, `2x`).
+@derive(Copy, Eq, Show)
+pub enum AudioPlaybackSpeed {
+    X1
+    X125
+    X15
+    X2
+}
+
+/// Inline voice recorder state inside the composer bar.
+@derive(Copy, Eq, Show)
+pub enum VoiceRecordState {
+    Idle
+    Recording { elapsed_ms: u64 }
+    Paused { elapsed_ms: u64 }
+    Previewing { duration_ms: u64, playhead_ms: u64 }
+}
+
+/// Metadata for an inline audio message card.
+@derive(Eq, Show)
+pub struct AudioMessageMeta {
+    pub duration_ms: u64
+    pub played_ms: u64 = 0
+    pub is_playing: bool = false
+    pub speed: AudioPlaybackSpeed = AudioPlaybackSpeed.X1
+    pub kept: bool = false
+    pub expires_in_s: u64 = 120
+    pub waveform_peaks: Vec<u8> = []
+    pub transcript: Option<str> = .None
+    pub transcript_expanded: bool = false
+}
+
+/// Visual layout grouping for consecutive image attachments on a message.
+@derive(Copy, Eq, Show)
+pub enum PhotoGroupKind {
+    Single
+    Stack
+    Grid
+}
+
+/// Recorded historical revision of an edited message.
+@derive(Eq, Show)
+pub struct EditRevision {
+    pub text: str
+    pub edited_at_ns: u64
+}
+
+/// Dissolve animation state when an outgoing message is unsent.
+@derive(Copy, Eq, Show)
+pub enum UnsendState {
+    Active
+    Dissolving { progress_pct: u8 }
+    Unsent
+}
+
+/// Schedule metadata for a Send Later outgoing message.
+@derive(Copy, Eq, Show)
+pub struct SendLaterSchedule {
+    pub send_at_unix_s: u64
+    pub editable: bool = true
+}
+
+/// Single option inside a native macOS 27.2 Poll card.
+@derive(Eq, Show)
+pub struct PollOption {
+    pub id: str
+    pub label: str
+    pub voter_count: u64 = 0
+    pub voted_by_me: bool = false
+}
+
+/// Native macOS 27.2 interactive Poll card attached to a message.
+@derive(Eq, Show)
+pub struct PollCard {
+    pub poll_id: str
+    pub question: str
+    pub options: Vec<PollOption>
+}
+
+/// Attachment classification used by timeline cards and Details tabs.
+@derive(Copy, Eq, Show)
+pub enum AttachmentKind {
+    Photo
+    Screenshot
+    Video
+    Audio
+    Document
+    Collaboration
+    Location
+    WalletPass
+}
+
+/// Attachment metadata for media layout, search, and Details gallery tabs.
+@derive(Eq, Show)
+pub struct AttachmentSummary {
+    pub guid: str
+    pub filename: str
+    pub kind: AttachmentKind
+    pub size_bytes: u64
+    pub width_px: u32 = 0
+    pub height_px: u32 = 0
+    /// Bare name of the file in the host's attachment folder, empty until it is on disk.
+    pub local_name: str = ""
+}
+
+/// Rich link preview card metadata.
+@derive(Eq, Show)
+pub struct LinkPreviewCard {
+    pub url: str
+    pub domain: str
+    pub title: str
+    pub has_hero_image: bool = false
+}
+
+/// Contact Key Verification per-device ML-KEM-768 / PQ3 fingerprint record.
+@derive(Eq, Show)
+pub struct DeviceKeyFingerprint {
+    pub device_label: str
+    pub protocol_tag: str
+    pub fingerprint_prefix: str
+    pub verified: bool = false
+}
+
+/// Normalized timeline message item owned by the Blood UI client.
+pub struct MessageItem {
+    pub guid: str
+    pub chat_id: str
+    pub sender: str
+    pub is_from_me: bool
+    pub service: ServiceKind
+    pub text: Option<str>
+    pub subject: Option<str> = .None
+    pub timestamp_ns: u64
+    pub reply_to_guid: Option<str> = .None
+    pub effect: Option<MessageEffect> = .None
+    pub audio: Option<AudioMessageMeta> = .None
+    pub attachments: Vec<AttachmentSummary> = []
+    pub link_preview: Option<LinkPreviewCard> = .None
+    pub poll: Option<PollCard> = .None
+    pub reactions: Vec<ActiveReaction> = []
+    pub edits: Vec<EditRevision> = []
+    pub edit_history_expanded: bool = false
+    pub stack_top_index: u64 = 0
+    pub unsend_state: UnsendState = UnsendState.Active
+    pub delivery: DeliveryStatus = DeliveryStatus.Sending
+    pub send_later: Option<SendLaterSchedule> = .None
+    pub failed_reason: Option<str> = .None
+}
+
+/// Sidebar, header, and Details summary model for a single conversation.
+pub struct ChatSummary {
+    pub id: str
+    pub display_title: str
+    pub participants: Vec<str>
+    pub is_group: bool = false
+    pub service: ServiceKind = ServiceKind.IMessage
+    pub encryption: EncryptionTier = EncryptionTier.Unknown
+    pub key_verification: KeyVerificationState = KeyVerificationState.NotVerified
+    pub key_verification_code: str = ""
+    pub device_fingerprints: Vec<DeviceKeyFingerprint> = []
+    pub background: ConversationBackground = ConversationBackground.None
+    pub last_message_ns: u64 = 0
+    pub last_preview: str = ""
+    pub last_message_is_audio: bool = false
+    pub unread_count: u64 = 0
+    pub is_known_sender: bool = false
+    pub is_spam: bool = false
+    pub is_muted: bool = false
+    pub is_blocked: bool = false
+    pub shared_with_you: bool = false
+    pub read_receipts_override: Option<bool> = .None
+    pub deleted_at_unix_s: Option<u64> = .None
+    pub auto_translate: bool = false
+    pub active_typers: Vec<str> = []
+    pub focus_silenced: bool = false
+    pub focus_mode_id: Option<str> = .None
+}
+
+/// Per-conversation composer draft state.
+pub struct DraftState {
+    pub text: str = ""
+    pub subject: Option<str> = .None
+    pub show_subject: bool = false
+    pub reply_to_guid: Option<str> = .None
+    pub editing_guid: Option<str> = .None
+    pub pending_effect: Option<MessageEffect> = .None
+    pub send_later_at_unix_s: Option<u64> = .None
+    pub staged_attachment_count: u64 = 0
+    pub pending_attachment_path: Option<str> = .None
+    pub show_rich_toolbar: bool = false
+    pub style: RichTextStyle = RichTextStyle {}
+    pub voice_recorder: VoiceRecordState = VoiceRecordState.Idle
+}
+
+/// Extract the bare filename from a local path for composer chip display.
+pub fn bare_filename(path: str) -> str {
+    let best = ""
+    for seg in path.split("/") {
+        for sub in seg.split("\\") {
+            if !sub.is_empty() {
+                best = sub.clone()
+            }
+        }
+    }
+    if best.is_empty() { "Attachment" } else { best }
+}
+
+/// Infer a display `AttachmentKind` from a filename extension for optimistic UI bubbles.
+pub fn guess_attachment_kind_from_name(filename: str) -> AttachmentKind {
+    let low = filename.lower()
+    if low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".gif")
+        || low.ends_with(".webp")
+        || low.ends_with(".heic")
+        || low.ends_with(".heif")
+        || low.ends_with(".tiff")
+    {
+        AttachmentKind.Photo
+    } else if low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".m4v") {
+        AttachmentKind.Video
+    } else if low.ends_with(".m4a")
+        || low.ends_with(".caf")
+        || low.ends_with(".mp3")
+        || low.ends_with(".wav")
+    {
+        AttachmentKind.Audio
+    } else {
+        AttachmentKind.Document
+    }
+}
+
+/// Axis-aligned rectangle in logical points.
+@derive(Copy)
+pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// Right edge `x + w`.
+pub fn Rect.max_x(r: Rect) -> f64 { r.x + r.w }
+
+/// Bottom edge `y + h`.
+pub fn Rect.max_y(r: Rect) -> f64 { r.y + r.h }
+
+/// Point-in-rectangle hit test (inclusive on leading edge, exclusive on trailing edge).
+pub fn Rect.contains_point(r: Rect, px: f64, py: f64) -> bool {
+    r.w > 0.0 && r.h > 0.0 && px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+/// Straight-alpha RGBA color in normalized `[0.0, 1.0]` floating-point channels.
+@derive(Copy)
+pub struct Color {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+/// Construct an opaque color from a 24-bit `0xRRGGBB` hex integer.
+pub fn Color.hex(rgb: u32) -> Color {
+    let r = ((rgb >> 16) & 0xFF).to_f64() / 255.0
+    let g = ((rgb >> 8) & 0xFF).to_f64() / 255.0
+    let b = (rgb & 0xFF).to_f64() / 255.0
+    Color { r, g, b, a: 1.0 }
+}
+
+/// Construct a color with explicit normalized RGBA channels clamped to `[0.0, 1.0]`.
+pub fn Color.rgba(r: f64, g: f64, b: f64, a: f64) -> Color {
+    Color {
+        r: clamp_unit(r)
+        g: clamp_unit(g)
+        b: clamp_unit(b)
+        a: clamp_unit(a)
+    }
+}
+
+/// Return a copy of `c` with alpha replaced by `alpha` clamped to `[0.0, 1.0]`.
+pub fn Color.with_alpha(c: Color, alpha: f64) -> Color {
+    Color { a: clamp_unit(alpha), ..c }
+}
+
+/// Linearly interpolate between `a` (`t = 0.0`) and `b` (`t = 1.0`).
+pub fn Color.lerp(a: Color, b: Color, t: f64) -> Color {
+    let u = clamp_unit(t)
+    Color {
+        r: a.r + (b.r - a.r) * u
+        g: a.g + (b.g - a.g) * u
+        b: a.b + (b.b - a.b) * u
+        a: a.a + (b.a - a.a) * u
+    }
+}
+
+/// Pack `c` into `0xRRGGBBAA` 32-bit unsigned integer for GPU upload & deterministic checks.
+pub fn Color.to_rgba8(c: Color) -> u32 {
+    let r = (clamp_unit(c.r) * 255.0 + 0.5).to_u64().to_u32() & 0xFF
+    let g = (clamp_unit(c.g) * 255.0 + 0.5).to_u64().to_u32() & 0xFF
+    let b = (clamp_unit(c.b) * 255.0 + 0.5).to_u64().to_u32() & 0xFF
+    let a = (clamp_unit(c.a) * 255.0 + 0.5).to_u64().to_u32() & 0xFF
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+/// Vertical linear gradient stop pair `(top, bottom)`.
+@derive(Copy)
+pub struct GradientPair {
+    pub top: Color
+    pub bottom: Color
+}
+
+/// Viewport-anchored vertical linear gradient shared across outgoing bubbles.
+pub struct ViewportGradient {
+    pub top: Color
+    pub bottom: Color
+    pub viewport_min_y: f64
+    pub viewport_height: f64
+}
+
+/// Sample a viewport-anchored gradient at vertical coordinate `y`.
+pub fn ViewportGradient.sample_y(g: ViewportGradient, y: f64) -> Color {
+    let denom = if g.viewport_height > 1.0 { g.viewport_height } else { 1.0 }
+    let t = clamp_unit((y - g.viewport_min_y) / denom)
+    Color.lerp(g.top, g.bottom, t)
+}
+
+/// Compute top and bottom color stops for a bubble spanning `[min_y, max_y]`.
+pub fn ViewportGradient.bubble_stops(g: ViewportGradient, min_y: f64, max_y: f64) -> GradientPair {
+    GradientPair {
+        top: g.sample_y(min_y)
+        bottom: g.sample_y(max_y)
+    }
+}
+
+/// Optical material parameters aligned 1:1 with rust-glass Vulkan `GlassInst`.
+pub struct GlassMaterial {
+    pub blur_radius: f64
+    pub refraction: f64
+    pub depth: f64
+    pub outer_refraction: f64
+    pub outer_depth: f64
+    pub dispersion: f64
+    pub saturation: f64
+    pub rim_strength: f64
+    pub shadow_opacity: f64
+    pub shadow_radius: f64
+    pub shadow_offset_y: f64
+    pub corner_power: f64
+    pub tint: Color
+}
+
+/// Optical material presets for every chrome surface role.
+pub struct GlassPresets {
+    pub sidebar: GlassMaterial
+    pub header_capsule: GlassMaterial
+    pub compose_capsule: GlassMaterial
+    pub tapback_bar: GlassMaterial
+    pub inspector_pane: GlassMaterial
+    pub modal_sheet: GlassMaterial
+}
+
+/// Complete macOS 27.2 Tahoe Glass or Native Flat Breeze token table.
+pub struct ThemeTokens {
+    pub dark: bool
+    pub style: VisualStyle
+    pub canvas_backdrop: Color
+    pub stage_ambient_top: Color
+    pub stage_ambient_bottom: Color
+    pub sidebar_tint: Color
+    pub header_tint: Color
+    pub compose_tint: Color
+    pub inspector_tint: Color
+    pub compose_well_fill: Color
+    pub compose_well_stroke: Color
+    pub imessage_blue_solid: Color
+    pub imessage_grad_top: Color
+    pub imessage_grad_bottom: Color
+    pub sms_green_solid: Color
+    pub sms_green_grad_top: Color
+    pub sms_green_grad_bottom: Color
+    pub outgoing_text_primary: Color
+    /// Heart glyph color on a peer's reaction badge.
+    pub heart_accent: Color
+    pub incoming_bubble_fill: Color
+    pub incoming_bubble_stroke: Color
+    pub incoming_text_primary: Color
+    pub incoming_text_secondary: Color
+    pub text_tertiary: Color
+    pub unread_dot: Color
+    pub sidebar_row_selected: Color
+    pub reply_thread_line: Color
+    pub tapback_mine_bg: Color
+    pub tapback_peer_bg: Color
+    pub pq3_verified_fg: Color
+    pub send_later_stroke: Color
+    pub send_later_fill: Color
+    pub destructive_red: Color
+    pub chrome_divider: Color
+    pub card_fill: Color
+    pub card_stroke: Color
+    pub scrim_color: Color
+    // Geometry metrics (logical points)
+    pub bubble_radius_outer: f64
+    pub bubble_radius_inner: f64
+    pub bubble_has_tail: bool
+    pub panel_radius: f64
+    pub panel_inset: f64
+    pub stage_gap: f64
+    pub header_radius: f64
+    pub header_margin: f64
+    pub composer_radius: f64
+    pub composer_margin: f64
+    pub inspector_radius: f64
+    pub modal_radius: f64
+    pub row_radius: f64
+    pub font_body_pt: f64
+    pub font_sidebar_title_pt: f64
+    pub font_sidebar_preview_pt: f64
+    pub font_header_title_pt: f64
+    pub font_timestamp_pt: f64
+}
+
+/// Typed failure returned by UI state transitions.
+@derive(Copy, Eq, Show)
+pub enum UiError {
+    ChatNotFound
+    MessageNotFound
+    NotOutgoingMessage
+    AlreadyUnsent
+    EditWindowExpired
+    EditLimitReached
+    EmptyText
+    UnsendWindowExpired
+    PinLimitReached
+    InvalidScheduleTime
+    NotScheduledMessage
+    InvalidPinIndex
+    RecentlyDeletedExpired
+    PollTooFewOptions
+    PollOptionNotFound
+    NotAudioMessage
+    NotGroupLeaveEligible
+    VerificationCodeMismatch
+}
+
+/// Human-readable service label used in composer placeholders and dividers.
+pub fn ServiceKind.label(s: ServiceKind) -> str {
+    match s {
+        .IMessage => "iMessage"
+        .Sms => "Text Message · SMS"
+        .Rcs => "Text Message · RCS"
+    }
+}
+
+/// Stable wire tag for IPC and display-list emission.
+pub fn ServiceKind.wire_tag(s: ServiceKind) -> str {
+    match s {
+        .IMessage => "imessage"
+        .Sms => "sms"
+        .Rcs => "rcs"
+    }
+}
+
+/// Returns true when outgoing messages use green bubbles (SMS or RCS).
+pub fn ServiceKind.is_green_bubble(s: ServiceKind) -> bool {
+    s is .Sms | .Rcs
+}
+
+/// Cycle audio playback speed (`1x -> 1.25x -> 1.5x -> 2x -> 1x`).
+pub fn AudioPlaybackSpeed.next(speed: AudioPlaybackSpeed) -> AudioPlaybackSpeed {
+    match speed {
+        .X1 => .X125
+        .X125 => .X15
+        .X15 => .X2
+        .X2 => .X1
+    }
+}
+
+/// Human-readable label for audio speed pill.
+pub fn AudioPlaybackSpeed.label(speed: AudioPlaybackSpeed) -> str {
+    match speed {
+        .X1 => "1x"
+        .X125 => "1.25x"
+        .X15 => "1.5x"
+        .X2 => "2x"
+    }
+}
+
+/// Display label for Conversation Background preset.
+pub fn ConversationBackground.label(bg: ConversationBackground) -> str {
+    match bg {
+        .None => "None"
+        .Photo => "Photo"
+        .Color => "Color"
+        .Sky => "Sky"
+        .Water => "Water"
+        .Aurora => "Aurora"
+        .Glitter => "Glitter"
+        .Playground => "Playground"
+    }
+}
+
+/// Display label for DetailsTab.
+pub fn DetailsTab.label(tab: DetailsTab) -> str {
+    match tab {
+        .Info => "Info"
+        .Backgrounds => "Backgrounds"
+        .Photos => "Photos"
+        .Links => "Links"
+        .Documents => "Documents"
+        .Locations => "Locations"
+        .Wallet => "Wallet"
+        .Audio => "Audio"
+        .Polls => "Polls"
+    }
+}
+
+/// Compact pill label for DetailsTab buttons.
+pub fn DetailsTab.short_label(tab: DetailsTab) -> str {
+    match tab {
+        .Info => "Info"
+        .Backgrounds => "Bg"
+        .Photos => "Photos"
+        .Links => "Links"
+        .Documents => "Docs"
+        .Locations => "Loc"
+        .Wallet => "Wallet"
+        .Audio => "Audio"
+        .Polls => "Polls"
+    }
+}
+
+/// Display label for EncryptionTier.
+pub fn EncryptionTier.label(enc: EncryptionTier) -> str {
+    match enc {
+        .Pq3Tetra => "PQ3 E2EE"
+        .NgmEc => "NGM E2EE"
+        .LegacyPair => "Legacy E2EE"
+        .UnencryptedSms => "Standard"
+        .Unknown => "Unknown"
+    }
+}
+
+/// Display label for SidebarFilter.
+pub fn SidebarFilter.label(f: SidebarFilter) -> str {
+    match f {
+        .All => "All Messages"
+        .KnownSenders => "Known Senders"
+        .UnknownSenders => "Unknown Senders"
+        .Unread => "Unread"
+        .Drafts => "Drafts"
+        .Spam => "Spam"
+        .RecentlyDeleted => "Recently Deleted"
+    }
+}
+
+/// Compact pill label for SidebarFilter buttons.
+pub fn SidebarFilter.short_label(f: SidebarFilter) -> str {
+    match f {
+        .All => "All"
+        .KnownSenders => "Known"
+        .UnknownSenders => "Unknown"
+        .Unread => "Unread"
+        .Drafts => "Drafts"
+        .Spam => "Spam"
+        .RecentlyDeleted => "Deleted"
+    }
+}
+
+/// Display label for Contact Key Verification state.
+pub fn KeyVerificationState.label(s: KeyVerificationState) -> str {
+    match s {
+        .Verified => "Verified"
+        .NotVerified => "Not Verified"
+        .TurnedOff => "Verification Off"
+        .Issue => "Issue Detected"
+        .Unavailable => "Unavailable"
+    }
+}
+
+/// Stable tag for a MessageEffect.
+pub fn MessageEffect.tag(e: MessageEffect) -> str {
+    match e {
+        .Bubble(b) => match b {
+            .Slam => "bubble:slam"
+            .Loud => "bubble:loud"
+            .Gentle => "bubble:gentle"
+            .InvisibleInk => "bubble:invisible_ink"
+        }
+        .Screen(s) => match s {
+            .Echo => "screen:echo"
+            .Spotlight => "screen:spotlight"
+            .Balloons => "screen:balloons"
+            .Confetti => "screen:confetti"
+            .Love => "screen:love"
+            .Lasers => "screen:lasers"
+            .Fireworks => "screen:fireworks"
+            .ShootingStar => "screen:shooting_star"
+            .Celebration => "screen:celebration"
+        }
+    }
+}
+
+/// Stable tag for a Reaction.
+pub fn Reaction.tag(r: Reaction) -> str {
+    match r {
+        .Classic(c) => match c {
+            .Heart => "heart"
+            .Like => "like"
+            .Dislike => "dislike"
+            .Laugh => "laugh"
+            .Emphasize => "emphasize"
+            .Question => "question"
+        }
+        .Emoji(e) => "emoji:$e"
+        .Sticker(s) => "sticker:$s"
+    }
+}
+
+/// Returns true when the draft has no text, subject, or staged attachments.
+pub fn DraftState.is_empty(d: DraftState) -> bool {
+    let has_text = !d.text.trim().is_empty()
+    let has_subject = if d.subject is .Some(s) { !s.trim().is_empty() } else { false }
+    !has_text && !has_subject && d.staged_attachment_count == 0
+}
+
+/// Return design tokens for `dark` polarity and `style`.
+pub fn theme_tokens(dark: bool, style: VisualStyle) -> ThemeTokens {
+    match style {
+        .TahoeGlass => tahoe_glass_tokens(dark)
+        .NativeFlat => native_flat_tokens(dark)
+    }
+}
+
+/// Build optical glass presets aligned with rust-glass Vulkan (`NativeFlat` zeroes all glass params).
+pub fn glass_presets_for(
+    dark: bool,
+    quality: QualityPreset,
+    frost_tint: f64,
+    style: VisualStyle,
+) -> GlassPresets {
+    let t = theme_tokens(dark, style)
+    if style is .NativeFlat {
+        let popup_tint = if dark { Color.hex(0x2A2E32) } else { Color.hex(0xFFFFFF) }
+        let modal_tint = if dark { Color.hex(0x232629) } else { Color.hex(0xEFF0F1) }
+        return GlassPresets {
+            sidebar: flat_material(t.sidebar_tint, 0.0, 0.0, 0.0)
+            header_capsule: flat_material(t.header_tint, 0.0, 0.0, 0.0)
+            compose_capsule: flat_material(t.compose_tint, 0.0, 0.0, 0.0)
+            tapback_bar: flat_material(popup_tint, if dark { 0.28 } else { 0.16 }, 12.0, 4.0)
+            inspector_pane: flat_material(t.inspector_tint, 0.0, 0.0, 0.0)
+            modal_sheet: flat_material(modal_tint, if dark { 0.36 } else { 0.20 }, 18.0, 6.0)
+        }
+    }
+
+    let clamped = clamp_unit(frost_tint)
+    let tint_scale = clamp_f64(0.60 + clamped * 1.15, 0.55, 1.75)
+
+    if quality is .ReducedTransparency {
+        let solid_side = if dark { Color.hex(0x1C1C1E).with_alpha(0.95) } else { Color.hex(0xF5F5F7).with_alpha(0.95) }
+        let solid_bar = if dark { Color.hex(0x222327).with_alpha(0.94) } else { Color.hex(0xF8F9FC).with_alpha(0.94) }
+        let solid_pop = if dark { Color.hex(0x2A2B30).with_alpha(0.96) } else { Color.hex(0xFFFFFF).with_alpha(0.96) }
+        let rim = if dark { 0.42 } else { 0.55 }
+        return GlassPresets {
+            sidebar: reduced_material(solid_side, rim, 0.18, 22.0, 8.0)
+            header_capsule: reduced_material(solid_bar, rim, 0.14, 16.0, 5.0)
+            compose_capsule: reduced_material(solid_bar, rim, 0.14, 16.0, 5.0)
+            tapback_bar: reduced_material(solid_pop, rim, 0.20, 18.0, 6.0)
+            inspector_pane: reduced_material(solid_side, rim, 0.18, 22.0, 8.0)
+            modal_sheet: reduced_material(solid_pop, rim, 0.26, 28.0, 12.0)
+        }
+    }
+
+    let blur_scale = if quality is .Ultra { 1.0 } else { 0.94 }
+    let refract_scale = if quality is .Ultra { 1.0 } else { 0.94 }
+    let disp_scale = if quality is .Ultra { 1.0 } else { 0.85 }
+    let rim_pol = if dark { 0.88 } else { 1.0 }
+
+    let sidebar = GlassMaterial {
+        blur_radius: 14.0 * blur_scale
+        refraction: 26.0 * refract_scale
+        depth: 22.0
+        outer_refraction: 3.6
+        outer_depth: 4.5
+        dispersion: 0.08 * disp_scale
+        saturation: 1.55
+        rim_strength: 0.78 * rim_pol
+        shadow_opacity: if dark { 0.28 } else { 0.20 }
+        shadow_radius: 28.0
+        shadow_offset_y: 10.0
+        corner_power: 2.83
+        tint: scale_alpha(t.sidebar_tint, tint_scale)
+    }
+    let header_capsule = GlassMaterial {
+        blur_radius: 9.5 * blur_scale
+        refraction: 20.0 * refract_scale
+        depth: 14.0
+        outer_refraction: 3.2
+        outer_depth: 4.0
+        dispersion: 0.11 * disp_scale
+        saturation: 1.60
+        rim_strength: 0.82 * rim_pol
+        shadow_opacity: if dark { 0.22 } else { 0.15 }
+        shadow_radius: 18.0
+        shadow_offset_y: 6.0
+        corner_power: 2.18
+        tint: scale_alpha(t.header_tint, tint_scale)
+    }
+    let compose_capsule = GlassMaterial {
+        blur_radius: 10.0 * blur_scale
+        refraction: 20.0 * refract_scale
+        depth: 14.0
+        outer_refraction: 3.2
+        outer_depth: 4.0
+        dispersion: 0.11 * disp_scale
+        saturation: 1.60
+        rim_strength: 0.82 * rim_pol
+        shadow_opacity: if dark { 0.22 } else { 0.15 }
+        shadow_radius: 18.0
+        shadow_offset_y: 6.0
+        corner_power: 2.18
+        tint: scale_alpha(t.compose_tint, tint_scale)
+    }
+    let tapback_bar = GlassMaterial {
+        blur_radius: 7.5 * blur_scale
+        refraction: 23.0 * refract_scale
+        depth: 12.0
+        outer_refraction: 4.0
+        outer_depth: 4.0
+        dispersion: 0.16 * disp_scale
+        saturation: 1.50
+        rim_strength: 0.85 * rim_pol
+        shadow_opacity: if dark { 0.28 } else { 0.20 }
+        shadow_radius: 20.0
+        shadow_offset_y: 7.0
+        corner_power: 2.18
+        tint: Color.rgba(0.0, 0.0, 0.0, 0.0)
+    }
+    let inspector_pane = GlassMaterial {
+        blur_radius: 14.0 * blur_scale
+        refraction: 26.0 * refract_scale
+        depth: 22.0
+        outer_refraction: 3.6
+        outer_depth: 4.5
+        dispersion: 0.08 * disp_scale
+        saturation: 1.55
+        rim_strength: 0.78 * rim_pol
+        shadow_opacity: if dark { 0.28 } else { 0.20 }
+        shadow_radius: 28.0
+        shadow_offset_y: 10.0
+        corner_power: 2.83
+        tint: scale_alpha(t.inspector_tint, tint_scale)
+    }
+    let modal_sheet = GlassMaterial {
+        blur_radius: 16.0 * blur_scale
+        refraction: 30.0 * refract_scale
+        depth: 24.0
+        outer_refraction: 4.0
+        outer_depth: 5.0
+        dispersion: 0.10 * disp_scale
+        saturation: 1.60
+        rim_strength: 0.80 * rim_pol
+        shadow_opacity: if dark { 0.34 } else { 0.26 }
+        shadow_radius: 34.0
+        shadow_offset_y: 14.0
+        corner_power: 2.83
+        tint: scale_alpha(t.sidebar_tint, tint_scale * 1.05)
+    }
+
+    GlassPresets {
+        sidebar
+        header_capsule
+        compose_capsule
+        tapback_bar
+        inspector_pane
+        modal_sheet
+    }
+}
+
+/// Deterministic 7-palette avatar monogram gradient from a handle string.
+pub fn monogram_gradient(seed_key: str) -> GradientPair {
+    let idx = fnv1a_hash(seed_key) % 7
+    match idx {
+        0 => GradientPair { top: Color.hex(0x8E8E93), bottom: Color.hex(0x636366) }
+        1 => GradientPair { top: Color.hex(0x5AC8FA), bottom: Color.hex(0x007AFF) }
+        2 => GradientPair { top: Color.hex(0x4CD964), bottom: Color.hex(0x28CD41) }
+        3 => GradientPair { top: Color.hex(0x7D7AFF), bottom: Color.hex(0x5856D6) }
+        4 => GradientPair { top: Color.hex(0xFFB340), bottom: Color.hex(0xFF9500) }
+        5 => GradientPair { top: Color.hex(0xFF6482), bottom: Color.hex(0xFF2D55) }
+        _ => GradientPair { top: Color.hex(0xDA8FFF), bottom: Color.hex(0xAF52DE) }
+    }
+}
+
+/// Ambient backdrop gradient for a macOS 27.2 Conversation Background preset.
+pub fn background_gradient(bg: ConversationBackground, dark: bool, style: VisualStyle) -> GradientPair {
+    let t = theme_tokens(dark, style)
+    if style is .NativeFlat {
+        return GradientPair { top: t.stage_ambient_top, bottom: t.stage_ambient_bottom }
+    }
+    match bg {
+        .None => GradientPair { top: t.stage_ambient_top, bottom: t.stage_ambient_bottom }
+        .Photo => if dark {
+            GradientPair { top: Color.hex(0x181C24), bottom: Color.hex(0x101218) }
+        } else {
+            GradientPair { top: Color.hex(0xEDF1F8), bottom: Color.hex(0xE1E7F2) }
+        }
+        .Color => if dark {
+            GradientPair { top: Color.hex(0x161E2E), bottom: Color.hex(0x0E131F) }
+        } else {
+            GradientPair { top: Color.hex(0xEAF2FF), bottom: Color.hex(0xDCE8FF) }
+        }
+        .Sky => if dark {
+            GradientPair { top: Color.hex(0x10223D), bottom: Color.hex(0x1A1B33) }
+        } else {
+            GradientPair { top: Color.hex(0xD6EEFF), bottom: Color.hex(0xF1F7FF) }
+        }
+        .Water => if dark {
+            GradientPair { top: Color.hex(0x0A2630), bottom: Color.hex(0x0C1A24) }
+        } else {
+            GradientPair { top: Color.hex(0xD4F4FA), bottom: Color.hex(0xE8F6FB) }
+        }
+        .Aurora => if dark {
+            GradientPair { top: Color.hex(0x102B2B), bottom: Color.hex(0x1C1536) }
+        } else {
+            GradientPair { top: Color.hex(0xDCFCEB), bottom: Color.hex(0xEAE4FF) }
+        }
+        .Glitter => if dark {
+            GradientPair { top: Color.hex(0x231730), bottom: Color.hex(0x12101A) }
+        } else {
+            GradientPair { top: Color.hex(0xF9E8FF), bottom: Color.hex(0xF0F2FF) }
+        }
+        .Playground => if dark {
+            GradientPair { top: Color.hex(0x211D2C), bottom: Color.hex(0x111722) }
+        } else {
+            GradientPair { top: Color.hex(0xF7ECFF), bottom: Color.hex(0xE6F4FF) }
+        }
+    }
+}
+
+/// Build the viewport-anchored vertical gradient for outgoing or incoming bubbles.
+pub fn viewport_gradient_for(
+    tokens: ThemeTokens,
+    is_from_me: bool,
+    service: ServiceKind,
+    viewport_min_y: f64,
+    viewport_height: f64,
+) -> ViewportGradient {
+    let pair = if !is_from_me {
+        GradientPair { top: tokens.incoming_bubble_fill, bottom: tokens.incoming_bubble_fill }
+    } else if service.is_green_bubble() {
+        GradientPair { top: tokens.sms_green_grad_top, bottom: tokens.sms_green_grad_bottom }
+    } else {
+        GradientPair { top: tokens.imessage_grad_top, bottom: tokens.imessage_grad_bottom }
+    }
+    ViewportGradient {
+        top: pair.top
+        bottom: pair.bottom
+        viewport_min_y
+        viewport_height
+    }
+}
+
+priv fn flat_material(tint: Color, shadow_opacity: f64, shadow_radius: f64, shadow_offset_y: f64) -> GlassMaterial {
+    GlassMaterial {
+        blur_radius: 0.0
+        refraction: 0.0
+        depth: 0.0
+        outer_refraction: 0.0
+        outer_depth: 0.0
+        dispersion: 0.0
+        saturation: 1.0
+        rim_strength: 0.0
+        shadow_opacity
+        shadow_radius
+        shadow_offset_y
+        corner_power: 2.0
+        tint
+    }
+}
+
+priv fn reduced_material(
+    tint: Color,
+    rim_strength: f64,
+    shadow_opacity: f64,
+    shadow_radius: f64,
+    shadow_offset_y: f64,
+) -> GlassMaterial {
+    GlassMaterial {
+        blur_radius: 22.0
+        refraction: 0.0
+        depth: 0.0
+        outer_refraction: 0.0
+        outer_depth: 0.0
+        dispersion: 0.0
+        saturation: 1.0
+        rim_strength
+        shadow_opacity
+        shadow_radius
+        shadow_offset_y
+        corner_power: 2.83
+        tint
+    }
+}
+
+priv fn tahoe_glass_tokens(dark: bool) -> ThemeTokens {
+    if !dark {
+        ThemeTokens {
+            dark: false
+            style: .TahoeGlass
+            canvas_backdrop: Color.hex(0xF2F3F7)
+            stage_ambient_top: Color.hex(0xF7F8FC)
+            stage_ambient_bottom: Color.hex(0xECEEF4)
+            sidebar_tint: Color.rgba(1.0, 1.0, 1.0, 0.14)
+            header_tint: Color.rgba(1.0, 1.0, 1.0, 0.10)
+            compose_tint: Color.rgba(1.0, 1.0, 1.0, 0.12)
+            inspector_tint: Color.rgba(1.0, 1.0, 1.0, 0.16)
+            compose_well_fill: Color.rgba(0.0, 0.0, 0.0, 0.052)
+            compose_well_stroke: Color.rgba(0.0, 0.0, 0.0, 0.085)
+            imessage_blue_solid: Color.hex(0x007AFF)
+            imessage_grad_top: Color.hex(0x2898FF)
+            imessage_grad_bottom: Color.hex(0x006CE6)
+            sms_green_solid: Color.hex(0x34C759)
+            sms_green_grad_top: Color.hex(0x46DA6B)
+            sms_green_grad_bottom: Color.hex(0x24B54A)
+            outgoing_text_primary: Color.hex(0xFFFFFF)
+            heart_accent: Color.hex(0xFF2D55)
+            incoming_bubble_fill: Color.hex(0xE5E5EA)
+            incoming_bubble_stroke: Color.rgba(0.0, 0.0, 0.0, 0.0)
+            incoming_text_primary: Color.hex(0x000000)
+            incoming_text_secondary: Color.rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.62)
+            text_tertiary: Color.rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.38)
+            unread_dot: Color.hex(0x007AFF)
+            sidebar_row_selected: Color.hex(0x007AFF).with_alpha(0.92)
+            reply_thread_line: Color.rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.24)
+            tapback_mine_bg: Color.hex(0x007AFF)
+            tapback_peer_bg: Color.hex(0xF4F4F8)
+            pq3_verified_fg: Color.hex(0x248A3D)
+            send_later_stroke: Color.hex(0x007AFF).with_alpha(0.75)
+            send_later_fill: Color.hex(0x007AFF).with_alpha(0.10)
+            destructive_red: Color.hex(0xFF3B30)
+            chrome_divider: Color.rgba(0.0, 0.0, 0.0, 0.08)
+            card_fill: Color.rgba(0.0, 0.0, 0.0, 0.042)
+            card_stroke: Color.rgba(0.0, 0.0, 0.0, 0.08)
+            scrim_color: Color.rgba(0.0, 0.0, 0.0, 0.35)
+            bubble_radius_outer: 18.0
+            bubble_radius_inner: 5.0
+            bubble_has_tail: true
+            panel_radius: 26.0
+            panel_inset: 10.0
+            stage_gap: 12.0
+            header_radius: 28.0
+            header_margin: 12.0
+            composer_radius: 26.0
+            composer_margin: 12.0
+            inspector_radius: 26.0
+            modal_radius: 30.0
+            row_radius: 14.0
+            font_body_pt: 15.0
+            font_sidebar_title_pt: 14.0
+            font_sidebar_preview_pt: 13.0
+            font_header_title_pt: 15.0
+            font_timestamp_pt: 11.0
+        }
+    } else {
+        ThemeTokens {
+            dark: true
+            style: .TahoeGlass
+            canvas_backdrop: Color.hex(0x0D0E11)
+            stage_ambient_top: Color.hex(0x121318)
+            stage_ambient_bottom: Color.hex(0x0B0C0F)
+            sidebar_tint: Color.rgba(24.0 / 255.0, 25.0 / 255.0, 30.0 / 255.0, 0.28)
+            header_tint: Color.rgba(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.24)
+            compose_tint: Color.rgba(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.25)
+            inspector_tint: Color.rgba(24.0 / 255.0, 25.0 / 255.0, 30.0 / 255.0, 0.28)
+            compose_well_fill: Color.rgba(1.0, 1.0, 1.0, 0.092)
+            compose_well_stroke: Color.rgba(1.0, 1.0, 1.0, 0.13)
+            imessage_blue_solid: Color.hex(0x0A84FF)
+            imessage_grad_top: Color.hex(0x2E9BFF)
+            imessage_grad_bottom: Color.hex(0x006DF0)
+            sms_green_solid: Color.hex(0x30D158)
+            sms_green_grad_top: Color.hex(0x42DE6B)
+            sms_green_grad_bottom: Color.hex(0x22B84A)
+            outgoing_text_primary: Color.hex(0xFFFFFF)
+            heart_accent: Color.hex(0xFF375F)
+            incoming_bubble_fill: Color.hex(0x262629)
+            incoming_bubble_stroke: Color.rgba(0.0, 0.0, 0.0, 0.0)
+            incoming_text_primary: Color.hex(0xF5F5F7)
+            incoming_text_secondary: Color.rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.62)
+            text_tertiary: Color.rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.38)
+            unread_dot: Color.hex(0x0A84FF)
+            sidebar_row_selected: Color.hex(0x0A84FF).with_alpha(0.88)
+            reply_thread_line: Color.rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.25)
+            tapback_mine_bg: Color.hex(0x0A84FF)
+            tapback_peer_bg: Color.hex(0x343438)
+            pq3_verified_fg: Color.hex(0x30D158)
+            send_later_stroke: Color.hex(0x0A84FF).with_alpha(0.80)
+            send_later_fill: Color.hex(0x0A84FF).with_alpha(0.14)
+            destructive_red: Color.hex(0xFF453A)
+            chrome_divider: Color.rgba(1.0, 1.0, 1.0, 0.10)
+            card_fill: Color.rgba(1.0, 1.0, 1.0, 0.065)
+            card_stroke: Color.rgba(1.0, 1.0, 1.0, 0.11)
+            scrim_color: Color.rgba(0.0, 0.0, 0.0, 0.55)
+            bubble_radius_outer: 18.0
+            bubble_radius_inner: 5.0
+            bubble_has_tail: true
+            panel_radius: 26.0
+            panel_inset: 10.0
+            stage_gap: 12.0
+            header_radius: 28.0
+            header_margin: 12.0
+            composer_radius: 26.0
+            composer_margin: 12.0
+            inspector_radius: 26.0
+            modal_radius: 30.0
+            row_radius: 14.0
+            font_body_pt: 15.0
+            font_sidebar_title_pt: 14.0
+            font_sidebar_preview_pt: 13.0
+            font_header_title_pt: 15.0
+            font_timestamp_pt: 11.0
+        }
+    }
+}
+
+priv fn native_flat_tokens(dark: bool) -> ThemeTokens {
+    if !dark {
+        let accent = Color.hex(0x1E78C8)
+        let green = Color.hex(0x218C4A)
+        ThemeTokens {
+            dark: false
+            style: .NativeFlat
+            canvas_backdrop: Color.hex(0xFCFCFC)
+            stage_ambient_top: Color.hex(0xFCFCFC)
+            stage_ambient_bottom: Color.hex(0xFCFCFC)
+            sidebar_tint: Color.hex(0xEFF0F1)
+            header_tint: Color.hex(0xF6F7F8)
+            compose_tint: Color.hex(0xF6F7F8)
+            inspector_tint: Color.hex(0xEFF0F1)
+            compose_well_fill: Color.hex(0xFFFFFF)
+            compose_well_stroke: Color.hex(0xBDC3C7)
+            imessage_blue_solid: accent
+            imessage_grad_top: accent
+            imessage_grad_bottom: accent
+            sms_green_solid: green
+            sms_green_grad_top: green
+            sms_green_grad_bottom: green
+            outgoing_text_primary: Color.hex(0xFFFFFF)
+            heart_accent: Color.hex(0xFF2D55)
+            incoming_bubble_fill: Color.hex(0xEBEEF1)
+            incoming_bubble_stroke: Color.hex(0xD2D8DE)
+            incoming_text_primary: Color.hex(0x232629)
+            incoming_text_secondary: Color.hex(0x5C646C)
+            text_tertiary: Color.hex(0x7F8C8D)
+            unread_dot: Color.hex(0x2980B9)
+            sidebar_row_selected: Color.hex(0x2980B9)
+            reply_thread_line: Color.hex(0xBDC3C7)
+            tapback_mine_bg: accent
+            tapback_peer_bg: Color.hex(0xFFFFFF)
+            pq3_verified_fg: Color.hex(0x1E8449)
+            send_later_stroke: accent.with_alpha(0.75)
+            send_later_fill: accent.with_alpha(0.08)
+            destructive_red: Color.hex(0xDA4453)
+            chrome_divider: Color.hex(0xCFD5DA)
+            card_fill: Color.hex(0xF5F6F7)
+            card_stroke: Color.hex(0xD5DADF)
+            scrim_color: Color.rgba(0.0, 0.0, 0.0, 0.30)
+            bubble_radius_outer: 8.0
+            bubble_radius_inner: 3.0
+            bubble_has_tail: false
+            panel_radius: 0.0
+            panel_inset: 0.0
+            stage_gap: 0.0
+            header_radius: 0.0
+            header_margin: 0.0
+            composer_radius: 0.0
+            composer_margin: 0.0
+            inspector_radius: 0.0
+            modal_radius: 10.0
+            row_radius: 6.0
+            font_body_pt: 15.0
+            font_sidebar_title_pt: 14.0
+            font_sidebar_preview_pt: 13.0
+            font_header_title_pt: 15.0
+            font_timestamp_pt: 11.0
+        }
+    } else {
+        let accent = Color.hex(0x2980B9)
+        let green = Color.hex(0x27AE60)
+        ThemeTokens {
+            dark: true
+            style: .NativeFlat
+            canvas_backdrop: Color.hex(0x1B1E20)
+            stage_ambient_top: Color.hex(0x1B1E20)
+            stage_ambient_bottom: Color.hex(0x1B1E20)
+            sidebar_tint: Color.hex(0x232629)
+            header_tint: Color.hex(0x2A2E32)
+            compose_tint: Color.hex(0x2A2E32)
+            inspector_tint: Color.hex(0x232629)
+            compose_well_fill: Color.hex(0x1B1E20)
+            compose_well_stroke: Color.hex(0x4D545C)
+            imessage_blue_solid: accent
+            imessage_grad_top: accent
+            imessage_grad_bottom: accent
+            sms_green_solid: green
+            sms_green_grad_top: green
+            sms_green_grad_bottom: green
+            outgoing_text_primary: Color.hex(0xFFFFFF)
+            heart_accent: Color.hex(0xFF375F)
+            incoming_bubble_fill: Color.hex(0x31363B)
+            incoming_bubble_stroke: Color.hex(0x454C54)
+            incoming_text_primary: Color.hex(0xEFF0F1)
+            incoming_text_secondary: Color.hex(0xA6AEB6)
+            text_tertiary: Color.hex(0x7F8992)
+            unread_dot: Color.hex(0x3DAEE9)
+            sidebar_row_selected: Color.hex(0x2980B9)
+            reply_thread_line: Color.hex(0x4D545C)
+            tapback_mine_bg: accent
+            tapback_peer_bg: Color.hex(0x31363B)
+            pq3_verified_fg: Color.hex(0x2ECC71)
+            send_later_stroke: accent.with_alpha(0.80)
+            send_later_fill: accent.with_alpha(0.14)
+            destructive_red: Color.hex(0xDA4453)
+            chrome_divider: Color.hex(0x3C4248)
+            card_fill: Color.hex(0x2A2E32)
+            card_stroke: Color.hex(0x3F464D)
+            scrim_color: Color.rgba(0.0, 0.0, 0.0, 0.50)
+            bubble_radius_outer: 8.0
+            bubble_radius_inner: 3.0
+            bubble_has_tail: false
+            panel_radius: 0.0
+            panel_inset: 0.0
+            stage_gap: 0.0
+            header_radius: 0.0
+            header_margin: 0.0
+            composer_radius: 0.0
+            composer_margin: 0.0
+            inspector_radius: 0.0
+            modal_radius: 10.0
+            row_radius: 6.0
+            font_body_pt: 15.0
+            font_sidebar_title_pt: 14.0
+            font_sidebar_preview_pt: 13.0
+            font_header_title_pt: 15.0
+            font_timestamp_pt: 11.0
+        }
+    }
+}
+
+priv fn scale_alpha(c: Color, factor: f64) -> Color {
+    c.with_alpha(clamp_f64(c.a * factor, 0.0, 0.96))
+}
+
+priv fn clamp_unit(v: f64) -> f64 {
+    clamp_f64(v, 0.0, 1.0)
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@overflow(wrap)
+priv fn fnv1a_hash(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= 0x0000_0100_0000_01b3
+    }
+    h
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn ascii_lower(ch: u8) -> u8 {
+    if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_find_ignore_case(haystack: str, needle: str) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(0)
+    }
+    if needle.len() > haystack.len() {
+        return .None
+    }
+    let limit = haystack.len() - needle.len()
+    for start in 0..=limit {
+        let matched = for j in 0..needle.len() {
+            if ascii_lower(haystack.byte(start + j)) != ascii_lower(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(start)
+        }
+    }
+    .None
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "enclave_blood"
+    src: "."
+    entry: "enclave_imagent.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

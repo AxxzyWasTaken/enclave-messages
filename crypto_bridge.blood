@@ -1,0 +1,1624 @@
+namespace enclave_blood
+
+// SECURITY BOUNDARY:
+// This module defines the typed IPC/FFI contract between the clean-room Blood UI
+// and the audited Rust `enclave-imsg` daemon/engine. Blood NEVER imports or calls
+// `std.crypto` or `pkg/tls`. All APNs TLS, PQ3/Tetra ML-KEM-768 + P-256 ratchets,
+// IDS/GSA/SEP BAA attestations, MMCS encryption, CloudKit PCS recovery, and SMS
+// Text Message Forwarding remain strictly inside the audited Rust engine.
+
+/// Wire protocol version negotiated with the audited Rust `enclave-imsg` daemon.
+pub const BRIDGE_PROTOCOL_VERSION: u64 = 1
+
+/// Maximum accepted NDJSON IPC frame size (`1 MiB`) to bound memory fail-closed.
+pub const BRIDGE_MAX_FRAME_BYTES: u64 = 1_048_576
+
+/// Typed failure for IPC framing, schema parsing, version checks, and transport I/O.
+@derive(Copy, Eq, Show)
+pub enum BridgeError {
+    FrameTooLarge
+    EmptyFrame
+    UnsupportedVersion
+    InvalidJson
+    UnknownKind
+    MissingField
+    InvalidFieldValue
+    Disconnected
+    QueueEmpty
+}
+
+/// Optional sticker attachment metadata for macOS 27.2 Sticker Tapbacks (`amt = 2007`/`3007`).
+/// Raw symmetric decryption keys NEVER cross IPC; only the opaque vaulted `key_handle` does.
+@derive(Eq, Show)
+pub struct StickerDescriptor {
+    pub attachment_guid: str
+    pub filename: str
+    pub mime_type: Option<str> = .None
+    pub uti_type: Option<str> = .None
+    pub mmcs_url: Option<str> = .None
+    pub mmcs_owner: Option<str> = .None
+    pub mmcs_signature_hex: Option<str> = .None
+    pub key_handle: Option<str> = .None
+    pub file_size: u64 = 0
+    pub scale: Option<f64> = .None
+    pub rotation_deg: Option<f64> = .None
+    pub offset_x: Option<f64> = .None
+    pub offset_y: Option<f64> = .None
+}
+
+/// Typed outbound UI -> Rust `enclave-imsg` command envelope.
+///
+/// Only opaque GUIDs, handles, plaintext UI payloads, vaulted key handles, and schedule
+/// metadata cross this boundary (with the narrow exception of optional caller-supplied
+/// `StatusKitSubscribe.channel_key_b64` channel subscriptions). Device private keys,
+/// PQ3/Tetra ratchets, MMCS symmetric keys, APNs certificates, and GSA/IDS auth tokens
+/// never leave the audited Rust worker.
+@derive(Eq, Show)
+pub enum BridgeCommand {
+    SendMessage {
+        request_id: u64
+        chat_id: str
+        client_temp_guid: str
+        service: ServiceKind
+        text: str
+        reply_to_guid: Option<str>
+        recipients: Vec<str> = []
+        group_id: Option<str> = .None
+    }
+    SendAttachment {
+        request_id: u64
+        chat_id: str
+        client_temp_guid: str
+        service: ServiceKind
+        file_path: str
+        caption: Option<str> = .None
+        reply_to_guid: Option<str> = .None
+        recipients: Vec<str> = []
+        group_id: Option<str> = .None
+    }
+    SendAudioMessage {
+        request_id: u64
+        chat_id: str
+        client_temp_guid: str
+        service: ServiceKind
+        audio_path: str
+        duration_ms: u64 = 0
+        peaks: Vec<u8> = []
+        reply_to_guid: Option<str> = .None
+        recipients: Vec<str> = []
+        group_id: Option<str> = .None
+    }
+    ScheduleSendLater {
+        request_id: u64
+        chat_id: str
+        client_temp_guid: str
+        service: ServiceKind
+        text: str
+        send_at_unix_s: u64
+    }
+    EditMessage {
+        request_id: u64
+        chat_id: str
+        target_guid: str
+        new_text: str
+        recipients: Vec<str> = []
+    }
+    UnsendMessage {
+        request_id: u64
+        chat_id: str
+        target_guid: str
+        recipients: Vec<str> = []
+    }
+    ToggleTapback {
+        request_id: u64
+        chat_id: str
+        target_guid: str
+        reaction_tag: str
+        enable: bool
+        sticker: Option<StickerDescriptor>
+        recipients: Vec<str> = []
+        group_id: Option<str> = .None
+        target_text: Option<str> = .None
+    }
+    RetryMessage {
+        request_id: u64
+        chat_id: str
+        guid: str
+        fallback_to_sms: bool
+        text: Option<str> = .None
+        recipients: Vec<str> = []
+        group_id: Option<str> = .None
+        reply_to_guid: Option<str> = .None
+    }
+    QueryReachability {
+        request_id: u64
+        handle_uri: str
+    }
+    SetReadReceiptPolicy {
+        request_id: u64
+        chat_id: str
+        send_receipts: bool
+    }
+    VerifyContactKey {
+        request_id: u64
+        handle_uri: str
+    }
+    CancelSendLater {
+        request_id: u64
+        chat_id: str
+        guid: str
+    }
+    RescheduleSendLater {
+        request_id: u64
+        chat_id: str
+        guid: str
+        new_send_at_unix_s: u64
+    }
+    FlushStorageAck {
+        request_id: u64
+        committed_count: u64
+    }
+    ReportSpam {
+        request_id: u64
+        chat_id: str
+        message_guid: str
+        reported_sender: str
+        reason: str
+        block_sender: bool
+    }
+    SyncReadState {
+        request_id: u64
+        chat_id: str
+        last_read_guid: str
+        timestamp_ns: u64
+        participants: Vec<str> = []
+        send_read_receipt: Option<bool> = .None
+    }
+    SyncMarkUnread {
+        request_id: u64
+        chat_id: str
+        unread: bool
+        timestamp_ns: u64
+    }
+    SendAudioSavedReceipt {
+        request_id: u64
+        chat_id: str
+        guid: str
+    }
+    CloudKitSyncZone {
+        request_id: u64
+        zone_name: str
+        change_token_b64: Option<str>
+        max_records: u64
+    }
+    SessionConnect {
+        request_id: u64
+        self_handle: Option<str>
+        state_dir: Option<str>
+    }
+    SessionKeepalive {
+        request_id: u64
+    }
+    StatusKitSubscribe {
+        request_id: u64
+        handle_uri: str
+        channel_id: str
+        channel_key_b64: Option<str>
+    }
+    StatusKitPublish {
+        request_id: u64
+        channel_id: str
+        is_available: bool
+        focus_mode_id: Option<str>
+        expires_at_unix_s: Option<u64>
+    }
+    StatusKitIngest {
+        request_id: u64
+        handle_uri: str
+        update_bplist_b64: str
+    }
+    StatusKitQuery {
+        request_id: u64
+        handle_uri: str
+    }
+    MmcsUpload {
+        request_id: u64
+        plaintext_b64: str
+        filename: str
+        use_v2: bool
+    }
+    SendTyping {
+        request_id: u64
+        chat_id: str
+        recipients: Vec<str>
+        group_id: Option<str>
+        is_typing: bool
+    }
+    FetchAttachment {
+        request_id: u64
+        msg_guid: str
+        attachment_guid: str
+    }
+    AuthStatus {
+        request_id: u64
+    }
+    AuthSignIn {
+        request_id: u64
+        apple_id: str
+        password: str
+    }
+    AuthSubmit2fa {
+        request_id: u64
+        code: str
+    }
+    AuthSetDefaultHandle {
+        request_id: u64
+        handle: str
+    }
+    AuthSignOut {
+        request_id: u64
+    }
+}
+
+/// Typed inbound Rust `enclave-imsg` -> Blood UI event envelope.
+@derive(Eq, Show)
+pub enum BridgeEvent {
+    EngineReady {
+        self_handle: str
+        pq3_active: bool
+        sep_baa_active: bool
+        sms_relay_available: bool
+        // State of a live iMessage connection the engine manages: `connecting`, `connected`
+        // or `reconnecting`. Empty when the engine runs without one.
+        connection: str = ""
+    }
+    SendConfirmed {
+        request_id: u64
+        chat_id: str
+        client_temp_guid: str
+        wire_guid: str
+        service: ServiceKind
+    }
+    SendFailed {
+        request_id: u64
+        chat_id: str
+        guid: str
+        reason: str
+        can_fallback_sms: bool
+    }
+    DeliveryUpdated {
+        chat_id: str
+        guid: str
+        status_tag: str
+        timestamp_ns: u64
+    }
+    ReachabilityResult {
+        request_id: u64
+        handle_uri: str
+        reachability: PeerReachability
+    }
+    KeyVerificationUpdated {
+        handle_uri: str
+        state: KeyVerificationState
+        fingerprint_prefix: str
+    }
+    PeerTyping {
+        chat_id: str
+        sender: str
+        is_typing: bool
+    }
+    SessionLifecycle {
+        state: str
+        token_rotated: bool
+        re_registration_required: bool
+        detail: str
+    }
+    FocusStatusUpdated {
+        handle_uri: str
+        is_available: bool
+        focus_mode_id: Option<str>
+        expires_at_unix_s: Option<u64>
+    }
+    CloudKitRecordsStaged {
+        zone_name: str
+        record_count: u64
+        deleted_count: u64
+        next_token_b64: Option<str>
+    }
+    WorkerResponse {
+        request_id: u64
+        ok: bool
+        result_json: str = ""
+    }
+    WorkerError {
+        request_id: Option<u64>
+        code: str
+        message: str
+    }
+    IncomingWire {
+        guid: str
+        chat_id: str
+        sender: str
+        is_from_me: bool
+        service: ServiceKind
+        timestamp_ns: u64
+        encryption: EncryptionTier
+        payload_json: str
+        signature_verified: bool = false
+        replay_sender_key: str = ""
+        replay_counter: u64 = 0
+        // Everyone in the conversation, set by a live engine only.
+        participants: Vec<str> = []
+        group_name: Option<str> = .None
+    }
+    AttachmentDownloaded {
+        msg_guid: str
+        attachment_guid: str
+        file_name: str
+        ok: bool
+    }
+    AttachmentSent {
+        request_id: u64
+        chat_id: str
+        client_temp_guid: str
+        wire_guid: str
+        attachment_guid: str
+        local_name: str
+        filename: str
+        mime_type: str
+        attachment_kind: str
+        size_bytes: u64
+        width_px: u32 = 0
+        height_px: u32 = 0
+    }
+    StorageBatchComplete {
+        batch_id: str
+        highest_token: str
+        message_count: u64
+    }
+    CloudKitRecordStaged {
+        zone_name: str
+        record_name: str
+        guid: str
+        record_type: str
+        parent_id: str
+        change_tag: str
+        modified_by_device: str
+        decrypt_ok: bool
+        payload_json: str
+        next_change_token: str
+    }
+    AuthStatusUpdated {
+        state: str
+        apple_id: str
+        confirmed_handles: Vec<str> = []
+        default_handle: str
+        apns_connected: bool
+        connection: str = ""
+        error: Option<str> = .None
+    }
+}
+
+/// Abstract IPC/FFI transport service connecting the Blood UI to the audited Rust engine.
+///
+/// Production layers talk over the mode-`0600` Unix domain socket (`enclave-imsg.sock`)
+/// or an `@repr(C)` FFI bridge; tests wire `BridgeTransport.Memory`.
+pub service BridgeTransport {
+    fn send_frame(frame: str) fails { BridgeError }
+    fn recv_frame() -> Option<str> fails { BridgeError }
+    fn is_connected() -> bool
+}
+
+/// Stateful in-memory transport control shared with tests for deterministic IPC round-trips.
+pub struct MemoryBridgeBus {
+    pub connected: bool = true
+    pub outgoing_frames: Vec<str> = []
+    pub incoming_frames: Vec<str> = []
+    pub read_cursor: u64 = 0
+}
+
+/// Create an empty connected in-memory IPC bus.
+pub fn MemoryBridgeBus.new() -> MemoryBridgeBus {
+    MemoryBridgeBus {}
+}
+
+/// Push a simulated Rust engine frame onto the incoming queue.
+pub fn MemoryBridgeBus.push_incoming(mut bus: MemoryBridgeBus, frame: str) {
+    bus.incoming_frames.push(frame.clone())
+}
+
+/// In-memory `BridgeTransport` layer backed by a `std.sync.Shared<Mutex<MemoryBridgeBus>>`.
+pub layer BridgeTransport.Memory(move bus: Shared<Mutex<MemoryBridgeBus>>): BridgeTransport {
+    fn send_frame(frame: str) fails { BridgeError } {
+        if frame.len() > BRIDGE_MAX_FRAME_BYTES {
+            fail .FrameTooLarge
+        }
+        let sent = bus.with_mutex { mut b =>
+            if !b.connected {
+                false
+            } else {
+                b.outgoing_frames.push(frame.clone())
+                true
+            }
+        }
+        if !sent {
+            fail .Disconnected
+        }
+    }
+
+    fn recv_frame() -> Option<str> fails { BridgeError } {
+        let res: Result<Option<str>, BridgeError> = bus.with_mutex { mut b =>
+            if !b.connected {
+                .Err(.Disconnected)
+            } else if b.read_cursor >= b.incoming_frames.len() {
+                .Ok(.None)
+            } else {
+                let next = b.incoming_frames[b.read_cursor].clone()
+                b.read_cursor += 1
+                .Ok(.Some(next))
+            }
+        }
+        match move res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+
+    fn is_connected() -> bool {
+        bus.with_mutex { b => b.connected }
+    }
+}
+
+/// Dispatch a typed `BridgeCommand` across the active `BridgeTransport` service.
+pub fn send_bridge_command(cmd: BridgeCommand) needs { BridgeTransport } fails { BridgeError } {
+    let frame = encode_bridge_command(cmd)?
+    BridgeTransport.send_frame(frame)?
+}
+
+/// Poll and decode the next typed `BridgeEvent` from the active `BridgeTransport` service.
+pub fn poll_bridge_event() -> Option<BridgeEvent> needs { BridgeTransport } fails { BridgeError } {
+    let raw_opt = BridgeTransport.recv_frame()?
+    let .Some(raw) = raw_opt else { return .None }
+    .Some(decode_bridge_event(raw)?)
+}
+
+/// Encode a `BridgeCommand` into a versioned NDJSON v1 line (`\n`-terminated, RFC 8259 escaped).
+pub fn encode_bridge_command(cmd: BridgeCommand) -> str fails { BridgeError } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("{\"v\":")
+    buf.push_u64(BRIDGE_PROTOCOL_VERSION)
+
+    match cmd {
+        .SendMessage { request_id, chat_id, client_temp_guid, service, text, reply_to_guid, recipients, group_id } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "send_message")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "client_temp_guid", client_temp_guid)
+            push_str_field(mut buf, "service", service_tag(service))
+            push_str_field(mut buf, "text", text)
+            if reply_to_guid is .Some(rg) {
+                push_str_field(mut buf, "reply_to_guid", rg)
+            }
+            push_route_fields(mut buf, recipients, group_id)
+        }
+        .SendAttachment {
+            request_id
+            chat_id
+            client_temp_guid
+            service
+            file_path
+            caption
+            reply_to_guid
+            recipients
+            group_id
+        } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "send_attachment")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "client_temp_guid", client_temp_guid)
+            push_str_field(mut buf, "service", service_tag(service))
+            push_str_field(mut buf, "file_path", file_path)
+            if caption is .Some(cap) {
+                push_str_field(mut buf, "caption", cap)
+            }
+            if reply_to_guid is .Some(rg) {
+                push_str_field(mut buf, "reply_to_guid", rg)
+            }
+            push_route_fields(mut buf, recipients, group_id)
+        }
+        .SendAudioMessage { request_id, chat_id, client_temp_guid, service, audio_path, duration_ms, peaks, reply_to_guid, recipients, group_id } => {
+            if peaks.len() > 128 {
+                fail .InvalidFieldValue
+            }
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "send_audio_message")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "client_temp_guid", client_temp_guid)
+            push_str_field(mut buf, "service", service_tag(service))
+            push_str_field(mut buf, "audio_path", audio_path)
+            push_u64_field(mut buf, "duration_ms", duration_ms)
+            if !peaks.is_empty() {
+                buf.push_str(",\"peaks\":[")
+                for i in 0..peaks.len() {
+                    if i > 0 {
+                        buf.push_byte(',')
+                    }
+                    buf.push_u64(peaks[i].to_u64())
+                }
+                buf.push_byte(']')
+            }
+            if reply_to_guid is .Some(rg) {
+                push_str_field(mut buf, "reply_to_guid", rg)
+            }
+            push_route_fields(mut buf, recipients, group_id)
+        }
+        .ScheduleSendLater { request_id, chat_id, client_temp_guid, service, text, send_at_unix_s } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "schedule_send_later")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "client_temp_guid", client_temp_guid)
+            push_str_field(mut buf, "service", service_tag(service))
+            push_str_field(mut buf, "text", text)
+            push_u64_field(mut buf, "send_at_unix_s", send_at_unix_s)
+        }
+        .EditMessage { request_id, chat_id, target_guid, new_text, recipients } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "edit_message")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "target_guid", target_guid)
+            push_str_field(mut buf, "new_text", new_text)
+            push_route_fields(mut buf, recipients, .None)
+        }
+        .UnsendMessage { request_id, chat_id, target_guid, recipients } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "unsend_message")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "target_guid", target_guid)
+            push_route_fields(mut buf, recipients, .None)
+        }
+        .ToggleTapback {
+            request_id
+            chat_id
+            target_guid
+            reaction_tag
+            enable
+            sticker
+            recipients
+            group_id
+            target_text
+        } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "toggle_tapback")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "target_guid", target_guid)
+            push_str_field(mut buf, "reaction", reaction_tag)
+            push_bool_field(mut buf, "enable", enable)
+            push_route_fields(mut buf, recipients, group_id)
+            if target_text is .Some(tt) {
+                push_str_field(mut buf, "target_text", tt)
+            }
+            if sticker is .Some(st) {
+                buf.push_str(",\"sticker\":{\"attachment_guid\":")
+                std.json.push_str_with(mut buf, st.attachment_guid, std.json.PutStrOptions {})
+                push_str_field(mut buf, "filename", st.filename)
+                if st.mime_type is .Some(mt) {
+                    push_str_field(mut buf, "mime_type", mt)
+                }
+                if st.uti_type is .Some(ut) {
+                    push_str_field(mut buf, "uti_type", ut)
+                }
+                if st.mmcs_url is .Some(mu) {
+                    push_str_field(mut buf, "mmcs_url", mu)
+                }
+                if st.mmcs_owner is .Some(mo) {
+                    push_str_field(mut buf, "mmcs_owner", mo)
+                }
+                if st.mmcs_signature_hex is .Some(ms) {
+                    push_str_field(mut buf, "mmcs_signature_hex", ms)
+                }
+                if st.key_handle is .Some(kh) {
+                    push_str_field(mut buf, "key_handle", kh)
+                }
+                push_u64_field(mut buf, "file_size", st.file_size)
+                if st.scale is .Some(sc) {
+                    if sc != sc || sc <= 0.0 || sc > 16.0 {
+                        fail .InvalidFieldValue
+                    }
+                    buf.push_str(",\"scale\":")
+                    buf.push_str(std.json.encode(sc))
+                }
+                if st.rotation_deg is .Some(rot) {
+                    if rot != rot || rot < -3600.0 || rot > 3600.0 {
+                        fail .InvalidFieldValue
+                    }
+                    buf.push_str(",\"rotation_deg\":")
+                    buf.push_str(std.json.encode(rot))
+                }
+                if st.offset_x is .Some(ox) {
+                    if ox != ox || ox < -1000.0 || ox > 1000.0 {
+                        fail .InvalidFieldValue
+                    }
+                    buf.push_str(",\"offset_x\":")
+                    buf.push_str(std.json.encode(ox))
+                }
+                if st.offset_y is .Some(oy) {
+                    if oy != oy || oy < -1000.0 || oy > 1000.0 {
+                        fail .InvalidFieldValue
+                    }
+                    buf.push_str(",\"offset_y\":")
+                    buf.push_str(std.json.encode(oy))
+                }
+                buf.push_byte('}')
+            }
+        }
+        .RetryMessage {
+            request_id
+            chat_id
+            guid
+            fallback_to_sms
+            text
+            recipients
+            group_id
+            reply_to_guid
+        } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "retry_message")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "guid", guid)
+            push_bool_field(mut buf, "fallback_to_sms", fallback_to_sms)
+            if text is .Some(t) && !t.is_empty() {
+                push_str_field(mut buf, "text", t)
+            }
+            if reply_to_guid is .Some(rg) {
+                push_str_field(mut buf, "reply_to_guid", rg)
+            }
+            push_route_fields(mut buf, recipients, group_id)
+        }
+        .QueryReachability { request_id, handle_uri } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "query_reachability")
+            push_str_field(mut buf, "handle_uri", handle_uri)
+        }
+        .SetReadReceiptPolicy { request_id, chat_id, send_receipts } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "set_read_receipt_policy")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_bool_field(mut buf, "send_receipts", send_receipts)
+        }
+        .VerifyContactKey { request_id, handle_uri } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "verify_contact_key")
+            push_str_field(mut buf, "handle_uri", handle_uri)
+        }
+        .CancelSendLater { request_id, chat_id, guid } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "cancel_send_later")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "guid", guid)
+        }
+        .RescheduleSendLater { request_id, chat_id, guid, new_send_at_unix_s } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "reschedule_send_later")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "guid", guid)
+            push_u64_field(mut buf, "new_send_at_unix_s", new_send_at_unix_s)
+        }
+        .FlushStorageAck { request_id, committed_count } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "flush_storage_ack")
+            push_u64_field(mut buf, "committed_count", committed_count)
+        }
+        .ReportSpam { request_id, chat_id, message_guid, reported_sender, reason, block_sender } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "report_spam")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "message_guid", message_guid)
+            push_str_field(mut buf, "reported_sender", reported_sender)
+            push_str_field(mut buf, "reason", reason)
+            push_bool_field(mut buf, "block_sender", block_sender)
+        }
+        .SyncReadState {
+            request_id
+            chat_id
+            last_read_guid
+            timestamp_ns
+            participants
+            send_read_receipt
+        } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "sync_read_state")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "last_read_guid", last_read_guid)
+            push_u64_field(mut buf, "timestamp_ns", timestamp_ns)
+            if !participants.is_empty() {
+                push_str_list_field(mut buf, "participants", participants)
+            }
+            if send_read_receipt is .Some(sr) {
+                push_bool_field(mut buf, "send_read_receipt", sr)
+            }
+        }
+        .SyncMarkUnread { request_id, chat_id, unread, timestamp_ns } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "sync_mark_unread")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_bool_field(mut buf, "unread", unread)
+            push_u64_field(mut buf, "timestamp_ns", timestamp_ns)
+        }
+        .SendAudioSavedReceipt { request_id, chat_id, guid } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "send_audio_saved_receipt")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "guid", guid)
+        }
+        .CloudKitSyncZone { request_id, zone_name, change_token_b64, max_records } => {
+            if max_records == 0 || max_records > 1000 {
+                fail .InvalidFieldValue
+            }
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "cloudkit_sync_zone")
+            push_str_field(mut buf, "zone_name", zone_name)
+            if change_token_b64 is .Some(tok) {
+                push_str_field(mut buf, "change_token_b64", tok)
+            }
+            push_u64_field(mut buf, "max_records", max_records)
+        }
+        .SessionConnect { request_id, self_handle, state_dir } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "session_connect")
+            if self_handle is .Some(sh) {
+                push_str_field(mut buf, "self_handle", sh)
+            }
+            if state_dir is .Some(sd) {
+                push_str_field(mut buf, "state_dir", sd)
+            }
+        }
+        .SessionKeepalive { request_id } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "session_keepalive")
+        }
+        .StatusKitSubscribe { request_id, handle_uri, channel_id, channel_key_b64 } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "statuskit_subscribe")
+            push_str_field(mut buf, "handle_uri", handle_uri)
+            push_str_field(mut buf, "channel_id", channel_id)
+            if channel_key_b64 is .Some(ck) {
+                push_str_field(mut buf, "channel_key_b64", ck)
+            }
+        }
+        .StatusKitPublish { request_id, channel_id, is_available, focus_mode_id, expires_at_unix_s } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "statuskit_publish")
+            push_str_field(mut buf, "channel_id", channel_id)
+            push_bool_field(mut buf, "is_available", is_available)
+            if focus_mode_id is .Some(fm) {
+                push_str_field(mut buf, "focus_mode_id", fm)
+            }
+            if expires_at_unix_s is .Some(exp) {
+                push_u64_field(mut buf, "expires_at_unix_s", exp)
+            }
+        }
+        .StatusKitIngest { request_id, handle_uri, update_bplist_b64 } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "statuskit_ingest")
+            push_str_field(mut buf, "handle_uri", handle_uri)
+            push_str_field(mut buf, "update_bplist_b64", update_bplist_b64)
+        }
+        .StatusKitQuery { request_id, handle_uri } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "statuskit_query")
+            push_str_field(mut buf, "handle_uri", handle_uri)
+        }
+        .MmcsUpload { request_id, plaintext_b64, filename, use_v2 } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "mmcs_upload")
+            push_str_field(mut buf, "plaintext_b64", plaintext_b64)
+            push_str_field(mut buf, "filename", filename)
+            push_bool_field(mut buf, "use_v2", use_v2)
+        }
+        .SendTyping { request_id, chat_id, recipients, group_id, is_typing } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "send_typing")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_route_fields(mut buf, recipients, group_id)
+            push_bool_field(mut buf, "is_typing", is_typing)
+        }
+        .FetchAttachment { request_id, msg_guid, attachment_guid } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "fetch_attachment")
+            push_str_field(mut buf, "msg_guid", msg_guid)
+            push_str_field(mut buf, "attachment_guid", attachment_guid)
+        }
+        .AuthStatus { request_id } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "auth_status")
+        }
+        .AuthSignIn { request_id, apple_id, password } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "auth_sign_in")
+            push_str_field(mut buf, "apple_id", apple_id)
+            push_str_field(mut buf, "password", password)
+        }
+        .AuthSubmit2fa { request_id, code } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "auth_submit_2fa")
+            push_str_field(mut buf, "code", code)
+        }
+        .AuthSetDefaultHandle { request_id, handle } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "auth_set_default_handle")
+            push_str_field(mut buf, "handle", handle)
+        }
+        .AuthSignOut { request_id } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "auth_sign_out")
+        }
+    }
+
+    buf.push_str("}\n")
+    if buf.len() > BRIDGE_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    buf.to_str() catch { _ => fail .InvalidJson }
+}
+
+/// Strictly decode an NDJSON v1 `BridgeEvent` emitted by the audited Rust `enclave-imsg` engine.
+pub fn decode_bridge_event(raw_frame: str) -> BridgeEvent fails { BridgeError } {
+    if raw_frame.len() > BRIDGE_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    let trimmed = raw_frame.trim()
+    if trimmed.is_empty() {
+        fail .EmptyFrame
+    }
+
+    let cur = std.json.Cursor.new(trimmed)
+    let root_kind = cur.kind() catch { _ => fail .InvalidJson }
+    if !(root_kind is std.json.Kind.Object) {
+        fail .InvalidJson
+    }
+    let root_raw = cur.raw() catch { _ => fail .InvalidJson }
+    if root_raw.len() != trimmed.len() {
+        fail .InvalidJson
+    }
+    let ver = read_u64(cur, "v")?
+    if ver != BRIDGE_PROTOCOL_VERSION {
+        fail .UnsupportedVersion
+    }
+    let kind = read_str(cur, "kind")?
+
+    match kind {
+        "engine_ready" => .EngineReady {
+            self_handle: read_str(cur, "self_handle")?
+            pq3_active: read_bool(cur, "pq3_active")?
+            sep_baa_active: read_bool(cur, "sep_baa_active")?
+            sms_relay_available: read_bool(cur, "sms_relay_available")?
+            connection: (cur.opt_str("connection") catch { _ => fail .InvalidFieldValue }) ?? ""
+        }
+        "send_confirmed" => .SendConfirmed {
+            request_id: read_u64(cur, "id")?
+            chat_id: read_str(cur, "chat_id")?
+            client_temp_guid: read_str(cur, "client_temp_guid")?
+            wire_guid: read_str(cur, "wire_guid")?
+            service: parse_service_tag(read_str(cur, "service")?)?
+        }
+        "send_failed" => .SendFailed {
+            request_id: read_u64(cur, "id")?
+            chat_id: read_str(cur, "chat_id")?
+            guid: read_str(cur, "guid")?
+            reason: read_str(cur, "reason")?
+            can_fallback_sms: read_bool(cur, "can_fallback_sms")?
+        }
+        "delivery_updated" => {
+            let st_tag = read_str(cur, "status")?
+            if !is_valid_delivery_status_tag(st_tag) {
+                fail .InvalidFieldValue
+            }
+            .DeliveryUpdated {
+                chat_id: read_str(cur, "chat_id")?
+                guid: read_str(cur, "guid")?
+                status_tag: st_tag
+                timestamp_ns: read_u64(cur, "timestamp_ns")?
+            }
+        }
+        "reachability_result" => .ReachabilityResult {
+            request_id: read_u64(cur, "id")?
+            handle_uri: read_str(cur, "handle_uri")?
+            reachability: parse_reachability_tag(read_str(cur, "reachability")?)?
+        }
+        "key_verification_updated" => .KeyVerificationUpdated {
+            handle_uri: read_str(cur, "handle_uri")?
+            state: parse_key_verification_tag(read_str(cur, "state")?)?
+            fingerprint_prefix: read_str(cur, "fingerprint_prefix")?
+        }
+        "peer_typing" => .PeerTyping {
+            chat_id: read_str(cur, "chat_id")?
+            sender: read_str(cur, "sender")?
+            is_typing: read_bool(cur, "is_typing")?
+        }
+        "session_lifecycle" => .SessionLifecycle {
+            state: read_str(cur, "state")?
+            token_rotated: read_bool(cur, "token_rotated")?
+            re_registration_required: read_bool(cur, "re_registration_required")?
+            detail: read_str(cur, "detail")?
+        }
+        "focus_status_updated" => .FocusStatusUpdated {
+            handle_uri: read_str(cur, "handle_uri")?
+            is_available: read_bool(cur, "is_available")?
+            focus_mode_id: cur.opt_str("focus_mode_id") catch { _ => fail .InvalidFieldValue }
+            expires_at_unix_s: cur.opt_u64("expires_at_unix_s") catch { _ => fail .InvalidFieldValue }
+        }
+        "cloudkit_records_staged" => .CloudKitRecordsStaged {
+            zone_name: read_str(cur, "zone_name")?
+            record_count: read_u64(cur, "record_count")?
+            deleted_count: read_u64(cur, "deleted_count")?
+            next_token_b64: cur.opt_str("next_token_b64") catch { _ => fail .InvalidFieldValue }
+        }
+        "response" => {
+            let res_json = match cur.opt_field("result") catch { _ => fail .InvalidFieldValue } {
+                .Some(rc) => {
+                    let raw_bytes = rc.raw() catch { _ => fail .InvalidFieldValue }
+                    std.text.from_utf8_slice(raw_bytes) catch { _ => fail .InvalidJson }
+                }
+                .None => ""
+            }
+            .WorkerResponse {
+                request_id: read_u64(cur, "id")?
+                ok: read_bool(cur, "ok")?
+                result_json: res_json
+            }
+        }
+        "error" => {
+            if (cur.opt_bool("ok") catch { _ => fail .InvalidFieldValue }) is .Some(true) {
+                fail .InvalidFieldValue
+            }
+            .WorkerError {
+                request_id: cur.opt_u64("id") catch { _ => fail .InvalidFieldValue }
+                code: read_str(cur, "code")?
+                message: read_str(cur, "message")?
+            }
+        }
+        "incoming_wire" => .IncomingWire {
+            guid: read_str(cur, "guid")?
+            chat_id: read_str(cur, "chat_id")?
+            sender: read_str(cur, "sender")?
+            is_from_me: read_bool(cur, "is_from_me")?
+            service: parse_service_tag(read_str(cur, "service")?)?
+            timestamp_ns: read_u64(cur, "timestamp_ns")?
+            encryption: parse_encryption_tag(read_str(cur, "encryption")?)?
+            payload_json: read_str(cur, "payload_json")?
+            signature_verified: read_bool(cur, "signature_verified")?
+            replay_sender_key: read_str(cur, "replay_sender_key")?
+            replay_counter: read_u64(cur, "replay_counter")?
+            participants: read_opt_str_list(cur, "participants")?
+            group_name: cur.opt_str("group_name") catch { _ => fail .InvalidFieldValue }
+        }
+        "attachment_downloaded" => .AttachmentDownloaded {
+            msg_guid: read_str(cur, "msg_guid")?
+            attachment_guid: read_str(cur, "attachment_guid")?
+            file_name: read_str(cur, "file_name")?
+            ok: read_bool(cur, "ok")?
+        }
+        "attachment_sent" => {
+            let w_raw = (cur.opt_u64("width_px") catch { _ => fail .InvalidFieldValue }) ?? 0
+            let h_raw = (cur.opt_u64("height_px") catch { _ => fail .InvalidFieldValue }) ?? 0
+            let w_clamped = if w_raw > 100000 { 100000 } else { w_raw }
+            let h_clamped = if h_raw > 100000 { 100000 } else { h_raw }
+            .AttachmentSent {
+                request_id: read_u64(cur, "id")?
+                chat_id: read_str(cur, "chat_id")?
+                client_temp_guid: read_str(cur, "client_temp_guid")?
+                wire_guid: read_str(cur, "wire_guid")?
+                attachment_guid: read_str(cur, "attachment_guid")?
+                local_name: read_str(cur, "local_name")?
+                filename: read_str(cur, "filename")?
+                mime_type: read_str(cur, "mime_type")?
+                attachment_kind: read_str(cur, "attachment_kind")?
+                size_bytes: read_u64(cur, "size_bytes")?
+                width_px: w_clamped.to_u32()
+                height_px: h_clamped.to_u32()
+            }
+        }
+        "storage_batch_complete" => .StorageBatchComplete {
+            batch_id: read_str(cur, "batch_id")?
+            highest_token: read_str(cur, "highest_token")?
+            message_count: read_u64(cur, "message_count")?
+        }
+        "cloudkit_record_staged" => .CloudKitRecordStaged {
+            zone_name: read_str(cur, "zone_name")?
+            record_name: read_str(cur, "record_name")?
+            guid: read_str(cur, "guid")?
+            record_type: read_str(cur, "record_type")?
+            parent_id: read_str(cur, "parent_id")?
+            change_tag: read_str(cur, "change_tag")?
+            modified_by_device: read_str(cur, "modified_by_device")?
+            decrypt_ok: read_bool(cur, "decrypt_ok")?
+            payload_json: read_str(cur, "payload_json")?
+            next_change_token: read_str(cur, "next_change_token")?
+        }
+        "auth_status_updated" => .AuthStatusUpdated {
+            state: read_str(cur, "state")?
+            apple_id: read_str(cur, "apple_id")?
+            confirmed_handles: read_opt_str_list(cur, "confirmed_handles")?
+            default_handle: read_str(cur, "default_handle")?
+            apns_connected: read_bool(cur, "apns_connected")?
+            connection: (cur.opt_str("connection") catch { _ => fail .InvalidFieldValue }) ?? ""
+            error: cur.opt_str("error") catch { _ => fail .InvalidFieldValue }
+        }
+        _ => fail .UnknownKind
+    }
+}
+
+/// Encode a `BridgeEvent` into a versioned NDJSON v1 line (`\n`-terminated) for IPC fanout.
+pub fn encode_bridge_event(ev: BridgeEvent) -> str fails { BridgeError } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("{\"v\":")
+    buf.push_u64(BRIDGE_PROTOCOL_VERSION)
+
+    match ev {
+        .EngineReady { self_handle, pq3_active, sep_baa_active, sms_relay_available, connection } => {
+            push_str_field(mut buf, "kind", "engine_ready")
+            push_str_field(mut buf, "self_handle", self_handle)
+            push_bool_field(mut buf, "pq3_active", pq3_active)
+            push_bool_field(mut buf, "sep_baa_active", sep_baa_active)
+            push_bool_field(mut buf, "sms_relay_available", sms_relay_available)
+            if !connection.is_empty() {
+                push_str_field(mut buf, "connection", connection)
+            }
+        }
+        .SendConfirmed { request_id, chat_id, client_temp_guid, wire_guid, service } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "send_confirmed")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "client_temp_guid", client_temp_guid)
+            push_str_field(mut buf, "wire_guid", wire_guid)
+            push_str_field(mut buf, "service", service_tag(service))
+        }
+        .SendFailed { request_id, chat_id, guid, reason, can_fallback_sms } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "send_failed")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "guid", guid)
+            push_str_field(mut buf, "reason", reason)
+            push_bool_field(mut buf, "can_fallback_sms", can_fallback_sms)
+        }
+        .DeliveryUpdated { chat_id, guid, status_tag, timestamp_ns } => {
+            push_str_field(mut buf, "kind", "delivery_updated")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "guid", guid)
+            push_str_field(mut buf, "status", status_tag)
+            push_u64_field(mut buf, "timestamp_ns", timestamp_ns)
+        }
+        .ReachabilityResult { request_id, handle_uri, reachability } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "reachability_result")
+            push_str_field(mut buf, "handle_uri", handle_uri)
+            push_str_field(mut buf, "reachability", reachability_tag(reachability))
+        }
+        .KeyVerificationUpdated { handle_uri, state, fingerprint_prefix } => {
+            push_str_field(mut buf, "kind", "key_verification_updated")
+            push_str_field(mut buf, "handle_uri", handle_uri)
+            push_str_field(mut buf, "state", key_verification_tag(state))
+            push_str_field(mut buf, "fingerprint_prefix", fingerprint_prefix)
+        }
+        .PeerTyping { chat_id, sender, is_typing } => {
+            push_str_field(mut buf, "kind", "peer_typing")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "sender", sender)
+            push_bool_field(mut buf, "is_typing", is_typing)
+        }
+        .SessionLifecycle { state, token_rotated, re_registration_required, detail } => {
+            push_str_field(mut buf, "kind", "session_lifecycle")
+            push_str_field(mut buf, "state", state)
+            push_bool_field(mut buf, "token_rotated", token_rotated)
+            push_bool_field(mut buf, "re_registration_required", re_registration_required)
+            push_str_field(mut buf, "detail", detail)
+        }
+        .FocusStatusUpdated { handle_uri, is_available, focus_mode_id, expires_at_unix_s } => {
+            push_str_field(mut buf, "kind", "focus_status_updated")
+            push_str_field(mut buf, "handle_uri", handle_uri)
+            push_bool_field(mut buf, "is_available", is_available)
+            if focus_mode_id is .Some(fm) {
+                push_str_field(mut buf, "focus_mode_id", fm)
+            }
+            if expires_at_unix_s is .Some(exp) {
+                push_u64_field(mut buf, "expires_at_unix_s", exp)
+            }
+        }
+        .CloudKitRecordsStaged { zone_name, record_count, deleted_count, next_token_b64 } => {
+            push_str_field(mut buf, "kind", "cloudkit_records_staged")
+            push_str_field(mut buf, "zone_name", zone_name)
+            push_u64_field(mut buf, "record_count", record_count)
+            push_u64_field(mut buf, "deleted_count", deleted_count)
+            if next_token_b64 is .Some(nt) {
+                push_str_field(mut buf, "next_token_b64", nt)
+            }
+        }
+        .WorkerResponse { request_id, ok, result_json } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "response")
+            push_bool_field(mut buf, "ok", ok)
+            if !result_json.is_empty() {
+                let r_trimmed = result_json.trim()
+                for i in 0..r_trimmed.len() {
+                    let b = r_trimmed.byte(i)
+                    if b == '\n' || b == '\r' {
+                        fail .InvalidJson
+                    }
+                }
+                let r_cur = std.json.Cursor.new(r_trimmed)
+                let r_raw = r_cur.raw() catch { _ => fail .InvalidJson }
+                if r_raw.len() != r_trimmed.len() {
+                    fail .InvalidJson
+                }
+                buf.push_str(",\"result\":")
+                buf.push_str(r_trimmed)
+            }
+        }
+        .WorkerError { request_id, code, message } => {
+            if request_id is .Some(rid) {
+                push_u64_field(mut buf, "id", rid)
+            }
+            push_str_field(mut buf, "kind", "error")
+            push_bool_field(mut buf, "ok", false)
+            push_str_field(mut buf, "code", code)
+            push_str_field(mut buf, "message", message)
+        }
+        .IncomingWire {
+            guid
+            chat_id
+            sender
+            is_from_me
+            service
+            timestamp_ns
+            encryption
+            payload_json
+            signature_verified
+            replay_sender_key
+            replay_counter
+            participants
+            group_name
+        } => {
+            push_str_field(mut buf, "kind", "incoming_wire")
+            push_str_field(mut buf, "guid", guid)
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "sender", sender)
+            push_bool_field(mut buf, "is_from_me", is_from_me)
+            push_str_field(mut buf, "service", service_tag(service))
+            push_u64_field(mut buf, "timestamp_ns", timestamp_ns)
+            push_str_field(mut buf, "encryption", encryption_tag(encryption))
+            push_str_field(mut buf, "payload_json", payload_json)
+            push_bool_field(mut buf, "signature_verified", signature_verified)
+            push_str_field(mut buf, "replay_sender_key", replay_sender_key)
+            push_u64_field(mut buf, "replay_counter", replay_counter)
+            if !participants.is_empty() {
+                push_str_list_field(mut buf, "participants", participants)
+            }
+            if group_name is .Some(gn) {
+                push_str_field(mut buf, "group_name", gn)
+            }
+        }
+        .AttachmentDownloaded { msg_guid, attachment_guid, file_name, ok } => {
+            push_str_field(mut buf, "kind", "attachment_downloaded")
+            push_str_field(mut buf, "msg_guid", msg_guid)
+            push_str_field(mut buf, "attachment_guid", attachment_guid)
+            push_str_field(mut buf, "file_name", file_name)
+            push_bool_field(mut buf, "ok", ok)
+        }
+        .AttachmentSent {
+            request_id
+            chat_id
+            client_temp_guid
+            wire_guid
+            attachment_guid
+            local_name
+            filename
+            mime_type
+            attachment_kind
+            size_bytes
+            width_px
+            height_px
+        } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "attachment_sent")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "client_temp_guid", client_temp_guid)
+            push_str_field(mut buf, "wire_guid", wire_guid)
+            push_str_field(mut buf, "attachment_guid", attachment_guid)
+            push_str_field(mut buf, "local_name", local_name)
+            push_str_field(mut buf, "filename", filename)
+            push_str_field(mut buf, "mime_type", mime_type)
+            push_str_field(mut buf, "attachment_kind", attachment_kind)
+            push_u64_field(mut buf, "size_bytes", size_bytes)
+            push_u64_field(mut buf, "width_px", width_px.to_u64())
+            push_u64_field(mut buf, "height_px", height_px.to_u64())
+        }
+        .StorageBatchComplete { batch_id, highest_token, message_count } => {
+            push_str_field(mut buf, "kind", "storage_batch_complete")
+            push_str_field(mut buf, "batch_id", batch_id)
+            push_str_field(mut buf, "highest_token", highest_token)
+            push_u64_field(mut buf, "message_count", message_count)
+        }
+        .CloudKitRecordStaged {
+            zone_name
+            record_name
+            guid
+            record_type
+            parent_id
+            change_tag
+            modified_by_device
+            decrypt_ok
+            payload_json
+            next_change_token
+        } => {
+            push_str_field(mut buf, "kind", "cloudkit_record_staged")
+            push_str_field(mut buf, "zone_name", zone_name)
+            push_str_field(mut buf, "record_name", record_name)
+            push_str_field(mut buf, "guid", guid)
+            push_str_field(mut buf, "record_type", record_type)
+            push_str_field(mut buf, "parent_id", parent_id)
+            push_str_field(mut buf, "change_tag", change_tag)
+            push_str_field(mut buf, "modified_by_device", modified_by_device)
+            push_bool_field(mut buf, "decrypt_ok", decrypt_ok)
+            push_str_field(mut buf, "payload_json", payload_json)
+            push_str_field(mut buf, "next_change_token", next_change_token)
+        }
+        .AuthStatusUpdated { state, apple_id, confirmed_handles, default_handle, apns_connected, connection, error } => {
+            push_str_field(mut buf, "kind", "auth_status_updated")
+            push_str_field(mut buf, "state", state)
+            push_str_field(mut buf, "apple_id", apple_id)
+            push_str_list_field(mut buf, "confirmed_handles", confirmed_handles)
+            push_str_field(mut buf, "default_handle", default_handle)
+            push_bool_field(mut buf, "apns_connected", apns_connected)
+            if !connection.is_empty() {
+                push_str_field(mut buf, "connection", connection)
+            }
+            if error is .Some(err_msg) {
+                push_str_field(mut buf, "error", err_msg)
+            }
+        }
+    }
+
+    buf.push_str("}\n")
+    if buf.len() > BRIDGE_MAX_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    buf.to_str() catch { _ => fail .InvalidJson }
+}
+
+/// Decode a wire attachment kind tag into a typed `AttachmentKind`.
+pub fn attachment_kind_from_tag(tag: str) -> AttachmentKind {
+    match tag {
+        "photo" => AttachmentKind.Photo
+        "screenshot" => AttachmentKind.Screenshot
+        "video" => AttachmentKind.Video
+        "audio" => AttachmentKind.Audio
+        "collaboration" => AttachmentKind.Collaboration
+        "location" => AttachmentKind.Location
+        "wallet_pass" => AttachmentKind.WalletPass
+        _ => AttachmentKind.Document
+    }
+}
+
+/// Apply an inbound `BridgeEvent` from the Rust engine directly onto `AppStore`.
+pub fn apply_bridge_event(mut store: AppStore, ev: BridgeEvent) {
+    match ev {
+        .EngineReady { sms_relay_available, .. } => {
+            store.sms_relay_available = sms_relay_available
+        }
+        .SendConfirmed { client_temp_guid, wire_guid, service, .. } => {
+            for msg in mut store.messages {
+                if msg.guid == client_temp_guid && msg.is_from_me {
+                    msg.guid = wire_guid.clone()
+                    msg.service = service
+                    if !(msg.delivery is .Scheduled { .. }) && delivery_rank_for_bridge(msg.delivery) < 2 {
+                        msg.delivery = .Sent
+                    }
+                    msg.failed_reason = .None
+                    return
+                }
+            }
+        }
+        .SendFailed { guid, reason, .. } => {
+            for msg in mut store.messages {
+                if msg.guid == guid && msg.is_from_me {
+                    if delivery_rank_for_bridge(msg.delivery) < 3 {
+                        msg.delivery = .Failed
+                        msg.failed_reason = .Some(reason.clone())
+                    }
+                    return
+                }
+            }
+        }
+        .DeliveryUpdated { guid, status_tag, timestamp_ns, .. } => {
+            for msg in mut store.messages {
+                if msg.guid == guid {
+                    if !(msg.unsend_state is .Active) {
+                        return
+                    }
+                    if status_tag == "saved" && msg.audio.is_none() {
+                        return
+                    }
+                    let next_status: Option<DeliveryStatus> = match status_tag {
+                        "sent" => .Some(.Sent)
+                        "delivered" => .Some(.Delivered)
+                        "read" => .Some(.Read { timestamp_ns })
+                        "played" => .Some(.Played { timestamp_ns })
+                        "saved" => .Some(.Saved)
+                        "failed" => .Some(.Failed)
+                        _ => .None
+                    }
+                    if next_status is .Some(ns) {
+                        let cur_r = delivery_rank_for_bridge(msg.delivery)
+                        let next_r = delivery_rank_for_bridge(ns)
+                        let allow = if ns is .Failed {
+                            cur_r < 3
+                        } else if msg.delivery is .Failed {
+                            false
+                        } else {
+                            next_r >= cur_r
+                        }
+                        if allow {
+                            msg.delivery = ns
+                            if status_tag == "saved" {
+                                if msg.audio is .Some(am) {
+                                    let updated = am.clone()
+                                    updated.kept = true
+                                    msg.audio = .Some(updated)
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        .KeyVerificationUpdated { handle_uri, state, .. } => {
+            for chat in mut store.chats {
+                if !chat.is_group && (chat.id == handle_uri || chat.participants.contains(handle_uri)) {
+                    chat.key_verification = state
+                }
+            }
+        }
+        .AttachmentSent {
+            client_temp_guid
+            wire_guid
+            attachment_guid
+            local_name
+            filename
+            attachment_kind
+            size_bytes
+            width_px
+            height_px
+            ..
+        } => {
+            let kind = attachment_kind_from_tag(attachment_kind)
+            for msg in mut store.messages {
+                if msg.guid == client_temp_guid || msg.guid == wire_guid {
+                    let updated = for a in mut msg.attachments {
+                        if a.guid == attachment_guid {
+                            a.filename = filename.clone()
+                            a.kind = kind
+                            a.size_bytes = size_bytes
+                            a.width_px = width_px
+                            a.height_px = height_px
+                            a.local_name = local_name.clone()
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !updated {
+                        msg.attachments.push(AttachmentSummary {
+                            guid: attachment_guid.clone()
+                            filename: filename.clone()
+                            kind
+                            size_bytes
+                            width_px
+                            height_px
+                            local_name: local_name.clone()
+                        })
+                    }
+                    return
+                }
+            }
+        }
+        .ReachabilityResult { .. }
+        | .PeerTyping { .. }
+        | .SessionLifecycle { .. }
+        | .FocusStatusUpdated { .. }
+        | .CloudKitRecordsStaged { .. }
+        | .WorkerResponse { .. }
+        | .WorkerError { .. }
+        | .IncomingWire { .. }
+        | .AttachmentDownloaded { .. }
+        | .StorageBatchComplete { .. }
+        | .CloudKitRecordStaged { .. }
+        | .AuthStatusUpdated { .. } => {}
+    }
+}
+
+/// Encode a `ClassicTapback`, custom emoji, or sticker `Reaction` into its stable IPC wire tag.
+pub fn reaction_wire_tag(r: Reaction) -> str {
+    match r {
+        .Classic(.Heart) => "classic:heart"
+        .Classic(.Like) => "classic:like"
+        .Classic(.Dislike) => "classic:dislike"
+        .Classic(.Laugh) => "classic:laugh"
+        .Classic(.Emphasize) => "classic:emphasize"
+        .Classic(.Question) => "classic:question"
+        .Emoji(s) => "emoji:$s"
+        .Sticker(guid) => if guid.is_empty() { "sticker" } else { "sticker:$guid" }
+    }
+}
+
+priv fn push_str_field(mut buf: std.bytes.Bytes, key: str, val: str) {
+    buf.push_str(",\"")
+    buf.push_str(key)
+    buf.push_str("\":")
+    std.json.push_str_with(mut buf, val, std.json.PutStrOptions {})
+}
+
+priv fn push_u64_field(mut buf: std.bytes.Bytes, key: str, val: u64) {
+    buf.push_str(",\"")
+    buf.push_str(key)
+    buf.push_str("\":")
+    buf.push_u64(val)
+}
+
+priv fn push_bool_field(mut buf: std.bytes.Bytes, key: str, val: bool) {
+    buf.push_str(",\"")
+    buf.push_str(key)
+    buf.push_str("\":")
+    buf.push_str(if val { "true" } else { "false" })
+}
+
+priv fn push_str_list_field(mut buf: std.bytes.Bytes, key: str, vals: Vec<str>) {
+    buf.push_str(",\"")
+    buf.push_str(key)
+    buf.push_str("\":[")
+    for i in 0..vals.len() {
+        if i > 0 {
+            buf.push_byte(',')
+        }
+        std.json.push_str_with(mut buf, vals[i], std.json.PutStrOptions {})
+    }
+    buf.push_byte(']')
+}
+
+// Who a live send goes to. Left out entirely when the engine resolves the chat itself.
+priv fn push_route_fields(mut buf: std.bytes.Bytes, recipients: Vec<str>, group_id: Option<str>) {
+    if !recipients.is_empty() {
+        push_str_list_field(mut buf, "recipients", recipients)
+    }
+    if group_id is .Some(gid) {
+        push_str_field(mut buf, "group_id", gid)
+    }
+}
+
+priv fn read_opt_str_list(cur: std.json.Cursor, key: str) -> Vec<str> fails { BridgeError } {
+    let out: Vec<str> = []
+    let list_opt = cur.opt_field(key) catch { _ => fail .InvalidFieldValue }
+    let .Some(list) = list_opt else { return out }
+    let iter = list
+    while (iter.next_elem() catch { _ => fail .InvalidFieldValue }) is .Some(item) {
+        out.push(item.as_str() catch { _ => fail .InvalidFieldValue })
+    }
+    out
+}
+
+priv fn read_str(cur: std.json.Cursor, key: str) -> str fails { BridgeError } {
+    let field = cur.field(key) catch { _ => fail .MissingField }
+    field.as_str() catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn read_u64(cur: std.json.Cursor, key: str) -> u64 fails { BridgeError } {
+    let field = cur.field(key) catch { _ => fail .MissingField }
+    field.as_u64() catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn read_bool(cur: std.json.Cursor, key: str) -> bool fails { BridgeError } {
+    let field = cur.field(key) catch { _ => fail .MissingField }
+    field.as_bool() catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn service_tag(s: ServiceKind) -> str {
+    match s {
+        .IMessage => "imessage"
+        .Sms => "sms"
+        .Rcs => "rcs"
+    }
+}
+
+priv fn parse_service_tag(tag: str) -> ServiceKind fails { BridgeError } {
+    match tag {
+        "imessage" => .IMessage
+        "sms" => .Sms
+        "rcs" => .Rcs
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn parse_reachability_tag(tag: str) -> PeerReachability fails { BridgeError } {
+    match tag {
+        "pq3" => .ReachablePq3
+        "ngm" => .ReachableNgm
+        "rcs" => .ReachableRcs
+        "sms" => .SmsOnly
+        "unreachable" => .Unreachable
+        "unknown" => .Unknown
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn parse_key_verification_tag(tag: str) -> KeyVerificationState fails { BridgeError } {
+    match tag {
+        "verified" => .Verified
+        "not_verified" => .NotVerified
+        "turned_off" => .TurnedOff
+        "issue" => .Issue
+        "unavailable" => .Unavailable
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn key_verification_tag(state: KeyVerificationState) -> str {
+    match state {
+        .Verified => "verified"
+        .NotVerified => "not_verified"
+        .TurnedOff => "turned_off"
+        .Issue => "issue"
+        .Unavailable => "unavailable"
+    }
+}
+
+priv fn reachability_tag(r: PeerReachability) -> str {
+    match r {
+        .ReachablePq3 => "pq3"
+        .ReachableNgm => "ngm"
+        .ReachableRcs => "rcs"
+        .SmsOnly => "sms"
+        .Unreachable => "unreachable"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn encryption_tag(e: EncryptionTier) -> str {
+    match e {
+        .Pq3Tetra => "pq3_tetra"
+        .NgmEc => "ngm_ec"
+        .LegacyPair => "legacy_pair"
+        .UnencryptedSms => "unencrypted_sms"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn is_valid_delivery_status_tag(tag: str) -> bool {
+    match tag {
+        "scheduled" | "sending" | "sent" | "delivered" | "read" | "played" | "saved" | "failed" => true
+        _ => false
+    }
+}
+
+priv fn delivery_rank_for_bridge(d: DeliveryStatus) -> i64 {
+    match d {
+        .Scheduled { .. } => 0
+        .Sending => 1
+        .Sent => 2
+        .Delivered => 3
+        .Read { .. } => 4
+        .Played { .. } => 5
+        .Saved => 6
+        .Failed => -1
+    }
+}
+
+priv fn parse_encryption_tag(tag: str) -> EncryptionTier fails { BridgeError } {
+    match tag {
+        "pq3_tetra" => .Pq3Tetra
+        "ngm_ec" => .NgmEc
+        "legacy_pair" => .LegacyPair
+        "unencrypted_sms" => .UnencryptedSms
+        "unknown" => .Unknown
+        _ => fail .InvalidFieldValue
+    }
+}

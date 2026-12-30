@@ -1,0 +1,343 @@
+namespace enclave_imagent
+
+// ============================================================================
+// `enclave-imagent` CLI & Daemon Entrypoint
+// ============================================================================
+// Supports:
+//   --mock-smoke                  Run full in-memory end-to-end verification
+//   --status [--db PATH]          Print SQLite WAL+FTS5 store & BlastDoor status JSON
+//   --daemon [--socket PATH] [--db PATH] [--bridge-socket PATH] [--self HANDLE] [--max-connections N]
+//                                 Start mode-0600 SO_PEERCRED Unix socket daemon
+//   --daemon --view-only ...      Serve the stored history without a bridge; anything that would
+//                                 reach the network fails as disconnected
+//   --init-db PATH                Create or upgrade the store at PATH and exit
+
+priv fn find_flag_value_strict(args: [str], flag: str) -> Option<str> fails { DaemonError } {
+    let i: u64 = 0
+    while i < args.len {
+        if args[i] == flag {
+            if i + 1 >= args.len {
+                fail .InvalidRequest { message: "missing value for $flag" }
+            }
+            let val = args[i + 1]
+            if val.is_empty() || val.starts_with("--") {
+                fail .InvalidRequest { message: "invalid value '$val' for $flag" }
+            }
+            return .Some(val.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn validate_cli_args(args: [str]) fails { DaemonError } {
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        match a {
+            "--mock-smoke" | "--status" | "--daemon" | "--mock-bridge" | "--view-only" => {
+                i += 1
+            }
+            "--socket" | "--db" | "--bridge-socket" | "--self" | "--max-connections" | "--init-db" => {
+                if i + 1 >= args.len {
+                    fail .InvalidRequest { message: "missing value for $a" }
+                }
+                let val = args[i + 1]
+                if val.is_empty() || val.starts_with("--") {
+                    fail .InvalidRequest { message: "invalid value '$val' for $a" }
+                }
+                i += 2
+            }
+            _ => fail .InvalidRequest { message: "unknown argument: $a" }
+        }
+    }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_stdout_line(line: str) -> bool needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of()) {
+        .Ok(_) => true
+        .Err(e) => {
+            std.sys.Stdio.eprintln("stdout write failed: $e")
+            false
+        }
+    }
+}
+
+/// Binary entrypoint for `enclave-imagent`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let now_ns = std.sys.Clock.wall().ns
+        let now_s: u64 = if now_ns < 0 { 0 } else { (now_ns / 1_000_000_000).to_u64() }
+
+        if !args.is_empty() {
+            if (try validate_cli_args(args.view_of())) is .Err(msg) {
+                std.sys.Stdio.eprintln("cli error: $msg")
+                return 2
+            }
+        }
+        let mode_count: u64 = (if has_flag(args.view_of(), "--mock-smoke") { 1 } else { 0 })
+            + (if has_flag(args.view_of(), "--status") { 1 } else { 0 })
+            + (if has_flag(args.view_of(), "--daemon") { 1 } else { 0 })
+        if mode_count > 1 {
+            std.sys.Stdio.eprintln("cli error: specify at most one of --mock-smoke, --status, or --daemon")
+            return 2
+        }
+
+        let init_db = (try find_flag_value_strict(args.view_of(), "--init-db")).ok() ?? .None
+        if init_db is .Some(path) {
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("cli error: --init-db takes only a path")
+                return 2
+            }
+            match try enclave_store.MessageStore.open(path) {
+                .Ok(store) => {
+                    enclave_store.MessageStore.close(move store)
+                    return 0
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("init-db failed: $e")
+                    return 1
+                }
+            }
+        }
+
+        if has_flag(args.view_of(), "--mock-smoke") || args.is_empty() {
+            match try run_mock_smoke() {
+                .Ok(summary) => return if write_stdout_line(summary) { 0 } else { 1 }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("mock-smoke failed: $e")
+                    return 1
+                }
+            }
+        }
+
+        if has_flag(args.view_of(), "--status") {
+            let db_path = match (try find_flag_value_strict(args.view_of(), "--db")).ok() ?? .None {
+                .Some(p) => p
+                .None => match try resolve_default_db_path() {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("resolve default db path failed: $e")
+                        return 1
+                    }
+                }
+            }
+            let default_bpath = (try resolve_default_bridge_socket_path()).ok() ?? ""
+            let self_h = ((try find_flag_value_strict(args.view_of(), "--self")).ok() ?? .None) ?? "mailto:local@enclave"
+            let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+            let ok = provide {
+                enclave_blood.BridgeTransport.Memory(move bus),
+                enclave_blastdoor.BlastDoor.InProcess,
+            } {
+                match try ImAgentDaemon.open(db_path, self_h, now_s) {
+                    .Ok(daemon) => {
+                        defer ImAgentDaemon.close(move daemon)
+                        daemon.bridge_socket_path = default_bpath
+                        let reply = daemon.handle_client_rpc("{\"op\":\"status\"}", 0, 0, now_s)
+                        write_stdout_line(reply)
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("status failed: $e")
+                        false
+                    }
+                }
+            }
+            return if ok { 0 } else { 1 }
+        }
+
+        if has_flag(args.view_of(), "--daemon") {
+            // C1: Resolve effective UID fail-closed so SO_PEERCRED is ALWAYS enforced.
+            let my_uid = match try current_effective_uid() {
+                .Ok(u) => u
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("resolve effective uid failed: $e")
+                    return 1
+                }
+            }
+            let sock_path = match (try find_flag_value_strict(args.view_of(), "--socket")).ok() ?? .None {
+                .Some(p) => p
+                .None => match try resolve_default_daemon_socket_path() {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("resolve default socket path failed: $e")
+                        return 1
+                    }
+                }
+            }
+            let db_path = match (try find_flag_value_strict(args.view_of(), "--db")).ok() ?? .None {
+                .Some(p) => p
+                .None => match try resolve_default_db_path() {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("resolve default db path failed: $e")
+                        return 1
+                    }
+                }
+            }
+            let mock_bridge = has_flag(args.view_of(), "--mock-bridge")
+            let view_only = has_flag(args.view_of(), "--view-only")
+            if view_only && (mock_bridge || has_flag(args.view_of(), "--bridge-socket")) {
+                std.sys.Stdio.eprintln("cli error: --view-only cannot be combined with a bridge")
+                return 2
+            }
+            let self_h = ((try find_flag_value_strict(args.view_of(), "--self")).ok() ?? .None) ?? "mailto:local@enclave"
+            let max_c: u64 = match (try find_flag_value_strict(args.view_of(), "--max-connections")).ok() ?? .None {
+                .Some(v) => {
+                    let parsed_opt: Option<u64> = try std.num.parse_u64(v)
+                    match parsed_opt {
+                        .Some(n) => n
+                        .None => {
+                            std.sys.Stdio.eprintln("invalid --max-connections value: $v")
+                            return 2
+                        }
+                    }
+                }
+                .None => 0
+            }
+
+            // C3: Unless `--mock-bridge` is explicitly requested, connect to the real
+            // `enclave-crypto-bridge` socket (defaulting to `$XDG_RUNTIME_DIR/enclave/bridge.sock`)
+            // and fail closed if the bridge path/mode/symlink is unsafe or owned by a different UID.
+            if !mock_bridge && !view_only {
+                let raw_bpath = match (try find_flag_value_strict(args.view_of(), "--bridge-socket")).ok() ?? .None {
+                    .Some(p) => p
+                    .None => match try resolve_default_bridge_socket_path() {
+                        .Ok(p) => p
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("resolve default bridge socket path failed: $e")
+                            return 1
+                        }
+                    }
+                }
+                let bpath = match try validate_connect_socket_path(raw_bpath) {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("bridge socket path validation failed ($raw_bpath): $e")
+                        return 1
+                    }
+                }
+                let bfd = match try std.sys.Unix.connect(bpath) {
+                    .Ok(f) => f
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("bridge connect failed ($bpath): $e")
+                        return 1
+                    }
+                }
+                defer std.sys.Net.close_quiet(move bfd)
+                let bpeer = match try std.sys.Unix.peer(bfd) {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("bridge SO_PEERCRED check failed: $e")
+                        return 1
+                    }
+                }
+                if bpeer.uid() != my_uid {
+                    std.sys.Stdio.eprintln("bridge peer uid ${bpeer.uid()} does not match daemon uid $my_uid")
+                    return 1
+                }
+                if (try std.sys.Net.set_nonblocking(bfd, true)) is .Err(e) {
+                    std.sys.Stdio.eprintln("bridge set_nonblocking failed: $e")
+                    return 1
+                }
+                let bstate = Shared.new(Mutex.new(UnixBridgeState.new()))
+                defer {
+                    bstate.with_mutex { mut s => s.close_poller() }
+                    Shared.release_mutex(move bstate)
+                }
+                let bstate_layer = bstate.share()
+                let bstate_daemon = bstate.share()
+                let ok = provide {
+                    UnixBridgeTransportLive(bfd, move bstate_layer),
+                    enclave_blastdoor.BlastDoor.InProcess,
+                } {
+                    match try ImAgentDaemon.open(db_path, self_h, now_s) {
+                        .Ok(daemon) => {
+                            defer ImAgentDaemon.close(move daemon)
+                            daemon.attach_live_bridge_state(move bstate_daemon)
+                            daemon.bridge_socket_path = bpath.clone()
+                            let conn_req_id = daemon.next_req_id
+                            match try daemon.connect_worker(.None) {
+                                .Ok(_) => {
+                                    daemon.pump_bridge_request(conn_req_id, now_s)
+                                    let conn_failed = match daemon.last_send_outcomes.remove(conn_req_id) {
+                                        .Some(out) => out.starts_with("failed:") || out.starts_with("retryable:")
+                                        .None => true
+                                    }
+                                    if conn_failed {
+                                        std.sys.Stdio.eprintln("worker handshake rejected or timed out")
+                                        false
+                                    } else {
+                                        let _ = daemon.handle_client_rpc("{\"op\":\"auth_status\"}", my_uid, 0, now_s)
+                                        if (try daemon.pump_bridge_events(now_s)) is .Err(e) {
+                                            std.sys.Stdio.eprintln("initial bridge event pump failed: $e")
+                                            false
+                                        } else {
+                                            match try run_unix_daemon_live(mut daemon, sock_path, .Some(my_uid), max_c, .Some(bfd.borrow())) {
+                                                .Ok(served) => write_stdout_line("{\"ok\":true,\"served\":$served}")
+                                                .Err(e) => {
+                                                    std.sys.Stdio.eprintln("daemon error: $e")
+                                                    false
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .Err(e) => {
+                                    std.sys.Stdio.eprintln("worker handshake failed: $e")
+                                    false
+                                }
+                            }
+                        }
+                        .Err(e) => {
+                            Shared.release_mutex(move bstate_daemon)
+                            std.sys.Stdio.eprintln("daemon open failed: $e")
+                            false
+                        }
+                    }
+                }
+                return if ok { 0 } else { 1 }
+            }
+
+            let default_bpath = (try resolve_default_bridge_socket_path()).ok() ?? ""
+            let idle_bus = enclave_blood.MemoryBridgeBus.new()
+            idle_bus.connected = !view_only
+            let bus = Shared.new(Mutex.new(move idle_bus))
+            let ok = provide {
+                enclave_blood.BridgeTransport.Memory(move bus),
+                enclave_blastdoor.BlastDoor.InProcess,
+            } {
+                match try ImAgentDaemon.open(db_path, self_h, now_s) {
+                    .Ok(daemon) => {
+                        defer ImAgentDaemon.close(move daemon)
+                        daemon.bridge_socket_path = default_bpath
+                        match try run_unix_daemon(mut daemon, sock_path, .Some(my_uid), max_c) {
+                            .Ok(served) => write_stdout_line("{\"ok\":true,\"served\":$served}")
+                            .Err(e) => {
+                                std.sys.Stdio.eprintln("daemon error: $e")
+                                false
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("daemon open failed: $e")
+                        false
+                    }
+                }
+            }
+            return if ok { 0 } else { 1 }
+        }
+
+        std.sys.Stdio.eprintln("usage: enclave-imagent [--mock-smoke | --status [--db PATH] | --daemon [--socket PATH] [--db PATH] [--bridge-socket PATH | --mock-bridge | --view-only] [--self HANDLE] [--max-connections N] | --init-db PATH]")
+        2
+    }
+}

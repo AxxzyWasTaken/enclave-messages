@@ -1,0 +1,1141 @@
+namespace enclave_ui
+
+// Deterministic Versioned GPU Render-Scene Display List Emitter (JSON + Binary)
+// aligned with rust-glass Vulkan's multi-pass Liquid Glass pipeline, plus
+// Native Flat Breeze mode (strictly 0 glass passes) and TUI preview output.
+
+/// Display-list schema version consumed by the rust-glass Vulkan frontend.
+pub const SCENE_SCHEMA_VERSION: u16 = 1
+
+/// 4-byte magic prefix for the compact binary display list (`"ENCL"`).
+pub const SCENE_BINARY_MAGIC_U32: u32 = 0x4C43_4E45
+
+/// Binary command opcodes for compact 120Hz Vulkan submission.
+pub const OP_BACKDROP_GRADIENT: u8 = 1
+pub const OP_GLASS_PANEL: u8 = 2
+pub const OP_FLAT_PANEL: u8 = 3
+pub const OP_MESSAGE_BUBBLE: u8 = 4
+pub const OP_PHOTO_CARD: u8 = 5
+pub const OP_AUDIO_CARD: u8 = 6
+pub const OP_POLL_CARD: u8 = 7
+pub const OP_AVATAR: u8 = 8
+pub const OP_TAPBACK_BADGE: u8 = 9
+pub const OP_SCRIM: u8 = 10
+pub const OP_DIVIDER_LINE: u8 = 11
+pub const OP_TEXT_RUN: u8 = 12
+pub const OP_PUSH_CLIP: u8 = 13
+pub const OP_POP_CLIP: u8 = 14
+pub const OP_ICON: u8 = 15
+pub const OP_STYLED_TEXT: u8 = 16
+pub const OP_ARTWORK: u8 = 17
+pub const OP_IMAGE: u8 = 18
+pub const OP_AUDIO_SOURCE: u8 = 19
+
+/// Folder an `Image` command reads from: message attachments or contact pictures.
+pub const IMAGE_SOURCE_ATTACHMENTS: u8 = 0
+pub const IMAGE_SOURCE_AVATARS: u8 = 1
+
+/// Vector icon wire ids shared with `enclave-glass-host::EnclIcon` (`id = table index + 1`).
+pub const ICON_SEARCH: u16 = 1
+pub const ICON_FILTER: u16 = 2
+pub const ICON_COMPOSE: u16 = 3
+pub const ICON_GEAR: u16 = 4
+pub const ICON_INFO: u16 = 5
+pub const ICON_PLUS: u16 = 6
+pub const ICON_SEND_ARROW: u16 = 7
+pub const ICON_CLOSE: u16 = 8
+pub const ICON_CHECK: u16 = 9
+pub const ICON_CHEVRON_LEFT: u16 = 10
+pub const ICON_CHEVRON_RIGHT: u16 = 11
+pub const ICON_SUN: u16 = 12
+pub const ICON_MOON: u16 = 13
+pub const ICON_GLASS: u16 = 14
+pub const ICON_FLAT: u16 = 15
+pub const ICON_SHIELD: u16 = 16
+pub const ICON_PLAY: u16 = 17
+pub const ICON_PAUSE: u16 = 18
+pub const ICON_POLL_BARS: u16 = 19
+pub const ICON_PHOTO: u16 = 20
+pub const ICON_CAMERA: u16 = 21
+pub const ICON_DOCUMENT: u16 = 22
+pub const ICON_PEOPLE: u16 = 23
+pub const ICON_PIN: u16 = 24
+pub const ICON_MAP_PIN: u16 = 25
+pub const ICON_WALLET: u16 = 26
+pub const ICON_LINK: u16 = 27
+pub const ICON_MICROPHONE: u16 = 28
+pub const ICON_CLOCK: u16 = 29
+pub const ICON_PENCIL: u16 = 30
+pub const ICON_REPLY: u16 = 31
+pub const ICON_TRASH: u16 = 32
+pub const ICON_BELL_SLASH: u16 = 33
+pub const ICON_BELL: u16 = 34
+pub const ICON_HEART: u16 = 35
+pub const ICON_THUMB_UP: u16 = 36
+pub const ICON_THUMB_DOWN: u16 = 37
+pub const ICON_HAHA: u16 = 38
+pub const ICON_EXCLAIM: u16 = 39
+pub const ICON_QUESTION: u16 = 40
+pub const ICON_SPARKLES: u16 = 41
+pub const ICON_PERSON: u16 = 42
+pub const ICON_PERSON_QUESTION: u16 = 43
+pub const ICON_ENVELOPE_UNREAD: u16 = 44
+pub const ICON_JUNK: u16 = 45
+pub const ICON_BUBBLE: u16 = 46
+pub const ICON_TEXT_FORMAT: u16 = 47
+pub const ICON_EYE: u16 = 48
+pub const ICON_LOCK: u16 = 49
+pub const ICON_WARNING: u16 = 50
+pub const ICON_BACKDROP: u16 = 51
+pub const ICON_EMOJI: u16 = 52
+
+/// Typed error returned when decoding or validating a binary display list.
+@derive(Copy, Eq, Show)
+pub enum SceneError {
+    TruncatedHeader
+    InvalidMagic
+    UnsupportedVersion
+    UnknownHeaderFlags
+    InvalidViewport
+    FlatModeContainsGlass
+}
+
+/// Decoded header of a compact binary display list frame.
+@derive(Copy, Eq, Show)
+pub struct BinarySceneHeader {
+    pub version: u16
+    pub flags: u16
+    pub viewport_w_tenths: u32
+    pub viewport_h_tenths: u32
+    pub glass_pass_count: u32
+    pub command_count: u32
+}
+
+/// Single deterministic GPU render command in the versioned display list.
+pub enum DrawCmd {
+    BackdropGradient {
+        rect: Rect
+        top_rgba8: u32
+        bottom_rgba8: u32
+        background_label: str
+    }
+    GlassPanel {
+        role: str
+        rect: Rect
+        corner_radius: f64
+        corner_power: f64
+        refraction: f64
+        depth: f64
+        outer_refraction: f64
+        outer_depth: f64
+        dispersion: f64
+        blur_radius: f64
+        saturation: f64
+        rim_strength: f64
+        shadow_opacity: f64
+        shadow_radius: f64
+        shadow_offset_y: f64
+        tint_rgba8: u32
+        layer_z: u32
+    }
+    FlatPanel {
+        role: str
+        rect: Rect
+        corner_radius: f64
+        fill_rgba8: u32
+        stroke_rgba8: u32
+        stroke_width: f64
+        layer_z: u32
+    }
+    MessageBubble {
+        guid: str
+        rect: Rect
+        shape: BubbleShape
+        grad_top_rgba8: u32
+        grad_bottom_rgba8: u32
+        stroke_rgba8: u32
+        tail: Option<CubicBezier>
+        dash_len: f64
+        dash_gap: f64
+        dissolve_alpha: f64
+        effect_tag: str
+    }
+    PhotoCard {
+        guid: str
+        tile_index: u64
+        rect: Rect
+        rotation_deg: f64
+        corner_radius: f64
+        z_order: u64
+    }
+    AudioCard {
+        guid: str
+        rect: Rect
+        bar_count: u64
+        speed_label: str
+        kept: bool
+        transcript_expanded: bool
+        fill_rgba8: u32
+    }
+    PollCardDraw {
+        poll_id: str
+        rect: Rect
+        option_count: u64
+        total_votes: u64
+        fill_rgba8: u32
+        accent_rgba8: u32
+    }
+    Avatar {
+        seed_key: str
+        rect: Rect
+        grad_top_rgba8: u32
+        grad_bottom_rgba8: u32
+        has_unread_dot: bool
+        has_typing_badge: bool
+    }
+    TapbackBadge {
+        message_guid: str
+        rect: Rect
+        reaction_tag: str
+        count: u64
+        is_mine: bool
+        fill_rgba8: u32
+        cutout_pt: f64
+    }
+    Scrim {
+        rect: Rect
+        color_rgba8: u32
+        layer_z: u32
+    }
+    DividerLine {
+        kind: str
+        x0: f64
+        y0: f64
+        x1: f64
+        y1: f64
+        thickness: f64
+        color_rgba8: u32
+    }
+    TextRun {
+        x: f64
+        y: f64
+        max_w: f64
+        font_pt: f64
+        bold: bool
+        color_rgba8: u32
+        text: str
+    }
+    /// Clip everything until the matching `PopClip`, fading over the feather at each edge.
+    PushClip {
+        rect: Rect
+        feather_top: f64
+        feather_bottom: f64
+    }
+    PopClip
+    /// Vector icon (`ICON_*`) centered on a point.
+    Icon {
+        cx: f64
+        cy: f64
+        size: f64
+        icon: u16
+        color_rgba8: u32
+    }
+    /// Text laid out by the host inside a box; `y` is the top of the line box.
+    StyledText {
+        x: f64
+        y: f64
+        box_w: f64
+        font_pt: f64
+        weight: TextWeight
+        align: TextAlign
+        ellipsis: bool
+        caret: bool
+        color_rgba8: u32
+        text: str
+    }
+    /// Procedural sample picture (demo data only).
+    Artwork {
+        rect: Rect
+        rotation_deg: f64
+        corner_radius: f64
+        style: u8
+    }
+    /// Picture file, cropped to fill `rect` and drawn over the placeholder already emitted there.
+    /// The host draws nothing when it cannot read the file. `name` is a bare file name.
+    Image {
+        source: u8
+        name: str
+        rect: Rect
+        rotation_deg: f64
+        corner_radius: f64
+    }
+    AudioSource {
+        source: u8
+        name: str
+        rect: Rect
+        duration_ms: u64
+    }
+}
+
+/// Complete immutable GPU render-scene frame produced from `UiAppState`.
+pub struct RenderScene {
+    pub schema_version: u16
+    pub dark: bool
+    pub style: VisualStyle
+    pub chrome_mode: WindowChromeMode
+    pub viewport_w: f64
+    pub viewport_h: f64
+    pub glass_pass_count: u32
+    pub commands: Vec<DrawCmd>
+}
+
+/// Build the complete deterministic GPU render-scene display list for `app` at `now_unix_s`.
+///
+/// In `VisualStyle.TahoeGlass` the panes are floating Liquid Glass (`GlassPanel`) and the timeline
+/// scrolls behind the header and composer. In `VisualStyle.NativeFlat` (Breeze) every pane is a
+/// flat panel (strictly 0 glass passes) and the timeline is clipped between the two bars.
+pub fn build_render_scene(app: UiAppState, now_unix_s: u64) -> RenderScene {
+    let tokens = theme_tokens(app.dark, app.visual_style)
+    let glass = glass_presets_for(app.dark, app.quality, app.frost_tint, app.visual_style)
+    let layout = app.current_layout()
+    let viewport = Rect { x: 0.0, y: 0.0, w: app.viewport_w, h: app.viewport_h }
+    let cmds: Vec<DrawCmd> = []
+    let glass_passes: u32 = 0
+
+    let active_bg: ConversationBackground = .None
+    if app.selected_chat_id is .Some(cid) {
+        if find_chat_view(app.chats, cid) is .Some(c) {
+            active_bg = c.background
+        }
+    }
+    let bg_grad = background_gradient(active_bg, app.dark, app.visual_style)
+    cmds.push(.BackdropGradient {
+        rect: viewport
+        top_rgba8: bg_grad.top.to_rgba8()
+        bottom_rgba8: bg_grad.bottom.to_rgba8()
+        background_label: active_bg.label()
+    })
+
+    // Timeline first: header and composer glass refract whatever scrolls behind them.
+    emit_timeline(mut cmds, app, layout, tokens, now_unix_s)
+    if layout.sidebar_visible {
+        emit_sidebar(mut cmds, mut glass_passes, app, layout.sidebar_rect, tokens, glass, now_unix_s)
+    }
+    emit_header(mut cmds, mut glass_passes, app, layout, tokens, glass)
+    emit_composer(mut cmds, mut glass_passes, app, layout, tokens, glass, now_unix_s)
+
+    if layout.inspector_docked {
+        emit_surface_panel(
+            mut cmds,
+            mut glass_passes,
+            "inspector_pane",
+            layout.inspector_rect,
+            tokens.inspector_radius,
+            glass.inspector_pane,
+            tokens,
+            4,
+        )
+        emit_inspector_details(mut cmds, app, layout.inspector_rect, tokens)
+    } else if layout.modal_sheet_open {
+        cmds.push(.Scrim { rect: viewport, color_rgba8: tokens.scrim_color.to_rgba8(), layer_z: 5 })
+        emit_surface_panel(
+            mut cmds,
+            mut glass_passes,
+            "modal_sheet",
+            layout.modal_sheet_rect,
+            tokens.modal_radius,
+            glass.modal_sheet,
+            tokens,
+            6,
+        )
+        emit_inspector_details(mut cmds, app, layout.modal_sheet_rect, tokens)
+    }
+    emit_popovers(mut cmds, mut glass_passes, app, layout, tokens, glass, now_unix_s)
+    if app.auth_modal_open {
+        emit_auth_modal(mut cmds, mut glass_passes, app, viewport, tokens, glass)
+    }
+
+    RenderScene {
+        schema_version: SCENE_SCHEMA_VERSION
+        dark: app.dark
+        style: app.visual_style
+        chrome_mode: layout.mode
+        viewport_w: app.viewport_w
+        viewport_h: app.viewport_h
+        glass_pass_count: glass_passes
+        commands: cmds
+    }
+}
+
+/// Encode `RenderScene` into strict RFC 8259 versioned JSON for tooling & Vulkan ingestion.
+pub fn encode_scene_json(scene: RenderScene) -> str {
+    let w = std.json.Writer.with_capacity(2048)
+    w.begin_object()
+    w.field_u64("schema_version", scene.schema_version.to_u64())
+    w.field_bool("dark", scene.dark)
+    w.field_str("style", if scene.style is .TahoeGlass { "tahoe_glass" } else { "native_flat" })
+    w.field_str("chrome_mode", chrome_mode_tag(scene.chrome_mode))
+    w.field_f64("viewport_w", scene.viewport_w)
+    w.field_f64("viewport_h", scene.viewport_h)
+    w.field_u64("glass_pass_count", scene.glass_pass_count.to_u64())
+    w.field_u64("command_count", scene.commands.len())
+    w.key("commands")
+    w.begin_array()
+    for cmd in scene.commands {
+        encode_draw_cmd_json(mut w, cmd)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Encode `RenderScene` into a compact deterministic little-endian binary display list
+/// (`"ENCL"` header + tagged command records) for 120Hz `rust-glass` Vulkan submission.
+pub fn encode_scene_binary(scene: RenderScene) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    let flags: u16 = (if scene.dark { 1u16 } else { 0u16 }) | (if scene.style is .TahoeGlass { 2u16 } else { 0u16 })
+    let clamped_w = clamp_f64(scene.viewport_w, 1.0, 16_384.0)
+    let clamped_h = clamp_f64(scene.viewport_h, 1.0, 16_384.0)
+    b.push_u32_le(SCENE_BINARY_MAGIC_U32)
+    b.push_u16_le(scene.schema_version)
+    b.push_u16_le(flags)
+    b.push_u32_le((clamped_w * 10.0 + 0.5).to_u64().to_u32())
+    b.push_u32_le((clamped_h * 10.0 + 0.5).to_u64().to_u32())
+    b.push_u32_le(scene.glass_pass_count)
+    b.push_u32_le(clamp_u64_to_u32(scene.commands.len()))
+
+    for cmd in scene.commands {
+        match cmd {
+            .BackdropGradient { rect, top_rgba8, bottom_rgba8, .. } => {
+                b.push_byte(OP_BACKDROP_GRADIENT)
+                push_rect_f32_le(mut b, rect)
+                b.push_u32_le(top_rgba8)
+                b.push_u32_le(bottom_rgba8)
+            }
+            .GlassPanel {
+                rect
+                corner_radius
+                corner_power
+                refraction
+                depth
+                dispersion
+                blur_radius
+                saturation
+                rim_strength
+                shadow_opacity
+                tint_rgba8
+                layer_z
+                ..
+            } => {
+                b.push_byte(OP_GLASS_PANEL)
+                push_rect_f32_le(mut b, rect)
+                push_f32_le(mut b, corner_radius)
+                push_f32_le(mut b, corner_power)
+                push_f32_le(mut b, refraction)
+                push_f32_le(mut b, depth)
+                push_f32_le(mut b, dispersion)
+                push_f32_le(mut b, blur_radius)
+                push_f32_le(mut b, saturation)
+                push_f32_le(mut b, rim_strength)
+                push_f32_le(mut b, shadow_opacity)
+                b.push_u32_le(tint_rgba8)
+                b.push_u32_le(layer_z)
+            }
+            .FlatPanel { rect, corner_radius, fill_rgba8, stroke_rgba8, stroke_width, layer_z, .. } => {
+                b.push_byte(OP_FLAT_PANEL)
+                push_rect_f32_le(mut b, rect)
+                push_f32_le(mut b, corner_radius)
+                b.push_u32_le(fill_rgba8)
+                b.push_u32_le(stroke_rgba8)
+                push_f32_le(mut b, stroke_width)
+                b.push_u32_le(layer_z)
+            }
+            .MessageBubble { rect, shape, grad_top_rgba8, grad_bottom_rgba8, stroke_rgba8, tail, dash_len, dash_gap, dissolve_alpha, .. } => {
+                // The host draws the tail at the tighter bottom corner.
+                let tail_left = if tail is .Some(bz) { bz.p1.x < rect.x + rect.w * 0.5 } else { false }
+                let tail_right = tail is .Some(_) && !tail_left
+                b.push_byte(OP_MESSAGE_BUBBLE)
+                push_rect_f32_le(mut b, rect)
+                push_f32_le(mut b, shape.top_left)
+                push_f32_le(mut b, shape.top_right)
+                push_f32_le(mut b, if tail_left { shape.bottom_left * 0.5 } else { shape.bottom_left })
+                push_f32_le(mut b, if tail_right { shape.bottom_right * 0.5 } else { shape.bottom_right })
+                b.push_byte((if shape.has_tail { 1u8 } else { 0u8 }) | (if shape.dashed_stroke { 2u8 } else { 0u8 }))
+                b.push_u32_le(grad_top_rgba8)
+                b.push_u32_le(grad_bottom_rgba8)
+                b.push_u32_le(stroke_rgba8)
+                push_f32_le(mut b, dash_len)
+                push_f32_le(mut b, dash_gap)
+                push_f32_le(mut b, dissolve_alpha)
+            }
+            .PhotoCard { rect, rotation_deg, corner_radius, z_order, .. } => {
+                b.push_byte(OP_PHOTO_CARD)
+                push_rect_f32_le(mut b, rect)
+                push_f32_le(mut b, rotation_deg)
+                push_f32_le(mut b, corner_radius)
+                b.push_u32_le(clamp_u64_to_u32(z_order))
+            }
+            .AudioCard { rect, bar_count, kept, transcript_expanded, fill_rgba8, .. } => {
+                b.push_byte(OP_AUDIO_CARD)
+                push_rect_f32_le(mut b, rect)
+                let safe_bars = if bar_count == 0 { 1u64 } else { bar_count }
+                b.push_u16_le(clamp_u64_to_u16(safe_bars))
+                b.push_byte((if kept { 1u8 } else { 0u8 }) | (if transcript_expanded { 2u8 } else { 0u8 }))
+                b.push_u32_le(fill_rgba8)
+            }
+            .PollCardDraw { rect, option_count, total_votes, fill_rgba8, accent_rgba8, .. } => {
+                b.push_byte(OP_POLL_CARD)
+                push_rect_f32_le(mut b, rect)
+                let safe_opts = if option_count == 0 { 1u64 } else { option_count }
+                b.push_u16_le(clamp_u64_to_u16(safe_opts))
+                b.push_u32_le(clamp_u64_to_u32(total_votes))
+                b.push_u32_le(fill_rgba8)
+                b.push_u32_le(accent_rgba8)
+            }
+            .Avatar { rect, grad_top_rgba8, grad_bottom_rgba8, has_unread_dot, has_typing_badge, .. } => {
+                b.push_byte(OP_AVATAR)
+                push_rect_f32_le(mut b, rect)
+                b.push_u32_le(grad_top_rgba8)
+                b.push_u32_le(grad_bottom_rgba8)
+                b.push_byte((if has_unread_dot { 1u8 } else { 0u8 }) | (if has_typing_badge { 2u8 } else { 0u8 }))
+            }
+            .TapbackBadge { rect, count, is_mine, fill_rgba8, cutout_pt, .. } => {
+                b.push_byte(OP_TAPBACK_BADGE)
+                push_rect_f32_le(mut b, rect)
+                b.push_u16_le(clamp_u64_to_u16(count))
+                b.push_byte(if is_mine { 1u8 } else { 0u8 })
+                b.push_u32_le(fill_rgba8)
+                push_f32_le(mut b, cutout_pt)
+            }
+            .Scrim { rect, color_rgba8, layer_z } => {
+                b.push_byte(OP_SCRIM)
+                push_rect_f32_le(mut b, rect)
+                b.push_u32_le(color_rgba8)
+                b.push_u32_le(layer_z)
+            }
+            .DividerLine { x0, y0, x1, y1, thickness, color_rgba8, .. } => {
+                b.push_byte(OP_DIVIDER_LINE)
+                push_f32_le(mut b, x0)
+                push_f32_le(mut b, y0)
+                push_f32_le(mut b, x1)
+                push_f32_le(mut b, y1)
+                push_f32_le(mut b, thickness)
+                b.push_u32_le(color_rgba8)
+            }
+            .TextRun { x, y, max_w, font_pt, bold, color_rgba8, text } => {
+                let clean = sanitize_scene_text(text)
+                b.push_byte(OP_TEXT_RUN)
+                push_f32_le(mut b, x)
+                push_f32_le(mut b, y)
+                push_f32_le(mut b, max_f64(max_w, 0.0))
+                push_f32_le(mut b, font_pt)
+                b.push_byte(if bold { 1u8 } else { 0u8 })
+                b.push_u32_le(color_rgba8)
+                let max_len = if clean.len() > 65535 { clean.floor_char_boundary(65535) } else { clean.len() }
+                let len16 = max_len.to_u16()
+                b.push_u16_le(len16)
+                for i in 0..max_len {
+                    b.push_byte(clean.byte(i))
+                }
+            }
+            .PushClip { rect, feather_top, feather_bottom } => {
+                b.push_byte(OP_PUSH_CLIP)
+                push_rect_f32_le(mut b, rect)
+                push_f32_le(mut b, clamp_f64(feather_top, 0.0, 256.0))
+                push_f32_le(mut b, clamp_f64(feather_bottom, 0.0, 256.0))
+            }
+            .PopClip => b.push_byte(OP_POP_CLIP)
+            .Icon { cx, cy, size, icon, color_rgba8 } => {
+                b.push_byte(OP_ICON)
+                push_f32_le(mut b, cx)
+                push_f32_le(mut b, cy)
+                push_f32_le(mut b, size)
+                b.push_u16_le(icon)
+                b.push_u32_le(color_rgba8)
+            }
+            .StyledText { x, y, box_w, font_pt, weight, align, ellipsis, caret, color_rgba8, text } => {
+                let clean = sanitize_scene_text(text)
+                b.push_byte(OP_STYLED_TEXT)
+                push_f32_le(mut b, x)
+                push_f32_le(mut b, y)
+                push_f32_le(mut b, max_f64(box_w, 0.0))
+                push_f32_le(mut b, font_pt)
+                b.push_byte(match weight {
+                    .Regular => 0u8
+                    .Medium => 1u8
+                    .Semibold => 2u8
+                    .Bold => 3u8
+                })
+                b.push_byte(match align {
+                    .Start => 0u8
+                    .Center => 1u8
+                    .End => 2u8
+                })
+                b.push_byte((if ellipsis { 1u8 } else { 0u8 }) | (if caret { 2u8 } else { 0u8 }))
+                b.push_u32_le(color_rgba8)
+                let max_len = if clean.len() > 65535 { clean.floor_char_boundary(65535) } else { clean.len() }
+                b.push_u16_le(max_len.to_u16())
+                b.push_str(clean[0..max_len])
+            }
+            .Artwork { rect, rotation_deg, corner_radius, style } => {
+                b.push_byte(OP_ARTWORK)
+                push_rect_f32_le(mut b, rect)
+                push_f32_le(mut b, rotation_deg)
+                push_f32_le(mut b, corner_radius)
+                b.push_byte(style)
+            }
+            .Image { source, name, rect, rotation_deg, corner_radius } => {
+                b.push_byte(OP_IMAGE)
+                b.push_byte(source)
+                push_rect_f32_le(mut b, rect)
+                push_f32_le(mut b, rotation_deg)
+                push_f32_le(mut b, corner_radius)
+                b.push_u16_le(name.len().to_u16())
+                b.push_str(name)
+            }
+            .AudioSource { source, name, rect, duration_ms } => {
+                b.push_byte(OP_AUDIO_SOURCE)
+                b.push_byte(source)
+                push_rect_f32_le(mut b, rect)
+                b.push_u32_le(clamp_u64_to_u32(duration_ms))
+                b.push_u16_le(name.len().to_u16())
+                b.push_str(name)
+            }
+        }
+    }
+
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Validate and decode the 24-byte header of a binary display list frame.
+pub fn decode_scene_binary_header(bytes: [u8]) -> BinarySceneHeader fails { SceneError } {
+    if bytes.len() < 24 {
+        fail .TruncatedHeader
+    }
+    let magic = read_u32_le(bytes, 0)
+    if magic != SCENE_BINARY_MAGIC_U32 {
+        fail .InvalidMagic
+    }
+    let version = read_u16_le(bytes, 4)
+    if version != SCENE_SCHEMA_VERSION {
+        fail .UnsupportedVersion
+    }
+    let flags = read_u16_le(bytes, 6)
+    if (flags & 0xFFFCu16) != 0u16 {
+        fail .UnknownHeaderFlags
+    }
+    let viewport_w_tenths = read_u32_le(bytes, 8)
+    let viewport_h_tenths = read_u32_le(bytes, 12)
+    if viewport_w_tenths == 0 || viewport_h_tenths == 0 {
+        fail .InvalidViewport
+    }
+    let glass_pass_count = read_u32_le(bytes, 16)
+    let is_tahoe = (flags & 2u16) != 0u16
+    if !is_tahoe && glass_pass_count != 0 {
+        fail .FlatModeContainsGlass
+    }
+    BinarySceneHeader {
+        version
+        flags
+        viewport_w_tenths
+        viewport_h_tenths
+        glass_pass_count
+        command_count: read_u32_le(bytes, 20)
+    }
+}
+
+/// Render a clean headless/terminal 3-pane preview frame of `app` for CLI inspection.
+pub fn render_tui_preview(app: UiAppState, now_unix_s: u64) -> str {
+    let layout = app.current_layout()
+    let scene = build_render_scene(app, now_unix_s)
+    let counts = app.filter_counts(now_unix_s)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let style_name = if app.visual_style is .TahoeGlass { "Tahoe Liquid Glass" } else { "Native Flat (Breeze)" }
+    let mode_name = chrome_mode_tag(layout.mode)
+
+    out.push_str("+------------------------------------------------------------------------------+\n")
+    out.push_str("| Enclave macOS 27.2 UI Client  | Style: ")
+    out.push_str(style_name)
+    out.push_str(" | Mode: ")
+    out.push_str(mode_name)
+    out.push_str("\n")
+    out.push_str("| Viewport: ")
+    out.push_u64(app.viewport_w.to_u64())
+    out.push_str("x")
+    out.push_u64(app.viewport_h.to_u64())
+    out.push_str(" pt | Glass passes: ")
+    out.push_u64(scene.glass_pass_count.to_u64())
+    out.push_str(" | Draw cmds: ")
+    out.push_u64(scene.commands.len())
+    out.push_str(" | ShowTimes: ")
+    out.push_u64(app.timestamp_reveal_px.to_u64())
+    out.push_str("pt\n")
+    out.push_str("+------------------------+----------------------------------+------------------+\n")
+    out.push_str("| SIDEBAR (")
+    out.push_str(app.active_filter.label())
+    out.push_str(") | TRANSCRIPT                       | INSPECTOR        |\n")
+    out.push_str("| All:")
+    out.push_u64(counts.all)
+    out.push_str(" Unk:")
+    out.push_u64(counts.unknown_senders)
+    out.push_str(" Unr:")
+    out.push_u64(counts.unread)
+    out.push_str(" Drf:")
+    out.push_u64(counts.drafts)
+    out.push_str(" Sp:")
+    out.push_u64(counts.spam)
+    out.push_str(" Del:")
+    out.push_u64(counts.recently_deleted)
+    out.push_str(" | Pins: ")
+    out.push_u64(app.pinned_chat_ids.len())
+    out.push_str("/9 | Tab: ")
+    out.push_str(app.active_details_tab.label())
+    out.push_str("\n")
+    out.push_str("+------------------------+----------------------------------+------------------+\n")
+
+    if app.selected_chat_id is .Some(cid) {
+        let rows = build_timeline_rows_for_chat(app, cid, now_unix_s)
+        for row in rows {
+            match row {
+                .DateDivider { label_bold, label_time } => {
+                    out.push_str("  --- ")
+                    out.push_str(sanitize_scene_text(label_bold))
+                    out.push_str(" ")
+                    out.push_str(sanitize_scene_text(label_time))
+                    out.push_str(" ---\n")
+                }
+                .ServiceTransition { label, .. } => {
+                    out.push_str("  === ")
+                    out.push_str(sanitize_scene_text(label))
+                    out.push_str(" ===\n")
+                }
+                .Message { guid, is_from_me, service, reply_count, is_edited, is_unsent, clock_label, .. } => {
+                    out.push_str(if is_from_me { "  [OUT " } else { "  [IN  " })
+                    out.push_str(service.wire_tag())
+                    out.push_str("] ")
+                    out.push_str(sanitize_scene_text(guid))
+                    if is_unsent { out.push_str(" (unsent)") }
+                    if is_edited { out.push_str(" (Edited)") }
+                    if reply_count > 0 {
+                        out.push_str(" [")
+                        out.push_u64(reply_count)
+                        out.push_str(" Replies]")
+                    }
+                    if app.timestamp_reveal_px > 0.0 {
+                        out.push_str("  @")
+                        out.push_str(sanitize_scene_text(clock_label))
+                    }
+                    out.push_str("\n")
+                }
+                .ScheduledBubble { guid, header_label, .. } => {
+                    out.push_str("  [SEND LATER - - -] ")
+                    out.push_str(sanitize_scene_text(guid))
+                    out.push_str(" (")
+                    out.push_str(sanitize_scene_text(header_label))
+                    out.push_str(" | Send Now / Edit Time / Delete)\n")
+                }
+                .TypingIndicator { senders } => {
+                    out.push_str("  [...] typing: ")
+                    out.push_u64(senders.len())
+                    out.push_str("\n")
+                }
+            }
+        }
+    }
+    out.push_str("+------------------------------------------------------------------------------+\n")
+    out.to_str() catch { std.Malformed { .. } => "[tui preview utf8 error]\n" }
+}
+
+priv fn emit_surface_panel(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    role: str,
+    rect: Rect,
+    corner_radius: f64,
+    mat: GlassMaterial,
+    tokens: ThemeTokens,
+    layer_z: u32,
+) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return
+    }
+    if tokens.style is .TahoeGlass {
+        glass_passes += 1
+        cmds.push(.GlassPanel {
+            role: role.clone()
+            rect
+            corner_radius
+            corner_power: mat.corner_power
+            refraction: mat.refraction
+            depth: mat.depth
+            outer_refraction: mat.outer_refraction
+            outer_depth: mat.outer_depth
+            dispersion: mat.dispersion
+            blur_radius: mat.blur_radius
+            saturation: mat.saturation
+            rim_strength: mat.rim_strength
+            shadow_opacity: mat.shadow_opacity
+            shadow_radius: mat.shadow_radius
+            shadow_offset_y: mat.shadow_offset_y
+            tint_rgba8: mat.tint.to_rgba8()
+            layer_z
+        })
+    } else {
+        let floating = layer_z >= 6
+        cmds.push(.FlatPanel {
+            role: role.clone()
+            rect
+            corner_radius
+            fill_rgba8: mat.tint.to_rgba8()
+            stroke_rgba8: tokens.chrome_divider.to_rgba8()
+            stroke_width: if floating { 1.0 } else { 0.0 }
+            layer_z
+        })
+        if !floating {
+            push_flat_pane_edge(mut cmds, role, rect, tokens.chrome_divider.to_rgba8())
+        }
+    }
+}
+
+/// Docked panes of the flat style meet at one hairline, on the side that faces the conversation.
+priv fn push_flat_pane_edge(mut cmds: Vec<DrawCmd>, role: str, r: Rect, color_rgba8: u32) {
+    let (x0, y0, x1, y1) = match role {
+        "inspector_pane" => (r.x + 0.5, r.y, r.x + 0.5, r.max_y())
+        "header_capsule" => (r.x, r.max_y() - 0.5, r.max_x(), r.max_y() - 0.5)
+        "compose_capsule" => (r.x, r.y + 0.5, r.max_x(), r.y + 0.5)
+        _ => (r.max_x() - 0.5, r.y, r.max_x() - 0.5, r.max_y())
+    }
+    cmds.push(.DividerLine { kind: "pane_edge", x0, y0, x1, y1, thickness: 1.0, color_rgba8 })
+}
+
+priv fn encode_draw_cmd_json(mut w: std.json.Writer, cmd: DrawCmd) {
+    w.begin_object()
+    match cmd {
+        .BackdropGradient { rect, top_rgba8, bottom_rgba8, background_label } => {
+            w.field_str("op", "backdrop_gradient")
+            write_rect_fields(mut w, rect)
+            w.field_u64("top_rgba8", top_rgba8.to_u64())
+            w.field_u64("bottom_rgba8", bottom_rgba8.to_u64())
+            w.field_str("background", background_label)
+        }
+        .GlassPanel {
+            role
+            rect
+            corner_radius
+            corner_power
+            refraction
+            depth
+            outer_refraction
+            outer_depth
+            dispersion
+            blur_radius
+            saturation
+            rim_strength
+            shadow_opacity
+            shadow_radius
+            shadow_offset_y
+            tint_rgba8
+            layer_z
+        } => {
+            w.field_str("op", "glass_panel")
+            w.field_str("role", role)
+            write_rect_fields(mut w, rect)
+            w.field_f64("corner_radius", corner_radius)
+            w.field_f64("corner_power", corner_power)
+            w.field_f64("refraction", refraction)
+            w.field_f64("depth", depth)
+            w.field_f64("outer_refraction", outer_refraction)
+            w.field_f64("outer_depth", outer_depth)
+            w.field_f64("dispersion", dispersion)
+            w.field_f64("blur_radius", blur_radius)
+            w.field_f64("saturation", saturation)
+            w.field_f64("rim_strength", rim_strength)
+            w.field_f64("shadow_opacity", shadow_opacity)
+            w.field_f64("shadow_radius", shadow_radius)
+            w.field_f64("shadow_offset_y", shadow_offset_y)
+            w.field_u64("tint_rgba8", tint_rgba8.to_u64())
+            w.field_u64("layer_z", layer_z.to_u64())
+        }
+        .FlatPanel { role, rect, corner_radius, fill_rgba8, stroke_rgba8, stroke_width, layer_z } => {
+            w.field_str("op", "flat_panel")
+            w.field_str("role", role)
+            write_rect_fields(mut w, rect)
+            w.field_f64("corner_radius", corner_radius)
+            w.field_u64("fill_rgba8", fill_rgba8.to_u64())
+            w.field_u64("stroke_rgba8", stroke_rgba8.to_u64())
+            w.field_f64("stroke_width", stroke_width)
+            w.field_u64("layer_z", layer_z.to_u64())
+        }
+        .MessageBubble { guid, rect, shape, grad_top_rgba8, grad_bottom_rgba8, stroke_rgba8, tail, dash_len, dash_gap, dissolve_alpha, effect_tag } => {
+            w.field_str("op", "message_bubble")
+            w.field_str("guid", guid)
+            write_rect_fields(mut w, rect)
+            w.field_f64("r_tl", shape.top_left)
+            w.field_f64("r_tr", shape.top_right)
+            w.field_f64("r_bl", shape.bottom_left)
+            w.field_f64("r_br", shape.bottom_right)
+            w.field_bool("has_tail", shape.has_tail)
+            w.field_bool("dashed", shape.dashed_stroke)
+            w.field_u64("grad_top_rgba8", grad_top_rgba8.to_u64())
+            w.field_u64("grad_bottom_rgba8", grad_bottom_rgba8.to_u64())
+            w.field_u64("stroke_rgba8", stroke_rgba8.to_u64())
+            w.field_f64("dash_len", dash_len)
+            w.field_f64("dash_gap", dash_gap)
+            w.field_f64("dissolve_alpha", dissolve_alpha)
+            if !effect_tag.is_empty() {
+                w.field_str("effect", effect_tag)
+            }
+            if tail is .Some(bz) {
+                w.field_f64("tail_p0_x", bz.p0.x)
+                w.field_f64("tail_p0_y", bz.p0.y)
+                w.field_f64("tail_p1_x", bz.p1.x)
+                w.field_f64("tail_p1_y", bz.p1.y)
+            }
+        }
+        .PhotoCard { guid, tile_index, rect, rotation_deg, corner_radius, z_order } => {
+            w.field_str("op", "photo_card")
+            w.field_str("guid", guid)
+            w.field_u64("tile_index", tile_index)
+            write_rect_fields(mut w, rect)
+            w.field_f64("rotation_deg", rotation_deg)
+            w.field_f64("corner_radius", corner_radius)
+            w.field_u64("z_order", z_order)
+        }
+        .AudioCard { guid, rect, bar_count, speed_label, kept, transcript_expanded, fill_rgba8 } => {
+            w.field_str("op", "audio_card")
+            w.field_str("guid", guid)
+            write_rect_fields(mut w, rect)
+            w.field_u64("bar_count", bar_count)
+            w.field_str("speed", speed_label)
+            w.field_bool("kept", kept)
+            w.field_bool("transcript_expanded", transcript_expanded)
+            w.field_u64("fill_rgba8", fill_rgba8.to_u64())
+        }
+        .PollCardDraw { poll_id, rect, option_count, total_votes, fill_rgba8, accent_rgba8 } => {
+            w.field_str("op", "poll_card")
+            w.field_str("poll_id", poll_id)
+            write_rect_fields(mut w, rect)
+            w.field_u64("option_count", option_count)
+            w.field_u64("total_votes", total_votes)
+            w.field_u64("fill_rgba8", fill_rgba8.to_u64())
+            w.field_u64("accent_rgba8", accent_rgba8.to_u64())
+        }
+        .Avatar { seed_key, rect, grad_top_rgba8, grad_bottom_rgba8, has_unread_dot, has_typing_badge } => {
+            w.field_str("op", "avatar")
+            w.field_str("seed", seed_key)
+            write_rect_fields(mut w, rect)
+            w.field_u64("grad_top_rgba8", grad_top_rgba8.to_u64())
+            w.field_u64("grad_bottom_rgba8", grad_bottom_rgba8.to_u64())
+            w.field_bool("unread_dot", has_unread_dot)
+            w.field_bool("typing_badge", has_typing_badge)
+        }
+        .TapbackBadge { message_guid, rect, reaction_tag, count, is_mine, fill_rgba8, cutout_pt } => {
+            w.field_str("op", "tapback_badge")
+            w.field_str("guid", message_guid)
+            write_rect_fields(mut w, rect)
+            w.field_str("reaction", reaction_tag)
+            w.field_u64("count", count)
+            w.field_bool("is_mine", is_mine)
+            w.field_u64("fill_rgba8", fill_rgba8.to_u64())
+            w.field_f64("cutout_pt", cutout_pt)
+        }
+        .Scrim { rect, color_rgba8, layer_z } => {
+            w.field_str("op", "scrim")
+            write_rect_fields(mut w, rect)
+            w.field_u64("color_rgba8", color_rgba8.to_u64())
+            w.field_u64("layer_z", layer_z.to_u64())
+        }
+        .DividerLine { kind, x0, y0, x1, y1, thickness, color_rgba8 } => {
+            w.field_str("op", "divider_line")
+            w.field_str("kind", kind)
+            w.field_f64("x0", x0)
+            w.field_f64("y0", y0)
+            w.field_f64("x1", x1)
+            w.field_f64("y1", y1)
+            w.field_f64("thickness", thickness)
+            w.field_u64("color_rgba8", color_rgba8.to_u64())
+        }
+        .TextRun { x, y, max_w, font_pt, bold, color_rgba8, text } => {
+            w.field_str("op", "text_run")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_f64("max_w", max_w)
+            w.field_f64("font_pt", font_pt)
+            w.field_bool("bold", bold)
+            w.field_u64("color_rgba8", color_rgba8.to_u64())
+            w.field_str("text", sanitize_scene_text(text))
+        }
+        .PushClip { rect, feather_top, feather_bottom } => {
+            w.field_str("op", "push_clip")
+            write_rect_fields(mut w, rect)
+            w.field_f64("feather_top", feather_top)
+            w.field_f64("feather_bottom", feather_bottom)
+        }
+        .PopClip => w.field_str("op", "pop_clip")
+        .Icon { cx, cy, size, icon, color_rgba8 } => {
+            w.field_str("op", "icon")
+            w.field_f64("cx", cx)
+            w.field_f64("cy", cy)
+            w.field_f64("size", size)
+            w.field_u64("icon", icon.to_u64())
+            w.field_u64("color_rgba8", color_rgba8.to_u64())
+        }
+        .StyledText { x, y, box_w, font_pt, weight, align, ellipsis, caret, color_rgba8, text } => {
+            w.field_str("op", "styled_text")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_f64("box_w", box_w)
+            w.field_f64("font_pt", font_pt)
+            w.field_str("weight", match weight {
+                .Regular => "regular"
+                .Medium => "medium"
+                .Semibold => "semibold"
+                .Bold => "bold"
+            })
+            w.field_str("align", match align {
+                .Start => "start"
+                .Center => "center"
+                .End => "end"
+            })
+            w.field_bool("ellipsis", ellipsis)
+            w.field_bool("caret", caret)
+            w.field_u64("color_rgba8", color_rgba8.to_u64())
+            w.field_str("text", sanitize_scene_text(text))
+        }
+        .Artwork { rect, rotation_deg, corner_radius, style } => {
+            w.field_str("op", "artwork")
+            write_rect_fields(mut w, rect)
+            w.field_f64("rotation_deg", rotation_deg)
+            w.field_f64("corner_radius", corner_radius)
+            w.field_u64("style", style.to_u64())
+        }
+        .Image { source, name, rect, rotation_deg, corner_radius } => {
+            w.field_str("op", "image")
+            w.field_u64("source", source.to_u64())
+            w.field_str("name", name)
+            write_rect_fields(mut w, rect)
+            w.field_f64("rotation_deg", rotation_deg)
+            w.field_f64("corner_radius", corner_radius)
+        }
+        .AudioSource { source, name, rect, duration_ms } => {
+            w.field_str("op", "audio_source")
+            w.field_u64("source", source.to_u64())
+            w.field_str("name", name)
+            write_rect_fields(mut w, rect)
+            w.field_u64("duration_ms", duration_ms)
+        }
+    }
+    w.end_object()
+}
+
+priv fn clamp_u64_to_u16(v: u64) -> u16 {
+    if v > 65_535 { 65_535u16 } else { v.to_u16() }
+}
+
+priv fn clamp_u64_to_u32(v: u64) -> u32 {
+    if v > 4_294_967_295 { 4_294_967_295u32 } else { v.to_u32() }
+}
+
+priv fn write_rect_fields(mut w: std.json.Writer, r: Rect) {
+    w.field_f64("x", r.x)
+    w.field_f64("y", r.y)
+    w.field_f64("w", r.w)
+    w.field_f64("h", r.h)
+}
+
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f64) {
+    // Sanitize NaN/infinite values, normalize -0.0 -> +0.0, and clamp to finite coordinate bounds.
+    let safe = if !(v == v) {
+        0.0
+    } else {
+        let clamped = clamp_f64(v, -65_536.0, 65_536.0)
+        if clamped == 0.0 { 0.0 } else { clamped }
+    }
+    b.push_u32_le(std.f32.to_bits(safe.to_f32()))
+}
+
+priv fn push_rect_f32_le(mut b: std.bytes.Bytes, r: Rect) {
+    push_f32_le(mut b, r.x)
+    push_f32_le(mut b, r.y)
+    push_f32_le(mut b, r.w)
+    push_f32_le(mut b, r.h)
+}
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+priv fn chrome_mode_tag(mode: WindowChromeMode) -> str {
+    match mode {
+        .CompactSingle => "compact_single"
+        .SplitTwoPane => "split_two_pane"
+        .SplitWithInspector => "split_with_inspector"
+    }
+}
+
+priv fn is_forbidden_scene_char(cp: u32) -> bool {
+    cp < 0x20u32
+        || cp == 0x7Fu32
+        || (cp >= 0x80u32 && cp <= 0x9Fu32)
+        || cp == 0x00ADu32
+        || cp == 0x034Fu32
+        || cp == 0x061Cu32
+        || (cp >= 0x200Bu32 && cp <= 0x200Fu32)
+        || (cp >= 0x2028u32 && cp <= 0x202Eu32)
+        || (cp >= 0x2060u32 && cp <= 0x206Fu32)
+        || (cp >= 0xFDD0u32 && cp <= 0xFDEFu32)
+        || cp == 0xFEFFu32
+        || (cp >= 0xE0000u32 && cp <= 0xE007Fu32)
+}
+
+priv fn is_valid_plain_file_name(name: str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with(".")
+        && !name.contains("/")
+        && !name.contains("\\")
+        && sanitize_scene_text(name) == name
+}
+
+/// Emit a picture unless its name is not a plain file name (the host refuses such a frame).
+pub fn push_image(mut cmds: Vec<DrawCmd>, source: u8, name: str, rect: Rect, rotation_deg: f64, corner_radius: f64) {
+    if is_valid_plain_file_name(name) {
+        cmds.push(.Image { source, name: name.clone(), rect, rotation_deg, corner_radius })
+    }
+}
+
+/// Emit playable audio attachment metadata over an `AudioCard` rect when its file name is plain.
+pub fn push_audio_source(mut cmds: Vec<DrawCmd>, source: u8, name: str, rect: Rect, duration_ms: u64) {
+    if is_valid_plain_file_name(name) {
+        cmds.push(.AudioSource { source, name: name.clone(), rect, duration_ms })
+    }
+}
+
+/// Sanitize display-list text runs by replacing whitespace controls with space and
+/// stripping C0/C1/DEL/ANSI/BiDi override codepoints (matches `enclave-glass-host` M-20).
+pub fn sanitize_scene_text(raw: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let dec = std.text.decode_char(raw, pos)
+        if dec.len == 0 {
+            break
+        }
+        let cp = dec.c
+        let next_pos = pos + dec.len
+        if cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x09u32 {
+            out.push(" ")
+        } else if !is_forbidden_scene_char(cp) {
+            out.push(raw[pos..next_pos])
+        }
+        pos = next_pos
+    }
+    out
+}

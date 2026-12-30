@@ -1,0 +1,1173 @@
+namespace enclave_blastdoor
+
+// Strict clean-room trust-boundary parser mirroring macOS 27.2's
+// `MessagesBlastDoorService` (Known Sender) vs `UnknownSendersBlastDoorService`
+// (Unknown Sender + EnhancedLinkSecurity).
+//
+// Zero ambient capabilities (`needs {}`): cannot touch disk, network, clock, or crypto.
+// Every untrusted wire payload MUST pass through `quarantine_payload` before touching
+// `enclave_store` or `enclave_blood.AppStore`.
+
+/// Maximum raw wire bytes accepted for Known Senders (`256 KiB`).
+pub const KNOWN_MAX_PAYLOAD_BYTES: u64 = 262_144
+
+/// Maximum raw wire bytes accepted for Unknown Senders (`64 KiB`).
+pub const UNKNOWN_MAX_PAYLOAD_BYTES: u64 = 65_536
+
+/// Maximum JSON container nesting depth for Known Senders.
+pub const KNOWN_MAX_JSON_DEPTH: u64 = 16
+
+/// Maximum JSON container nesting depth for Unknown Senders.
+pub const UNKNOWN_MAX_JSON_DEPTH: u64 = 8
+
+/// Maximum UTF-8 message body text bytes for Known Senders (`32 KiB`).
+pub const KNOWN_MAX_TEXT_BYTES: u64 = 32_768
+
+/// Maximum UTF-8 message body text bytes for Unknown Senders (`8 KiB`).
+pub const UNKNOWN_MAX_TEXT_BYTES: u64 = 8_192
+
+/// Maximum attachments allowed for Unknown Senders (inert metadata only).
+pub const UNKNOWN_MAX_ATTACHMENTS: u64 = 8
+
+/// Maximum permitted URL byte length in links and previews.
+pub const MAX_SAFE_URL_BYTES: u64 = 2_048
+
+/// Maximum permitted `expire_after_play_s` on inbound audio messages (30 days).
+pub const MAX_AUDIO_EXPIRE_AFTER_PLAY_SECS: u64 = 30 * 86_400
+
+/// Maximum attributed spans permitted inside a single message body.
+pub const MAX_ATTRIBUTED_SPANS: u64 = 256
+
+/// Sender trust classification controlling BlastDoor isolation profile.
+@derive(Copy, Eq, Show)
+pub enum SenderProfile {
+    KnownSender
+    UnknownSender
+}
+
+/// Typed fail-closed error returned when untrusted input violates BlastDoor bounds.
+@derive(Copy, Eq, Show)
+pub enum BlastDoorError {
+    EmptyInput
+    PayloadTooLarge
+    InvalidUtf8
+    EmbeddedNulByte
+    NestingDepthExceeded
+    TextTooLong
+    TooManyAttachments
+    WireParseFailed(enclave_wire.WireError)
+    BlockedForUnknownSender
+    UnsafeUrlScheme
+    InvalidFieldValue
+}
+
+/// Policy limits enforced by a BlastDoor profile.
+@derive(Copy, Eq, Show)
+pub struct ProfileLimits {
+    pub max_payload_bytes: u64
+    pub max_json_depth: u64
+    pub max_text_bytes: u64
+    pub max_attachments: u64
+    pub allow_rich_links: bool
+    pub allow_posters: bool
+    pub allow_plugins: bool
+    pub allow_backgrounds: bool
+    pub allow_polls: bool
+    pub auto_download_media: bool
+}
+
+/// Return the hard bounds for `profile`.
+pub fn limits_for(profile: SenderProfile) -> ProfileLimits {
+    match profile {
+        .KnownSender => ProfileLimits {
+            max_payload_bytes: KNOWN_MAX_PAYLOAD_BYTES
+            max_json_depth: KNOWN_MAX_JSON_DEPTH
+            max_text_bytes: KNOWN_MAX_TEXT_BYTES
+            max_attachments: enclave_wire.MAX_WIRE_ATTACHMENTS
+            allow_rich_links: true
+            allow_posters: true
+            allow_plugins: true
+            allow_backgrounds: true
+            allow_polls: true
+            auto_download_media: true
+        }
+        .UnknownSender => ProfileLimits {
+            max_payload_bytes: UNKNOWN_MAX_PAYLOAD_BYTES
+            max_json_depth: UNKNOWN_MAX_JSON_DEPTH
+            max_text_bytes: UNKNOWN_MAX_TEXT_BYTES
+            max_attachments: UNKNOWN_MAX_ATTACHMENTS
+            allow_rich_links: false
+            allow_posters: false
+            allow_plugins: false
+            allow_backgrounds: false
+            allow_polls: false
+            auto_download_media: false
+        }
+    }
+}
+
+/// Audit counters describing every element stripped or neutered during BlastDoor quarantine.
+@derive(Copy, Eq, Show)
+pub struct SanitizeReport {
+    pub stripped_control_chars: u64 = 0
+    pub stripped_bidi_chars: u64 = 0
+    pub stripped_rich_links: u64 = 0
+    pub stripped_posters: u64 = 0
+    pub stripped_plugins: u64 = 0
+    pub stripped_link_spans: u64 = 0
+    pub neutered_attachments: u64 = 0
+}
+
+/// Validated, bounded, and sanitized payload cleared to cross out of BlastDoor.
+@derive(Eq, Show)
+pub struct QuarantinedPayload {
+    pub profile: SenderProfile
+    pub payload: enclave_wire.WirePayload
+    pub report: SanitizeReport
+}
+
+/// Declarative Linux `seccomp-bpf` + `Landlock` containment descriptor for worker processes.
+@derive(Eq, Show)
+pub struct SandboxPolicy {
+    pub profile: SenderProfile
+    pub worker_name: str
+    pub no_new_privs: bool = true
+    pub landlock_abi_min: u32 = 1
+    pub landlock_fs_mode: str = "deny_all"
+    pub rlimit_as_bytes: u64
+    pub rlimit_cpu_secs: u64
+    pub rlimit_nofile: u64 = 8
+    pub seccomp_default_action: str = "KILL_PROCESS"
+    pub allowed_syscalls: Vec<str>
+    pub denied_syscalls: Vec<str>
+}
+
+/// Subprocess launcher contract binding `enclave-imagent` to isolated BlastDoor workers.
+@derive(Eq, Show)
+pub struct WorkerLaunchContract {
+    pub executable: str
+    pub args: Vec<str>
+    pub clear_env: bool = true
+    pub ipc_socket_type: str = "SOCK_SEQPACKET"
+    pub max_frame_bytes: u64
+    pub request_timeout_ms: u64
+    pub policy: SandboxPolicy
+}
+
+/// Build the Linux `seccomp-bpf` + `Landlock` sandbox policy for a given `SenderProfile`.
+pub fn linux_sandbox_policy(profile: SenderProfile) -> SandboxPolicy {
+    let allowed: Vec<str> = [
+        "read"
+        "write"
+        "recvmsg"
+        "sendmsg"
+        "brk"
+        "mmap_noexec"
+        "munmap"
+        "mprotect_noexec"
+        "futex"
+        "clock_gettime"
+        "rt_sigreturn"
+        "exit_group"
+    ]
+    let denied: Vec<str> = [
+        "openat"
+        "openat2"
+        "socket"
+        "connect"
+        "bind"
+        "execve"
+        "execveat"
+        "fork"
+        "vfork"
+        "clone"
+        "ioctl"
+        "ptrace"
+        "mount"
+        "memfd_create"
+    ]
+
+    match profile {
+        .KnownSender => SandboxPolicy {
+            profile: .KnownSender
+            worker_name: "enclave-blastdoor-known"
+            rlimit_as_bytes: 268_435_456
+            rlimit_cpu_secs: 5
+            allowed_syscalls: allowed
+            denied_syscalls: denied
+        }
+        .UnknownSender => SandboxPolicy {
+            profile: .UnknownSender
+            worker_name: "enclave-blastdoor-unknown"
+            rlimit_as_bytes: 67_108_864
+            rlimit_cpu_secs: 2
+            allowed_syscalls: allowed
+            denied_syscalls: denied
+        }
+    }
+}
+
+/// Build the complete subprocess launch contract for an isolated Linux BlastDoor worker.
+pub fn worker_launch_contract(profile: SenderProfile, binary_path: str) -> WorkerLaunchContract {
+    let policy = linux_sandbox_policy(profile)
+    let lim = limits_for(profile)
+    let prof_flag = match profile {
+        .KnownSender => "--profile=known"
+        .UnknownSender => "--profile=unknown"
+    }
+    let args: Vec<str> = [
+        prof_flag
+        "--seccomp=strict"
+        "--landlock=deny-all"
+        "--no-new-privs"
+    ]
+    WorkerLaunchContract {
+        executable: binary_path.clone()
+        args
+        clear_env: true
+        ipc_socket_type: "SOCK_SEQPACKET"
+        max_frame_bytes: lim.max_payload_bytes
+        request_timeout_ms: if profile is .KnownSender { 2_000 } else { 750 }
+        policy
+    }
+}
+
+/// Serialize a `WorkerLaunchContract` into canonical JSON for startup logs and worker handoff.
+pub fn encode_launch_contract(contract: WorkerLaunchContract) -> str {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    buf.push_str("{\"executable\":")
+    push_qstr(mut buf, contract.executable)
+    buf.push_str(",\"worker_name\":")
+    push_qstr(mut buf, contract.policy.worker_name)
+    buf.push_str(",\"profile\":")
+    push_qstr(mut buf, profile_tag(contract.policy.profile))
+    buf.push_str(",\"clear_env\":")
+    buf.push_str(if contract.clear_env { "true" } else { "false" })
+    buf.push_str(",\"ipc_socket_type\":")
+    push_qstr(mut buf, contract.ipc_socket_type)
+    buf.push_str(",\"max_frame_bytes\":")
+    buf.push_u64(contract.max_frame_bytes)
+    buf.push_str(",\"request_timeout_ms\":")
+    buf.push_u64(contract.request_timeout_ms)
+    buf.push_str(",\"no_new_privs\":")
+    buf.push_str(if contract.policy.no_new_privs { "true" } else { "false" })
+    buf.push_str(",\"landlock_abi_min\":")
+    buf.push_u64(contract.policy.landlock_abi_min.to_u64())
+    buf.push_str(",\"landlock_fs_mode\":")
+    push_qstr(mut buf, contract.policy.landlock_fs_mode)
+    buf.push_str(",\"rlimit_as_bytes\":")
+    buf.push_u64(contract.policy.rlimit_as_bytes)
+    buf.push_str(",\"rlimit_cpu_secs\":")
+    buf.push_u64(contract.policy.rlimit_cpu_secs)
+    buf.push_str(",\"rlimit_nofile\":")
+    buf.push_u64(contract.policy.rlimit_nofile)
+    buf.push_str(",\"seccomp_default\":")
+    push_qstr(mut buf, contract.policy.seccomp_default_action)
+    buf.push_str(",\"allowed_syscalls\":[")
+    for i in 0..contract.policy.allowed_syscalls.len() {
+        if i > 0 { buf.push_byte(',') }
+        push_qstr(mut buf, contract.policy.allowed_syscalls[i])
+    }
+    buf.push_str("],\"denied_syscalls\":[")
+    for i in 0..contract.policy.denied_syscalls.len() {
+        if i > 0 { buf.push_byte(',') }
+        push_qstr(mut buf, contract.policy.denied_syscalls[i])
+    }
+    buf.push_str("]}")
+    buf.to_str() ?? "{}"
+}
+
+/// Abstract BlastDoor quarantine service enabling in-process or isolated worker execution.
+pub service BlastDoor {
+    fn quarantine(profile: SenderProfile, raw_bytes: [u8]) -> QuarantinedPayload fails { BlastDoorError }
+}
+
+/// Deterministic zero-capability in-process BlastDoor layer (mirrors worker parser logic exactly).
+pub layer BlastDoor.InProcess: BlastDoor {
+    fn quarantine(profile: SenderProfile, raw_bytes: [u8]) -> QuarantinedPayload fails { BlastDoorError } {
+        quarantine_bytes(profile, raw_bytes)?
+    }
+}
+
+/// Enforce raw byte, UTF-8, NUL, size, and JSON container depth bounds before parsing.
+pub fn validate_raw_boundary(profile: SenderProfile, raw_bytes: [u8]) -> str fails { BlastDoorError } {
+    let lim = limits_for(profile)
+    if raw_bytes.len() == 0 {
+        fail .EmptyInput
+    }
+    if raw_bytes.len() > lim.max_payload_bytes {
+        fail .PayloadTooLarge
+    }
+    if !raw_bytes.is_valid_utf8() {
+        fail .InvalidUtf8
+    }
+
+    // Single pass: reject embedded NUL bytes and bound JSON nesting depth outside strings.
+    let depth: u64 = 0
+    let in_str = false
+    let escaped = false
+    for i in 0..raw_bytes.len() {
+        let b = raw_bytes[i]
+        if b == 0 {
+            fail .EmbeddedNulByte
+        }
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else {
+            if b == '"' {
+                in_str = true
+            } else if b == '{' || b == '[' {
+                depth += 1
+                if depth > lim.max_json_depth {
+                    fail .NestingDepthExceeded
+                }
+            } else if b == '}' || b == ']' {
+                if depth > 0 {
+                    depth -= 1
+                }
+            }
+        }
+    }
+
+    std.text.from_utf8_slice(raw_bytes) catch { _ => fail .InvalidUtf8 }
+}
+
+/// Parse a single decimal, octal (`0...`), or hex (`0x...`) IPv4 numeric part.
+priv fn is_ipv4_numeric_part(label: str) -> bool {
+    if label.is_empty() {
+        return false
+    }
+    if label.len() >= 3 && label.byte(0) == '0' && label.byte(1) == 'x' {
+        for i in 2..label.len() {
+            let b = label.byte(i)
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if !ok {
+                return false
+            }
+        }
+        return true
+    }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Extract and validate the lowercased ASCII public hostname from an `https://` URL,
+/// failing closed on non-ASCII / BiDi / C1 / whitespace / userinfo / invalid port /
+/// IPv4 (decimal, octal, hex, or mixed-radix) / IPv6 / numeric TLD / localhost / private suffixes.
+pub fn extract_safe_preview_host(url: str) -> Option<str> {
+    if url.len() == 0 || url.len() > MAX_SAFE_URL_BYTES {
+        return .None
+    }
+    if !starts_with_ascii_ci(url, "https://") {
+        return .None
+    }
+    let rest_start: u64 = 8
+    if rest_start >= url.len() {
+        return .None
+    }
+    // Require strict printable ASCII (`0x21..=0x7E`, no whitespace, controls, BiDi, C1, or `\`).
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c < 0x21 || c >= 0x7F || c == '\\' {
+            return .None
+        }
+    }
+    // Extract authority slice up to first `/`, `?`, or `#`.
+    let auth_end = url.len()
+    for i in rest_start..url.len() {
+        let c = url.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= rest_start {
+        return .None
+    }
+    // Reject userinfo (`@`), IPv6 bracket literals, and multiple colons.
+    let colon_pos: Option<u64> = .None
+    for i in rest_start..auth_end {
+        let c = url.byte(i)
+        if c == '@' || c == '[' || c == ']' {
+            return .None
+        }
+        if c == ':' {
+            if colon_pos.is_some() {
+                return .None
+            }
+            colon_pos = .Some(i)
+        }
+    }
+    let host_end = match colon_pos {
+        .Some(cp) => {
+            let port_len = auth_end - (cp + 1)
+            if port_len == 0 || port_len > 5 {
+                return .None
+            }
+            let port_val: u64 = 0
+            for i in (cp + 1)..auth_end {
+                let d = url.byte(i)
+                if d < '0' || d > '9' {
+                    return .None
+                }
+                port_val = port_val * 10 + (d - '0').to_u64()
+            }
+            if port_val == 0 || port_val > 65535 {
+                return .None
+            }
+            cp
+        }
+        .None => auth_end
+    }
+    if host_end <= rest_start {
+        return .None
+    }
+    // Allow at most one trailing DNS root dot; strip it before validation so `localhost.`
+    // or `127.0.0.1.` cannot bypass suffix/IP checks.
+    let eff_host_end = if host_end > rest_start + 1 && url.byte(host_end - 1) == '.' {
+        host_end - 1
+    } else {
+        host_end
+    }
+    let host_len = eff_host_end - rest_start
+    if host_len == 0 || host_len > 253 {
+        return .None
+    }
+    let host_buf = std.bytes.Bytes.with_capacity(host_len)
+    for i in rest_start..eff_host_end {
+        let raw_c = url.byte(i)
+        let c = if raw_c >= 'A' && raw_c <= 'Z' { raw_c + 32 } else { raw_c }
+        let ok_char = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.'
+        if !ok_char {
+            return .None
+        }
+        host_buf.push_byte(c)
+    }
+    let host = (try host_buf.to_str()).ok() ?? ""
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".") {
+        return .None
+    }
+
+    let labels = host.split(".")
+    if labels.len() < 2 {
+        return .None
+    }
+    let all_numeric_ipv4_parts = true
+    for lbl in labels {
+        if lbl.is_empty() || lbl.len() > 63 {
+            return .None
+        }
+        if lbl.byte(0) == '-' || lbl.byte(lbl.len() - 1) == '-' {
+            return .None
+        }
+        if !is_ipv4_numeric_part(lbl) {
+            all_numeric_ipv4_parts = false
+        }
+    }
+    // Reject ALL decimal/octal/hex/mixed-radix IPv4 literals (e.g. `127.0.0.1`,
+    // `0x7f.0.0.1`, `0x7f.1`, `0177.0.0.0x1`, `0xa9.0xfe.0xa9.0xfe`) and numeric TLDs.
+    if all_numeric_ipv4_parts || is_ipv4_numeric_part(labels[labels.len() - 1]) {
+        return .None
+    }
+    if host == "localhost"
+        || host == "localhost.localdomain"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".localdomain")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+    {
+        return .None
+    }
+    .Some(host)
+}
+
+/// Validate that a URL uses strict `https://` with a clean public hostname
+/// (rejecting plaintext `http://`, userinfo `@`, backslashes, whitespace/controls,
+/// non-ASCII/BiDi/C1 chars, decimal/octal/hex/mixed-radix IPv4 literals, IPv6,
+/// loopback, and private/local suffixes).
+pub fn is_safe_preview_url(url: str) -> bool {
+    extract_safe_preview_host(url).is_some()
+}
+
+/// Strip dangerous control chars, C1 controls, bidi spoofing overrides, and UTF-8 non-characters.
+pub fn sanitize_text(input: str, max_bytes: u64, mut report: SanitizeReport) -> str fails { BlastDoorError } {
+    if input.len() > max_bytes {
+        fail .TextTooLong
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for cp in input.chars() {
+        if is_bidi_control(cp) {
+            report.stripped_bidi_chars += 1
+            continue
+        }
+        if is_forbidden_control(cp) {
+            report.stripped_control_chars += 1
+            continue
+        }
+        push_utf8_scalar(mut out, cp)
+    }
+    out.to_str() catch { _ => fail .InvalidUtf8 }
+}
+
+/// Full BlastDoor quarantine entry point operating on raw untrusted wire bytes.
+pub fn quarantine_bytes(profile: SenderProfile, raw_bytes: [u8]) -> QuarantinedPayload fails { BlastDoorError } {
+    let text_json = validate_raw_boundary(profile, raw_bytes)?
+    let decoded = enclave_wire.decode_wire_payload(text_json) catch {
+        e => fail .WireParseFailed(e)
+    }
+    apply_profile_policy(profile, decoded)?
+}
+
+/// Apply Known vs Unknown Sender policy + EnhancedLinkSecurity sanitization to a parsed payload.
+pub fn apply_profile_policy(
+    profile: SenderProfile,
+    payload: enclave_wire.WirePayload,
+) -> QuarantinedPayload fails { BlastDoorError } {
+    let lim = limits_for(profile)
+    let report = SanitizeReport {}
+
+    let sanitized: enclave_wire.WirePayload = match payload {
+        .TextMessage {
+            body
+            subject
+            reply_to_guid
+            reply_to_part
+            effect
+            rich_link
+            audio
+            attachments
+            poster_ref
+            plugin_bundle_id
+        } => {
+            if attachments.len() > lim.max_attachments {
+                fail .TooManyAttachments
+            }
+            let clean_body = sanitize_attributed_body(body, lim, mut report)?
+            let clean_subject: Option<str> = if subject is .Some(s) {
+                .Some(sanitize_text(s, 512, mut report)?)
+            } else {
+                .None
+            }
+            let clean_reply_to: Option<str> = if reply_to_guid is .Some(rg) {
+                .Some(sanitize_text(rg, 256, mut report)?)
+            } else {
+                .None
+            }
+
+            // EnhancedLinkSecurity: strip rich link previews for Unknown Senders, enforce
+            // strict `https://` validation for Known Senders, and verify `rl.domain` matches
+            // the URL host (preventing spoofed preview domain labels).
+            let clean_link: Option<enclave_wire.RichLinkWire> = if rich_link is .Some(rl) {
+                if !lim.allow_rich_links {
+                    report.stripped_rich_links += 1
+                    .None
+                } else {
+                    match extract_safe_preview_host(rl.url) {
+                        .None => {
+                            report.stripped_rich_links += 1
+                            .None
+                        }
+                        .Some(url_host) => {
+                            let clean_title = sanitize_text(rl.title, 512, mut report)?
+                            let clean_domain = sanitize_text(rl.domain, 256, mut report)?
+                            let dom_norm = ascii_lower_trim_dot(clean_domain.trim())
+                            if !dom_norm.is_empty() && dom_norm != url_host {
+                                report.stripped_rich_links += 1
+                                .None
+                            } else {
+                                let eff_domain = if dom_norm.is_empty() { url_host } else { dom_norm }
+                                let clean_summary: Option<str> = if rl.summary is .Some(sm) {
+                                    .Some(sanitize_text(sm, 1024, mut report)?)
+                                } else {
+                                    .None
+                                }
+                                let clean_site: Option<str> = if rl.site_name is .Some(sn) {
+                                    .Some(sanitize_text(sn, 256, mut report)?)
+                                } else {
+                                    .None
+                                }
+                                let clean_hero: Option<str> = if rl.hero_image_guid is .Some(hg) {
+                                    .Some(sanitize_text(hg, 256, mut report)?)
+                                } else {
+                                    .None
+                                }
+                                .Some(enclave_wire.RichLinkWire {
+                                    url: rl.url.clone()
+                                    domain: eff_domain
+                                    title: clean_title
+                                    summary: clean_summary
+                                    site_name: clean_site
+                                    hero_image_guid: clean_hero
+                                    has_hero_image: rl.has_hero_image
+                                })
+                            }
+                        }
+                    }
+                }
+            } else {
+                .None
+            }
+
+            let clean_audio: Option<enclave_wire.AudioWireMeta> = if audio is .Some(aud) {
+                if aud.expire_after_play_s > MAX_AUDIO_EXPIRE_AFTER_PLAY_SECS {
+                    fail .InvalidFieldValue
+                }
+                let clean_tr: Option<str> = if aud.transcript is .Some(t) {
+                    .Some(sanitize_text(t, lim.max_text_bytes, mut report)?)
+                } else {
+                    .None
+                }
+                .Some(enclave_wire.AudioWireMeta {
+                    duration_ms: aud.duration_ms
+                    mime_type: sanitize_text(aud.mime_type, 128, mut report)?
+                    codec: sanitize_text(aud.codec, 64, mut report)?
+                    peaks: aud.peaks.clone()
+                    transcript: clean_tr
+                    expire_after_play_s: aud.expire_after_play_s
+                    kept: aud.kept
+                })
+            } else {
+                .None
+            }
+
+            // Unknown Senders: neuter remote MMCS download URLs so zero-click media fetch
+            // cannot run until the user explicitly trusts the sender.
+            let clean_atts: Vec<enclave_wire.WireAttachment> = []
+            for att in attachments {
+                let clean_guid = sanitize_text(att.guid, 256, mut report)?
+                let clean_name = sanitize_text(att.filename, 256, mut report)?
+                if clean_name.contains("/") || clean_name.contains("\\") || clean_name == ".." || clean_name.contains("..") {
+                    fail .InvalidFieldValue
+                }
+                let clean_mime = sanitize_text(att.mime_type, 128, mut report)?
+                let clean_uti = sanitize_text(att.uti, 256, mut report)?
+                let clean_lp: Option<str> = if att.live_photo_pair_guid is .Some(lp) {
+                    .Some(sanitize_text(lp, 256, mut report)?)
+                } else {
+                    .None
+                }
+                let clean_aid: Option<str> = if att.asset_identifier is .Some(aid) {
+                    .Some(sanitize_text(aid, 256, mut report)?)
+                } else {
+                    .None
+                }
+                if !lim.auto_download_media {
+                    if !att.mmcs_url.is_empty() || !(att.mmcs_state is .Pending) {
+                        report.neutered_attachments += 1
+                    }
+                    clean_atts.push(enclave_wire.WireAttachment {
+                        guid: clean_guid
+                        part_index: att.part_index
+                        filename: clean_name
+                        mime_type: clean_mime
+                        uti: clean_uti
+                        kind: att.kind
+                        size_bytes: att.size_bytes
+                        width_px: att.width_px
+                        height_px: att.height_px
+                        mmcs_url: ""
+                        mmcs_owner: ""
+                        mmcs_sig_hex: ""
+                        mmcs_state: .Pending
+                        live_photo_pair_guid: clean_lp
+                        asset_identifier: clean_aid
+                    })
+                } else {
+                    if !att.mmcs_url.is_empty() && !is_safe_preview_url(att.mmcs_url) {
+                        fail .UnsafeUrlScheme
+                    }
+                    let clean_owner = sanitize_text(att.mmcs_owner, 256, mut report)?
+                    let clean_sig = sanitize_text(att.mmcs_sig_hex, 256, mut report)?
+                    clean_atts.push(enclave_wire.WireAttachment {
+                        guid: clean_guid
+                        part_index: att.part_index
+                        filename: clean_name
+                        mime_type: clean_mime
+                        uti: clean_uti
+                        kind: att.kind
+                        size_bytes: att.size_bytes
+                        width_px: att.width_px
+                        height_px: att.height_px
+                        mmcs_url: att.mmcs_url.clone()
+                        mmcs_owner: clean_owner
+                        mmcs_sig_hex: clean_sig
+                        mmcs_state: att.mmcs_state
+                        live_photo_pair_guid: clean_lp
+                        asset_identifier: clean_aid
+                    })
+                }
+            }
+
+            let clean_poster: Option<str> = if poster_ref is .Some(pr) {
+                if !lim.allow_posters {
+                    report.stripped_posters += 1
+                    .None
+                } else {
+                    .Some(sanitize_text(pr, 256, mut report)?)
+                }
+            } else {
+                .None
+            }
+
+            let clean_plugin: Option<str> = if plugin_bundle_id is .Some(pb) {
+                if !lim.allow_plugins {
+                    report.stripped_plugins += 1
+                    .None
+                } else {
+                    .Some(sanitize_text(pb, 256, mut report)?)
+                }
+            } else {
+                .None
+            }
+
+            .TextMessage {
+                body: clean_body
+                subject: clean_subject
+                reply_to_guid: clean_reply_to
+                reply_to_part
+                effect
+                rich_link: clean_link
+                audio: clean_audio
+                attachments: clean_atts
+                poster_ref: clean_poster
+                plugin_bundle_id: clean_plugin
+            }
+        }
+        .Tapback(tb) => {
+            let clean_target = sanitize_text(tb.target_guid, 256, mut report)?
+            let clean_summary = sanitize_text(tb.summary_text, 512, mut report)?
+            let clean_kind: enclave_wire.TapbackKind = match tb.kind {
+                .Classic(c) => .Classic(c)
+                .CustomEmoji(em) => .CustomEmoji(sanitize_text(em, 64, mut report)?)
+                .Sticker(st) => {
+                    if !lim.allow_plugins {
+                        fail .BlockedForUnknownSender
+                    }
+                    .Sticker(enclave_wire.StickerTapbackMeta {
+                        sticker_guid: sanitize_text(st.sticker_guid, 128, mut report)?
+                        sticker_hash: sanitize_text(st.sticker_hash, 128, mut report)?
+                        pack_id: sanitize_text(st.pack_id, 128, mut report)?
+                        scale_milli: st.scale_milli
+                        rotation_mdeg: st.rotation_mdeg
+                    })
+                }
+            }
+            .Tapback(enclave_wire.TapbackEnvelope {
+                amt: tb.amt
+                target_guid: clean_target
+                part_index: tb.part_index
+                summary_text: clean_summary
+                kind: clean_kind
+                is_remove: tb.is_remove
+            })
+        }
+        .Edit { target_guid, part_index, new_body, edited_at_ns } => {
+            let clean_target = sanitize_text(target_guid, 256, mut report)?
+            let clean_body = sanitize_attributed_body(new_body, lim, mut report)?
+            .Edit {
+                target_guid: clean_target
+                part_index
+                new_body: clean_body
+                edited_at_ns
+            }
+        }
+        .Unsend { target_guid, part_index, retracted_at_ns } => .Unsend {
+            target_guid: sanitize_text(target_guid, 256, mut report)?
+            part_index
+            retracted_at_ns
+        }
+        .SendLater(sl) => {
+            if profile is .UnknownSender {
+                fail .BlockedForUnknownSender
+            }
+            match sl {
+                .Schedule { schedule_id, send_at_unix_s, body, subject, server_held } => {
+                    let clean_body = sanitize_attributed_body(body, lim, mut report)?
+                    let clean_sub: Option<str> = if subject is .Some(s) {
+                        .Some(sanitize_text(s, 512, mut report)?)
+                    } else {
+                        .None
+                    }
+                    .SendLater(.Schedule {
+                        schedule_id: sanitize_text(schedule_id, 256, mut report)?
+                        send_at_unix_s
+                        body: clean_body
+                        subject: clean_sub
+                        server_held
+                    })
+                }
+                .Edit { schedule_id, target_guid, new_send_at_unix_s, new_body } => {
+                    let clean_body = sanitize_attributed_body(new_body, lim, mut report)?
+                    .SendLater(.Edit {
+                        schedule_id: sanitize_text(schedule_id, 256, mut report)?
+                        target_guid: sanitize_text(target_guid, 256, mut report)?
+                        new_send_at_unix_s
+                        new_body: clean_body
+                    })
+                }
+                .Cancel { schedule_id, target_guid } => .SendLater(.Cancel {
+                    schedule_id: sanitize_text(schedule_id, 256, mut report)?
+                    target_guid: sanitize_text(target_guid, 256, mut report)?
+                })
+            }
+        }
+        .Poll(p) => {
+            if !lim.allow_polls {
+                fail .BlockedForUnknownSender
+            }
+            match p {
+                .Create { poll_id, question, options, allow_multiple, allow_add_choice } => {
+                    let clean_pid = sanitize_text(poll_id, 128, mut report)?
+                    let clean_q = sanitize_text(question, 512, mut report)?
+                    let clean_opts: Vec<enclave_wire.PollWireOption> = []
+                    for opt in options {
+                        clean_opts.push(enclave_wire.PollWireOption {
+                            id: sanitize_text(opt.id, 64, mut report)?
+                            label: sanitize_text(opt.label, 256, mut report)?
+                        })
+                    }
+                    .Poll(.Create {
+                        poll_id: clean_pid
+                        question: clean_q
+                        options: clean_opts
+                        allow_multiple
+                        allow_add_choice
+                    })
+                }
+                .AddChoice { poll_id, option } => .Poll(.AddChoice {
+                    poll_id: sanitize_text(poll_id, 128, mut report)?
+                    option: enclave_wire.PollWireOption {
+                        id: sanitize_text(option.id, 64, mut report)?
+                        label: sanitize_text(option.label, 256, mut report)?
+                    }
+                })
+                .Vote(v) => .Poll(.Vote(enclave_wire.PollVoteRecord {
+                    poll_id: sanitize_text(v.poll_id, 128, mut report)?
+                    option_id: sanitize_text(v.option_id, 64, mut report)?
+                    voter_uri: sanitize_text(v.voter_uri, 256, mut report)?
+                    add: v.add
+                    timestamp_ns: v.timestamp_ns
+                }))
+            }
+        }
+        .TranscriptBackground(bg) => {
+            if !lim.allow_backgrounds {
+                fail .BlockedForUnknownSender
+            }
+            let clean_asset: Option<str> = if bg.asset_guid is .Some(ag) {
+                .Some(sanitize_text(ag, 256, mut report)?)
+            } else {
+                .None
+            }
+            let clean_tint: Option<str> = if bg.tint_hex is .Some(th) {
+                let sanitized_th = sanitize_text(th, 32, mut report)?
+                if is_valid_hex_color(sanitized_th) { .Some(sanitized_th) } else { .None }
+            } else {
+                .None
+            }
+            .TranscriptBackground(enclave_wire.BackgroundWire {
+                action: bg.action
+                preset: bg.preset
+                asset_guid: clean_asset
+                tint_hex: clean_tint
+                version: bg.version
+                sensitive_flagged: bg.sensitive_flagged
+            })
+        }
+        .Receipt { kind, target_guid, sender_uri, timestamp_ns } => .Receipt {
+            kind
+            target_guid: sanitize_text(target_guid, 256, mut report)?
+            sender_uri: sanitize_text(sender_uri, 256, mut report)?
+            timestamp_ns
+        }
+        .Sync(ev) => {
+            if profile is .UnknownSender {
+                fail .BlockedForUnknownSender
+            }
+            let clean_sync: enclave_wire.SyncEvent = match ev {
+                .PeerMessageSync { guid, chat_id, sender, text, timestamp_ns } => .PeerMessageSync {
+                    guid: sanitize_text(guid, 256, mut report)?
+                    chat_id: sanitize_text(chat_id, 256, mut report)?
+                    sender: sanitize_text(sender, 256, mut report)?
+                    text: sanitize_text(text, lim.max_text_bytes, mut report)?
+                    timestamp_ns
+                }
+                .ReadStateSync { chat_id, up_to_guid, timestamp_ns } => .ReadStateSync {
+                    chat_id: sanitize_text(chat_id, 256, mut report)?
+                    up_to_guid: sanitize_text(up_to_guid, 256, mut report)?
+                    timestamp_ns
+                }
+                .DeleteSync { chat_id, target_guid, recoverable, deleted_at_unix_s } => {
+                    let clean_tg: Option<str> = if target_guid is .Some(tg) {
+                        .Some(sanitize_text(tg, 256, mut report)?)
+                    } else {
+                        .None
+                    }
+                    .DeleteSync {
+                        chat_id: sanitize_text(chat_id, 256, mut report)?
+                        target_guid: clean_tg
+                        recoverable
+                        deleted_at_unix_s
+                    }
+                }
+                .MarkUnreadSync { chat_id, unread, timestamp_ns } => .MarkUnreadSync {
+                    chat_id: sanitize_text(chat_id, 256, mut report)?
+                    unread
+                    timestamp_ns
+                }
+                .ChatStateSync { chat_id, is_muted, is_pinned, pin_order, read_receipts } => .ChatStateSync {
+                    chat_id: sanitize_text(chat_id, 256, mut report)?
+                    is_muted
+                    is_pinned
+                    pin_order
+                    read_receipts
+                }
+                .NicknameShareSync { sender_uri, display_name, record_id, key_tag, accepted } => .NicknameShareSync {
+                    sender_uri: sanitize_text(sender_uri, 256, mut report)?
+                    display_name: sanitize_text(display_name, 256, mut report)?
+                    record_id: sanitize_text(record_id, 256, mut report)?
+                    key_tag: sanitize_text(key_tag, 256, mut report)?
+                    accepted
+                }
+                .SpamReportPrimary { chat_id, sender_uri, message_guid, reason } => .SpamReportPrimary {
+                    chat_id: sanitize_text(chat_id, 256, mut report)?
+                    sender_uri: sanitize_text(sender_uri, 256, mut report)?
+                    message_guid: sanitize_text(message_guid, 256, mut report)?
+                    reason: sanitize_text(reason, 256, mut report)?
+                }
+                .SpamReportSecondary { chat_id, sender_uri, message_guid, report_token } => .SpamReportSecondary {
+                    chat_id: sanitize_text(chat_id, 256, mut report)?
+                    sender_uri: sanitize_text(sender_uri, 256, mut report)?
+                    message_guid: sanitize_text(message_guid, 256, mut report)?
+                    report_token: sanitize_text(report_token, 256, mut report)?
+                }
+                .StorageFlushAck { batch_id, highest_token, committed_count } => .StorageFlushAck {
+                    batch_id: sanitize_text(batch_id, 256, mut report)?
+                    highest_token: sanitize_text(highest_token, 256, mut report)?
+                    committed_count
+                }
+            }
+            .Sync(clean_sync)
+        }
+    }
+
+    QuarantinedPayload {
+        profile
+        payload: sanitized
+        report
+    }
+}
+
+priv fn utf8_len(cp: u32) -> u64 {
+    if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
+}
+
+priv fn sanitize_attributed_body(
+    body: enclave_wire.AttributedBody,
+    lim: ProfileLimits,
+    mut report: SanitizeReport,
+) -> enclave_wire.AttributedBody fails { BlastDoorError } {
+    if body.text.len() > lim.max_text_bytes {
+        fail .TextTooLong
+    }
+    let orig_len = body.text.len()
+    let out = std.bytes.Bytes.with_capacity(orig_len)
+    let byte_map: Vec<u64> = Vec.with_capacity(orig_len + 1)
+    let stripped_prefix: Vec<u64> = Vec.with_capacity(orig_len + 1)
+    let stripped_so_far: u64 = 0
+
+    for cp in body.text.chars() {
+        let cp_w = utf8_len(cp)
+        let new_pos = out.len()
+        for _ in 0..cp_w {
+            byte_map.push(new_pos)
+            stripped_prefix.push(stripped_so_far)
+        }
+        if is_bidi_control(cp) {
+            report.stripped_bidi_chars += 1
+            stripped_so_far += 1
+            continue
+        }
+        if is_forbidden_control(cp) {
+            report.stripped_control_chars += 1
+            stripped_so_far += 1
+            continue
+        }
+        push_utf8_scalar(mut out, cp)
+    }
+    byte_map.push(out.len())
+    stripped_prefix.push(stripped_so_far)
+    let clean_text = out.to_str() catch { _ => fail .InvalidUtf8 }
+
+    // Remap every span accurately using `byte_map`; drop collapsed spans, non-UTF8-boundary
+    // spans, and active `Link`/`Mention` spans if bidi/control characters were stripped inside them.
+    let kept_spans: Vec<enclave_wire.AttributedSpan> = []
+    for sp in body.spans {
+        if kept_spans.len() >= MAX_ATTRIBUTED_SPANS {
+            break
+        }
+        if sp.start_byte > sp.end_byte || sp.end_byte > orig_len {
+            continue
+        }
+        if !body.text.is_char_boundary(sp.start_byte) || !body.text.is_char_boundary(sp.end_byte) {
+            continue
+        }
+        let new_s = byte_map[sp.start_byte]
+        let new_e = byte_map[sp.end_byte]
+        let modified_inside = stripped_prefix[sp.end_byte] > stripped_prefix[sp.start_byte]
+        let keep_kind: Option<enclave_wire.SpanKind> = match sp.kind {
+            .Link { url } => {
+                if !lim.allow_rich_links || !is_safe_preview_url(url) || modified_inside {
+                    report.stripped_link_spans += 1
+                    .None
+                } else {
+                    .Some(.Link { url: url.clone() })
+                }
+            }
+            .Mention { handle_uri, display } => {
+                if modified_inside {
+                    .None
+                } else {
+                    .Some(.Mention {
+                        handle_uri: sanitize_text(handle_uri, 256, mut report)?
+                        display: sanitize_text(display, 256, mut report)?
+                    })
+                }
+            }
+            .AttachmentRef { part_index, guid } => {
+                if !lim.auto_download_media {
+                    report.neutered_attachments += 1
+                    .None
+                } else {
+                    .Some(.AttachmentRef {
+                        part_index
+                        guid: sanitize_text(guid, 256, mut report)?
+                    })
+                }
+            }
+            .Bold => .Some(.Bold)
+            .Italic => .Some(.Italic)
+            .Underline => .Some(.Underline)
+            .Strikethrough => .Some(.Strikethrough)
+            .Effect(te) => .Some(.Effect(te))
+        }
+        if keep_kind is .Some(k) && new_s < new_e && new_e <= clean_text.len() {
+            kept_spans.push(enclave_wire.AttributedSpan {
+                start_byte: new_s
+                end_byte: new_e
+                kind: k
+            })
+        }
+    }
+
+    enclave_wire.AttributedBody {
+        text: clean_text
+        spans: kept_spans
+    }
+}
+
+priv fn is_bidi_control(cp: u32) -> bool {
+    cp == 0x061C
+        || cp == 0x200E
+        || cp == 0x200F
+        || (cp >= 0x202A && cp <= 0x202E)
+        || (cp >= 0x2066 && cp <= 0x2069)
+}
+
+priv fn is_forbidden_control(cp: u32) -> bool {
+    if cp == 0x09 || cp == 0x0A {
+        return false
+    }
+    cp < 0x20
+        || cp == 0x7F
+        || (cp >= 0x80 && cp <= 0x9F)
+        || cp == 0x200B
+        || cp == 0x200C
+        || cp == 0x200D
+        || cp == 0xFEFF
+        || (cp >= 0xFDD0 && cp <= 0xFDEF)
+        || (cp >= 0xE0000 && cp <= 0xE007F)
+        || (cp & 0xFFFF) == 0xFFFE
+        || (cp & 0xFFFF) == 0xFFFF
+}
+
+priv fn ascii_lower_trim_dot(s: str) -> str {
+    let end = if s.len() > 1 && s.byte(s.len() - 1) == '.' { s.len() - 1 } else { s.len() }
+    let buf = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let c = s.byte(i)
+        buf.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    (try buf.to_str()).ok() ?? ""
+}
+
+priv fn is_valid_hex_color(s: str) -> bool {
+    if (s.len() != 7 && s.len() != 9) || s.byte(0) != '#' {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let a = s.byte(i)
+        let b = prefix.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn profile_tag(p: SenderProfile) -> str {
+    match p {
+        .KnownSender => "known"
+        .UnknownSender => "unknown"
+    }
+}
+
+priv fn push_qstr(mut buf: std.bytes.Bytes, val: str) {
+    std.json.push_str_with(mut buf, val, std.json.PutStrOptions {})
+}

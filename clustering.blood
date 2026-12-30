@@ -1,0 +1,446 @@
+namespace enclave_blood
+
+/// Gap threshold (`15 minutes`) above which a centered Date/Time divider is inserted.
+pub const DATE_DIVIDER_GAP_NS: u64 = 15 * 60 * 1_000_000_000
+
+/// Maximum gap (`2 minutes`) between consecutive messages from the same sender to cluster them.
+pub const CLUSTER_GAP_NS: u64 = 2 * 60 * 1_000_000_000
+
+/// Intra-cluster vertical gap between tightly stacked bubbles (`First -> Middle -> Last`).
+pub const INTRA_CLUSTER_GAP_PT: f64 = 2.0
+
+/// Inter-sender vertical gap after a `Solo` or `Last` bubble.
+pub const INTER_CLUSTER_GAP_PT: f64 = 12.0
+
+/// Resolved per-corner radii and Bezier tail visibility for one timeline bubble.
+@derive(Copy)
+pub struct BubbleShape {
+    pub top_left: f64
+    pub top_right: f64
+    pub bottom_left: f64
+    pub bottom_right: f64
+    pub has_tail: bool
+    pub dashed_stroke: bool
+}
+
+/// Formatted `(bold_date, regular_time)` pair for a centered timeline divider.
+@derive(Eq, Show)
+pub struct DividerLabel {
+    pub bold_date: str
+    pub regular_time: str
+}
+
+/// Classify consecutive image attachments on a message into Single, fanned Stack (2..=3), or Grid (4+).
+pub fn classify_photo_group(attachments: [AttachmentSummary]) -> Option<PhotoGroupKind> {
+    let count: u64 = 0
+    for att in attachments {
+        if att.kind is .Photo | .Screenshot {
+            count += 1
+        }
+    }
+    if count == 0 {
+        .None
+    } else if count == 1 {
+        .Some(.Single)
+    } else if count <= 3 {
+        .Some(.Stack)
+    } else {
+        .Some(.Grid)
+    }
+}
+
+/// Direction of a bubble on the message timeline.
+@derive(Copy, Eq, Show)
+pub enum BubbleDirection {
+    Outgoing
+    Incoming
+}
+
+/// Visual presentation mode for a timeline bubble (clustered standard vs dashed Send Later).
+@derive(Copy, Eq, Show)
+pub enum BubblePresentation {
+    Standard(ClusterPos)
+    Scheduled
+}
+
+/// Compute exact per-corner radii and tail visibility for a bubble given direction, presentation, and theme.
+pub fn bubble_shape_for(
+    direction: BubbleDirection,
+    presentation: BubblePresentation,
+    tokens: ThemeTokens,
+) -> BubbleShape {
+    let outer = tokens.bubble_radius_outer
+    let inner = tokens.bubble_radius_inner
+
+    let cluster = match presentation {
+        .Scheduled => {
+            return BubbleShape {
+                top_left: outer
+                top_right: outer
+                bottom_left: outer
+                bottom_right: outer
+                has_tail: false
+                dashed_stroke: true
+            }
+        }
+        .Standard(c) => c
+    }
+
+    let tight_top = cluster is .Middle | .Last
+    let tight_bottom = cluster is .First | .Middle
+    let has_tail = tokens.bubble_has_tail && (cluster is .Solo | .Last)
+
+    match direction {
+        .Outgoing => BubbleShape {
+            top_left: outer
+            top_right: if tight_top { inner } else { outer }
+            bottom_left: outer
+            bottom_right: if tight_bottom { inner } else { outer }
+            has_tail
+            dashed_stroke: false
+        }
+        .Incoming => BubbleShape {
+            top_left: if tight_top { inner } else { outer }
+            top_right: outer
+            bottom_left: if tight_bottom { inner } else { outer }
+            bottom_right: outer
+            has_tail
+            dashed_stroke: false
+        }
+    }
+}
+
+/// Vertical spacing below a message bubble based on its cluster position.
+pub fn vertical_gap_after_cluster(cluster: ClusterPos) -> f64 {
+    match cluster {
+        .First | .Middle => INTRA_CLUSTER_GAP_PT
+        .Solo | .Last => INTER_CLUSTER_GAP_PT
+    }
+}
+
+/// Extract the core reply-parent GUID from `r:0:0:39:<GUID>` or `p:0/<GUID>`.
+pub fn reply_thread_key(guid: str) -> str {
+    let s = guid.trim()
+    if s.is_empty() {
+        return ""
+    }
+    let slash: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '/' {
+            slash = .Some(i)
+        }
+    }
+    if slash is .Some(idx) {
+        return s[idx + 1..s.len()].trim()
+    }
+    if s.len() >= 2 && (s.byte(0) == 'r' || s.byte(0) == 'R') && s.byte(1) == ':' {
+        let colon: Option<u64> = .None
+        for i in 0..s.len() {
+            if s.byte(i) == ':' {
+                colon = .Some(i)
+            }
+        }
+        if colon is .Some(idx) {
+            return s[idx + 1..s.len()].trim()
+        }
+    }
+    s
+}
+
+/// Returns true when two optional `reply_to_guid` values belong to the same reply thread.
+pub fn same_reply_thread(a: Option<str>, b: Option<str>) -> bool {
+    let ka = if a is .Some(s) { reply_thread_key(s) } else { "" }
+    let kb = if b is .Some(s) { reply_thread_key(s) } else { "" }
+    if ka.is_empty() && kb.is_empty() {
+        return true
+    }
+    if ka.is_empty() || kb.is_empty() {
+        return false
+    }
+    ascii_eq_ignore_case(ka, kb)
+}
+
+/// Returns true when `curr` should show the inline reply-quote preview box above its bubble.
+priv fn should_show_reply_quote(prev_reply: Option<str>, prev_active: bool, curr: MessageItem, div_curr: bool) -> bool {
+    if !(curr.unsend_state is .Active) {
+        return false
+    }
+    let .Some(parent) = curr.reply_to_guid else {
+        return false
+    }
+    if reply_thread_key(parent).is_empty() {
+        return false
+    }
+    if div_curr || !prev_active {
+        return true
+    }
+    !same_reply_thread(prev_reply, curr.reply_to_guid)
+}
+
+/// Returns true when two adjacent non-scheduled messages belong in the same visual bubble cluster.
+pub fn same_cluster(prev: MessageItem, curr: MessageItem) -> bool {
+    if !(prev.unsend_state is .Active) || !(curr.unsend_state is .Active) {
+        return false
+    }
+    if prev.send_later is .Some(_) || curr.send_later is .Some(_) {
+        return false
+    }
+    if !same_reply_thread(prev.reply_to_guid, curr.reply_to_guid) {
+        return false
+    }
+    if prev.is_from_me != curr.is_from_me {
+        return false
+    }
+    if prev.service != curr.service {
+        return false
+    }
+    if !ascii_eq_ignore_case(prev.sender, curr.sender) {
+        return false
+    }
+    abs_diff_u64(prev.timestamp_ns, curr.timestamp_ns) <= CLUSTER_GAP_NS
+}
+
+/// Returns true when a centered date/time divider should separate two consecutive timestamps.
+pub fn needs_date_divider(prev_ns: u64, curr_ns: u64) -> bool {
+    if prev_ns == 0 || curr_ns == 0 {
+        return false
+    }
+    if abs_diff_u64(prev_ns, curr_ns) > DATE_DIVIDER_GAP_NS {
+        return true
+    }
+    let day_a = (prev_ns / 1_000_000_000) / 86_400
+    let day_b = (curr_ns / 1_000_000_000) / 86_400
+    day_a != day_b
+}
+
+/// Build the flattened timeline rows for `messages` anchored at `now_unix_s`.
+///
+/// Scheduled (`Send Later`) messages are separated into `TimelineRow.ScheduledBubble` rows at the
+/// end of the timeline, right before any active typing indicator, matching macOS 27 Messages.
+pub fn build_timeline_rows(
+    is_group: bool,
+    messages: [MessageItem],
+    active_typers: [str],
+    now_unix_s: u64,
+) -> Vec<TimelineRow> {
+    let reply_counts: Map<str, u64> = Map.new()
+    let regular_indices: Vec<u64> = []
+    let scheduled_indices: Vec<u64> = []
+
+    for i in 0..messages.len() {
+        let m = messages[i]
+        if m.reply_to_guid is .Some(parent_guid) {
+            let cur = reply_counts.get_cloned(parent_guid) ?? 0
+            reply_counts.insert(parent_guid.clone(), cur + 1)
+        }
+        if m.send_later is .Some(_) {
+            scheduled_indices.push(i)
+        } else {
+            regular_indices.push(i)
+        }
+    }
+
+    let rows: Vec<TimelineRow> = []
+    let n = regular_indices.len()
+    let div_curr = n > 0 && messages[regular_indices[0]].timestamp_ns > 0
+
+    for pos in 0..n {
+        let idx = regular_indices[pos]
+        let msg = messages[idx]
+
+        if div_curr && msg.timestamp_ns > 0 {
+            let div = format_divider_label(msg.timestamp_ns, now_unix_s)
+            rows.push(.DateDivider {
+                label_bold: div.bold_date
+                label_time: div.regular_time
+            })
+        }
+
+        if pos > 0 {
+            let prev = messages[regular_indices[pos - 1]]
+            if prev.service != msg.service {
+                rows.push(.ServiceTransition {
+                    service: msg.service
+                    label: msg.service.label()
+                })
+            }
+        }
+
+        let div_next = if pos + 1 < n {
+            needs_date_divider(msg.timestamp_ns, messages[regular_indices[pos + 1]].timestamp_ns)
+        } else {
+            false
+        }
+
+        let prev_active = pos > 0 && (messages[regular_indices[pos - 1]].unsend_state is .Active)
+        let prev_reply: Option<str> = if pos > 0 { messages[regular_indices[pos - 1]].reply_to_guid.clone() } else { .None }
+        let show_reply_quote = should_show_reply_quote(prev_reply, prev_active, msg, div_curr)
+
+        let prev_linked = pos > 0 && !div_curr && same_cluster(messages[regular_indices[pos - 1]], msg)
+        let next_linked = pos + 1 < n && !div_next && same_cluster(msg, messages[regular_indices[pos + 1]])
+        div_curr = div_next
+
+        let cluster: ClusterPos = if !prev_linked && !next_linked {
+            .Solo
+        } else if !prev_linked && next_linked {
+            .First
+        } else if prev_linked && next_linked {
+            .Middle
+        } else {
+            .Last
+        }
+
+        let is_unsent = !(msg.unsend_state is .Active)
+        let show_sender_label = is_group && !msg.is_from_me && !is_unsent && (cluster is .Solo | .First)
+        let show_avatar = is_group && !msg.is_from_me && !is_unsent && (cluster is .Solo | .Last)
+        let photo_group = classify_photo_group(msg.attachments)
+        let reply_count = reply_counts.get_cloned(msg.guid) ?? 0
+
+        rows.push(.Message {
+            guid: msg.guid.clone()
+            is_from_me: msg.is_from_me
+            service: msg.service
+            cluster
+            show_sender_label
+            show_avatar
+            show_reply_quote
+            photo_group
+            reply_count
+            has_reactions: !msg.reactions.is_empty()
+            is_edited: !msg.edits.is_empty()
+            is_unsent
+        })
+    }
+
+    for k in 0..scheduled_indices.len() {
+        let sm = messages[scheduled_indices[k]]
+        if sm.send_later is .Some(sched) {
+            rows.push(.ScheduledBubble {
+                guid: sm.guid.clone()
+                service: sm.service
+                send_at_unix_s: sched.send_at_unix_s
+            })
+        }
+    }
+
+    if !active_typers.is_empty() {
+        let typers: Vec<str> = []
+        for s in active_typers {
+            typers.push(s.clone())
+        }
+        rows.push(.TypingIndicator { senders: typers })
+    }
+
+    rows
+}
+
+/// Format a centered Apple Messages divider into bold date + regular 12-hour clock time.
+pub fn format_divider_label(ts_ns: u64, now_unix_s: u64) -> DividerLabel {
+    let ts_s = ts_ns / 1_000_000_000
+    let ts_day = ts_s / 86_400
+    let now_day = now_unix_s / 86_400
+    let time_str = format_clock_time(ts_s)
+
+    let date_str = if ts_day == now_day {
+        "Today"
+    } else if now_day == ts_day + 1 {
+        "Yesterday"
+    } else {
+        let date = civil_from_days(ts_day.to_i64())
+        let wd = weekday_name(date.weekday)
+        let mon = month_name(date.month)
+        "$wd, $mon ${date.day}"
+    }
+
+    DividerLabel {
+        bold_date: date_str
+        regular_time: time_str
+    }
+}
+
+/// Format a Unix timestamp in seconds into 12-hour clock time (`"10:42 PM"`).
+pub fn format_clock_time(unix_s: u64) -> str {
+    let secs_of_day = unix_s % 86_400
+    let hour24 = secs_of_day / 3600
+    let minute = (secs_of_day % 3600) / 60
+    let hour12 = if hour24 == 0 {
+        12
+    } else if hour24 <= 12 {
+        hour24
+    } else {
+        hour24 - 12
+    }
+    let suffix = if hour24 < 12 { "AM" } else { "PM" }
+    let min_pad = if minute < 10 { "0$minute" } else { "$minute" }
+    "$hour12:$min_pad $suffix"
+}
+
+@derive(Copy)
+priv struct CivilDate {
+    month: u64
+    day: u64
+    weekday: u64
+}
+
+priv fn civil_from_days(days_since_epoch: i64) -> CivilDate {
+    let z = days_since_epoch + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = (z - era * 146_097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let rem = days_since_epoch % 7
+    let wd = if rem < 0 { (rem + 7).to_u64() } else { rem.to_u64() }
+    CivilDate { month: m, day: d, weekday: wd }
+}
+
+priv fn weekday_name(wd: u64) -> str {
+    match wd % 7 {
+        0 => "Thu"
+        1 => "Fri"
+        2 => "Sat"
+        3 => "Sun"
+        4 => "Mon"
+        5 => "Tue"
+        _ => "Wed"
+    }
+}
+
+priv fn month_name(month: u64) -> str {
+    match month {
+        1 => "Jan"
+        2 => "Feb"
+        3 => "Mar"
+        4 => "Apr"
+        5 => "May"
+        6 => "Jun"
+        7 => "Jul"
+        8 => "Aug"
+        9 => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        _ => "Dec"
+    }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower(ch: u8) -> u8 {
+    if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+}

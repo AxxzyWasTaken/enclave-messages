@@ -1,0 +1,482 @@
+namespace enclave_ui
+
+// Conversation list pane: title bar, search field, pinned grid, rows and the view-only notice.
+
+const SIDEBAR_LIST_TOP_PT: f64 = 100.0
+const SIDEBAR_NOTICE_H_PT: f64 = 50.0
+
+/// Compose, filter and settings buttons, right to left.
+priv fn sidebar_compose_btn_rect(sidebar: Rect) -> Rect {
+    Rect { x: sidebar.max_x() - 12.0 - 32.0, y: sidebar.y + 12.0, w: 32.0, h: 32.0 }
+}
+
+priv fn sidebar_filter_btn_rect(sidebar: Rect) -> Rect {
+    let c = sidebar_compose_btn_rect(sidebar)
+    Rect { x: c.x - 40.0, ..c }
+}
+
+priv fn sidebar_settings_btn_rect(sidebar: Rect) -> Rect {
+    let c = sidebar_compose_btn_rect(sidebar)
+    Rect { x: c.x - 80.0, ..c }
+}
+
+priv fn sidebar_search_rect(sidebar: Rect) -> Rect {
+    Rect { x: sidebar.x + 12.0, y: sidebar.y + 56.0, w: max_f64(sidebar.w - 24.0, 80.0), h: 34.0 }
+}
+
+/// Text of the notice under the list: a transient status first, then the state of the iMessage
+/// link, else the persistent explanation. Empty while connected.
+priv fn sidebar_notice_text(app: UiAppState) -> str {
+    if !app.status_banner.is_empty() {
+        return app.status_banner.clone()
+    }
+    if !app.live_problem.is_empty() {
+        return app.live_problem.clone()
+    }
+    match app.live_link {
+        "" => app.live_notice.clone()
+        "connected" => ""
+        "connecting" => "Connecting to iMessage…"
+        _ => "Reconnecting to iMessage…"
+    }
+}
+
+/// Visible part of the scrolling list (pinned grid and rows).
+priv fn sidebar_list_rect(app: UiAppState, sidebar: Rect) -> Rect {
+    let bottom = if sidebar_notice_text(app).is_empty() { 4.0 } else { SIDEBAR_NOTICE_H_PT + 14.0 }
+    Rect {
+        x: sidebar.x
+        y: sidebar.y + SIDEBAR_LIST_TOP_PT
+        w: sidebar.w
+        h: max_f64(sidebar.h - SIDEBAR_LIST_TOP_PT - bottom, 40.0)
+    }
+}
+
+/// Pins are shown for the plain inbox only, not for a filter or while searching.
+priv fn sidebar_pins_shown(app: UiAppState) -> bool {
+    app.active_filter is .All && app.search_query.trim().is_empty()
+}
+
+priv fn sidebar_pin_origin(app: UiAppState, sidebar: Rect) -> Point2D {
+    Point2D { x: sidebar.x + 14.0, y: sidebar.y + SIDEBAR_LIST_TOP_PT + 8.0 - app.sidebar_scroll_y }
+}
+
+priv fn sidebar_pin_grid(app: UiAppState, sidebar: Rect) -> PinnedGridLayout {
+    let origin = sidebar_pin_origin(app, sidebar)
+    compute_pinned_grid_layout(
+        if sidebar_pins_shown(app) { app.pinned_chat_ids.len() } else { 0 },
+        origin.x,
+        origin.y,
+        max_f64(sidebar.w - 28.0, 120.0),
+        app.dragging_unpinned_chat_id is .Some(_),
+    )
+}
+
+/// All rows matching the filter and search, positioned at the current scroll offset.
+/// Conversations already shown in the pinned grid are not repeated below it.
+priv fn sidebar_matching_rows(app: UiAppState, sidebar: Rect, now_unix_s: u64) -> Vec<SidebarRowModel> {
+    let grid = sidebar_pin_grid(app, sidebar)
+    let origin = sidebar_pin_origin(app, sidebar)
+    let list_y = origin.y + grid.total_height + (if grid.total_height > 0.0 { 10.0 } else { -4.0 })
+    let list_x = sidebar.x + 8.0
+    let list_w = max_f64(sidebar.w - 16.0, 120.0)
+    let q = app.search_query.trim()
+    let out: Vec<SidebarRowModel> = []
+    let hide_pinned = grid.item_count > 0
+    let all = build_sidebar_rows(app, list_x, list_y, list_w, now_unix_s)
+    for row in move all {
+        if hide_pinned && app.pinned_chat_ids.contains(row.chat_id) {
+            continue
+        }
+        if !q.is_empty()
+            && ascii_find_ignore_case(row.title, q) is .None
+            && ascii_find_ignore_case(row.preview_line, q) is .None {
+            continue
+        }
+        let y = list_y + out.len().to_f64() * SIDEBAR_ROW_HEIGHT_PT
+        out.push(SidebarRowModel {
+            row_rect: Rect { x: list_x, y, w: list_w, h: SIDEBAR_ROW_HEIGHT_PT }
+            ..row
+        })
+    }
+    out
+}
+
+/// Rows at least partly inside the visible list area.
+priv fn sidebar_visible_rows(app: UiAppState, sidebar: Rect, now_unix_s: u64) -> Vec<SidebarRowModel> {
+    let clip = sidebar_list_rect(app, sidebar)
+    let out: Vec<SidebarRowModel> = []
+    let all = sidebar_matching_rows(app, sidebar, now_unix_s)
+    for row in move all {
+        if row.row_rect.max_y() > clip.y && row.row_rect.y < clip.max_y() {
+            out.push(move row)
+        }
+    }
+    out
+}
+
+/// Largest useful `sidebar_scroll_y`.
+priv fn sidebar_max_scroll(app: UiAppState, sidebar: Rect, now_unix_s: u64) -> f64 {
+    let clip = sidebar_list_rect(app, sidebar)
+    let grid = sidebar_pin_grid(app, sidebar)
+    let rows = sidebar_matching_rows(app, sidebar, now_unix_s)
+    let content = grid.total_height + rows.len().to_f64() * SIDEBAR_ROW_HEIGHT_PT + 22.0
+    max_f64(content - clip.h, 0.0)
+}
+
+priv fn emit_sidebar(
+    mut cmds: Vec<DrawCmd>,
+    mut glass_passes: u32,
+    app: UiAppState,
+    sidebar: Rect,
+    tokens: ThemeTokens,
+    glass: GlassPresets,
+    now_unix_s: u64,
+) {
+    emit_surface_panel(mut cmds, mut glass_passes, "sidebar", sidebar, tokens.panel_radius, glass.sidebar, tokens, 1)
+    emit_sidebar_bar(mut cmds, app, sidebar, tokens)
+
+    let clip = sidebar_list_rect(app, sidebar)
+    let bottom_feather = if tokens.style is .TahoeGlass { 18.0 } else { 0.0 }
+    let top_feather = if app.sidebar_scroll_y > 0.0 && tokens.style is .TahoeGlass { 14.0 } else { 0.0 }
+    cmds.push(.PushClip { rect: clip, feather_top: top_feather, feather_bottom: bottom_feather })
+    emit_pinned_grid(mut cmds, app, sidebar, clip, tokens)
+    let rows = sidebar_visible_rows(app, sidebar, now_unix_s)
+    if rows.is_empty() {
+        let label = if !app.search_query.trim().is_empty() {
+            "No Results"
+        } else {
+            match app.active_filter {
+                .All => "No Conversations"
+                .RecentlyDeleted => "Nothing Recently Deleted"
+                other => "No Messages in ${other.label()}"
+            }
+        }
+        push_text(
+            mut cmds,
+            sidebar.x + 20.0,
+            clip.y + 48.0,
+            sidebar.w - 40.0,
+            TextSpec { pt: 13.0, align: .Center, color: tokens.text_tertiary },
+            label,
+        )
+    }
+    for row in rows {
+        emit_sidebar_row(mut cmds, app, row, tokens, now_unix_s)
+    }
+    cmds.push(.PopClip)
+
+    let notice = sidebar_notice_text(app)
+    if !notice.is_empty() {
+        emit_sidebar_notice(mut cmds, sidebar, notice, tokens)
+    }
+}
+
+priv fn emit_sidebar_bar(mut cmds: Vec<DrawCmd>, app: UiAppState, sidebar: Rect, tokens: ThemeTokens) {
+    let filtered = !(app.active_filter is .All)
+    let settings = sidebar_settings_btn_rect(sidebar)
+    let title_pt = if filtered { 16.0 } else { 20.0 }
+    push_text(
+        mut cmds,
+        sidebar.x + 18.0,
+        sidebar.y + 28.0 - line_box_height(title_pt) * 0.5,
+        settings.x - sidebar.x - 26.0,
+        TextSpec { pt: title_pt, weight: .Bold, color: tokens.incoming_text_primary },
+        if filtered { app.active_filter.label() } else { "Messages" },
+    )
+    push_icon_button(mut cmds, "sidebar_settings_btn", settings, ICON_GEAR, app.settings_open, tokens, 2)
+    push_icon_button(
+        mut cmds,
+        "sidebar_filter_btn",
+        sidebar_filter_btn_rect(sidebar),
+        ICON_FILTER,
+        app.filter_menu_open || filtered,
+        tokens,
+        2,
+    )
+    push_icon_button(
+        mut cmds,
+        "sidebar_compose_btn",
+        sidebar_compose_btn_rect(sidebar),
+        ICON_COMPOSE,
+        app.new_chat_open,
+        tokens,
+        2,
+    )
+    let sr = sidebar_search_rect(sidebar)
+    emit_search_field(mut cmds, "sidebar_search", sr, app.search_query, app.search_focused, "Search", tokens)
+}
+
+/// Rounded search well with a magnifier, placeholder and caret.
+priv fn emit_search_field(
+    mut cmds: Vec<DrawCmd>,
+    role: str,
+    r: Rect,
+    query: str,
+    focused: bool,
+    placeholder: str,
+    tokens: ThemeTokens,
+) {
+    push_panel(
+        mut cmds,
+        role,
+        r,
+        if tokens.style is .TahoeGlass { r.h * 0.5 } else { 6.0 },
+        PanelPaint {
+            fill: tokens.compose_well_fill
+            stroke: if focused { tokens.imessage_blue_solid } else { tokens.compose_well_stroke }
+            stroke_w: if focused { 1.5 } else { 0.75 }
+        },
+        2,
+    )
+    push_icon(mut cmds, r.x + 18.0, rect_center_y(r), 15.0, ICON_SEARCH, tokens.incoming_text_secondary)
+    let empty = query.is_empty()
+    push_text(
+        mut cmds,
+        r.x + 31.0,
+        rect_center_y(r) - line_box_height(14.0) * 0.5,
+        r.w - 60.0,
+        TextSpec {
+            pt: 14.0
+            color: if empty { tokens.text_tertiary } else { tokens.incoming_text_primary }
+            caret: focused && !empty
+        },
+        if empty { placeholder.clone() } else { query.clone() },
+    )
+    if !empty {
+        let c = search_clear_rect(r)
+        push_icon(mut cmds, rect_center_x(c), rect_center_y(c), 12.0, ICON_CLOSE, tokens.incoming_text_secondary)
+    }
+}
+
+priv fn search_clear_rect(field: Rect) -> Rect {
+    Rect { x: field.max_x() - 30.0, y: field.y, w: 28.0, h: field.h }
+}
+
+priv fn emit_pinned_grid(mut cmds: Vec<DrawCmd>, app: UiAppState, sidebar: Rect, clip: Rect, tokens: ThemeTokens) {
+    let origin = sidebar_pin_origin(app, sidebar)
+    let grid = sidebar_pin_grid(app, sidebar)
+    for i in 0..grid.item_count {
+        let pid = app.pinned_chat_ids[i].clone()
+        let tile = grid.tile_rect(origin.x, origin.y, i)
+        if tile.max_y() < clip.y || tile.y > clip.max_y() {
+            continue
+        }
+        let .Some(chat) = find_chat_view(app.chats, pid) else { continue }
+        let av = Rect {
+            x: rect_center_x(tile) - grid.avatar_size * 0.5
+            y: tile.y
+            w: grid.avatar_size
+            h: grid.avatar_size
+        }
+        let selected = app.selected_chat_id is .Some(sc) && sc == pid
+        if selected {
+            push_panel(
+                mut cmds,
+                "pinned_selected",
+                Rect { x: tile.x, y: tile.y - 6.0, w: tile.w, h: tile.h + 6.0 },
+                tokens.row_radius,
+                PanelPaint { fill: tokens.sidebar_row_selected },
+                2,
+            )
+        }
+        push_chat_avatar(mut cmds, app, chat, av)
+        if !chat.active_typers.is_empty() {
+            emit_typing_badge(mut cmds, Rect { x: if chat.is_group { av.x - 8.0 } else { av.max_x() - 22.0 }, y: av.y - 3.0, w: 30.0, h: 18.0 }, tokens)
+        }
+        let title = app.chat_title(chat)
+        let label = if chat.is_group { title } else { first_word(title) }
+        let unread = chat.unread_count > 0
+        let label_w = min_f64(measure_text(label, 12.0, .Medium), tile.w - 8.0)
+        if unread {
+            let dot_x = max_f64(rect_center_x(tile) - label_w * 0.5 - 12.0, tile.x + 2.0)
+            emit_unread_dot(mut cmds, dot_x + 4.0, av.max_y() + 15.0, selected, tokens)
+        }
+        push_text(
+            mut cmds,
+            if unread { tile.x + 10.0 } else { tile.x + 5.0 },
+            av.max_y() + 7.0,
+            if unread { tile.w - 12.0 } else { tile.w - 10.0 },
+            TextSpec {
+                pt: 12.0
+                weight: if unread { .Semibold } else { .Medium }
+                align: .Center
+                color: if selected { tokens.outgoing_text_primary } else { tokens.incoming_text_primary }
+            },
+            label,
+        )
+    }
+    if grid.drop_zone_visible {
+        push_panel(
+            mut cmds,
+            "pin_drop_zone",
+            grid.drop_zone_rect,
+            12.0,
+            PanelPaint { fill: tokens.send_later_fill, stroke: tokens.send_later_stroke, stroke_w: 1.5 },
+            2,
+        )
+        push_text(
+            mut cmds,
+            grid.drop_zone_rect.x,
+            grid.drop_zone_rect.y + 13.0,
+            grid.drop_zone_rect.w,
+            TextSpec { pt: 12.5, weight: .Semibold, align: .Center, color: tokens.imessage_blue_solid },
+            "Drag here to pin",
+        )
+    }
+}
+
+priv fn emit_unread_dot(mut cmds: Vec<DrawCmd>, cx: f64, cy: f64, on_blue: bool, tokens: ThemeTokens) {
+    push_panel(
+        mut cmds,
+        "unread_dot",
+        Rect { x: cx - 4.5, y: cy - 4.5, w: 9.0, h: 9.0 },
+        4.5,
+        PanelPaint { fill: if on_blue { tokens.outgoing_text_primary } else { tokens.unread_dot } },
+        3,
+    )
+}
+
+/// Small bubble with three dots on a pinned avatar whose owner is typing.
+priv fn emit_typing_badge(mut cmds: Vec<DrawCmd>, r: Rect, tokens: ThemeTokens) {
+    push_panel(mut cmds, "typing_badge", r, r.h * 0.5, PanelPaint { fill: tokens.tapback_peer_bg }, 3)
+    emit_typing_dots(mut cmds, rect_center_x(r), rect_center_y(r), 4.0, 7.0, 0, tokens)
+}
+
+priv fn emit_typing_dots(
+    mut cmds: Vec<DrawCmd>,
+    cx: f64,
+    cy: f64,
+    dot: f64,
+    stride: f64,
+    phase: u64,
+    tokens: ThemeTokens,
+) {
+    let active = phase % 3
+    for i in 0..3 {
+        let x = cx + (i.to_f64() - 1.0) * stride
+        let bump = if i == active { -1.5 } else { 0.0 }
+        let alpha = if i == active { 0.90 } else { 0.42 }
+        push_panel(
+            mut cmds,
+            "typing_dot",
+            Rect { x: x - dot * 0.5, y: cy + bump - dot * 0.5, w: dot, h: dot },
+            dot * 0.5,
+            PanelPaint { fill: tokens.incoming_text_secondary.with_alpha(alpha) },
+            3,
+        )
+    }
+}
+
+priv fn emit_sidebar_row(
+    mut cmds: Vec<DrawCmd>,
+    app: UiAppState,
+    row: SidebarRowModel,
+    tokens: ThemeTokens,
+    now_unix_s: u64,
+) {
+    let .Some(chat) = find_chat_view(app.chats, row.chat_id) else { return }
+    let r = row.row_rect
+    if row.is_selected {
+        push_panel(
+            mut cmds,
+            "sidebar_row_selected",
+            Rect { x: r.x, y: r.y + 1.0, w: r.w, h: r.h - 2.0 },
+            tokens.row_radius,
+            PanelPaint { fill: tokens.sidebar_row_selected },
+            2,
+        )
+    }
+    let primary = if row.is_selected { tokens.outgoing_text_primary } else { tokens.incoming_text_primary }
+    let secondary = if row.is_selected {
+        tokens.outgoing_text_primary.with_alpha(0.82)
+    } else {
+        tokens.incoming_text_secondary
+    }
+    if row.unread_count > 0 {
+        emit_unread_dot(mut cmds, r.x + 7.5, rect_center_y(r), row.is_selected, tokens)
+    }
+    let av = Rect { x: row.avatar_x, y: r.y + 10.0, w: SIDEBAR_AVATAR_SIZE_PT, h: SIDEBAR_AVATAR_SIZE_PT }
+    push_chat_avatar(mut cmds, app, chat, av)
+
+    let right = r.max_x() - 10.0
+    let time = if row.days_until_purge is .Some(days) {
+        if days == 1 { "1 day" } else { "$days days" }
+    } else {
+        format_list_time(app.local_ns(chat.last_message_ns), app.local_s(now_unix_s))
+    }
+    let time_w = measure_text(time, 12.0, .Regular) + 2.0
+    push_text(
+        mut cmds,
+        right - time_w,
+        r.y + 9.0,
+        time_w,
+        TextSpec { pt: 12.0, align: .End, color: secondary, ellipsis: false },
+        time,
+    )
+    let title_right = right - time_w - 8.0
+    if row.is_muted {
+        title_right -= 16.0
+        push_icon(mut cmds, title_right + 8.0, r.y + 17.0, 12.0, ICON_BELL_SLASH, secondary)
+    }
+    push_text(
+        mut cmds,
+        row.text_x,
+        r.y + 8.0,
+        title_right - row.text_x,
+        TextSpec { pt: tokens.font_sidebar_title_pt, weight: .Semibold, color: primary },
+        row.title,
+    )
+    let lines = wrap_text(row.preview_line, tokens.font_sidebar_preview_pt, .Regular, right - row.text_x, 2)
+    for i in 0..lines.len() {
+        push_text(
+            mut cmds,
+            row.text_x,
+            r.y + 26.0 + i.to_f64() * 16.0,
+            right - row.text_x + 2.0,
+            TextSpec { pt: tokens.font_sidebar_preview_pt, color: secondary },
+            lines[i].text,
+        )
+    }
+    if row.show_bottom_divider {
+        cmds.push(.DividerLine {
+            kind: "sidebar_row_inset"
+            x0: row.separator_inset_x
+            y0: r.max_y()
+            x1: r.max_x() - 8.0
+            y1: r.max_y()
+            thickness: 0.5
+            color_rgba8: tokens.chrome_divider.to_rgba8()
+        })
+    }
+}
+
+priv fn emit_sidebar_notice(mut cmds: Vec<DrawCmd>, sidebar: Rect, text: str, tokens: ThemeTokens) {
+    let r = Rect {
+        x: sidebar.x + 10.0
+        y: sidebar.max_y() - 10.0 - SIDEBAR_NOTICE_H_PT
+        w: sidebar.w - 20.0
+        h: SIDEBAR_NOTICE_H_PT
+    }
+    push_panel(
+        mut cmds,
+        "sidebar_notice",
+        r,
+        if tokens.style is .TahoeGlass { 16.0 } else { 6.0 },
+        PanelPaint { fill: tokens.card_fill, stroke: tokens.card_stroke, stroke_w: 0.75 },
+        2,
+    )
+    push_icon(mut cmds, r.x + 20.0, rect_center_y(r), 17.0, ICON_EYE, tokens.incoming_text_secondary)
+    let lines = wrap_text(text, 11.5, .Regular, r.w - 50.0, 2)
+    let y0 = rect_center_y(r) - lines.len().to_f64() * 7.5
+    for i in 0..lines.len() {
+        push_text(
+            mut cmds,
+            r.x + 38.0,
+            y0 + i.to_f64() * 15.0,
+            r.w - 48.0,
+            TextSpec { pt: 11.5, color: tokens.incoming_text_secondary },
+            lines[i].text,
+        )
+    }
+}

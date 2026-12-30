@@ -1,0 +1,360 @@
+namespace enclave_ui
+
+// Small drawing helpers shared by the sidebar, timeline, header, composer and inspector emitters.
+
+/// How a `StyledText` run is set inside its box.
+@derive(Copy)
+priv struct TextSpec {
+    pt: f64
+    weight: TextWeight = TextWeight.Regular
+    align: TextAlign = TextAlign.Start
+    color: Color
+    ellipsis: bool = true
+    caret: bool = false
+}
+
+priv fn push_text(mut cmds: Vec<DrawCmd>, x: f64, y: f64, box_w: f64, spec: TextSpec, text: str) {
+    if box_w <= 0.0 || (text.is_empty() && !spec.caret) {
+        return
+    }
+    cmds.push(.StyledText {
+        x
+        y
+        box_w
+        font_pt: spec.pt
+        weight: spec.weight
+        align: spec.align
+        ellipsis: spec.ellipsis
+        caret: spec.caret
+        color_rgba8: spec.color.to_rgba8()
+        text: text.clone()
+    })
+}
+
+priv fn push_icon(mut cmds: Vec<DrawCmd>, cx: f64, cy: f64, size: f64, icon: u16, color: Color) {
+    cmds.push(.Icon { cx, cy, size, icon, color_rgba8: color.to_rgba8() })
+}
+
+/// Fill and hairline of a flat control.
+priv struct PanelPaint {
+    fill: Color
+    stroke: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    stroke_w: f64 = 0.0
+}
+
+priv fn push_panel(
+    mut cmds: Vec<DrawCmd>,
+    role: str,
+    rect: Rect,
+    corner_radius: f64,
+    paint: PanelPaint,
+    layer_z: u32,
+) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return
+    }
+    cmds.push(.FlatPanel {
+        role: role.clone()
+        rect
+        corner_radius
+        fill_rgba8: paint.fill.to_rgba8()
+        stroke_rgba8: paint.stroke.to_rgba8()
+        stroke_width: paint.stroke_w
+        layer_z
+    })
+}
+
+priv fn rect_center_x(r: Rect) -> f64 { r.x + r.w * 0.5 }
+
+priv fn rect_center_y(r: Rect) -> f64 { r.y + r.h * 0.5 }
+
+/// Resting fill of round buttons and other small controls.
+priv fn control_fill(tokens: ThemeTokens, active: bool) -> Color {
+    if active {
+        tokens.imessage_blue_solid
+    } else if tokens.dark {
+        Color.rgba(1.0, 1.0, 1.0, 0.095)
+    } else {
+        Color.rgba(0.0, 0.0, 0.0, 0.055)
+    }
+}
+
+/// Icon color of a round button.
+priv fn control_glyph(tokens: ThemeTokens, active: bool) -> Color {
+    if active { tokens.outgoing_text_primary } else { tokens.incoming_text_primary.with_alpha(0.88) }
+}
+
+/// Round icon button.
+priv fn push_icon_button(
+    mut cmds: Vec<DrawCmd>,
+    role: str,
+    rect: Rect,
+    icon: u16,
+    active: bool,
+    tokens: ThemeTokens,
+    layer_z: u32,
+) {
+    push_panel(mut cmds, role, rect, rect.w * 0.5, PanelPaint { fill: control_fill(tokens, active) }, layer_z)
+    push_icon(mut cmds, rect_center_x(rect), rect_center_y(rect), rect.w * 0.54, icon, control_glyph(tokens, active))
+}
+
+/// Monogram circle for one person (a silhouette when the name has no letters).
+/// `picture` is a file in the host's avatar folder, drawn over the monogram when it can be read.
+priv fn push_person_avatar(mut cmds: Vec<DrawCmd>, seed: str, title: str, picture: str, rect: Rect) {
+    push_monogram(mut cmds, seed, title, rect)
+    push_image(mut cmds, IMAGE_SOURCE_AVATARS, picture, rect, 0.0, rect.w * 0.5)
+}
+
+priv fn push_monogram(mut cmds: Vec<DrawCmd>, seed: str, title: str, rect: Rect) {
+    let mg = monogram_gradient(seed)
+    cmds.push(.Avatar {
+        seed_key: seed.clone()
+        rect
+        grad_top_rgba8: mg.top.to_rgba8()
+        grad_bottom_rgba8: mg.bottom.to_rgba8()
+        has_unread_dot: false
+        has_typing_badge: false
+    })
+    let white = Color.hex(0xFFFFFF)
+    let initials = avatar_initials(title)
+    if initials == "#" || initials == "?" {
+        push_icon(mut cmds, rect_center_x(rect), rect_center_y(rect), rect.w * 0.62, ICON_PERSON, white)
+        return
+    }
+    let pt = rect.w * 0.38
+    push_text(
+        mut cmds,
+        rect.x,
+        rect_center_y(rect) - line_box_height(pt) * 0.5,
+        rect.w,
+        TextSpec { pt, weight: .Semibold, align: .Center, color: white },
+        initials,
+    )
+}
+
+/// Height of the host's line box for a font size (`round(pt * 1.28)`).
+priv fn line_box_height(pt: f64) -> f64 {
+    (pt * 1.28 + 0.5).to_u64().to_f64()
+}
+
+/// Conversation avatar: one monogram, or two overlapping ones for a group.
+priv fn push_chat_avatar(mut cmds: Vec<DrawCmd>, app: UiAppState, chat: ChatSummary, rect: Rect) {
+    if !chat.is_group || chat.participants.len() < 2 {
+        let who = if chat.participants.len() == 1 { chat.participants[0].clone() } else { chat.id.clone() }
+        push_person_avatar(mut cmds, chat.id, app.chat_title(chat), app.avatar_for(who), rect)
+        return
+    }
+    let small = rect.w * 0.66
+    let back = Rect { x: rect.max_x() - small, y: rect.y, w: small, h: small }
+    let front = Rect { x: rect.x, y: rect.max_y() - small, w: small, h: small }
+    let p0 = chat.participants[0]
+    let p1 = chat.participants[1]
+    push_person_avatar(mut cmds, p1, app.display_name_for(p1), app.avatar_for(p1), back)
+    push_person_avatar(mut cmds, p0, app.display_name_for(p0), app.avatar_for(p0), front)
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        b.push_byte(ascii_lower(s.byte(i)))
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Country calling codes with two digits; `1` and `7` have one, the others three.
+const TWO_DIGIT_CALLING_CODES: str = " 20 27 30 31 32 33 34 36 39 40 41 43 44 45 46 47 48 49 51 52 53 54 55 56 57 58 60 61 62 63 64 65 66 81 82 84 86 90 91 92 93 94 95 "
+
+/// `+351 910 000 001` from the digits after the plus sign.
+priv fn group_international(digits: str) -> str {
+    let code: u64 = if digits.starts_with("7") {
+        1
+    } else if ascii_find_ignore_case(TWO_DIGIT_CALLING_CODES, " ${digits[0..2]} ") is .Some(_) {
+        2
+    } else {
+        3
+    }
+    let rest = digits[code..digits.len()].clone()
+    let first: u64 = if rest.len() == 8 { 4 } else { 3 }
+    let out = "+${digits[0..code]}"
+    let i: u64 = 0
+    while i < rest.len() {
+        // A last group of up to four digits stays whole.
+        let left = rest.len() - i
+        let n = if left <= 4 { left } else { first }
+        out = "$out ${rest[i..i + n]}"
+        i += n
+    }
+    out
+}
+
+/// Handle without its URI scheme, with full phone numbers grouped for reading.
+pub fn pretty_handle(handle: str) -> str {
+    let h = handle.trim()
+    let colon = ascii_find_ignore_case(h, ":")
+    let bare = if colon is .Some(p) && (h.starts_with("tel:") || h.starts_with("mailto:")) {
+        h[p + 1..h.len()].clone()
+    } else {
+        h
+    }
+    if !bare.starts_with("+") || bare.len() < 9 {
+        return bare
+    }
+    for i in 1..bare.len() {
+        let c = bare.byte(i)
+        if c < '0' || c > '9' {
+            return bare
+        }
+    }
+    if bare.starts_with("+1") {
+        return if bare.len() == 12 { "+1 (${bare[2..5]}) ${bare[5..8]}-${bare[8..12]}" } else { bare }
+    }
+    group_international(bare[1..bare.len()].clone())
+}
+
+/// Contact name for a handle, else the handle itself in readable form.
+pub fn UiAppState.display_name_for(app: UiAppState, handle: str) -> str {
+    if app.contact_names.get_view(ascii_lowercase(handle)) is .Some(n) {
+        if !n.trim().is_empty() {
+            return n.to_owned()
+        }
+    }
+    let p = pretty_handle(handle)
+    if p.is_empty() { "Unknown" } else { p }
+}
+
+/// Picture file of a contact, empty when there is none.
+pub fn UiAppState.avatar_for(app: UiAppState, handle: str) -> str {
+    app.contact_avatars.get_cloned(ascii_lowercase(handle)) ?? ""
+}
+
+/// Conversation title, readable even when the store only knows a raw handle.
+pub fn UiAppState.chat_title(app: UiAppState, chat: ChatSummary) -> str {
+    let t = chat.display_title.trim()
+    if t.is_empty() {
+        return app.display_name_for(chat.id)
+    }
+    if t == chat.id || t.starts_with("tel:") || t.starts_with("mailto:") { app.display_name_for(t) } else { t }
+}
+
+priv fn sidebar_filter_by_index(idx: u64) -> SidebarFilter {
+    match idx {
+        0 => .All
+        1 => .KnownSenders
+        2 => .UnknownSenders
+        3 => .Unread
+        4 => .Drafts
+        5 => .Spam
+        _ => .RecentlyDeleted
+    }
+}
+
+priv fn inspector_tab_by_index(idx: u64) -> DetailsTab {
+    match idx {
+        0 => .Info
+        1 => .Photos
+        2 => .Links
+        3 => .Documents
+        4 => .Audio
+        5 => .Polls
+        6 => .Backgrounds
+        _ => .Wallet
+    }
+}
+
+priv fn inspector_bg_preset_by_index(idx: u64) -> ConversationBackground {
+    match idx {
+        0 => .None
+        1 => .Aurora
+        2 => .Sky
+        3 => .Water
+        4 => .Color
+        5 => .Glitter
+        6 => .Photo
+        _ => .Playground
+    }
+}
+
+priv fn tapback_bar_rect(layout: SplitLayout) -> Rect {
+    Rect {
+        x: layout.stage_rect.x + layout.stage_rect.w * 0.5 - 144.0
+        y: layout.header_rect.max_y() + 14.0
+        w: 288.0
+        h: 48.0
+    }
+}
+
+priv fn tapback_slot_rect(bar: Rect, idx: u64) -> Rect {
+    let pad = 8.0
+    let gap = 4.0
+    let slot_w = (bar.w - pad * 2.0 - gap * 5.0) / 6.0
+    Rect {
+        x: bar.x + pad + idx.to_f64() * (slot_w + gap)
+        y: bar.y + 7.0
+        w: slot_w
+        h: 34.0
+    }
+}
+
+priv fn tapback_by_index(idx: u64) -> ClassicTapback {
+    match idx {
+        0 => .Heart
+        1 => .Like
+        2 => .Dislike
+        3 => .Laugh
+        4 => .Emphasize
+        _ => .Question
+    }
+}
+
+priv fn avatar_initials(title: str) -> str {
+    let trimmed = title.trim()
+    if trimmed.is_empty() {
+        return "?"
+    }
+    let words = trimmed.split(" ")
+    let out = ""
+    let count: u64 = 0
+    for w in words {
+        let wt = w.trim()
+        if wt.is_empty() { continue }
+        let dec = std.text.decode_char(wt, 0)
+        if dec.len > 0 {
+            let is_lower = dec.c >= 0x61u32 && dec.c <= 0x7Au32
+            let is_upper = dec.c >= 0x41u32 && dec.c <= 0x5Au32
+            let is_other_letter = dec.c >= 0xC0u32 && dec.c < 0x2000u32
+            if !is_lower && !is_upper && !is_other_letter {
+                continue
+            }
+            let ch = wt[0..dec.len]
+            if is_lower {
+                let up_b = (dec.c - 32u32).to_u8()
+                let bs = std.bytes.Bytes.with_capacity(1)
+                bs.push_byte(up_b)
+                let up_s = bs.to_str() catch { std.Malformed { .. } => ch.clone() }
+                out.push(up_s)
+            } else {
+                out.push(ch)
+            }
+            count += 1
+            if count >= 2 { break }
+        }
+    }
+    if out.is_empty() { "#" } else { out }
+}
+
+/// First word of a name, for the label under a pinned avatar.
+priv fn first_word(title: str) -> str {
+    let t = title.trim()
+    if ascii_find_ignore_case(t, " ") is .Some(p) { t[0..p].clone() } else { t }
+}
+
+priv fn format_duration_mmss(duration_ms: u64) -> str {
+    if duration_ms == 0 {
+        // Length unknown (imported voice messages carry none).
+        return "-:--"
+    }
+    let total_s = duration_ms / 1000
+    let mins = total_s / 60
+    let secs = total_s % 60
+    if secs < 10 { "$mins:0$secs" } else { "$mins:$secs" }
+}

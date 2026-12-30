@@ -1,0 +1,8 @@
+[package]
+name = "enclave-glass-host"
+version = "0.1.0"
+edition = "2021"
+authors = ["AxxzyWasTaken <axxzytte@gmail.com>"]
+description = "Safe Rust decoder and rust-glass Vulkan contract validator for Enclave ENCL v1 binary display lists"
+
+[dependencies]

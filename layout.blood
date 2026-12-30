@@ -1,0 +1,509 @@
+namespace enclave_blood
+
+/// Preferred launch dimensions matching macOS 27.2 Messages (`UILaunchPlacementParameters`).
+pub const PREFERRED_LAUNCH_WIDTH_PT: f64 = 880.0
+pub const PREFERRED_LAUNCH_HEIGHT_PT: f64 = 720.0
+
+/// Minimum usable window dimensions.
+pub const MIN_WINDOW_WIDTH_PT: f64 = 680.0
+pub const MIN_WINDOW_HEIGHT_PT: f64 = 520.0
+
+/// Adaptive layout breakpoints (logical points).
+pub const COMPACT_BREAKPOINT_PT: f64 = 740.0
+pub const INSPECTOR_DOCK_BREAKPOINT_PT: f64 = 1120.0
+
+/// Sidebar and right-hand Details Inspector width bounds.
+pub const SIDEBAR_MIN_WIDTH_PT: f64 = 240.0
+pub const SIDEBAR_DEFAULT_WIDTH_PT: f64 = 300.0
+pub const SIDEBAR_MAX_WIDTH_PT: f64 = 380.0
+pub const INSPECTOR_DOCK_WIDTH_PT: f64 = 340.0
+
+/// Maximum right-margin reveal width for `Show Times` / swipe-left timestamp peek.
+pub const TIMESTAMP_REVEAL_MAX_PT: f64 = 58.0
+
+/// Conversation list row and timeline bubble geometry constants.
+pub const SIDEBAR_ROW_HEIGHT_PT: f64 = 64.0
+pub const SIDEBAR_UNREAD_GUTTER_PT: f64 = 14.0
+pub const SIDEBAR_AVATAR_SIZE_PT: f64 = 44.0
+pub const TIMELINE_ROW_PAD_X_PT: f64 = 18.0
+pub const GROUP_AVATAR_SIZE_PT: f64 = 28.0
+pub const GROUP_AVATAR_GUTTER_PT: f64 = 36.0
+pub const BUBBLE_MIN_WIDTH_PT: f64 = 220.0
+pub const BUBBLE_MAX_WIDTH_PT: f64 = 520.0
+
+/// Window logical width and height in points.
+@derive(Copy)
+pub struct WindowSize {
+    pub width: f64
+    pub height: f64
+}
+
+/// Return macOS 27.2 Messages' preferred initial window size (`880 x 720 pt`).
+pub fn preferred_launch_size() -> WindowSize {
+    WindowSize {
+        width: PREFERRED_LAUNCH_WIDTH_PT
+        height: PREFERRED_LAUNCH_HEIGHT_PT
+    }
+}
+
+/// Clamp a requested window size to at least the minimum usable Messages dimensions (`680 x 520 pt`).
+pub fn clamp_window_size(width: f64, height: f64) -> WindowSize {
+    WindowSize {
+        width: max_f64(width, MIN_WINDOW_WIDTH_PT)
+        height: max_f64(height, MIN_WINDOW_HEIGHT_PT)
+    }
+}
+
+/// Axis-aligned rectangle in logical points.
+@derive(Copy)
+pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// Right edge `x + w`.
+pub fn Rect.max_x(r: Rect) -> f64 { r.x + r.w }
+
+/// Bottom edge `y + h`.
+pub fn Rect.max_y(r: Rect) -> f64 { r.y + r.h }
+
+/// Adaptive window chrome mode derived from viewport width and open panes.
+@derive(Copy, Eq, Show)
+pub enum WindowChromeMode {
+    CompactSingle
+    SplitTwoPane
+    SplitWithInspector
+}
+
+/// Inputs controlling adaptive 2- or 3-pane split layout calculation.
+@derive(Copy)
+pub struct SplitLayoutOptions {
+    pub viewport_w: f64 = PREFERRED_LAUNCH_WIDTH_PT
+    pub viewport_h: f64 = PREFERRED_LAUNCH_HEIGHT_PT
+    pub requested_sidebar_w: f64 = SIDEBAR_DEFAULT_WIDTH_PT
+    pub sidebar_collapsed: bool = false
+    pub compact_show_sidebar: bool = false
+    pub details_open: bool = false
+    pub in_chat_search_open: bool = false
+    pub composer_height: f64 = 52.0
+}
+
+/// Resolved macOS 27 split-view pane rectangles and timeline scroll insets.
+pub struct SplitLayout {
+    pub mode: WindowChromeMode
+    pub sidebar_visible: bool
+    pub inspector_docked: bool
+    pub sidebar_rect: Rect
+    pub stage_rect: Rect
+    pub header_rect: Rect
+    pub composer_rect: Rect
+    pub inspector_rect: Rect
+    pub timeline_top_inset: f64
+    pub timeline_bottom_inset: f64
+}
+
+/// Pure layout metrics for the 3-column macOS 27 Pinned Conversations grid (up to 9 pins).
+pub struct PinnedGridLayout {
+    pub item_count: u64
+    pub columns: u64
+    pub rows: u64
+    pub cell_width: f64
+    pub cell_height: f64
+    pub avatar_size: f64
+    pub col_gap: f64
+    pub row_gap: f64
+    pub total_height: f64
+    pub drop_zone_height: f64
+}
+
+/// Layout parameters for a single conversation list row.
+@derive(Copy)
+pub struct SidebarRowLayout {
+    pub height: f64
+    pub unread_dot_x: f64
+    pub avatar_x: f64
+    pub avatar_size: f64
+    pub text_x: f64
+    pub separator_inset_x: f64
+}
+
+/// Inputs controlling dynamic floating composer capsule height.
+@derive(Copy)
+pub struct ComposerHeightOptions {
+    pub visible_lines: u64 = 1
+    pub has_reply_or_edit_banner: bool = false
+    pub has_send_later_chip: bool = false
+    pub has_subject_line: bool = false
+    pub has_staged_attachments: bool = false
+    pub show_rich_toolbar: bool = false
+}
+
+/// Inputs controlling horizontal metrics for one timeline message row.
+@derive(Copy)
+pub struct BubbleRowOptions {
+    pub stage_width: f64
+    pub is_group: bool = false
+    pub is_from_me: bool = false
+    pub timestamp_reveal_px: f64 = 0.0
+}
+
+/// Resolved horizontal metrics for a timeline message row (including timestamp-reveal offset).
+@derive(Copy)
+pub struct BubbleRowMetrics {
+    pub content_left: f64
+    pub content_right: f64
+    pub group_indent: f64
+    pub group_avatar_size: f64
+    pub bubble_max_width: f64
+    pub timestamp_reveal_px: f64
+    pub timestamp_column_x: f64
+}
+
+/// Inclusive-exclusive visible row range `[start, end)` in a virtualized timeline.
+@derive(Copy, Eq, Show)
+pub struct VisibleRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// Prefix-sum vertical height index supporting O(log N) visible-range queries for large timelines.
+pub struct TimelineHeightIndex {
+    pub row_heights: Vec<f64>
+    pub offsets: Vec<f64>
+    pub total_height: f64
+}
+
+/// Compute the adaptive 2- or 3-pane split layout for a Messages window.
+pub fn compute_split_layout(
+    opts: SplitLayoutOptions,
+    tokens: ThemeTokens,
+) -> SplitLayout {
+    let w = if opts.viewport_w > 320.0 { opts.viewport_w } else { 320.0 }
+    let h = if opts.viewport_h > 320.0 { opts.viewport_h } else { 320.0 }
+    let inset = tokens.panel_inset
+    let gap = tokens.stage_gap
+    let empty = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+    let compact = w < COMPACT_BREAKPOINT_PT
+    let can_dock_inspector = !compact && opts.details_open && w >= INSPECTOR_DOCK_BREAKPOINT_PT
+
+    let mode: WindowChromeMode = if compact {
+        .CompactSingle
+    } else if can_dock_inspector {
+        .SplitWithInspector
+    } else {
+        .SplitTwoPane
+    }
+
+    let sidebar_visible = if compact {
+        opts.compact_show_sidebar
+    } else {
+        !opts.sidebar_collapsed
+    }
+
+    let clamped_sidebar_w = clamp_layout(opts.requested_sidebar_w, SIDEBAR_MIN_WIDTH_PT, SIDEBAR_MAX_WIDTH_PT)
+    let sidebar_rect = if !sidebar_visible {
+        empty
+    } else if compact {
+        Rect {
+            x: inset
+            y: inset
+            w: max_f64(w - inset * 2.0, 240.0)
+            h: max_f64(h - inset * 2.0, 240.0)
+        }
+    } else {
+        Rect {
+            x: inset
+            y: inset
+            w: clamped_sidebar_w
+            h: max_f64(h - inset * 2.0, 240.0)
+        }
+    }
+
+    let inspector_rect = if can_dock_inspector {
+        Rect {
+            x: w - inset - INSPECTOR_DOCK_WIDTH_PT
+            y: inset
+            w: INSPECTOR_DOCK_WIDTH_PT
+            h: max_f64(h - inset * 2.0, 240.0)
+        }
+    } else {
+        empty
+    }
+
+    let stage_x = if compact {
+        0.0
+    } else if sidebar_visible {
+        sidebar_rect.max_x() + gap
+    } else {
+        0.0
+    }
+    let stage_right = if can_dock_inspector {
+        inspector_rect.x - gap
+    } else {
+        w
+    }
+    let stage_rect = Rect {
+        x: stage_x
+        y: 0.0
+        w: max_f64(stage_right - stage_x, 260.0)
+        h
+    }
+
+    let header_h = if opts.in_chat_search_open {
+        104.0
+    } else if tokens.style is .NativeFlat {
+        54.0
+    } else {
+        58.0
+    }
+    let header_margin = tokens.header_margin
+    let header_right_pad = if tokens.style is .NativeFlat { 0.0 } else { header_margin + 4.0 }
+    let header_rect = Rect {
+        x: stage_rect.x + header_margin
+        y: stage_rect.y + header_margin
+        w: max_f64(stage_rect.w - header_margin - header_right_pad, 240.0)
+        h: header_h
+    }
+
+    let comp_h = clamp_layout(opts.composer_height, 52.0, 280.0)
+    let comp_margin = tokens.composer_margin
+    let comp_right_pad = if tokens.style is .NativeFlat { 0.0 } else { comp_margin + 4.0 }
+    let composer_rect = Rect {
+        x: stage_rect.x + comp_margin
+        y: stage_rect.max_y() - comp_margin - comp_h
+        w: max_f64(stage_rect.w - comp_margin - comp_right_pad, 240.0)
+        h: comp_h
+    }
+
+    let top_inset = header_rect.max_y() + (if tokens.style is .NativeFlat { 8.0 } else { 10.0 })
+    let bottom_inset = (stage_rect.max_y() - composer_rect.y) + (if tokens.style is .NativeFlat { 8.0 } else { 10.0 })
+
+    SplitLayout {
+        mode
+        sidebar_visible
+        inspector_docked: can_dock_inspector
+        sidebar_rect
+        stage_rect
+        header_rect
+        composer_rect
+        inspector_rect
+        timeline_top_inset: top_inset
+        timeline_bottom_inset: bottom_inset
+    }
+}
+
+/// Compute exact geometry for up to 9 pinned conversations in a 3-column macOS 27 grid.
+pub fn compute_pinned_grid_layout(
+    pinned_count: u64,
+    avail_width: f64,
+    dragging_unpinned_row: bool,
+) -> PinnedGridLayout {
+    let item_count = if pinned_count > 9 { 9 } else { pinned_count }
+    let columns: u64 = 3
+    let col_gap = 10.0
+    let row_gap = 14.0
+    let width = max_f64(avail_width, 120.0)
+    let cell_width = max_f64((width - col_gap * 2.0) / 3.0, 48.0)
+    let avatar_size = min_f64(54.0, max_f64(cell_width - 8.0, 36.0))
+    let cell_height = avatar_size + 28.0
+    let rows = if item_count == 0 { 0 } else { (item_count + columns - 1) / columns }
+    let grid_h = if rows == 0 {
+        0.0
+    } else {
+        rows.to_f64() * cell_height + (rows - 1).to_f64() * row_gap
+    }
+    let drop_zone_height = if dragging_unpinned_row && item_count < 9 { 42.0 } else { 0.0 }
+
+    PinnedGridLayout {
+        item_count
+        columns
+        rows
+        cell_width
+        cell_height
+        avatar_size
+        col_gap
+        row_gap
+        total_height: grid_h + drop_zone_height
+        drop_zone_height
+    }
+}
+
+/// Compute the local rectangle of pinned tile `index` relative to `(origin_x, origin_y)`.
+pub fn PinnedGridLayout.tile_rect(g: PinnedGridLayout, origin_x: f64, origin_y: f64, index: u64) -> Rect {
+    let cols = if g.columns > 0 { g.columns } else { 1 }
+    let col = index % cols
+    let row = index / cols
+    let x = origin_x + col.to_f64() * (g.cell_width + g.col_gap)
+    let y = origin_y + row.to_f64() * (g.cell_height + g.row_gap)
+    Rect { x, y, w: g.cell_width, h: g.cell_height }
+}
+
+/// Compute aligned horizontal positions for a standard 64 pt conversation list row.
+pub fn compute_sidebar_row_layout(row_x: f64) -> SidebarRowLayout {
+    let unread_dot_x = row_x + 4.0
+    let avatar_x = row_x + SIDEBAR_UNREAD_GUTTER_PT
+    let text_x = avatar_x + SIDEBAR_AVATAR_SIZE_PT + 10.0
+    SidebarRowLayout {
+        height: SIDEBAR_ROW_HEIGHT_PT
+        unread_dot_x
+        avatar_x
+        avatar_size: SIDEBAR_AVATAR_SIZE_PT
+        text_x
+        separator_inset_x: text_x
+    }
+}
+
+/// Compute dynamic height of the floating composer capsule (`1..=8` lines + active chrome strips).
+pub fn compute_composer_height(opts: ComposerHeightOptions) -> f64 {
+    let lines = if opts.visible_lines == 0 {
+        1
+    } else if opts.visible_lines > 8 {
+        8
+    } else {
+        opts.visible_lines
+    }
+    let text_h = 36.0 + (lines - 1).to_f64() * 19.0
+    let h = 16.0 + text_h
+    if opts.has_reply_or_edit_banner { h += 34.0 }
+    if opts.has_send_later_chip { h += 30.0 }
+    if opts.has_subject_line { h += 30.0 }
+    if opts.has_staged_attachments { h += 64.0 }
+    if opts.show_rich_toolbar { h += 34.0 }
+    h
+}
+
+/// Compute horizontal bubble bounds and timestamp-reveal column for one timeline row.
+pub fn compute_bubble_row_metrics(opts: BubbleRowOptions) -> BubbleRowMetrics {
+    let reveal = clamp_layout(opts.timestamp_reveal_px, 0.0, TIMESTAMP_REVEAL_MAX_PT)
+    let content_left = TIMELINE_ROW_PAD_X_PT
+    let content_right = max_f64(opts.stage_width - TIMELINE_ROW_PAD_X_PT - reveal, content_left + 120.0)
+    let content_w = max_f64(content_right - content_left, 120.0)
+    let needs_group_gutter = opts.is_group && !opts.is_from_me
+    let group_indent = if needs_group_gutter { GROUP_AVATAR_GUTTER_PT } else { 0.0 }
+    let group_avatar_size = if needs_group_gutter { GROUP_AVATAR_SIZE_PT } else { 0.0 }
+    let bubble_max_width = clamp_layout((content_w - group_indent) * 0.66, BUBBLE_MIN_WIDTH_PT, BUBBLE_MAX_WIDTH_PT)
+    let timestamp_column_x = opts.stage_width - reveal + 6.0
+
+    BubbleRowMetrics {
+        content_left
+        content_right
+        group_indent
+        group_avatar_size
+        bubble_max_width
+        timestamp_reveal_px: reveal
+        timestamp_column_x
+    }
+}
+
+/// Estimate logical row height for a flattened `TimelineRow` used to build virtual scroll indices.
+pub fn estimate_timeline_row_height(row: TimelineRow) -> f64 {
+    match row {
+        .DateDivider { .. } => 34.0
+        .ServiceTransition { .. } => 26.0
+        .SystemEvent { .. } => 28.0
+        .TypingIndicator { .. } => 46.0
+        .ScheduledBubble { .. } => 78.0
+        .Message {
+            cluster
+            show_sender_label
+            photo_group
+            reply_count
+            has_reactions
+            is_edited
+            is_unsent
+            ..
+        } => {
+            if is_unsent {
+                return 32.0 + vertical_gap_after_cluster(cluster)
+            }
+            let h: f64 = 40.0
+            if show_sender_label { h += 17.0 }
+            if has_reactions { h += 14.0 }
+            if is_edited { h += 15.0 }
+            if reply_count > 0 { h += 18.0 }
+            if photo_group is .Some(kind) {
+                match kind {
+                    .Single => h += 210.0
+                    .Stack => h += 228.0
+                    .Grid => h += 256.0
+                }
+            }
+            h + vertical_gap_after_cluster(cluster)
+        }
+    }
+}
+
+/// Build a prefix-sum height index over flattened timeline rows.
+pub fn TimelineHeightIndex.from_rows(rows: [TimelineRow]) -> TimelineHeightIndex {
+    let row_heights: Vec<f64> = []
+    let offsets: Vec<f64> = []
+    let cursor = 0.0
+    for row in rows {
+        offsets.push(cursor)
+        let rh = estimate_timeline_row_height(row)
+        row_heights.push(rh)
+        cursor += rh
+    }
+    TimelineHeightIndex {
+        row_heights
+        offsets
+        total_height: cursor
+    }
+}
+
+/// Return the O(log N) visible row slice `[start, end)` overlapping `[scroll_y, scroll_y + view_h]`.
+pub fn TimelineHeightIndex.visible_range(
+    idx: TimelineHeightIndex,
+    scroll_y: f64,
+    view_h: f64,
+    overscan_rows: u64,
+) -> VisibleRange {
+    let n = idx.offsets.len()
+    if n == 0 {
+        return VisibleRange { start: 0, end: 0 }
+    }
+    let y0 = max_f64(scroll_y, 0.0)
+    let y1 = y0 + max_f64(view_h, 1.0)
+
+    // Binary search first row whose bottom edge > y0.
+    let first = loop (lo: u64 = 0, hi: u64 = n) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        let bottom = idx.offsets[mid] + idx.row_heights[mid]
+        if bottom <= y0 {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+
+    // Binary search first row whose top edge >= y1.
+    let last = loop (lo: u64 = first, hi: u64 = n) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if idx.offsets[mid] < y1 {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+
+    let start = if first > overscan_rows { first - overscan_rows } else { 0 }
+    let end = if last + overscan_rows < n { last + overscan_rows } else { n }
+    VisibleRange { start, end }
+}
+
+priv fn clamp_layout(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}

@@ -1,0 +1,1536 @@
+namespace enclave_wire
+
+// Pure zero-capability wire codecs for clean-room macOS 27.2 messaging payloads.
+// Every function in this file has empty `needs {}` (zero filesystem, network, clock,
+// crypto, or process authority). All production cryptography and TLS live strictly
+// outside Blood behind `enclave_blood.crypto_bridge`.
+
+/// Wire schema version for canonical `enclave_wire` JSON payloads.
+pub const WIRE_VERSION: u64 = 1
+
+/// Maximum accepted raw wire payload size (`512 KiB`) before BlastDoor quarantine.
+pub const MAX_WIRE_PAYLOAD_BYTES: u64 = 524_288
+
+/// Hard cap on rich-text attributed spans per message.
+pub const MAX_ATTRIBUTED_SPANS: u64 = 256
+
+/// Hard cap on attachments per single message envelope.
+pub const MAX_WIRE_ATTACHMENTS: u64 = 32
+
+/// Hard cap on waveform power-level peaks in an audio message.
+pub const MAX_AUDIO_PEAKS: u64 = 128
+
+/// Hard cap on options in a Poll creation payload.
+pub const MAX_POLL_OPTIONS: u64 = 32
+
+/// IDS / Madrid cross-device command numbers matching real macOS 27.2 wire semantics.
+pub const CMD_RECEIPT_DELIVERED: u32 = 101
+pub const CMD_RECEIPT_READ: u32 = 102
+pub const CMD_RECEIPT_PLAYED: u32 = 103
+pub const CMD_RECEIPT_SAVED: u32 = 104
+pub const CMD_SYNC_PEER_MESSAGE: u32 = 105
+pub const CMD_SYNC_READ_STATE: u32 = 111
+pub const CMD_SYNC_DELETE: u32 = 119
+pub const CMD_SYNC_MARK_UNREAD: u32 = 124
+pub const CMD_SYNC_CHAT_STATE: u32 = 125
+pub const CMD_SYNC_NICKNAME_SHARE: u32 = 127
+pub const CMD_SPAM_REPORT_PRIMARY: u32 = 131
+pub const CMD_SPAM_REPORT_SECONDARY: u32 = 132
+pub const CMD_STORAGE_FLUSH_ACK: u32 = 160
+
+/// Tapback `amt` wire constants (add: 2000..=2007, remove: 3000..=3007).
+pub const TAPBACK_ADD_HEART: u32 = 2000
+pub const TAPBACK_ADD_LIKE: u32 = 2001
+pub const TAPBACK_ADD_DISLIKE: u32 = 2002
+pub const TAPBACK_ADD_LAUGH: u32 = 2003
+pub const TAPBACK_ADD_EMPHASIZE: u32 = 2004
+pub const TAPBACK_ADD_QUESTION: u32 = 2005
+pub const TAPBACK_ADD_CUSTOM_EMOJI: u32 = 2006
+pub const TAPBACK_ADD_STICKER: u32 = 2007
+pub const TAPBACK_REMOVE_OFFSET: u32 = 1000
+
+/// Typed failure for pure wire parsing, validation, and serialization.
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    PayloadTooLarge
+    EmptyPayload
+    UnsupportedVersion
+    InvalidJson
+    UnknownKind
+    MissingField
+    InvalidFieldValue
+    InvalidSpanBounds
+    TooManySpans
+    TooManyAttachments
+    TooManyPeaks
+    TooManyPollOptions
+    InvalidTapbackCode
+    InvalidCommandCode
+}
+
+/// Rich formatting or semantic attribute applied to a byte range in `AttributedBody`.
+@derive(Eq, Show)
+pub enum SpanKind {
+    Bold
+    Italic
+    Underline
+    Strikethrough
+    Link { url: str }
+    Mention { handle_uri: str, display: str }
+    Effect(enclave_blood.TextEffect)
+    AttachmentRef { part_index: u64, guid: str }
+}
+
+/// One validated UTF-8 byte-range attribute inside an `AttributedBody`.
+@derive(Eq, Show)
+pub struct AttributedSpan {
+    pub start_byte: u64
+    pub end_byte: u64
+    pub kind: SpanKind
+}
+
+/// Clean-room representation of macOS 27.2 `attributedBody` rich text.
+@derive(Eq, Show)
+pub struct AttributedBody {
+    pub text: str
+    pub spans: Vec<AttributedSpan> = []
+}
+
+/// Construct a plain unformatted `AttributedBody`.
+pub fn AttributedBody.plain(text: str) -> AttributedBody {
+    AttributedBody { text: text.clone(), spans: [] }
+}
+
+/// Validate that every span respects UTF-8 char boundaries and `MAX_ATTRIBUTED_SPANS`.
+pub fn AttributedBody.validate(body: AttributedBody) fails { WireError } {
+    if body.spans.len() > MAX_ATTRIBUTED_SPANS {
+        fail .TooManySpans
+    }
+    let text_len = body.text.len()
+    for span in body.spans {
+        if span.start_byte > span.end_byte || span.end_byte > text_len {
+            fail .InvalidSpanBounds
+        }
+        if !body.text.is_char_boundary(span.start_byte) || !body.text.is_char_boundary(span.end_byte) {
+            fail .InvalidSpanBounds
+        }
+    }
+}
+
+/// Sticker metadata attached to a `2007`/`3007` Sticker Tapback.
+@derive(Eq, Show)
+pub struct StickerTapbackMeta {
+    pub sticker_guid: str
+    pub sticker_hash: str
+    pub pack_id: str = ""
+    pub scale_milli: u32 = 1000
+    pub rotation_mdeg: i32 = 0
+}
+
+/// Unified Tapback reaction payload covering Classic 6, Custom Emoji (`2006`), and Sticker (`2007`).
+@derive(Eq, Show)
+pub enum TapbackKind {
+    Classic(enclave_blood.ClassicTapback)
+    CustomEmoji(str)
+    Sticker(StickerTapbackMeta)
+}
+
+/// Decoded macOS 27.2 Tapback envelope (`amt` 2000..=2007 add / 3000..=3007 remove).
+@derive(Eq, Show)
+pub struct TapbackEnvelope {
+    pub amt: u32
+    pub target_guid: str
+    pub part_index: u64 = 0
+    pub summary_text: str = ""
+    pub kind: TapbackKind
+    pub is_remove: bool = false
+}
+
+/// Compute the canonical Apple `amt` integer for a `TapbackKind` and add/remove flag.
+pub fn tapback_amt_code(kind: TapbackKind, is_remove: bool) -> u32 {
+    let base: u32 = match kind {
+        .Classic(.Heart) => TAPBACK_ADD_HEART
+        .Classic(.Like) => TAPBACK_ADD_LIKE
+        .Classic(.Dislike) => TAPBACK_ADD_DISLIKE
+        .Classic(.Laugh) => TAPBACK_ADD_LAUGH
+        .Classic(.Emphasize) => TAPBACK_ADD_EMPHASIZE
+        .Classic(.Question) => TAPBACK_ADD_QUESTION
+        .CustomEmoji(_) => TAPBACK_ADD_CUSTOM_EMOJI
+        .Sticker(_) => TAPBACK_ADD_STICKER
+    }
+    if is_remove { base + TAPBACK_REMOVE_OFFSET } else { base }
+}
+
+/// Decode a raw `amt` integer into `(is_remove, base_code)`, rejecting out-of-range codes.
+pub fn decode_tapback_amt(amt: u32) -> (bool, u32) fails { WireError } {
+    if amt >= TAPBACK_ADD_HEART && amt <= TAPBACK_ADD_STICKER {
+        (false, amt)
+    } else if amt >= TAPBACK_ADD_HEART + TAPBACK_REMOVE_OFFSET
+        && amt <= TAPBACK_ADD_STICKER + TAPBACK_REMOVE_OFFSET
+    {
+        (true, amt - TAPBACK_REMOVE_OFFSET)
+    } else {
+        fail .InvalidTapbackCode
+    }
+}
+
+/// Convert a wire `TapbackKind` to the UI `enclave_blood.Reaction` when representable.
+pub fn TapbackKind.to_ui_reaction(kind: TapbackKind) -> Option<enclave_blood.Reaction> {
+    match kind {
+        .Classic(c) => .Some(.Classic(c))
+        .CustomEmoji(e) => .Some(.Emoji(e.clone()))
+        .Sticker(meta) => .Some(.Sticker(meta.sticker_guid.clone()))
+    }
+}
+
+/// Send Later (`DelayedSending`) wire operation.
+@derive(Eq, Show)
+pub enum SendLaterWire {
+    Schedule {
+        schedule_id: str
+        send_at_unix_s: u64
+        body: AttributedBody
+        subject: Option<str> = .None
+        server_held: bool = true
+    }
+    Edit {
+        schedule_id: str
+        target_guid: str
+        new_send_at_unix_s: u64
+        new_body: AttributedBody
+    }
+    Cancel {
+        schedule_id: str
+        target_guid: str
+    }
+}
+
+/// Single choice option in a Poll creation or add-choice wire message.
+@derive(Eq, Show)
+pub struct PollWireOption {
+    pub id: str
+    pub label: str
+}
+
+/// Individual voter action for pure poll tally aggregation.
+@derive(Eq, Show)
+pub struct PollVoteRecord {
+    pub poll_id: str
+    pub option_id: str
+    pub voter_uri: str
+    pub add: bool
+    pub timestamp_ns: u64
+}
+
+/// macOS 26/27 interactive Poll wire payload (`com.apple.messages.PollsExtension`).
+@derive(Eq, Show)
+pub enum PollWirePayload {
+    Create {
+        poll_id: str
+        question: str
+        options: Vec<PollWireOption>
+        allow_multiple: bool = false
+        allow_add_choice: bool = true
+    }
+    AddChoice {
+        poll_id: str
+        option: PollWireOption
+    }
+    Vote(PollVoteRecord)
+}
+
+/// Deterministically aggregate chronological poll votes into a UI `PollCard`.
+pub fn aggregate_poll_votes(
+    poll_id: str,
+    question: str,
+    options: [PollWireOption],
+    allow_multiple: bool,
+    votes: [PollVoteRecord],
+    local_uri: str,
+) -> enclave_blood.PollCard {
+    // Track active `(voter_uri, option_id)` pairs cleanly.
+    let active_voters: Vec<str> = []
+    let active_options: Vec<str> = []
+
+    for v in votes {
+        if v.poll_id != poll_id {
+            continue
+        }
+        if !allow_multiple && v.add {
+            // Single-choice poll: clear any prior vote from this voter first.
+            let kept_v: Vec<str> = []
+            let kept_o: Vec<str> = []
+            for i in 0..active_voters.len() {
+                if active_voters[i] != v.voter_uri {
+                    kept_v.push(active_voters[i].clone())
+                    kept_o.push(active_options[i].clone())
+                }
+            }
+            active_voters = kept_v
+            active_options = kept_o
+        }
+
+        // Find existing `(voter, option)` entry.
+        let found_idx: Option<u64> = .None
+        for i in 0..active_voters.len() {
+            if active_voters[i] == v.voter_uri && active_options[i] == v.option_id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+
+        if v.add {
+            if found_idx is .None {
+                active_voters.push(v.voter_uri.clone())
+                active_options.push(v.option_id.clone())
+            }
+        } else if found_idx is .Some(idx) {
+            let kept_v: Vec<str> = []
+            let kept_o: Vec<str> = []
+            for i in 0..active_voters.len() {
+                if i != idx {
+                    kept_v.push(active_voters[i].clone())
+                    kept_o.push(active_options[i].clone())
+                }
+            }
+            active_voters = kept_v
+            active_options = kept_o
+        }
+    }
+
+    let out_opts: Vec<enclave_blood.PollOption> = []
+    for opt in options {
+        let count: u64 = 0
+        let mine = false
+        for i in 0..active_options.len() {
+            if active_options[i] == opt.id {
+                count += 1
+                if active_voters[i] == local_uri {
+                    mine = true
+                }
+            }
+        }
+        out_opts.push(enclave_blood.PollOption {
+            id: opt.id.clone()
+            label: opt.label.clone()
+            voter_count: count
+            voted_by_me: mine
+        })
+    }
+
+    enclave_blood.PollCard {
+        poll_id: poll_id.clone()
+        question: question.clone()
+        options: out_opts
+    }
+}
+
+/// Transcript background wire command (`Set`, `Clear`, `Request`).
+@derive(Copy, Eq, Show)
+pub enum BackgroundAction {
+    Set
+    Clear
+    Request
+}
+
+/// Per-conversation Transcript Background wire payload (macOS 26/27).
+@derive(Eq, Show)
+pub struct BackgroundWire {
+    pub action: BackgroundAction
+    pub preset: enclave_blood.ConversationBackground = enclave_blood.ConversationBackground.None
+    pub asset_guid: Option<str> = .None
+    pub tint_hex: Option<str> = .None
+    pub version: u64 = 1
+    pub sensitive_flagged: bool = false
+}
+
+/// Audio message wire metadata including waveform peaks, transcript, expiry, and Keep (`c=104`).
+@derive(Eq, Show)
+pub struct AudioWireMeta {
+    pub duration_ms: u64
+    pub mime_type: str = "audio/x-caf"
+    pub codec: str = "opus"
+    pub peaks: Vec<u8> = []
+    pub transcript: Option<str> = .None
+    pub expire_after_play_s: u64 = 120
+    pub kept: bool = false
+}
+
+/// Project wire audio metadata into the UI `enclave_blood.AudioMessageMeta`.
+pub fn AudioWireMeta.to_ui_meta(meta: AudioWireMeta) -> enclave_blood.AudioMessageMeta {
+    enclave_blood.AudioMessageMeta {
+        duration_ms: meta.duration_ms
+        speed: .X1
+        kept: meta.kept
+        transcript: meta.transcript.clone()
+        transcript_expanded: false
+        waveform_peaks: meta.peaks.clone()
+    }
+}
+
+/// Rich link preview payload (`LPLinkMetadata` / `URLBalloonProvider`).
+@derive(Eq, Show)
+pub struct RichLinkWire {
+    pub url: str
+    pub domain: str
+    pub title: str
+    pub summary: Option<str> = .None
+    pub site_name: Option<str> = .None
+    pub hero_image_guid: Option<str> = .None
+    pub has_hero_image: bool = false
+}
+
+/// Project wire rich link preview into the UI `enclave_blood.LinkPreviewCard`.
+pub fn RichLinkWire.to_ui_card(link: RichLinkWire) -> enclave_blood.LinkPreviewCard {
+    enclave_blood.LinkPreviewCard {
+        url: link.url.clone()
+        domain: link.domain.clone()
+        title: link.title.clone()
+        has_hero_image: link.has_hero_image
+    }
+}
+
+/// MMCS transfer lifecycle state tracked per attachment.
+@derive(Copy, Eq, Show)
+pub enum MmcsState {
+    Pending
+    Uploading
+    Uploaded
+    Downloading
+    Available
+    RefreshRequired
+    Failed
+}
+
+/// Attachment descriptor carried in a message wire payload (supports Live Photo pairing).
+@derive(Eq, Show)
+pub struct WireAttachment {
+    pub guid: str
+    pub part_index: u64 = 0
+    pub filename: str
+    pub mime_type: str
+    pub uti: str = ""
+    pub kind: enclave_blood.AttachmentKind = enclave_blood.AttachmentKind.Document
+    pub size_bytes: u64
+    pub width_px: u32 = 0
+    pub height_px: u32 = 0
+    pub mmcs_url: str = ""
+    pub mmcs_owner: str = ""
+    pub mmcs_sig_hex: str = ""
+    pub mmcs_state: MmcsState = MmcsState.Pending
+    pub live_photo_pair_guid: Option<str> = .None
+    pub asset_identifier: Option<str> = .None
+}
+
+/// Convert a wire attachment descriptor into a UI `AttachmentSummary`.
+pub fn WireAttachment.to_ui_summary(att: WireAttachment) -> enclave_blood.AttachmentSummary {
+    enclave_blood.AttachmentSummary {
+        guid: att.guid.clone()
+        filename: att.filename.clone()
+        kind: att.kind
+        size_bytes: att.size_bytes
+        width_px: att.width_px
+        height_px: att.height_px
+    }
+}
+
+/// Delivery, read, played, and saved receipt wire commands (`c=101..=104`).
+@derive(Copy, Eq, Show)
+pub enum ReceiptKind {
+    Delivered
+    Read
+    Played
+    Saved
+}
+
+/// Return the canonical IDS command code (`101..=104`) for a receipt kind.
+pub fn ReceiptKind.command_code(k: ReceiptKind) -> u32 {
+    match k {
+        .Delivered => CMD_RECEIPT_DELIVERED
+        .Read => CMD_RECEIPT_READ
+        .Played => CMD_RECEIPT_PLAYED
+        .Saved => CMD_RECEIPT_SAVED
+    }
+}
+
+/// Cross-device synchronization & control wire events (`c=105/111/119/124/125/127/131/132/160`).
+@derive(Eq, Show)
+pub enum SyncEvent {
+    PeerMessageSync {
+        guid: str
+        chat_id: str
+        sender: str
+        text: str
+        timestamp_ns: u64
+    }
+    ReadStateSync {
+        chat_id: str
+        up_to_guid: str
+        timestamp_ns: u64
+    }
+    DeleteSync {
+        chat_id: str
+        target_guid: Option<str>
+        recoverable: bool
+        deleted_at_unix_s: u64
+    }
+    MarkUnreadSync {
+        chat_id: str
+        unread: bool
+        timestamp_ns: u64
+    }
+    ChatStateSync {
+        chat_id: str
+        is_muted: Option<bool> = .None
+        is_pinned: Option<bool> = .None
+        pin_order: Option<u64> = .None
+        read_receipts: Option<bool> = .None
+    }
+    NicknameShareSync {
+        sender_uri: str
+        display_name: str
+        record_id: str
+        key_tag: str
+        accepted: bool
+    }
+    SpamReportPrimary {
+        chat_id: str
+        sender_uri: str
+        message_guid: str
+        reason: str
+    }
+    SpamReportSecondary {
+        chat_id: str
+        sender_uri: str
+        message_guid: str
+        report_token: str
+    }
+    StorageFlushAck {
+        batch_id: str
+        highest_token: str
+        committed_count: u64
+    }
+}
+
+/// Return the canonical IDS command code (`105/111/119/124/125/127/131/132/160`) for a `SyncEvent`.
+pub fn SyncEvent.command_code(ev: SyncEvent) -> u32 {
+    match ev {
+        .PeerMessageSync { .. } => CMD_SYNC_PEER_MESSAGE
+        .ReadStateSync { .. } => CMD_SYNC_READ_STATE
+        .DeleteSync { .. } => CMD_SYNC_DELETE
+        .MarkUnreadSync { .. } => CMD_SYNC_MARK_UNREAD
+        .ChatStateSync { .. } => CMD_SYNC_CHAT_STATE
+        .NicknameShareSync { .. } => CMD_SYNC_NICKNAME_SHARE
+        .SpamReportPrimary { .. } => CMD_SPAM_REPORT_PRIMARY
+        .SpamReportSecondary { .. } => CMD_SPAM_REPORT_SECONDARY
+        .StorageFlushAck { .. } => CMD_STORAGE_FLUSH_ACK
+    }
+}
+
+/// Unified macOS 27.2 clean-room wire payload parsed by `enclave_wire` and quarantined by `enclave_blastdoor`.
+@derive(Eq, Show)
+pub enum WirePayload {
+    TextMessage {
+        body: AttributedBody
+        subject: Option<str> = .None
+        reply_to_guid: Option<str> = .None
+        reply_to_part: u64 = 0
+        effect: Option<enclave_blood.MessageEffect> = .None
+        rich_link: Option<RichLinkWire> = .None
+        audio: Option<AudioWireMeta> = .None
+        attachments: Vec<WireAttachment> = []
+        poster_ref: Option<str> = .None
+        plugin_bundle_id: Option<str> = .None
+    }
+    Tapback(TapbackEnvelope)
+    Edit {
+        target_guid: str
+        part_index: u64
+        new_body: AttributedBody
+        edited_at_ns: u64
+    }
+    Unsend {
+        target_guid: str
+        part_index: u64
+        retracted_at_ns: u64
+    }
+    SendLater(SendLaterWire)
+    Poll(PollWirePayload)
+    TranscriptBackground(BackgroundWire)
+    Receipt {
+        kind: ReceiptKind
+        target_guid: str
+        sender_uri: str
+        timestamp_ns: u64
+    }
+    Sync(SyncEvent)
+}
+
+/// Serialize a `WirePayload` into canonical RFC 8259 JSON bounded by `MAX_WIRE_PAYLOAD_BYTES`.
+pub fn encode_wire_payload(payload: WirePayload) -> str fails { WireError } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("{\"v\":")
+    buf.push_u64(WIRE_VERSION)
+
+    match payload {
+        .TextMessage {
+            body
+            subject
+            reply_to_guid
+            reply_to_part
+            effect
+            rich_link
+            audio
+            attachments
+            poster_ref
+            plugin_bundle_id
+        } => {
+            body.validate()?
+            if attachments.len() > MAX_WIRE_ATTACHMENTS {
+                fail .TooManyAttachments
+            }
+            push_str_kv(mut buf, "kind", "text")
+            buf.push_str(",\"body\":")
+            encode_attributed_body(mut buf, body)
+            if subject is .Some(s) { push_str_kv(mut buf, "subject", s) }
+            if reply_to_guid is .Some(rg) {
+                push_str_kv(mut buf, "reply_to_guid", rg)
+                push_u64_kv(mut buf, "reply_to_part", reply_to_part)
+            }
+            if effect is .Some(eff) {
+                push_str_kv(mut buf, "effect", effect_tag(eff))
+            }
+            if rich_link is .Some(rl) {
+                buf.push_str(",\"rich_link\":")
+                encode_rich_link(mut buf, rl)
+            }
+            if audio is .Some(aud) {
+                if aud.peaks.len() > MAX_AUDIO_PEAKS { fail .TooManyPeaks }
+                buf.push_str(",\"audio\":")
+                encode_audio_meta(mut buf, aud)
+            }
+            if !attachments.is_empty() {
+                buf.push_str(",\"attachments\":[")
+                for i in 0..attachments.len() {
+                    if i > 0 { buf.push_byte(',') }
+                    encode_attachment(mut buf, attachments[i])
+                }
+                buf.push_byte(']')
+            }
+            if poster_ref is .Some(pr) { push_str_kv(mut buf, "poster_ref", pr) }
+            if plugin_bundle_id is .Some(pb) { push_str_kv(mut buf, "plugin_bundle_id", pb) }
+        }
+        .Tapback(tb) => {
+            let expected_amt = tapback_amt_code(tb.kind, tb.is_remove)
+            push_str_kv(mut buf, "kind", "tapback")
+            push_u64_kv(mut buf, "amt", expected_amt.to_u64())
+            push_str_kv(mut buf, "target_guid", tb.target_guid)
+            push_u64_kv(mut buf, "part_index", tb.part_index)
+            push_str_kv(mut buf, "summary_text", tb.summary_text)
+            push_bool_kv(mut buf, "is_remove", tb.is_remove)
+            match tb.kind {
+                .Classic(c) => push_str_kv(mut buf, "classic", classic_tapback_tag(c))
+                .CustomEmoji(em) => push_str_kv(mut buf, "emoji", em)
+                .Sticker(st) => {
+                    push_str_kv(mut buf, "sticker_guid", st.sticker_guid)
+                    push_str_kv(mut buf, "sticker_hash", st.sticker_hash)
+                    push_str_kv(mut buf, "pack_id", st.pack_id)
+                    push_u64_kv(mut buf, "scale_milli", st.scale_milli.to_u64())
+                    push_i64_kv(mut buf, "rotation_mdeg", st.rotation_mdeg.to_i64())
+                }
+            }
+        }
+        .Edit { target_guid, part_index, new_body, edited_at_ns } => {
+            new_body.validate()?
+            push_str_kv(mut buf, "kind", "edit")
+            push_str_kv(mut buf, "target_guid", target_guid)
+            push_u64_kv(mut buf, "part_index", part_index)
+            buf.push_str(",\"new_body\":")
+            encode_attributed_body(mut buf, new_body)
+            push_u64_kv(mut buf, "edited_at_ns", edited_at_ns)
+        }
+        .Unsend { target_guid, part_index, retracted_at_ns } => {
+            push_str_kv(mut buf, "kind", "unsend")
+            push_str_kv(mut buf, "target_guid", target_guid)
+            push_u64_kv(mut buf, "part_index", part_index)
+            push_u64_kv(mut buf, "retracted_at_ns", retracted_at_ns)
+        }
+        .SendLater(sl) => {
+            push_str_kv(mut buf, "kind", "send_later")
+            match sl {
+                .Schedule { schedule_id, send_at_unix_s, body, subject, server_held } => {
+                    body.validate()?
+                    push_str_kv(mut buf, "op", "schedule")
+                    push_str_kv(mut buf, "schedule_id", schedule_id)
+                    push_u64_kv(mut buf, "send_at_unix_s", send_at_unix_s)
+                    buf.push_str(",\"body\":")
+                    encode_attributed_body(mut buf, body)
+                    if subject is .Some(s) { push_str_kv(mut buf, "subject", s) }
+                    push_bool_kv(mut buf, "server_held", server_held)
+                }
+                .Edit { schedule_id, target_guid, new_send_at_unix_s, new_body } => {
+                    new_body.validate()?
+                    push_str_kv(mut buf, "op", "edit")
+                    push_str_kv(mut buf, "schedule_id", schedule_id)
+                    push_str_kv(mut buf, "target_guid", target_guid)
+                    push_u64_kv(mut buf, "new_send_at_unix_s", new_send_at_unix_s)
+                    buf.push_str(",\"new_body\":")
+                    encode_attributed_body(mut buf, new_body)
+                }
+                .Cancel { schedule_id, target_guid } => {
+                    push_str_kv(mut buf, "op", "cancel")
+                    push_str_kv(mut buf, "schedule_id", schedule_id)
+                    push_str_kv(mut buf, "target_guid", target_guid)
+                }
+            }
+        }
+        .Poll(p) => {
+            push_str_kv(mut buf, "kind", "poll")
+            match p {
+                .Create { poll_id, question, options, allow_multiple, allow_add_choice } => {
+                    if options.len() > MAX_POLL_OPTIONS { fail .TooManyPollOptions }
+                    push_str_kv(mut buf, "op", "create")
+                    push_str_kv(mut buf, "poll_id", poll_id)
+                    push_str_kv(mut buf, "question", question)
+                    push_bool_kv(mut buf, "allow_multiple", allow_multiple)
+                    push_bool_kv(mut buf, "allow_add_choice", allow_add_choice)
+                    buf.push_str(",\"options\":[")
+                    for i in 0..options.len() {
+                        if i > 0 { buf.push_byte(',') }
+                        buf.push_str("{\"id\":")
+                        push_json_str(mut buf, options[i].id)
+                        push_str_kv(mut buf, "label", options[i].label)
+                        buf.push_byte('}')
+                    }
+                    buf.push_byte(']')
+                }
+                .AddChoice { poll_id, option } => {
+                    push_str_kv(mut buf, "op", "add_choice")
+                    push_str_kv(mut buf, "poll_id", poll_id)
+                    push_str_kv(mut buf, "option_id", option.id)
+                    push_str_kv(mut buf, "label", option.label)
+                }
+                .Vote(v) => {
+                    push_str_kv(mut buf, "op", "vote")
+                    push_str_kv(mut buf, "poll_id", v.poll_id)
+                    push_str_kv(mut buf, "option_id", v.option_id)
+                    push_str_kv(mut buf, "voter_uri", v.voter_uri)
+                    push_bool_kv(mut buf, "add", v.add)
+                    push_u64_kv(mut buf, "timestamp_ns", v.timestamp_ns)
+                }
+            }
+        }
+        .TranscriptBackground(bg) => {
+            push_str_kv(mut buf, "kind", "background")
+            push_str_kv(mut buf, "action", background_action_tag(bg.action))
+            push_str_kv(mut buf, "preset", background_preset_tag(bg.preset))
+            if bg.asset_guid is .Some(ag) { push_str_kv(mut buf, "asset_guid", ag) }
+            if bg.tint_hex is .Some(th) { push_str_kv(mut buf, "tint_hex", th) }
+            push_u64_kv(mut buf, "version", bg.version)
+            push_bool_kv(mut buf, "sensitive_flagged", bg.sensitive_flagged)
+        }
+        .Receipt { kind, target_guid, sender_uri, timestamp_ns } => {
+            push_str_kv(mut buf, "kind", "receipt")
+            push_u64_kv(mut buf, "c", kind.command_code().to_u64())
+            push_str_kv(mut buf, "target_guid", target_guid)
+            push_str_kv(mut buf, "sender_uri", sender_uri)
+            push_u64_kv(mut buf, "timestamp_ns", timestamp_ns)
+        }
+        .Sync(ev) => {
+            push_str_kv(mut buf, "kind", "sync")
+            push_u64_kv(mut buf, "c", ev.command_code().to_u64())
+            match ev {
+                .PeerMessageSync { guid, chat_id, sender, text, timestamp_ns } => {
+                    push_str_kv(mut buf, "guid", guid)
+                    push_str_kv(mut buf, "chat_id", chat_id)
+                    push_str_kv(mut buf, "sender", sender)
+                    push_str_kv(mut buf, "text", text)
+                    push_u64_kv(mut buf, "timestamp_ns", timestamp_ns)
+                }
+                .ReadStateSync { chat_id, up_to_guid, timestamp_ns } => {
+                    push_str_kv(mut buf, "chat_id", chat_id)
+                    push_str_kv(mut buf, "up_to_guid", up_to_guid)
+                    push_u64_kv(mut buf, "timestamp_ns", timestamp_ns)
+                }
+                .DeleteSync { chat_id, target_guid, recoverable, deleted_at_unix_s } => {
+                    push_str_kv(mut buf, "chat_id", chat_id)
+                    if target_guid is .Some(tg) { push_str_kv(mut buf, "target_guid", tg) }
+                    push_bool_kv(mut buf, "recoverable", recoverable)
+                    push_u64_kv(mut buf, "deleted_at_unix_s", deleted_at_unix_s)
+                }
+                .MarkUnreadSync { chat_id, unread, timestamp_ns } => {
+                    push_str_kv(mut buf, "chat_id", chat_id)
+                    push_bool_kv(mut buf, "unread", unread)
+                    push_u64_kv(mut buf, "timestamp_ns", timestamp_ns)
+                }
+                .ChatStateSync { chat_id, is_muted, is_pinned, pin_order, read_receipts } => {
+                    push_str_kv(mut buf, "chat_id", chat_id)
+                    if is_muted is .Some(m) { push_bool_kv(mut buf, "is_muted", m) }
+                    if is_pinned is .Some(p) { push_bool_kv(mut buf, "is_pinned", p) }
+                    if pin_order is .Some(po) { push_u64_kv(mut buf, "pin_order", po) }
+                    if read_receipts is .Some(rr) { push_bool_kv(mut buf, "read_receipts", rr) }
+                }
+                .NicknameShareSync { sender_uri, display_name, record_id, key_tag, accepted } => {
+                    push_str_kv(mut buf, "sender_uri", sender_uri)
+                    push_str_kv(mut buf, "display_name", display_name)
+                    push_str_kv(mut buf, "record_id", record_id)
+                    push_str_kv(mut buf, "key_tag", key_tag)
+                    push_bool_kv(mut buf, "accepted", accepted)
+                }
+                .SpamReportPrimary { chat_id, sender_uri, message_guid, reason } => {
+                    push_str_kv(mut buf, "chat_id", chat_id)
+                    push_str_kv(mut buf, "sender_uri", sender_uri)
+                    push_str_kv(mut buf, "message_guid", message_guid)
+                    push_str_kv(mut buf, "reason", reason)
+                }
+                .SpamReportSecondary { chat_id, sender_uri, message_guid, report_token } => {
+                    push_str_kv(mut buf, "chat_id", chat_id)
+                    push_str_kv(mut buf, "sender_uri", sender_uri)
+                    push_str_kv(mut buf, "message_guid", message_guid)
+                    push_str_kv(mut buf, "report_token", report_token)
+                }
+                .StorageFlushAck { batch_id, highest_token, committed_count } => {
+                    push_str_kv(mut buf, "batch_id", batch_id)
+                    push_str_kv(mut buf, "highest_token", highest_token)
+                    push_u64_kv(mut buf, "committed_count", committed_count)
+                }
+            }
+        }
+    }
+
+    buf.push_byte('}')
+    if buf.len() > MAX_WIRE_PAYLOAD_BYTES {
+        fail .PayloadTooLarge
+    }
+    buf.to_str() catch { _ => fail .InvalidJson }
+}
+
+/// Strictly decode a canonical RFC 8259 JSON `WirePayload` using `std.json.Cursor`.
+pub fn decode_wire_payload(raw: str) -> WirePayload fails { WireError } {
+    if raw.len() > MAX_WIRE_PAYLOAD_BYTES {
+        fail .PayloadTooLarge
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .EmptyPayload
+    }
+
+    let cur = std.json.Cursor.new(trimmed)
+    let root_kind = cur.kind() catch { _ => fail .InvalidJson }
+    if !(root_kind is std.json.Kind.Object) {
+        fail .InvalidJson
+    }
+    let root_raw = cur.raw() catch { _ => fail .InvalidJson }
+    if root_raw.len() != trimmed.len() {
+        fail .InvalidJson
+    }
+    let ver = req_u64(cur, "v")?
+    if ver != WIRE_VERSION {
+        fail .UnsupportedVersion
+    }
+    let kind = req_str(cur, "kind")?
+
+    match kind {
+        "text" => decode_text_payload(cur)?
+        "tapback" => .Tapback(decode_tapback_payload(cur)?)
+        "edit" => {
+            let body_cur = req_field(cur, "new_body")?
+            let new_body = decode_attributed_body(body_cur)?
+            .Edit {
+                target_guid: req_str(cur, "target_guid")?
+                part_index: opt_u64(cur, "part_index")? ?? 0
+                new_body
+                edited_at_ns: req_u64(cur, "edited_at_ns")?
+            }
+        }
+        "unsend" => .Unsend {
+            target_guid: req_str(cur, "target_guid")?
+            part_index: opt_u64(cur, "part_index")? ?? 0
+            retracted_at_ns: req_u64(cur, "retracted_at_ns")?
+        }
+        "send_later" => .SendLater(decode_send_later_payload(cur)?)
+        "poll" => .Poll(decode_poll_payload(cur)?)
+        "background" => .TranscriptBackground(decode_background_payload(cur)?)
+        "receipt" => {
+            let c = req_u64(cur, "c")?
+            let rkind: ReceiptKind = match c {
+                101 => .Delivered
+                102 => .Read
+                103 => .Played
+                104 => .Saved
+                _ => fail .InvalidCommandCode
+            }
+            .Receipt {
+                kind: rkind
+                target_guid: req_str(cur, "target_guid")?
+                sender_uri: req_str(cur, "sender_uri")?
+                timestamp_ns: req_u64(cur, "timestamp_ns")?
+            }
+        }
+        "sync" => .Sync(decode_sync_payload(cur)?)
+        _ => fail .UnknownKind
+    }
+}
+
+priv fn decode_text_payload(cur: std.json.Cursor) -> WirePayload fails { WireError } {
+    let body_cur = req_field(cur, "body")?
+    let body = decode_attributed_body(body_cur)?
+    let subject = opt_str(cur, "subject")?
+    let reply_to_guid = opt_str(cur, "reply_to_guid")?
+    let reply_to_part = opt_u64(cur, "reply_to_part")? ?? 0
+    let effect: Option<enclave_blood.MessageEffect> = if opt_str(cur, "effect")? is .Some(tag) {
+        .Some(parse_effect_tag(tag)?)
+    } else {
+        .None
+    }
+    let rich_link: Option<RichLinkWire> = if opt_field(cur, "rich_link")? is .Some(rc) {
+        .Some(decode_rich_link(rc)?)
+    } else {
+        .None
+    }
+    let audio: Option<AudioWireMeta> = if opt_field(cur, "audio")? is .Some(ac) {
+        .Some(decode_audio_meta(ac)?)
+    } else {
+        .None
+    }
+    let attachments: Vec<WireAttachment> = []
+    if opt_field(cur, "attachments")? is .Some(att_arr) {
+        let iter = att_arr
+        while (iter.next_elem() catch { _ => fail .InvalidJson }) is .Some(elem) {
+            if attachments.len() >= MAX_WIRE_ATTACHMENTS {
+                fail .TooManyAttachments
+            }
+            attachments.push(decode_attachment(elem)?)
+        }
+    }
+    let poster_ref = opt_str(cur, "poster_ref")?
+    let plugin_bundle_id = opt_str(cur, "plugin_bundle_id")?
+
+    .TextMessage {
+        body
+        subject
+        reply_to_guid
+        reply_to_part
+        effect
+        rich_link
+        audio
+        attachments
+        poster_ref
+        plugin_bundle_id
+    }
+}
+
+priv fn decode_tapback_payload(cur: std.json.Cursor) -> TapbackEnvelope fails { WireError } {
+    let amt_u64 = req_u64(cur, "amt")?
+    if amt_u64 > 65535 { fail .InvalidTapbackCode }
+    let amt = amt_u64.to_u32()
+    let (is_remove, base) = decode_tapback_amt(amt)?
+    let target_guid = req_str(cur, "target_guid")?
+    let part_index = opt_u64(cur, "part_index")? ?? 0
+    let summary_text = opt_str(cur, "summary_text")? ?? ""
+
+    let kind: TapbackKind = match base {
+        2000 => .Classic(.Heart)
+        2001 => .Classic(.Like)
+        2002 => .Classic(.Dislike)
+        2003 => .Classic(.Laugh)
+        2004 => .Classic(.Emphasize)
+        2005 => .Classic(.Question)
+        2006 => .CustomEmoji(req_str(cur, "emoji")?)
+        2007 => {
+            let scale = opt_u64(cur, "scale_milli")? ?? 1000
+            let rot = opt_i64(cur, "rotation_mdeg")? ?? 0
+            .Sticker(StickerTapbackMeta {
+                sticker_guid: req_str(cur, "sticker_guid")?
+                sticker_hash: req_str(cur, "sticker_hash")?
+                pack_id: opt_str(cur, "pack_id")? ?? ""
+                scale_milli: scale.to_u32()
+                rotation_mdeg: rot.to_i32()
+            })
+        }
+        _ => fail .InvalidTapbackCode
+    }
+
+    TapbackEnvelope {
+        amt
+        target_guid
+        part_index
+        summary_text
+        kind
+        is_remove
+    }
+}
+
+priv fn decode_send_later_payload(cur: std.json.Cursor) -> SendLaterWire fails { WireError } {
+    let op = req_str(cur, "op")?
+    match op {
+        "schedule" => {
+            let body_cur = req_field(cur, "body")?
+            .Schedule {
+                schedule_id: req_str(cur, "schedule_id")?
+                send_at_unix_s: req_u64(cur, "send_at_unix_s")?
+                body: decode_attributed_body(body_cur)?
+                subject: opt_str(cur, "subject")?
+                server_held: opt_bool(cur, "server_held")? ?? true
+            }
+        }
+        "edit" => {
+            let body_cur = req_field(cur, "new_body")?
+            .Edit {
+                schedule_id: req_str(cur, "schedule_id")?
+                target_guid: req_str(cur, "target_guid")?
+                new_send_at_unix_s: req_u64(cur, "new_send_at_unix_s")?
+                new_body: decode_attributed_body(body_cur)?
+            }
+        }
+        "cancel" => .Cancel {
+            schedule_id: req_str(cur, "schedule_id")?
+            target_guid: req_str(cur, "target_guid")?
+        }
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn decode_poll_payload(cur: std.json.Cursor) -> PollWirePayload fails { WireError } {
+    let op = req_str(cur, "op")?
+    match op {
+        "create" => {
+            let opts_cur = req_field(cur, "options")?
+            let iter = opts_cur
+            let options: Vec<PollWireOption> = []
+            while (iter.next_elem() catch { _ => fail .InvalidJson }) is .Some(elem) {
+                if options.len() >= MAX_POLL_OPTIONS {
+                    fail .TooManyPollOptions
+                }
+                options.push(PollWireOption {
+                    id: req_str(elem, "id")?
+                    label: req_str(elem, "label")?
+                })
+            }
+            .Create {
+                poll_id: req_str(cur, "poll_id")?
+                question: req_str(cur, "question")?
+                options
+                allow_multiple: opt_bool(cur, "allow_multiple")? ?? false
+                allow_add_choice: opt_bool(cur, "allow_add_choice")? ?? true
+            }
+        }
+        "add_choice" => .AddChoice {
+            poll_id: req_str(cur, "poll_id")?
+            option: PollWireOption {
+                id: req_str(cur, "option_id")?
+                label: req_str(cur, "label")?
+            }
+        }
+        "vote" => .Vote(PollVoteRecord {
+            poll_id: req_str(cur, "poll_id")?
+            option_id: req_str(cur, "option_id")?
+            voter_uri: req_str(cur, "voter_uri")?
+            add: req_bool(cur, "add")?
+            timestamp_ns: req_u64(cur, "timestamp_ns")?
+        })
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn decode_background_payload(cur: std.json.Cursor) -> BackgroundWire fails { WireError } {
+    let action = parse_background_action(req_str(cur, "action")?)?
+    let preset = parse_background_preset(opt_str(cur, "preset")? ?? "none")?
+    BackgroundWire {
+        action
+        preset
+        asset_guid: opt_str(cur, "asset_guid")?
+        tint_hex: opt_str(cur, "tint_hex")?
+        version: opt_u64(cur, "version")? ?? 1
+        sensitive_flagged: opt_bool(cur, "sensitive_flagged")? ?? false
+    }
+}
+
+priv fn decode_sync_payload(cur: std.json.Cursor) -> SyncEvent fails { WireError } {
+    let code = req_u64(cur, "c")?
+    match code {
+        105 => .PeerMessageSync {
+            guid: req_str(cur, "guid")?
+            chat_id: req_str(cur, "chat_id")?
+            sender: req_str(cur, "sender")?
+            text: req_str(cur, "text")?
+            timestamp_ns: req_u64(cur, "timestamp_ns")?
+        }
+        111 => .ReadStateSync {
+            chat_id: req_str(cur, "chat_id")?
+            up_to_guid: req_str(cur, "up_to_guid")?
+            timestamp_ns: req_u64(cur, "timestamp_ns")?
+        }
+        119 => .DeleteSync {
+            chat_id: req_str(cur, "chat_id")?
+            target_guid: opt_str(cur, "target_guid")?
+            recoverable: opt_bool(cur, "recoverable")? ?? true
+            deleted_at_unix_s: req_u64(cur, "deleted_at_unix_s")?
+        }
+        124 => .MarkUnreadSync {
+            chat_id: req_str(cur, "chat_id")?
+            unread: req_bool(cur, "unread")?
+            timestamp_ns: req_u64(cur, "timestamp_ns")?
+        }
+        125 => .ChatStateSync {
+            chat_id: req_str(cur, "chat_id")?
+            is_muted: opt_bool(cur, "is_muted")?
+            is_pinned: opt_bool(cur, "is_pinned")?
+            pin_order: opt_u64(cur, "pin_order")?
+            read_receipts: opt_bool(cur, "read_receipts")?
+        }
+        127 => .NicknameShareSync {
+            sender_uri: req_str(cur, "sender_uri")?
+            display_name: req_str(cur, "display_name")?
+            record_id: req_str(cur, "record_id")?
+            key_tag: req_str(cur, "key_tag")?
+            accepted: opt_bool(cur, "accepted")? ?? false
+        }
+        131 => .SpamReportPrimary {
+            chat_id: req_str(cur, "chat_id")?
+            sender_uri: req_str(cur, "sender_uri")?
+            message_guid: req_str(cur, "message_guid")?
+            reason: opt_str(cur, "reason")? ?? "junk"
+        }
+        132 => .SpamReportSecondary {
+            chat_id: req_str(cur, "chat_id")?
+            sender_uri: req_str(cur, "sender_uri")?
+            message_guid: req_str(cur, "message_guid")?
+            report_token: req_str(cur, "report_token")?
+        }
+        160 => .StorageFlushAck {
+            batch_id: req_str(cur, "batch_id")?
+            highest_token: req_str(cur, "highest_token")?
+            committed_count: req_u64(cur, "committed_count")?
+        }
+        _ => fail .InvalidCommandCode
+    }
+}
+
+priv fn encode_attributed_body(mut buf: std.bytes.Bytes, body: AttributedBody) {
+    buf.push_str("{\"text\":")
+    push_json_str(mut buf, body.text)
+    if !body.spans.is_empty() {
+        buf.push_str(",\"spans\":[")
+        for i in 0..body.spans.len() {
+            if i > 0 { buf.push_byte(',') }
+            let sp = body.spans[i]
+            buf.push_str("{\"s\":")
+            buf.push_u64(sp.start_byte)
+            push_u64_kv(mut buf, "e", sp.end_byte)
+            match sp.kind {
+                .Bold => push_str_kv(mut buf, "k", "bold")
+                .Italic => push_str_kv(mut buf, "k", "italic")
+                .Underline => push_str_kv(mut buf, "k", "underline")
+                .Strikethrough => push_str_kv(mut buf, "k", "strike")
+                .Link { url } => {
+                    push_str_kv(mut buf, "k", "link")
+                    push_str_kv(mut buf, "url", url)
+                }
+                .Mention { handle_uri, display } => {
+                    push_str_kv(mut buf, "k", "mention")
+                    push_str_kv(mut buf, "handle_uri", handle_uri)
+                    push_str_kv(mut buf, "display", display)
+                }
+                .Effect(te) => {
+                    push_str_kv(mut buf, "k", "effect")
+                    push_str_kv(mut buf, "te", text_effect_tag(te))
+                }
+                .AttachmentRef { part_index, guid } => {
+                    push_str_kv(mut buf, "k", "att")
+                    push_u64_kv(mut buf, "part_index", part_index)
+                    push_str_kv(mut buf, "guid", guid)
+                }
+            }
+            buf.push_byte('}')
+        }
+        buf.push_byte(']')
+    }
+    buf.push_byte('}')
+}
+
+priv fn decode_attributed_body(cur: std.json.Cursor) -> AttributedBody fails { WireError } {
+    let text = req_str(cur, "text")?
+    let spans: Vec<AttributedSpan> = []
+    if opt_field(cur, "spans")? is .Some(sp_arr) {
+        let iter = sp_arr
+        while (iter.next_elem() catch { _ => fail .InvalidJson }) is .Some(elem) {
+            if spans.len() >= MAX_ATTRIBUTED_SPANS {
+                fail .TooManySpans
+            }
+            let start_byte = req_u64(elem, "s")?
+            let end_byte = req_u64(elem, "e")?
+            let k = req_str(elem, "k")?
+            let kind: SpanKind = match k {
+                "bold" => .Bold
+                "italic" => .Italic
+                "underline" => .Underline
+                "strike" => .Strikethrough
+                "link" => .Link { url: req_str(elem, "url")? }
+                "mention" => .Mention {
+                    handle_uri: req_str(elem, "handle_uri")?
+                    display: req_str(elem, "display")?
+                }
+                "effect" => .Effect(parse_text_effect_tag(req_str(elem, "te")?)?)
+                "att" => .AttachmentRef {
+                    part_index: req_u64(elem, "part_index")?
+                    guid: req_str(elem, "guid")?
+                }
+                _ => fail .InvalidFieldValue
+            }
+            spans.push(AttributedSpan { start_byte, end_byte, kind })
+        }
+    }
+    let body = AttributedBody { text, spans }
+    body.validate()?
+    body
+}
+
+priv fn encode_rich_link(mut buf: std.bytes.Bytes, link: RichLinkWire) {
+    buf.push_str("{\"url\":")
+    push_json_str(mut buf, link.url)
+    push_str_kv(mut buf, "domain", link.domain)
+    push_str_kv(mut buf, "title", link.title)
+    if link.summary is .Some(s) { push_str_kv(mut buf, "summary", s) }
+    if link.site_name is .Some(sn) { push_str_kv(mut buf, "site_name", sn) }
+    if link.hero_image_guid is .Some(hg) { push_str_kv(mut buf, "hero_image_guid", hg) }
+    push_bool_kv(mut buf, "has_hero_image", link.has_hero_image)
+    buf.push_byte('}')
+}
+
+priv fn decode_rich_link(cur: std.json.Cursor) -> RichLinkWire fails { WireError } {
+    RichLinkWire {
+        url: req_str(cur, "url")?
+        domain: req_str(cur, "domain")?
+        title: req_str(cur, "title")?
+        summary: opt_str(cur, "summary")?
+        site_name: opt_str(cur, "site_name")?
+        hero_image_guid: opt_str(cur, "hero_image_guid")?
+        has_hero_image: opt_bool(cur, "has_hero_image")? ?? false
+    }
+}
+
+priv fn encode_audio_meta(mut buf: std.bytes.Bytes, aud: AudioWireMeta) {
+    buf.push_str("{\"duration_ms\":")
+    buf.push_u64(aud.duration_ms)
+    push_str_kv(mut buf, "mime_type", aud.mime_type)
+    push_str_kv(mut buf, "codec", aud.codec)
+    buf.push_str(",\"peaks\":[")
+    for i in 0..aud.peaks.len() {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_u64(aud.peaks[i].to_u64())
+    }
+    buf.push_byte(']')
+    if aud.transcript is .Some(t) { push_str_kv(mut buf, "transcript", t) }
+    push_u64_kv(mut buf, "expire_after_play_s", aud.expire_after_play_s)
+    push_bool_kv(mut buf, "kept", aud.kept)
+    buf.push_byte('}')
+}
+
+priv fn decode_audio_meta(cur: std.json.Cursor) -> AudioWireMeta fails { WireError } {
+    let peaks: Vec<u8> = []
+    if opt_field(cur, "peaks")? is .Some(p_arr) {
+        let iter = p_arr
+        while (iter.next_elem() catch { _ => fail .InvalidJson }) is .Some(elem) {
+            if peaks.len() >= MAX_AUDIO_PEAKS { fail .TooManyPeaks }
+            let val = elem.as_u64() catch { _ => fail .InvalidFieldValue }
+            let clamped = if val > 100 { 100u8 } else { val.to_u8() }
+            peaks.push(clamped)
+        }
+    }
+    AudioWireMeta {
+        duration_ms: req_u64(cur, "duration_ms")?
+        mime_type: opt_str(cur, "mime_type")? ?? "audio/x-caf"
+        codec: opt_str(cur, "codec")? ?? "opus"
+        peaks
+        transcript: opt_str(cur, "transcript")?
+        expire_after_play_s: opt_u64(cur, "expire_after_play_s")? ?? 120
+        kept: opt_bool(cur, "kept")? ?? false
+    }
+}
+
+priv fn encode_attachment(mut buf: std.bytes.Bytes, att: WireAttachment) {
+    buf.push_str("{\"guid\":")
+    push_json_str(mut buf, att.guid)
+    push_u64_kv(mut buf, "part_index", att.part_index)
+    push_str_kv(mut buf, "filename", att.filename)
+    push_str_kv(mut buf, "mime_type", att.mime_type)
+    push_str_kv(mut buf, "uti", att.uti)
+    push_str_kv(mut buf, "kind", attachment_kind_tag(att.kind))
+    push_u64_kv(mut buf, "size_bytes", att.size_bytes)
+    push_u64_kv(mut buf, "width_px", att.width_px.to_u64())
+    push_u64_kv(mut buf, "height_px", att.height_px.to_u64())
+    push_str_kv(mut buf, "mmcs_url", att.mmcs_url)
+    push_str_kv(mut buf, "mmcs_owner", att.mmcs_owner)
+    push_str_kv(mut buf, "mmcs_sig_hex", att.mmcs_sig_hex)
+    push_str_kv(mut buf, "mmcs_state", mmcs_state_tag(att.mmcs_state))
+    if att.live_photo_pair_guid is .Some(lp) { push_str_kv(mut buf, "live_photo_pair_guid", lp) }
+    if att.asset_identifier is .Some(ai) { push_str_kv(mut buf, "asset_identifier", ai) }
+    buf.push_byte('}')
+}
+
+priv fn decode_attachment(cur: std.json.Cursor) -> WireAttachment fails { WireError } {
+    WireAttachment {
+        guid: req_str(cur, "guid")?
+        part_index: opt_u64(cur, "part_index")? ?? 0
+        filename: req_str(cur, "filename")?
+        mime_type: opt_str(cur, "mime_type")? ?? "application/octet-stream"
+        uti: opt_str(cur, "uti")? ?? ""
+        kind: parse_attachment_kind(opt_str(cur, "kind")? ?? "document")?
+        size_bytes: req_u64(cur, "size_bytes")?
+        width_px: (opt_u64(cur, "width_px")? ?? 0).to_u32()
+        height_px: (opt_u64(cur, "height_px")? ?? 0).to_u32()
+        mmcs_url: opt_str(cur, "mmcs_url")? ?? ""
+        mmcs_owner: opt_str(cur, "mmcs_owner")? ?? ""
+        mmcs_sig_hex: opt_str(cur, "mmcs_sig_hex")? ?? ""
+        mmcs_state: parse_mmcs_state(opt_str(cur, "mmcs_state")? ?? "pending")?
+        live_photo_pair_guid: opt_str(cur, "live_photo_pair_guid")?
+        asset_identifier: opt_str(cur, "asset_identifier")?
+    }
+}
+
+priv fn push_json_str(mut buf: std.bytes.Bytes, val: str) {
+    std.json.push_str_with(mut buf, val, std.json.PutStrOptions {})
+}
+
+priv fn push_str_kv(mut buf: std.bytes.Bytes, key: str, val: str) {
+    buf.push_str(",\"")
+    buf.push_str(key)
+    buf.push_str("\":")
+    push_json_str(mut buf, val)
+}
+
+priv fn push_u64_kv(mut buf: std.bytes.Bytes, key: str, val: u64) {
+    buf.push_str(",\"")
+    buf.push_str(key)
+    buf.push_str("\":")
+    buf.push_u64(val)
+}
+
+priv fn push_i64_kv(mut buf: std.bytes.Bytes, key: str, val: i64) {
+    buf.push_str(",\"")
+    buf.push_str(key)
+    buf.push_str("\":")
+    buf.push_i64(val)
+}
+
+priv fn push_bool_kv(mut buf: std.bytes.Bytes, key: str, val: bool) {
+    buf.push_str(",\"")
+    buf.push_str(key)
+    buf.push_str("\":")
+    buf.push_str(if val { "true" } else { "false" })
+}
+
+priv fn req_field(cur: std.json.Cursor, key: str) -> std.json.Cursor fails { WireError } {
+    cur.field(key) catch { _ => fail .MissingField }
+}
+
+priv fn opt_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { WireError } {
+    cur.opt_field(key) catch { _ => fail .InvalidJson }
+}
+
+priv fn req_str(cur: std.json.Cursor, key: str) -> str fails { WireError } {
+    let f = req_field(cur, key)?
+    f.as_str() catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> fails { WireError } {
+    cur.opt_str(key) catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn req_u64(cur: std.json.Cursor, key: str) -> u64 fails { WireError } {
+    let f = req_field(cur, key)?
+    f.as_u64() catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn opt_u64(cur: std.json.Cursor, key: str) -> Option<u64> fails { WireError } {
+    cur.opt_u64(key) catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn opt_i64(cur: std.json.Cursor, key: str) -> Option<i64> fails { WireError } {
+    cur.opt_i64(key) catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn req_bool(cur: std.json.Cursor, key: str) -> bool fails { WireError } {
+    let f = req_field(cur, key)?
+    f.as_bool() catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn opt_bool(cur: std.json.Cursor, key: str) -> Option<bool> fails { WireError } {
+    cur.opt_bool(key) catch { _ => fail .InvalidFieldValue }
+}
+
+priv fn classic_tapback_tag(c: enclave_blood.ClassicTapback) -> str {
+    match c {
+        .Heart => "heart"
+        .Like => "like"
+        .Dislike => "dislike"
+        .Laugh => "laugh"
+        .Emphasize => "emphasize"
+        .Question => "question"
+    }
+}
+
+priv fn text_effect_tag(te: enclave_blood.TextEffect) -> str {
+    match te {
+        .None => "none"
+        .Big => "big"
+        .Small => "small"
+        .Shake => "shake"
+        .Nod => "nod"
+        .Explode => "explode"
+        .Ripple => "ripple"
+        .Bloom => "bloom"
+        .Jitter => "jitter"
+    }
+}
+
+priv fn parse_text_effect_tag(tag: str) -> enclave_blood.TextEffect fails { WireError } {
+    match tag {
+        "none" => .None
+        "big" => .Big
+        "small" => .Small
+        "shake" => .Shake
+        "nod" => .Nod
+        "explode" => .Explode
+        "ripple" => .Ripple
+        "bloom" => .Bloom
+        "jitter" => .Jitter
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn effect_tag(eff: enclave_blood.MessageEffect) -> str {
+    match eff {
+        .Bubble(.Slam) => "bubble:slam"
+        .Bubble(.Loud) => "bubble:loud"
+        .Bubble(.Gentle) => "bubble:gentle"
+        .Bubble(.InvisibleInk) => "bubble:invisible_ink"
+        .Screen(.Echo) => "screen:echo"
+        .Screen(.Spotlight) => "screen:spotlight"
+        .Screen(.Balloons) => "screen:balloons"
+        .Screen(.Confetti) => "screen:confetti"
+        .Screen(.Love) => "screen:love"
+        .Screen(.Lasers) => "screen:lasers"
+        .Screen(.Fireworks) => "screen:fireworks"
+        .Screen(.ShootingStar) => "screen:shooting_star"
+        .Screen(.Celebration) => "screen:celebration"
+    }
+}
+
+priv fn parse_effect_tag(tag: str) -> enclave_blood.MessageEffect fails { WireError } {
+    match tag {
+        "bubble:slam" => .Bubble(.Slam)
+        "bubble:loud" => .Bubble(.Loud)
+        "bubble:gentle" => .Bubble(.Gentle)
+        "bubble:invisible_ink" => .Bubble(.InvisibleInk)
+        "screen:echo" => .Screen(.Echo)
+        "screen:spotlight" => .Screen(.Spotlight)
+        "screen:balloons" => .Screen(.Balloons)
+        "screen:confetti" => .Screen(.Confetti)
+        "screen:love" => .Screen(.Love)
+        "screen:lasers" => .Screen(.Lasers)
+        "screen:fireworks" => .Screen(.Fireworks)
+        "screen:shooting_star" => .Screen(.ShootingStar)
+        "screen:celebration" => .Screen(.Celebration)
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn background_action_tag(a: BackgroundAction) -> str {
+    match a {
+        .Set => "set"
+        .Clear => "clear"
+        .Request => "request"
+    }
+}
+
+priv fn parse_background_action(tag: str) -> BackgroundAction fails { WireError } {
+    match tag {
+        "set" => .Set
+        "clear" => .Clear
+        "request" => .Request
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn background_preset_tag(p: enclave_blood.ConversationBackground) -> str {
+    match p {
+        .None => "none"
+        .Color => "color"
+        .Photo => "photo"
+        .Sky => "sky"
+        .Water => "water"
+        .Aurora => "aurora"
+        .Glitter => "glitter"
+        .Playground => "playground"
+    }
+}
+
+priv fn parse_background_preset(tag: str) -> enclave_blood.ConversationBackground fails { WireError } {
+    match tag {
+        "none" => .None
+        "color" => .Color
+        "photo" => .Photo
+        "sky" => .Sky
+        "water" => .Water
+        "aurora" => .Aurora
+        "glitter" => .Glitter
+        "playground" => .Playground
+        _ => fail .InvalidFieldValue
+    }
+}
+
+priv fn attachment_kind_tag(k: enclave_blood.AttachmentKind) -> str {
+    match k {
+        .Photo => "photo"
+        .Screenshot => "screenshot"
+        .Video => "video"
+        .Audio => "audio"
+        .Document => "document"
+        .Collaboration => "collaboration"
+        .Location => "location"
+        .WalletPass => "wallet_pass"
+    }
+}
+
+priv fn parse_attachment_kind(tag: str) -> enclave_blood.AttachmentKind fails { WireError } {
+    match tag {
+        "photo" => .Photo
+        "screenshot" => .Screenshot
+        "video" => .Video
+        "audio" => .Audio
+        "document" => .Document
+        "collaboration" => .Collaboration
+        "location" => .Location
+        "wallet_pass" => .WalletPass
+        _ => fail .InvalidFieldValue
+    }
+}
+
+/// Convert `MmcsState` to its canonical stable string tag for wire & SQLite storage.
+pub fn mmcs_state_tag(s: MmcsState) -> str {
+    match s {
+        .Pending => "pending"
+        .Uploading => "uploading"
+        .Uploaded => "uploaded"
+        .Downloading => "downloading"
+        .Available => "available"
+        .RefreshRequired => "refresh_required"
+        .Failed => "failed"
+    }
+}
+
+/// Parse a stable string tag into `MmcsState`.
+pub fn parse_mmcs_state(tag: str) -> MmcsState fails { WireError } {
+    match tag {
+        "pending" => .Pending
+        "uploading" => .Uploading
+        "uploaded" => .Uploaded
+        "downloading" => .Downloading
+        "available" => .Available
+        "refresh_required" => .RefreshRequired
+        "failed" => .Failed
+        _ => fail .InvalidFieldValue
+    }
+}

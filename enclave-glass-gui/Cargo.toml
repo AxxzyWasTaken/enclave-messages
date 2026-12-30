@@ -1,0 +1,24 @@
+[package]
+name = "enclave-glass-gui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Safe Wayland + Vulkan Liquid Glass GUI host for Enclave Stage 3 ENCL v1 display lists"
+
+[dependencies]
+enclave-glass-host = { path = "../enclave-glass-host" }
+rust-glass = { git = "https://github.com/AxxzyWasTaken/rust-glass.git", rev = "e4fe04a57cd4d4d744bc42f44138f8eafe9e9054" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+log = "0.4"
+zeno = "0.3"
+rustix = { version = "1", features = ["fs", "process"] }
+signal-hook = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+opt-level = 3

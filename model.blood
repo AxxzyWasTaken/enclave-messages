@@ -1,0 +1,452 @@
+namespace enclave_blood
+
+/// Messaging transport service for a conversation or individual message.
+@derive(Copy, Eq, Show)
+pub enum ServiceKind {
+    IMessage
+    Sms
+    Rcs
+}
+
+/// Highest verified end-to-end encryption tier for a conversation.
+@derive(Copy, Eq, Show)
+pub enum EncryptionTier {
+    Pq3Tetra
+    NgmEc
+    LegacyPair
+    UnencryptedSms
+    Unknown
+}
+
+/// Contact Key Verification (Key Transparency) status shown in Advanced Message Security.
+@derive(Copy, Eq, Show)
+pub enum KeyVerificationState {
+    Verified
+    NotVerified
+    TurnedOff
+    Issue
+    Unavailable
+}
+
+/// Seven-mode macOS 27 conversation list filter & inbox screening modes.
+@derive(Copy, Eq, Show)
+pub enum SidebarFilter {
+    All
+    KnownSenders
+    UnknownSenders
+    Unread
+    Drafts
+    Spam
+    RecentlyDeleted
+}
+
+/// Seven-tab redesigned macOS 27 Conversation Details categories.
+@derive(Copy, Eq, Show)
+pub enum DetailsTab {
+    Info
+    Backgrounds
+    Photos
+    Links
+    Documents
+    Locations
+    Wallet
+}
+
+/// Sub-filter inside the redesigned Details `Photos` tab.
+@derive(Copy, Eq, Show)
+pub enum PhotosSubFilter {
+    All
+    Photos
+    Screenshots
+    Videos
+}
+
+/// View layout toggle inside the redesigned Details `Links` tab.
+@derive(Copy, Eq, Show)
+pub enum LinksViewMode {
+    Grid
+    List
+}
+
+/// Sub-filter inside the redesigned Details `Documents` tab.
+@derive(Copy, Eq, Show)
+pub enum DocsSubFilter {
+    All
+    Collaborations
+    Files
+}
+
+/// Visual position of a message inside a consecutive same-sender, same-service bubble cluster.
+@derive(Copy, Eq, Show)
+pub enum ClusterPos {
+    Solo
+    First
+    Middle
+    Last
+}
+
+/// Delivery and receipt lifecycle state for an outgoing message.
+@derive(Copy, Eq, Show)
+pub enum DeliveryStatus {
+    Scheduled { send_at_unix_s: u64 }
+    Sending
+    Sent
+    Delivered
+    Read { timestamp_ns: u64 }
+    Played { timestamp_ns: u64 }
+    Saved
+    Failed
+}
+
+/// The six classic Apple Messages Tapback reactions in canonical pill-bar order.
+@derive(Copy, Eq, Show)
+pub enum ClassicTapback {
+    Heart
+    Like
+    Dislike
+    Laugh
+    Emphasize
+    Question
+}
+
+/// Tapback reaction attached to a message (classic 6, custom Unicode emoji, or sticker).
+@derive(Eq, Show)
+pub enum Reaction {
+    Classic(ClassicTapback)
+    Emoji(str)
+    Sticker(str)
+}
+
+/// Single reduced Tapback reaction from one sender.
+@derive(Eq, Show)
+pub struct ActiveReaction {
+    pub sender: str
+    pub is_from_me: bool
+    pub reaction: Reaction
+}
+
+/// Grouped Tapback summary for rendering bubble-corner reaction badges.
+@derive(Eq, Show)
+pub struct GroupedTapback {
+    pub reaction: Reaction
+    pub count: u64
+    pub includes_me: bool
+    pub senders: Vec<str>
+}
+
+/// Bubble-level expressive send effect.
+@derive(Copy, Eq, Show)
+pub enum BubbleEffect {
+    Slam
+    Loud
+    Gentle
+    InvisibleInk
+}
+
+/// Full-screen expressive send effect.
+@derive(Copy, Eq, Show)
+pub enum ScreenEffect {
+    Echo
+    Spotlight
+    Balloons
+    Confetti
+    Love
+    Lasers
+    Fireworks
+    ShootingStar
+    Celebration
+}
+
+/// Combined expressive effect attached to a message.
+@derive(Copy, Eq, Show)
+pub enum MessageEffect {
+    Bubble(BubbleEffect)
+    Screen(ScreenEffect)
+}
+
+/// Per-span animated text effect (macOS 26/27 & iOS 18+ rich text).
+@derive(Copy, Eq, Show)
+pub enum TextEffect {
+    None
+    Big
+    Small
+    Shake
+    Nod
+    Explode
+    Ripple
+    Bloom
+    Jitter
+}
+
+/// Active rich-text formatting bit-flags for composer spans.
+@derive(Copy, Eq, Show)
+pub struct RichTextStyle {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strikethrough: bool = false
+    pub effect: TextEffect = TextEffect.None
+}
+
+/// Audio message playback speed steps matching macOS 27 audio balloon controls.
+@derive(Copy, Eq, Show)
+pub enum AudioPlaybackSpeed {
+    X1
+    X125
+    X15
+    X2
+}
+
+/// Metadata for an inline audio voice note card.
+@derive(Eq, Show)
+pub struct AudioMessageMeta {
+    pub duration_ms: u64
+    pub speed: AudioPlaybackSpeed = AudioPlaybackSpeed.X1
+    pub kept: bool = false
+    pub transcript: Option<str> = .None
+    pub transcript_expanded: bool = false
+    pub waveform_peaks: Vec<u8> = []
+}
+
+/// Visual layout grouping for consecutive image attachments on a message.
+@derive(Copy, Eq, Show)
+pub enum PhotoGroupKind {
+    Single
+    Stack
+    Grid
+}
+
+/// Recorded historical version of an edited message.
+@derive(Eq, Show)
+pub struct EditRevision {
+    pub text: str
+    pub edited_at_ns: u64
+}
+
+/// Dissolve animation state when an outgoing message is unsent.
+@derive(Copy, Eq, Show)
+pub enum UnsendState {
+    Active
+    Dissolving { progress_pct: u8 }
+    Unsent
+}
+
+/// Schedule record for a Send Later outgoing message.
+@derive(Copy, Eq, Show)
+pub struct SendLaterSchedule {
+    pub send_at_unix_s: u64
+    pub editable: bool = true
+}
+
+/// Single option inside a native macOS 27 Poll card.
+@derive(Eq, Show)
+pub struct PollOption {
+    pub id: str
+    pub label: str
+    pub voter_count: u64 = 0
+    pub voted_by_me: bool = false
+}
+
+/// Native macOS 27 interactive Poll card attached to a conversation message.
+@derive(Eq, Show)
+pub struct PollCard {
+    pub poll_id: str
+    pub question: str
+    pub options: Vec<PollOption>
+}
+
+/// Attachment classification used by timeline cards and Details tabs.
+@derive(Copy, Eq, Show)
+pub enum AttachmentKind {
+    Photo
+    Screenshot
+    Video
+    Audio
+    Document
+    Collaboration
+    Location
+    WalletPass
+}
+
+/// Lightweight attachment metadata for layout and gallery filtering.
+@derive(Eq, Show)
+pub struct AttachmentSummary {
+    pub guid: str
+    pub filename: str
+    pub kind: AttachmentKind
+    pub size_bytes: u64
+    pub width_px: u32 = 0
+    pub height_px: u32 = 0
+    /// Bare name of the file inside `<state_dir>/attachments`, empty until it is on disk.
+    pub local_name: str = ""
+}
+
+/// Rich link preview card metadata.
+@derive(Eq, Show)
+pub struct LinkPreviewCard {
+    pub url: str
+    pub domain: str
+    pub title: str
+    pub has_hero_image: bool = false
+}
+
+/// Conversation background preset matching macOS 27 Details -> Backgrounds.
+@derive(Copy, Eq, Show)
+pub enum ConversationBackground {
+    None
+    Color
+    Photo
+    Sky
+    Water
+    Aurora
+    Glitter
+    Playground
+}
+
+/// Peer reachability status returned by the audited Rust `enclave-imsg` IDS subsystem.
+@derive(Copy, Eq, Show)
+pub enum PeerReachability {
+    Unknown
+    ReachablePq3
+    ReachableNgm
+    ReachableRcs
+    SmsOnly
+    Unreachable
+}
+
+/// Normalized timeline message item owned by the Blood UI state layer.
+pub struct MessageItem {
+    pub guid: str
+    pub chat_id: str
+    pub sender: str
+    pub is_from_me: bool
+    pub service: ServiceKind
+    pub text: Option<str>
+    pub subject: Option<str> = .None
+    pub timestamp_ns: u64
+    pub reply_to_guid: Option<str> = .None
+    pub effect: Option<MessageEffect> = .None
+    pub audio: Option<AudioMessageMeta> = .None
+    pub attachments: Vec<AttachmentSummary> = []
+    pub link_preview: Option<LinkPreviewCard> = .None
+    pub poll: Option<PollCard> = .None
+    pub reactions: Vec<ActiveReaction> = []
+    pub edits: Vec<EditRevision> = []
+    pub unsend_state: UnsendState = UnsendState.Active
+    pub delivery: DeliveryStatus = DeliveryStatus.Delivered
+    pub send_later: Option<SendLaterSchedule> = .None
+    pub failed_reason: Option<str> = .None
+}
+
+/// Sidebar and header summary model for a single conversation.
+pub struct ChatSummary {
+    pub id: str
+    pub display_title: str
+    pub participants: Vec<str>
+    pub is_group: bool = false
+    pub service: ServiceKind = ServiceKind.IMessage
+    pub encryption: EncryptionTier = EncryptionTier.Pq3Tetra
+    pub key_verification: KeyVerificationState = KeyVerificationState.NotVerified
+    pub background: ConversationBackground = ConversationBackground.None
+    pub last_message_ns: u64 = 0
+    pub last_preview: str = ""
+    pub unread_count: u64 = 0
+    pub is_known_sender: bool = true
+    pub is_spam: bool = false
+    pub is_muted: bool = false
+    pub read_receipts_override: Option<bool> = .None
+    pub deleted_at_unix_s: Option<u64> = .None
+    pub auto_translate: bool = false
+}
+
+/// Per-conversation composer draft state.
+pub struct DraftState {
+    pub text: str = ""
+    pub subject: Option<str> = .None
+    pub show_subject: bool = false
+    pub reply_to_guid: Option<str> = .None
+    pub editing_guid: Option<str> = .None
+    pub pending_effect: Option<MessageEffect> = .None
+    pub send_later_at_unix_s: Option<u64> = .None
+    pub staged_attachment_count: u64 = 0
+    pub show_rich_toolbar: bool = false
+    pub style: RichTextStyle = RichTextStyle {}
+}
+
+/// Flattened virtualized row emitted by the clustering engine.
+pub enum TimelineRow {
+    DateDivider {
+        label_bold: str
+        label_time: str
+    }
+    ServiceTransition {
+        service: ServiceKind
+        label: str
+    }
+    SystemEvent {
+        text: str
+    }
+    Message {
+        guid: str
+        is_from_me: bool
+        service: ServiceKind
+        cluster: ClusterPos
+        show_sender_label: bool
+        show_avatar: bool
+        show_reply_quote: bool
+        photo_group: Option<PhotoGroupKind>
+        reply_count: u64
+        has_reactions: bool
+        is_edited: bool
+        is_unsent: bool
+    }
+    ScheduledBubble {
+        guid: str
+        service: ServiceKind
+        send_at_unix_s: u64
+    }
+    TypingIndicator {
+        senders: Vec<str>
+    }
+}
+
+/// Human-readable service label used in composer placeholders and service-transition rows.
+pub fn ServiceKind.label(s: ServiceKind) -> str {
+    match s {
+        .IMessage => "iMessage"
+        .Sms => "Text Message · SMS"
+        .Rcs => "Text Message · RCS"
+    }
+}
+
+/// Returns true when the service renders outgoing messages in green (SMS or RCS).
+pub fn ServiceKind.is_green_bubble(s: ServiceKind) -> bool {
+    s is .Sms | .Rcs
+}
+
+/// Cycle audio playback speed (`1x -> 1.25x -> 1.5x -> 2x -> 1x`).
+pub fn AudioPlaybackSpeed.next(speed: AudioPlaybackSpeed) -> AudioPlaybackSpeed {
+    match speed {
+        .X1 => .X125
+        .X125 => .X15
+        .X15 => .X2
+        .X2 => .X1
+    }
+}
+
+/// Display label for an audio playback speed button.
+pub fn AudioPlaybackSpeed.label(speed: AudioPlaybackSpeed) -> str {
+    match speed {
+        .X1 => "1x"
+        .X125 => "1.25x"
+        .X15 => "1.5x"
+        .X2 => "2x"
+    }
+}
+
+/// Returns true when the draft carries no text, subject, or staged attachments.
+pub fn DraftState.is_empty(d: DraftState) -> bool {
+    let has_text = !d.text.trim().is_empty()
+    let has_subject = if d.subject is .Some(s) { !s.trim().is_empty() } else { false }
+    !has_text && !has_subject && d.staged_attachment_count == 0
+}

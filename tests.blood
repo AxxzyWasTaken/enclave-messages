@@ -1,0 +1,573 @@
+namespace enclave_blood
+
+priv fn make_chat(id: str, title: str, last_ns: u64, unread: u64) -> ChatSummary {
+    let parts: Vec<str> = []
+    parts.push("tel:+15550001234")
+    ChatSummary {
+        id: id.clone()
+        display_title: title.clone()
+        participants: parts
+        last_message_ns: last_ns
+        unread_count: unread
+    }
+}
+
+priv fn make_msg(
+    guid: str,
+    sender: str,
+    is_from_me: bool,
+    service: ServiceKind,
+    ts_s: u64,
+) -> MessageItem {
+    MessageItem {
+        guid: guid.clone()
+        chat_id: "chat-1"
+        sender: sender.clone()
+        is_from_me
+        service
+        text: .Some("hello $guid")
+        timestamp_ns: ts_s * 1_000_000_000
+    }
+}
+
+test "tahoe glass and native flat theme tokens and gradients" {
+    let glass_light = theme_tokens(false, .TahoeGlass)
+    let glass_dark = theme_tokens(true, .TahoeGlass)
+    let flat_light = theme_tokens(false, .NativeFlat)
+    let flat_dark = theme_tokens(true, .NativeFlat)
+
+    assert glass_light.bubble_has_tail
+    assert glass_light.bubble_radius_outer == 18.0
+    assert glass_light.bubble_radius_inner == 5.0
+    assert glass_light.panel_radius == 26.0
+    assert glass_dark.imessage_blue_solid.to_rgba8() == 0x0A84FFFF
+
+    assert !flat_light.bubble_has_tail
+    assert flat_light.bubble_radius_outer == 8.0
+    assert flat_light.panel_radius == 0.0
+    assert flat_dark.stage_gap == 0.0
+
+    let grad = viewport_gradient_for(glass_light, .IMessage, 100.0, 400.0)
+    let stops = grad.bubble_stops(100.0, 500.0)
+    assert stops.top.to_rgba8() == glass_light.imessage_grad_top.to_rgba8()
+    assert stops.bottom.to_rgba8() == glass_light.imessage_grad_bottom.to_rgba8()
+
+    let sms_style = bubble_style_for(true, .Sms)
+    let rcs_style = bubble_style_for(true, .Rcs)
+    let in_style = bubble_style_for(false, .IMessage)
+    assert sms_style == .Sms
+    assert rcs_style == .Rcs
+    assert in_style == .Incoming
+    assert outgoing_accent_for(glass_light, .IMessage).to_rgba8() == glass_light.imessage_blue_solid.to_rgba8()
+    assert outgoing_accent_for(glass_light, .Sms).to_rgba8() == glass_light.sms_green_solid.to_rgba8()
+    assert outgoing_accent_for(glass_light, .Rcs).to_rgba8() == glass_light.sms_green_solid.to_rgba8()
+
+    let presets_flat = glass_presets_for(false, .Ultra, 0.35, .NativeFlat)
+    assert presets_flat.sidebar.blur_radius == 0.0
+    assert presets_flat.sidebar.refraction == 0.0
+
+    let presets_reduced = glass_presets_for(true, .ReducedTransparency, 0.5, .TahoeGlass)
+    assert presets_reduced.sidebar.refraction == 0.0
+    assert presets_reduced.sidebar.blur_radius == 22.0
+
+    let presets_ultra = glass_presets_for(true, .Ultra, 0.35, .TahoeGlass)
+    assert presets_ultra.header_capsule.refraction == 20.0
+
+    let mono_a = monogram_gradient("alice@example.com")
+    let mono_b = monogram_gradient("alice@example.com")
+    assert mono_a.top.to_rgba8() == mono_b.top.to_rgba8()
+
+    let aurora_bg = background_gradient(.Aurora, true)
+    assert aurora_bg.top.to_rgba8() == 0x102B2BFF
+}
+
+test "clustering handles 2m clusters, 15m dividers, service switches, replies, and send later" {
+    let base: u64 = 1_798_060_000
+    let m1 = make_msg("m1", "alice", false, .IMessage, base)
+    let m2 = make_msg("m2", "alice", false, .IMessage, base + 40)
+    let m3 = make_msg("m3", "alice", false, .IMessage, base + 90)
+    // 150s gap (> 120s) splits cluster without inserting a 15-min divider.
+    let m4 = make_msg("m4", "alice", false, .IMessage, base + 240)
+    // Transport switch to SMS splits cluster and inserts a ServiceTransition row.
+    let m5 = make_msg("m5", "alice", false, .Sms, base + 260)
+    // Inline reply breaks cluster and increments reply_count on parent m1.
+    let m6 = MessageItem {
+        reply_to_guid: .Some("m1")
+        ..make_msg("m6", "alice", false, .Sms, base + 270)
+    }
+    // 1000s gap (> 900s) inserts second DateDivider.
+    let m7 = make_msg("m7", "me", true, .IMessage, base + 1270)
+    // Send Later message goes to ScheduledBubble at bottom before typing indicator.
+    let m8 = MessageItem {
+        delivery: .Scheduled { send_at_unix_s: base + 7200 }
+        send_later: .Some(SendLaterSchedule { send_at_unix_s: base + 7200, editable: true })
+        ..make_msg("m8", "me", true, .IMessage, base + 1280)
+    }
+
+    let msgs: Vec<MessageItem> = []
+    msgs.push(m1)
+    msgs.push(m2)
+    msgs.push(m3)
+    msgs.push(m4)
+    msgs.push(m5)
+    msgs.push(m6)
+    msgs.push(m7)
+    msgs.push(m8)
+
+    let typers: Vec<str> = []
+    typers.push("bob")
+
+    let rows = build_timeline_rows(true, msgs, typers, base + 1300)
+    // Expected sequence (13 rows):
+    // 0: DateDivider
+    // 1: m1 (First, show_sender_label=true, show_avatar=false, reply_count=1)
+    // 2: m2 (Middle)
+    // 3: m3 (Last, show_avatar=true)
+    // 4: m4 (Solo)
+    // 5: ServiceTransition(Sms)
+    // 6: m5 (Solo)
+    // 7: m6 (Solo, reply_to m1)
+    // 8: DateDivider
+    // 9: ServiceTransition(IMessage)
+    // 10: m7 (Solo, outgoing)
+    // 11: ScheduledBubble(m8)
+    // 12: TypingIndicator
+    assert rows.len() == 13
+    assert rows[0] is .DateDivider { .. }
+    assert rows[5] is .ServiceTransition { service: .Sms, .. }
+    assert rows[8] is .DateDivider { .. }
+    assert rows[9] is .ServiceTransition { service: .IMessage, .. }
+    assert rows[11] is .ScheduledBubble { guid: "m8", .. }
+    assert rows[12] is .TypingIndicator { .. }
+
+    if rows[1] is .Message { cluster, show_sender_label, show_avatar, reply_count, .. } {
+        assert cluster == .First
+        assert show_sender_label
+        assert !show_avatar
+        assert reply_count == 1
+    } else {
+        assert false
+    }
+
+    if rows[2] is .Message { cluster, show_sender_label, show_avatar, .. } {
+        assert cluster == .Middle
+        assert !show_sender_label
+        assert !show_avatar
+    } else {
+        assert false
+    }
+
+    if rows[3] is .Message { cluster, show_sender_label, show_avatar, .. } {
+        assert cluster == .Last
+        assert !show_sender_label
+        assert show_avatar
+    } else {
+        assert false
+    }
+}
+
+test "bubble corner radii, tail rules, photo grouping, and clock formatting" {
+    let glass = theme_tokens(false, .TahoeGlass)
+    let flat = theme_tokens(false, .NativeFlat)
+
+    let out_first = bubble_shape_for(.Outgoing, .Standard(.First), glass)
+    assert out_first.top_right == 18.0
+    assert out_first.bottom_right == 5.0
+    assert !out_first.has_tail
+    assert !out_first.dashed_stroke
+
+    let out_last = bubble_shape_for(.Outgoing, .Standard(.Last), glass)
+    assert out_last.top_right == 5.0
+    assert out_last.bottom_right == 18.0
+    assert out_last.has_tail
+
+    let in_mid = bubble_shape_for(.Incoming, .Standard(.Middle), glass)
+    assert in_mid.top_left == 5.0
+    assert in_mid.bottom_left == 5.0
+    assert in_mid.top_right == 18.0
+    assert !in_mid.has_tail
+
+    let sched = bubble_shape_for(.Outgoing, .Scheduled, glass)
+    assert sched.dashed_stroke
+    assert !sched.has_tail
+
+    let flat_solo = bubble_shape_for(.Outgoing, .Standard(.Solo), flat)
+    assert flat_solo.top_left == 8.0
+    assert !flat_solo.has_tail
+
+    let atts: Vec<AttachmentSummary> = []
+    assert classify_photo_group(atts) is .None
+    atts.push(AttachmentSummary { guid: "a1", filename: "1.jpg", kind: .Photo, size_bytes: 100 })
+    assert classify_photo_group(atts) is .Some(.Single)
+    atts.push(AttachmentSummary { guid: "a2", filename: "2.png", kind: .Screenshot, size_bytes: 100 })
+    assert classify_photo_group(atts) is .Some(.Stack)
+    atts.push(AttachmentSummary { guid: "a3", filename: "3.jpg", kind: .Photo, size_bytes: 100 })
+    assert classify_photo_group(atts) is .Some(.Stack)
+    atts.push(AttachmentSummary { guid: "a4", filename: "4.jpg", kind: .Photo, size_bytes: 100 })
+    assert classify_photo_group(atts) is .Some(.Grid)
+
+    // 2026-12-23 22:42:00 UTC -> day 20810
+    let day_now: u64 = 20_810 * 86_400 + 22 * 3600 + 42 * 60
+    let d_today = format_divider_label(day_now * 1_000_000_000, day_now)
+    assert d_today.bold_date == "Today"
+    assert d_today.regular_time == "10:42 PM"
+
+    let d_yest = format_divider_label((day_now - 86_400) * 1_000_000_000, day_now)
+    assert d_yest.bold_date == "Yesterday"
+
+    let d_old = format_divider_label((day_now - 3 * 86_400) * 1_000_000_000, day_now)
+    assert d_old.bold_date.contains(",")
+}
+
+test "split view, docked inspector, pinned grid, composer height, and virtual timeline index" {
+    let glass = theme_tokens(true, .TahoeGlass)
+
+    // Launch bounds & minimum window clamp.
+    let launch = preferred_launch_size()
+    assert launch.width == 880.0
+    assert launch.height == 720.0
+    let clamped = clamp_window_size(500.0, 400.0)
+    assert clamped.width == MIN_WINDOW_WIDTH_PT
+    assert clamped.height == MIN_WINDOW_HEIGHT_PT
+
+    // Wide viewport with Details open -> 3-pane SplitWithInspector.
+    let wide = compute_split_layout(SplitLayoutOptions {
+        viewport_w: 1280.0
+        viewport_h: 800.0
+        details_open: true
+    }, glass)
+    assert wide.mode == .SplitWithInspector
+    assert wide.sidebar_visible
+    assert wide.inspector_docked
+    assert wide.sidebar_rect.w == SIDEBAR_DEFAULT_WIDTH_PT
+    assert wide.inspector_rect.w == INSPECTOR_DOCK_WIDTH_PT
+    assert wide.stage_rect.x == wide.sidebar_rect.max_x() + glass.stage_gap
+    assert wide.stage_rect.max_x() == wide.inspector_rect.x - glass.stage_gap
+
+    // Medium viewport (900 pt) with Details open -> 2-pane (Details renders as overlay sheet).
+    let med = compute_split_layout(SplitLayoutOptions {
+        viewport_w: 900.0
+        viewport_h: 720.0
+        requested_sidebar_w: 280.0
+        details_open: true
+        in_chat_search_open: true
+        composer_height: 90.0
+    }, glass)
+    assert med.mode == .SplitTwoPane
+    assert !med.inspector_docked
+    assert med.header_rect.h == 104.0
+
+    // Compact viewport (< 740 pt) -> CompactSingle.
+    let compact = compute_split_layout(SplitLayoutOptions {
+        viewport_w: 680.0
+        viewport_h: 700.0
+    }, glass)
+    assert compact.mode == .CompactSingle
+    assert !compact.sidebar_visible
+    assert compact.stage_rect.w == 680.0
+
+    // Pinned 3x3 grid + drag-to-pin drop zone.
+    let grid = compute_pinned_grid_layout(5, 276.0, true)
+    assert grid.rows == 2
+    assert grid.drop_zone_height == 42.0
+    let t0 = grid.tile_rect(12.0, 80.0, 0)
+    let t3 = grid.tile_rect(12.0, 80.0, 3)
+    assert t3.x == t0.x
+    assert t3.y > t0.y
+
+    // Sidebar row & composer dynamic height.
+    let srow = compute_sidebar_row_layout(10.0)
+    assert srow.height == SIDEBAR_ROW_HEIGHT_PT
+    assert srow.separator_inset_x == srow.text_x
+    let h_min = compute_composer_height(ComposerHeightOptions {})
+    let h_full = compute_composer_height(ComposerHeightOptions {
+        visible_lines: 4
+        has_reply_or_edit_banner: true
+        has_send_later_chip: true
+        has_subject_line: true
+        has_staged_attachments: true
+        show_rich_toolbar: true
+    })
+    assert h_min == 52.0
+    assert h_full > h_min + 180.0
+
+    // Bubble row metrics with timestamp reveal clamped to 58 pt and 28 pt group avatar.
+    let bm = compute_bubble_row_metrics(BubbleRowOptions {
+        stage_width: 720.0
+        is_group: true
+        is_from_me: false
+        timestamp_reveal_px: 100.0
+    })
+    assert bm.timestamp_reveal_px == TIMESTAMP_REVEAL_MAX_PT
+    assert bm.group_indent == GROUP_AVATAR_GUTTER_PT
+    assert bm.group_avatar_size == GROUP_AVATAR_SIZE_PT
+
+    // O(log N) virtual timeline height index.
+    let rows: Vec<TimelineRow> = []
+    for i in 0..40 {
+        rows.push(.Message {
+            guid: "g$i"
+            is_from_me: i % 2 == 0
+            service: .IMessage
+            cluster: .Solo
+            show_sender_label: false
+            show_avatar: false
+            show_reply_quote: false
+            photo_group: .None
+            reply_count: 0
+            has_reactions: false
+            is_edited: false
+            is_unsent: false
+        })
+    }
+    let idx = TimelineHeightIndex.from_rows(rows)
+    assert idx.total_height == 40.0 * 52.0
+    let vis = idx.visible_range(520.0, 260.0, 2)
+    assert vis.start == 8
+    assert vis.end == 17
+}
+
+test "state machine enforces edit/unsend windows, delivery retry, SMS fallback, and Send Later" {
+    let store = AppStore.new()
+    store.chats.push(make_chat("c1", "Alice", 1000, 0))
+    let t0: u64 = 1_798_060_000
+
+    store.enqueue_outgoing_message("m1", "c1", "me", .IMessage, "Initial text", t0)?
+    assert store.messages[0].delivery == .Sending
+
+    // Edit 5 times within 15-minute window succeeds; 6th edit fails EditLimitReached.
+    for k in 1..=5 {
+        store.edit_message("m1", "Revision $k", t0 + k * 30)?
+    }
+    assert store.messages[0].edits.len() == 5
+    let over_limit = try store.edit_message("m1", "Revision 6", t0 + 200)
+    assert over_limit is .Err(.EditLimitReached)
+
+    // Edit past 15 minutes fails EditWindowExpired.
+    store.enqueue_outgoing_message("m2", "c1", "me", .IMessage, "Late edit test", t0)?
+    let late_edit = try store.edit_message("m2", "Too late", t0 + EDIT_WINDOW_SECS + 1)
+    assert late_edit is .Err(.EditWindowExpired)
+
+    // Unsend past 2 minutes fails; within 2 minutes starts dissolving and settles to Unsent.
+    let late_unsend = try store.unsend_message("m2", t0 + UNSEND_WINDOW_SECS + 1)
+    assert late_unsend is .Err(.UnsendWindowExpired)
+    store.unsend_message("m2", t0 + 60)?
+    assert store.messages[1].unsend_state is .Dissolving { progress_pct: 0 }
+    store.advance_unsend_dissolve("m2", 50)?
+    assert store.messages[1].unsend_state is .Dissolving { progress_pct: 50 }
+    store.advance_unsend_dissolve("m2", 100)?
+    assert store.messages[1].unsend_state == .Unsent
+
+    // Delivery failure -> Retry in-place & SMS fallback gating.
+    store.set_delivery_status("m1", .Failed, .Some("APNs timeout"))?
+    let sms_denied = try store.retry_failed_message("m1", true)
+    assert sms_denied is .Err(.SmsRelayUnavailable)
+    store.sms_relay_available = true
+    store.retry_failed_message("m1", true)?
+    assert store.messages[0].service == .Sms
+    assert store.messages[0].delivery == .Sending
+
+    // Send Later rejects past/near-now time, schedules future time, reschedules, and fires due.
+    let bad_sched = try store.schedule_send_later("s1", "c1", "me", .IMessage, "Morning!", t0 + 10, t0)
+    assert bad_sched is .Err(.InvalidScheduleTime)
+    store.schedule_send_later("s1", "c1", "me", .IMessage, "Morning!", t0 + 3600, t0)?
+    store.reschedule_send_later("s1", t0 + 7200, t0)?
+    let due_early = store.collect_due_scheduled(t0 + 3600)
+    assert due_early.is_empty()
+    let due_now = store.collect_due_scheduled(t0 + 7200)
+    assert due_now.len() == 1
+    assert due_now[0] == "s1"
+
+    // Cancel a second scheduled message before it fires.
+    store.schedule_send_later("s2", "c1", "me", .IMessage, "Cancel me", t0 + 9000, t0)?
+    store.cancel_send_later("s2")?
+    let trigger_missing = try store.trigger_scheduled_now("s2", t0 + 9000)
+    assert trigger_missing is .Err(.MessageNotFound)
+}
+
+test "state machine handles tapbacks, 9-pin limit, 7-mode sidebar filters, and read receipts" {
+    let store = AppStore.new()
+    let now_s: u64 = 1_798_060_000
+
+    for i in 0..10 {
+        let cid = "chat-$i"
+        let c = make_chat(cid, "User $i", (1000 + i) * 1_000_000_000, if i == 2 { 3 } else { 0 })
+        if i == 3 { c.is_known_sender = false }
+        if i == 4 { c.is_spam = true }
+        store.chats.push(c)
+    }
+
+    // Pin 9 chats succeeds; 10th fails PinLimitReached.
+    for i in 0..9 {
+        store.pin_chat("chat-$i")?
+    }
+    let tenth = try store.pin_chat("chat-9")
+    assert tenth is .Err(.PinLimitReached)
+    store.reorder_pin(0, 2)?
+    assert store.pinned_chat_ids[2] == "chat-0"
+
+    // Draft filter + Known / Unknown / Unread / Spam / RecentlyDeleted filters.
+    store.drafts.insert("chat-1", DraftState { text: "Unsent note" })
+    store.soft_delete_chat("chat-5", now_s)?
+    assert !store.pinned_chat_ids.contains("chat-5")
+
+    assert store.filtered_chat_ids(.UnknownSenders, now_s).len() == 1
+    assert store.filtered_chat_ids(.Spam, now_s).len() == 1
+    assert store.filtered_chat_ids(.Unread, now_s).len() == 1
+    assert store.filtered_chat_ids(.Drafts, now_s).len() == 1
+    assert store.filtered_chat_ids(.RecentlyDeleted, now_s).len() == 1
+
+    // Mark unknown sender as known moves it cleanly out of UnknownSenders.
+    store.mark_sender_known("chat-3")?
+    assert store.filtered_chat_ids(.UnknownSenders, now_s).is_empty()
+
+    // Recover recently deleted chat within 30 days; expire check beyond 30 days.
+    let expired = try store.recover_deleted_chat("chat-5", now_s + RECENTLY_DELETED_RETENTION_SECS + 1)
+    assert expired is .Err(.RecentlyDeletedExpired)
+    store.recover_deleted_chat("chat-5", now_s + 3600)?
+    assert store.filtered_chat_ids(.RecentlyDeleted, now_s + 3600).is_empty()
+
+    // Per-chat read receipt override & mute toggle.
+    assert store.effective_read_receipts("chat-0")
+    store.set_read_receipts_override("chat-0", .Some(false))?
+    assert !store.effective_read_receipts("chat-0")
+    assert store.toggle_mute("chat-0")?
+    assert !store.toggle_mute("chat-0")?
+
+    // Tapback explicit add, replace, idempotent remove, and local-user priority grouping.
+    store.enqueue_outgoing_message("tb1", "chat-0", "me", .IMessage, "React here", now_s)?
+    assert store.set_tapback("tb1", "alice", false, .Classic(.Like), .Add)?
+    assert store.set_tapback("tb1", "me", true, .Classic(.Heart), .Add)?
+    let grouped = group_tapbacks(store.messages[0].reactions)
+    assert grouped.len() == 2
+    assert grouped[0].includes_me
+    assert grouped[0].reaction == .Classic(.Heart)
+    // Replacing own reaction keeps count at 1 for self; removing removes it and
+    // repeating remove on an absent reaction stays absent (no accidental flip).
+    assert store.set_tapback("tb1", "me", true, .Emoji("🚀"), .Add)?
+    assert !store.set_tapback("tb1", "me", true, .Emoji("🚀"), .Remove)?
+    assert !store.set_tapback("tb1", "me", true, .Emoji("🚀"), .Remove)?
+    assert store.messages[0].reactions.len() == 1
+
+    // Service negotiation & Redesigned Details sub-filters.
+    assert resolve_outgoing_service(.ReachablePq3, false) == .IMessage
+    assert resolve_outgoing_service(.ReachableRcs, false) == .Rcs
+    assert resolve_outgoing_service(.SmsOnly, true) == .Sms
+    assert AudioPlaybackSpeed.X1.next().next().label() == "1.5x"
+
+    store.messages[0].attachments.push(AttachmentSummary { guid: "p1", filename: "a.jpg", kind: .Photo, size_bytes: 100 })
+    store.messages[0].attachments.push(AttachmentSummary { guid: "p2", filename: "b.png", kind: .Screenshot, size_bytes: 100 })
+    store.messages[0].attachments.push(AttachmentSummary { guid: "d1", filename: "spec.pdf", kind: .Document, size_bytes: 200 })
+    store.messages[0].attachments.push(AttachmentSummary { guid: "d2", filename: "doc.pages", kind: .Collaboration, size_bytes: 300 })
+
+    store.active_details_tab = .Photos
+    store.details_photos_filter = .Screenshots
+    assert store.details_attachments("chat-0").len() == 1
+    store.details_photos_filter = .All
+    assert store.details_attachments("chat-0").len() == 2
+
+    store.active_details_tab = .Documents
+    store.details_docs_filter = .Collaborations
+    assert store.details_attachments("chat-0").len() == 1
+    store.details_links_mode = .List
+    assert store.details_links_mode == .List
+}
+
+test "crypto bridge encodes commands, decodes events, rejects bad frames, and round-trips via memory layer" {
+    let bus_shared = Shared.new(Mutex.new(MemoryBridgeBus.new()))
+    defer Shared.release_mutex(move bus_shared)
+
+    let bus_for_layer = bus_shared.share()
+    provide { BridgeTransport.Memory(move bus_for_layer) } {
+        assert BridgeTransport.is_connected()
+
+        send_bridge_command(.SendMessage {
+            request_id: 42
+            chat_id: "chat-1"
+            client_temp_guid: "tmp-42"
+            service: .IMessage
+            text: "Hello \"Blood\" world"
+            reply_to_guid: .Some("parent-1")
+        })?
+
+        send_bridge_command(.ScheduleSendLater {
+            request_id: 43
+            chat_id: "chat-1"
+            client_temp_guid: "tmp-43"
+            service: .Rcs
+            text: "Scheduled note"
+            send_at_unix_s: 1_800_000_000
+        })?
+
+        send_bridge_command(.ToggleTapback {
+            request_id: 44
+            chat_id: "chat-1"
+            target_guid: "wire-1"
+            reaction_tag: reaction_wire_tag(.Classic(.Heart))
+            enable: true
+            sticker: .None
+        })?
+
+        send_bridge_command(.ToggleTapback {
+            request_id: 45
+            chat_id: "chat-1"
+            target_guid: "wire-1"
+            reaction_tag: reaction_wire_tag(.Sticker("stk-99"))
+            enable: true
+            sticker: .Some(StickerDescriptor {
+                attachment_guid: "stk-99"
+                filename: "aurora.png"
+                mmcs_url: .Some("https://p01-content.icloud.com/enclave/stk-99")
+                mmcs_signature_hex: .Some("810011223344")
+                key_handle: .Some("mmcs-key-test-1")
+                file_size: 128
+            })
+        })?
+
+        send_bridge_command(.StatusKitSubscribe {
+            request_id: 46
+            handle_uri: "tel:+15550001234"
+            channel_id: "chan-focus-1"
+            channel_key_b64: .None
+        })?
+
+        // Push simulated audited Rust engine events into the in-memory transport.
+        bus_shared.with_mutex { mut b =>
+            assert b.outgoing_frames.len() == 5
+            assert b.outgoing_frames[0].contains("\"kind\":\"send_message\"")
+            assert b.outgoing_frames[0].contains("\"v\":1")
+            assert b.outgoing_frames[1].contains("\"kind\":\"schedule_send_later\"")
+            assert b.outgoing_frames[2].contains("\"reaction\":\"classic:heart\"")
+            assert b.outgoing_frames[3].contains("\"reaction\":\"sticker:stk-99\"")
+            assert b.outgoing_frames[4].contains("\"kind\":\"statuskit_subscribe\"")
+
+            b.push_incoming("{\"v\":1,\"kind\":\"engine_ready\",\"self_handle\":\"me@icloud.com\",\"pq3_active\":true,\"sep_baa_active\":true,\"sms_relay_available\":true}\n")
+            b.push_incoming("{\"v\":1,\"id\":42,\"kind\":\"send_confirmed\",\"chat_id\":\"chat-1\",\"client_temp_guid\":\"tmp-42\",\"wire_guid\":\"wire-42\",\"service\":\"imessage\"}\n")
+            b.push_incoming("{\"v\":1,\"kind\":\"delivery_updated\",\"chat_id\":\"chat-1\",\"guid\":\"wire-42\",\"status\":\"saved\",\"timestamp_ns\":1798060005000000000}\n")
+            b.push_incoming("{\"v\":1,\"kind\":\"key_verification_updated\",\"handle_uri\":\"tel:+15550001234\",\"state\":\"verified\",\"fingerprint_prefix\":\"PQ3-9A4F\"}\n")
+        }
+
+        let store = AppStore.new()
+        store.chats.push(make_chat("chat-1", "Alice", 1000, 0))
+        store.enqueue_outgoing_message("tmp-42", "chat-1", "me", .IMessage, "Hello", 1_798_060_000)?
+        store.messages[0].audio = .Some(AudioMessageMeta { duration_ms: 3000 })
+
+        while poll_bridge_event()? is .Some(ev) {
+            apply_bridge_event(mut store, ev)
+        }
+
+        assert store.sms_relay_available
+        assert store.messages[0].guid == "wire-42"
+        assert store.messages[0].delivery == .Saved
+        assert store.messages[0].audio is .Some(AudioMessageMeta { kept: true, .. })
+        assert store.chats[0].key_verification == .Verified
+    }
+
+    // Fail-closed validation on bad version, unknown kind, and empty frame.
+    let bad_ver = try decode_bridge_event("{\"v\":99,\"kind\":\"peer_typing\",\"chat_id\":\"c\",\"sender\":\"a\",\"is_typing\":true}\n")
+    assert bad_ver is .Err(.UnsupportedVersion)
+    let bad_kind = try decode_bridge_event("{\"v\":1,\"kind\":\"totally_unknown\"}\n")
+    assert bad_kind is .Err(.UnknownKind)
+    let empty_ev = try decode_bridge_event("   \n")
+    assert empty_ev is .Err(.EmptyFrame)
+}

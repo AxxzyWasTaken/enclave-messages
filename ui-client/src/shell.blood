@@ -1,0 +1,851 @@
+namespace enclave_ui
+
+// 3-Pane Adaptive Shell, Inspector Controller, and macOS 27.2 Keyboard Shortcut Dispatcher.
+
+/// Preferred launch dimensions matching macOS 27.2 Messages (`UILaunchPlacementParameters`).
+pub const PREFERRED_LAUNCH_WIDTH_PT: f64 = 880.0
+pub const PREFERRED_LAUNCH_HEIGHT_PT: f64 = 720.0
+
+/// Minimum usable window dimensions.
+pub const MIN_WINDOW_WIDTH_PT: f64 = 680.0
+pub const MIN_WINDOW_HEIGHT_PT: f64 = 520.0
+
+/// Adaptive layout breakpoints (logical points).
+pub const COMPACT_BREAKPOINT_PT: f64 = 740.0
+pub const INSPECTOR_DOCK_BREAKPOINT_PT: f64 = 1120.0
+
+/// Sidebar and right-hand Details Inspector width bounds.
+pub const SIDEBAR_MIN_WIDTH_PT: f64 = 240.0
+pub const SIDEBAR_DEFAULT_WIDTH_PT: f64 = 300.0
+pub const SIDEBAR_MAX_WIDTH_PT: f64 = 380.0
+pub const INSPECTOR_DOCK_WIDTH_PT: f64 = 340.0
+
+/// Height of the composer capsule with a single-line draft.
+pub const COMPOSER_MIN_HEIGHT_PT: f64 = 52.0
+
+/// Narrow-viewport modal sheet target dimensions for Details fallback.
+pub const MODAL_SHEET_MAX_W_PT: f64 = 468.0
+pub const MODAL_SHEET_MAX_H_PT: f64 = 660.0
+
+/// Adaptive window chrome mode derived from viewport width and Details state.
+@derive(Copy, Eq, Show)
+pub enum WindowChromeMode {
+    CompactSingle
+    SplitTwoPane
+    SplitWithInspector
+}
+
+/// How Conversation Details is currently presented.
+@derive(Copy, Eq, Show)
+pub enum DetailsPresentation {
+    Closed
+    DockedInspector
+    ModalSheet
+}
+
+/// Inputs controlling adaptive 2- or 3-pane split layout calculation.
+@derive(Copy)
+pub struct SplitLayoutOptions {
+    pub viewport_w: f64 = PREFERRED_LAUNCH_WIDTH_PT
+    pub viewport_h: f64 = PREFERRED_LAUNCH_HEIGHT_PT
+    pub requested_sidebar_w: f64 = SIDEBAR_DEFAULT_WIDTH_PT
+    pub sidebar_collapsed: bool = false
+    pub compact_show_sidebar: bool = false
+    pub details_open: bool = false
+    pub in_chat_search_open: bool = false
+    pub composer_height: f64 = 52.0
+}
+
+/// Resolved macOS 27.2 3-pane split-view rectangles and scroll insets.
+pub struct SplitLayout {
+    pub mode: WindowChromeMode
+    pub details_presentation: DetailsPresentation
+    pub sidebar_visible: bool
+    pub show_compact_back_chevron: bool
+    pub inspector_docked: bool
+    pub modal_sheet_open: bool
+    pub sidebar_rect: Rect
+    pub stage_rect: Rect
+    pub header_rect: Rect
+    pub composer_rect: Rect
+    pub inspector_rect: Rect
+    pub modal_sheet_rect: Rect
+    pub timeline_top_inset: f64
+    pub timeline_bottom_inset: f64
+}
+
+/// Keyboard modifier bitmap (Linux Ctrl / macOS Cmd primary mapping).
+@derive(Copy, Eq, Show)
+pub struct KeyModifiers {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+}
+
+/// Logical key identifiers dispatched by the macOS 27.2 shortcut engine.
+@derive(Copy, Eq, Show)
+pub enum KeyCode {
+    Tab
+    Up
+    Escape
+    Comma
+    Char(u8)
+    Digit(u8)
+}
+
+/// Outcome of dispatching a keyboard shortcut against `UiAppState`.
+@derive(Eq, Show)
+pub enum ShortcutOutcome {
+    Handled { action: str }
+    Rejected { reason: UiError }
+    Ignored
+}
+
+/// Recipient chip in the New Message `"To:"` token bar.
+@derive(Eq, Show)
+pub struct RecipientToken {
+    pub handle: str
+    pub display_name: str
+    pub reachability: PeerReachability
+    pub selected: bool = false
+}
+
+/// New Message `"To:"` token bar state.
+pub struct NewChatBar {
+    pub tokens: Vec<RecipientToken> = []
+    pub query: str = ""
+}
+
+/// Active horizontal trackpad swipe state on a conversation list row.
+@derive(Eq, Show)
+pub struct RowSwipeState {
+    pub chat_id: str
+    pub offset_px: f64
+}
+
+/// UTC offset in effect from `from_unix_s` until the next span.
+@derive(Copy, Eq, Show)
+pub struct UtcOffsetSpan {
+    pub from_unix_s: i64
+    pub offset_s: i64
+}
+
+/// Root UI application state combining shell chrome, panels, transcript, and store.
+pub struct UiAppState {
+    // Theme & viewport shell
+    pub viewport_w: f64 = 1280.0
+    pub viewport_h: f64 = 800.0
+    pub requested_sidebar_w: f64 = SIDEBAR_DEFAULT_WIDTH_PT
+    pub sidebar_collapsed: bool = false
+    pub compact_show_sidebar: bool = false
+    pub dark: bool = true
+    pub visual_style: VisualStyle = VisualStyle.TahoeGlass
+    pub quality: QualityPreset = QualityPreset.Ultra
+    pub frost_tint: f64 = 0.50
+
+    // Conversation & message store
+    pub chats: Vec<ChatSummary> = []
+    pub messages: Vec<MessageItem> = []
+    pub pinned_chat_ids: Vec<str> = []
+    pub drafts: Map<str, DraftState> = Map.new()
+    pub active_filter: SidebarFilter = SidebarFilter.All
+    pub selected_chat_id: Option<str> = .None
+    pub selected_message_guid: Option<str> = .None
+    pub search_query: str = ""
+    pub search_focused: bool = false
+    /// Contact display names keyed by lowercase handle (from imported contacts).
+    pub contact_names: Map<str, str> = Map.new()
+    /// UTC offset spans for local time, oldest first; empty means UTC.
+    pub utc_offsets: Vec<UtcOffsetSpan> = []
+    pub global_send_read_receipts: bool = true
+    pub sms_relay_available: bool = true
+    pub snapshot_truncated: bool = false
+    /// Tag of the last snapshot, sent back to learn that nothing changed.
+    pub snapshot_etag: str = ""
+
+    // Inspector & Details 7-tab state
+    pub details_open: bool = false
+    pub active_details_tab: DetailsTab = DetailsTab.Info
+    pub details_photos_filter: PhotosSubFilter = PhotosSubFilter.All
+    pub details_links_mode: LinksViewMode = LinksViewMode.Grid
+    pub details_docs_filter: DocsSubFilter = DocsSubFilter.All
+    pub details_selected_attachment_guids: Vec<str> = []
+    pub key_verify_modal_open: bool = false
+
+    // Pinned grid & sidebar gesture state
+    pub edit_pins_mode: bool = false
+    pub dragging_unpinned_chat_id: Option<str> = .None
+    pub row_swipe: Option<RowSwipeState> = .None
+
+    // Transcript & composer overlays
+    pub timestamp_reveal_px: f64 = 0.0
+    pub timestamp_reveal_target_px: f64 = 0.0
+    pub show_times_pinned: bool = false
+    pub focused_thread_guid: Option<str> = .None
+    pub tapback_picker_guid: Option<str> = .None
+    pub message_context_menu: Option<MessageContextMenu> = .None
+    pub send_menu_open: bool = false
+    pub effect_picker_open: bool = false
+    pub send_later_picker_open: bool = false
+    pub emoji_picker_open: bool = false
+    pub in_chat_search_open: bool = false
+    pub in_chat_search_query: str = ""
+    pub new_chat_open: bool = false
+    pub new_chat: NewChatBar = NewChatBar {}
+    pub settings_open: bool = false
+    pub jumped_to_guid: Option<str> = .None
+
+    // Interactive host-stdio scroll, focus, and live status state.
+    // `timeline_scroll_y` is the distance scrolled up from the newest message (0 = latest visible).
+    pub timeline_scroll_y: f64 = 0.0
+    pub sidebar_scroll_y: f64 = 0.0
+    pub filter_menu_open: bool = false
+    /// Persistent explanation shown under the chat list (view-only mode), empty when none.
+    pub live_notice: str = ""
+    /// Draw procedural sample pictures on photo cards (demo data only).
+    pub demo_artwork: bool = false
+    pub composer_focused: bool = true
+    pub local_msg_seq: u64 = 1
+    pub status_banner: str = ""
+    /// iMessage link reported by the daemon (`connecting`, `connected`, `reconnecting`), empty
+    /// when it has none (view-only or demo).
+    pub live_link: str = ""
+    /// Short-lived failure reported by the daemon.
+    pub live_problem: str = ""
+    pub window_focused: bool = true
+    /// Picture file per lowercase handle.
+    pub contact_avatars: Map<str, str> = Map.new()
+
+    // Apple ID sign-in, 2FA re-auth, and registered handles (never store password/2FA in DB/logs)
+    pub auth_state: AuthStateKind = AuthStateKind.Unknown
+    pub auth_apple_id: str = ""
+    pub auth_handles: Vec<str> = []
+    pub auth_default_handle: str = ""
+    pub auth_apns_connected: bool = false
+    pub auth_error: str = ""
+    pub auth_confirm_sign_out: bool = false
+    pub auth_modal_open: bool = false
+    pub auth_modal_step: AuthModalStep = AuthModalStep.Credentials
+    pub auth_modal_focus: AuthModalField = AuthModalField.AppleId
+    pub auth_email_input: str = ""
+    pub auth_password_input: str = ""
+    pub auth_2fa_input: str = ""
+    pub auth_modal_busy: bool = false
+    pub auth_modal_error: str = ""
+    pub auth_auto_prompted: bool = false
+}
+
+/// Construct an empty `UiAppState` with macOS 27.2 defaults.
+pub fn UiAppState.new() -> UiAppState {
+    UiAppState {}
+}
+
+/// Clear in-memory password and 2FA code buffers immediately.
+pub fn UiAppState.clear_auth_secrets(mut app: UiAppState) {
+    app.auth_password_input = ""
+    app.auth_2fa_input = ""
+}
+
+/// Open the Apple ID Sign-In / 2FA modal, clearing any previous secret buffers.
+pub fn UiAppState.open_auth_modal(mut app: UiAppState) {
+    app.settings_open = false
+    app.filter_menu_open = false
+    app.send_menu_open = false
+    app.new_chat_open = false
+    app.auth_confirm_sign_out = false
+    app.auth_modal_open = true
+    app.auth_modal_busy = false
+    app.auth_modal_error = ""
+    app.clear_auth_secrets()
+    if !app.auth_apple_id.is_empty() && app.auth_email_input.is_empty() {
+        app.auth_email_input = app.auth_apple_id.clone()
+    }
+    if app.auth_state is .Needs2fa {
+        app.auth_modal_step = .TwoFactor
+        app.auth_modal_focus = .TwoFactorCode
+    } else {
+        app.auth_modal_step = .Credentials
+        app.auth_modal_focus = if app.auth_email_input.is_empty() { .AppleId } else { .Password }
+    }
+}
+
+/// Close the Sign-In / 2FA modal and immediately clear any password or 2FA code buffers.
+pub fn UiAppState.close_auth_modal(mut app: UiAppState) {
+    app.auth_modal_open = false
+    app.auth_modal_busy = false
+    app.auth_modal_error = ""
+    app.clear_auth_secrets()
+}
+
+/// Clamp a requested window dimension to macOS 27.2 minimum usable bounds (`680 x 520 pt`).
+pub fn clamp_window_dims(width: f64, height: f64) -> (f64, f64) {
+    (max_f64(width, MIN_WINDOW_WIDTH_PT), max_f64(height, MIN_WINDOW_HEIGHT_PT))
+}
+
+/// Compute the adaptive 3-pane split layout for macOS 27.2 Messages.
+///
+/// - `< 740 pt`: `CompactSingle` (single pane + `<` back chevron; Details is modal sheet)
+/// - `740..1120 pt`: `SplitTwoPane` (sidebar + transcript; Details collapses to modal sheet)
+/// - `>= 1120 pt`: `SplitWithInspector` when Details is open (docks non-blocking `340 pt` right pane)
+pub fn compute_split_layout(
+    opts: SplitLayoutOptions,
+    tokens: ThemeTokens,
+) -> SplitLayout {
+    let w = max_f64(opts.viewport_w, 320.0)
+    let h = max_f64(opts.viewport_h, 320.0)
+    let inset = tokens.panel_inset
+    let gap = tokens.stage_gap
+    let empty = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+    let compact = w < COMPACT_BREAKPOINT_PT
+    let can_dock_inspector = !compact && opts.details_open && w >= INSPECTOR_DOCK_BREAKPOINT_PT
+    let modal_sheet_open = opts.details_open && !can_dock_inspector
+
+    let mode: WindowChromeMode = if compact {
+        .CompactSingle
+    } else if can_dock_inspector {
+        .SplitWithInspector
+    } else {
+        .SplitTwoPane
+    }
+
+    let details_presentation: DetailsPresentation = if !opts.details_open {
+        .Closed
+    } else if can_dock_inspector {
+        .DockedInspector
+    } else {
+        .ModalSheet
+    }
+
+    let sidebar_visible = if compact {
+        opts.compact_show_sidebar
+    } else {
+        !opts.sidebar_collapsed
+    }
+
+    let clamped_sidebar_w = clamp_f64(opts.requested_sidebar_w, SIDEBAR_MIN_WIDTH_PT, SIDEBAR_MAX_WIDTH_PT)
+    let sidebar_rect = if !sidebar_visible {
+        empty
+    } else if compact {
+        Rect {
+            x: inset
+            y: inset
+            w: max_f64(w - inset * 2.0, 240.0)
+            h: max_f64(h - inset * 2.0, 240.0)
+        }
+    } else {
+        Rect {
+            x: inset
+            y: inset
+            w: clamped_sidebar_w
+            h: max_f64(h - inset * 2.0, 240.0)
+        }
+    }
+
+    let inspector_rect = if can_dock_inspector {
+        Rect {
+            x: w - inset - INSPECTOR_DOCK_WIDTH_PT
+            y: inset
+            w: INSPECTOR_DOCK_WIDTH_PT
+            h: max_f64(h - inset * 2.0, 240.0)
+        }
+    } else {
+        empty
+    }
+
+    let modal_sheet_rect = if modal_sheet_open {
+        let sw = min_f64(MODAL_SHEET_MAX_W_PT, max_f64(w - 48.0, 280.0))
+        let sh = min_f64(MODAL_SHEET_MAX_H_PT, max_f64(h - 48.0, 280.0))
+        Rect {
+            x: (w - sw) * 0.5
+            y: (h - sh) * 0.5
+            w: sw
+            h: sh
+        }
+    } else {
+        empty
+    }
+
+    let stage_x = if compact {
+        0.0
+    } else if sidebar_visible {
+        sidebar_rect.max_x() + gap
+    } else {
+        0.0
+    }
+    let stage_right = if can_dock_inspector {
+        inspector_rect.x - gap
+    } else {
+        w
+    }
+    let stage_rect = Rect {
+        x: stage_x
+        y: 0.0
+        w: max_f64(stage_right - stage_x, 260.0)
+        h
+    }
+
+    let header_h = if opts.in_chat_search_open {
+        104.0
+    } else {
+        56.0
+    }
+    let header_margin = tokens.header_margin
+    let header_right_pad = if tokens.style is .NativeFlat { 0.0 } else { header_margin + 4.0 }
+    let header_rect = Rect {
+        x: stage_rect.x + header_margin
+        y: stage_rect.y + header_margin
+        w: max_f64(stage_rect.w - header_margin - header_right_pad, 240.0)
+        h: header_h
+    }
+
+    let comp_h = clamp_f64(opts.composer_height, 52.0, 280.0)
+    let comp_margin = tokens.composer_margin
+    let comp_right_pad = if tokens.style is .NativeFlat { 0.0 } else { comp_margin + 4.0 }
+    let composer_rect = Rect {
+        x: stage_rect.x + comp_margin
+        y: stage_rect.max_y() - comp_margin - comp_h
+        w: max_f64(stage_rect.w - comp_margin - comp_right_pad, 240.0)
+        h: comp_h
+    }
+
+    let top_inset = header_rect.max_y() + 14.0
+    let bottom_inset = (stage_rect.max_y() - composer_rect.y) + 14.0
+
+    SplitLayout {
+        mode
+        details_presentation
+        sidebar_visible
+        show_compact_back_chevron: compact && !opts.compact_show_sidebar
+        inspector_docked: can_dock_inspector
+        modal_sheet_open
+        sidebar_rect
+        stage_rect
+        header_rect
+        composer_rect
+        inspector_rect
+        modal_sheet_rect
+        timeline_top_inset: top_inset
+        timeline_bottom_inset: bottom_inset
+    }
+}
+
+/// Compute the active `SplitLayout` directly from `UiAppState`.
+pub fn UiAppState.current_layout(app: UiAppState) -> SplitLayout {
+    let base = app.layout_with_composer(COMPOSER_MIN_HEIGHT_PT)
+    // The draft wraps inside the input well, whose width is known only after the first pass.
+    let comp_h = current_composer_height(app, composer_text_width(base.composer_rect))
+    if comp_h == COMPOSER_MIN_HEIGHT_PT {
+        return base
+    }
+    app.layout_with_composer(comp_h)
+}
+
+priv fn UiAppState.layout_with_composer(app: UiAppState, comp_h: f64) -> SplitLayout {
+    let tokens = theme_tokens(app.dark, app.visual_style)
+    compute_split_layout(
+        SplitLayoutOptions {
+            viewport_w: app.viewport_w
+            viewport_h: app.viewport_h
+            requested_sidebar_w: app.requested_sidebar_w
+            sidebar_collapsed: app.sidebar_collapsed
+            compact_show_sidebar: app.compact_show_sidebar
+            details_open: app.details_open
+            in_chat_search_open: app.in_chat_search_open
+            composer_height: comp_h
+        },
+        tokens,
+    )
+}
+
+/// Returns true when `(px, py)` falls in the draggable empty toolbar area (`isMovableByWindowBackground`).
+pub fn is_window_drag_backdrop(layout: SplitLayout, px: f64, py: f64) -> bool {
+    if !layout.header_rect.contains_point(px, py) {
+        return false
+    }
+    let left_reserved = layout.header_rect.x + 120.0
+    let right_reserved = layout.header_rect.max_x() - 160.0
+    px >= left_reserved && px <= right_reserved
+}
+
+/// Resize the viewport and clamp to macOS 27.2 minimum dimensions.
+pub fn UiAppState.resize_viewport(mut app: UiAppState, width: f64, height: f64) {
+    let (w, h) = clamp_window_dims(width, height)
+    app.viewport_w = w
+    app.viewport_h = h
+}
+
+/// Resize the sidebar width clamped to `240..=380 pt`.
+pub fn UiAppState.set_sidebar_width(mut app: UiAppState, width: f64) {
+    app.requested_sidebar_w = clamp_f64(width, SIDEBAR_MIN_WIDTH_PT, SIDEBAR_MAX_WIDTH_PT)
+}
+
+/// Full macOS 27.2 keyboard shortcut dispatcher (Linux `Ctrl` primary mapping).
+pub fn dispatch_shortcut(
+    mut app: UiAppState,
+    key: KeyCode,
+    mods: KeyModifiers,
+    now_unix_s: u64,
+) -> ShortcutOutcome {
+    // Escape: layered dismissal in exact macOS 27.2 priority order.
+    if key is .Escape && !mods.ctrl && !mods.alt && !mods.shift {
+        return handle_escape_dismiss(mut app)
+    }
+
+    // Up Arrow (unmodified): edit last sent message within 15-min window when composer is empty.
+    if key is .Up && !mods.ctrl && !mods.alt && !mods.shift {
+        return handle_up_arrow_edit(mut app, now_unix_s)
+    }
+
+    // Ctrl+Tab / Ctrl+Shift+Tab: next / previous conversation.
+    if key is .Tab && mods.ctrl && !mods.alt {
+        let step_back = mods.shift
+        return cycle_selected_chat(mut app, step_back, now_unix_s)
+    }
+
+    // Ctrl+, : Open/toggle Settings.
+    if key is .Comma && mods.ctrl && !mods.alt && !mods.shift {
+        app.settings_open = !app.settings_open
+        app.filter_menu_open = false
+        return .Handled { action: "toggle_settings" }
+    }
+
+    // Ctrl+1..9 : Jump to conversation 1..9 in active filtered list.
+    if key is .Digit(d) && mods.ctrl && !mods.alt && !mods.shift && d >= 1 && d <= 9 {
+        let ids = app.filtered_chat_ids(app.active_filter, now_unix_s)
+        let idx = (d - 1).to_u64()
+        if idx < ids.len() {
+            app.selected_chat_id = .Some(ids[idx].clone())
+            app.selected_message_guid = .None
+            app.message_context_menu = .None
+            app.timeline_scroll_y = 0.0
+            app.compact_show_sidebar = false
+            return .Handled { action: "jump_chat_$d" }
+        }
+        return .Ignored
+    }
+
+    let .Char(raw_ch) = key else { return .Ignored }
+    let ch = ascii_lower(raw_ch)
+
+    // Ctrl+Alt shortcuts
+    if mods.ctrl && mods.alt && !mods.shift {
+        if ch == 's' {
+            if app.viewport_w < COMPACT_BREAKPOINT_PT {
+                app.compact_show_sidebar = !app.compact_show_sidebar
+            } else {
+                app.sidebar_collapsed = !app.sidebar_collapsed
+            }
+            return .Handled { action: "toggle_sidebar" }
+        }
+        if ch == 't' {
+            app.show_times_pinned = !app.show_times_pinned
+            app.timestamp_reveal_target_px = if app.show_times_pinned { TIMESTAMP_REVEAL_MAX_PT } else { 0.0 }
+            app.timestamp_reveal_px = app.timestamp_reveal_target_px
+            return .Handled { action: "toggle_show_times" }
+        }
+        return .Ignored
+    }
+
+    // Ctrl+Shift shortcuts
+    if mods.ctrl && mods.shift && !mods.alt {
+        if ch == 'p' {
+            let .Some(cid) = app.selected_chat_id.clone() else { return .Rejected { reason: .ChatNotFound } }
+            if app.pinned_chat_ids.contains(cid) {
+                let _ = app.unpin_chat(cid)
+                return .Handled { action: "unpin_chat" }
+            }
+            let res = try app.pin_chat(cid)
+            return match res {
+                .Ok(_) => .Handled { action: "pin_chat" }
+                .Err(e) => .Rejected { reason: e }
+            }
+        }
+        if ch == 'm' {
+            let .Some(cid) = app.selected_chat_id.clone() else { return .Rejected { reason: .ChatNotFound } }
+            let res = try app.toggle_mute(cid)
+            return match res {
+                .Ok(_) => .Handled { action: "toggle_mute" }
+                .Err(e) => .Rejected { reason: e }
+            }
+        }
+        if ch == 'u' {
+            let .Some(cid) = app.selected_chat_id.clone() else { return .Rejected { reason: .ChatNotFound } }
+            let res = try app.toggle_unread(cid)
+            return match res {
+                .Ok(_) => .Handled { action: "toggle_unread" }
+                .Err(e) => .Rejected { reason: e }
+            }
+        }
+        if ch == 'f' {
+            app.in_chat_search_open = !app.in_chat_search_open
+            return .Handled { action: "toggle_in_chat_search" }
+        }
+        if ch == 'i' {
+            toggle_draft_italic(mut app)
+            return .Handled { action: "toggle_italic" }
+        }
+        return .Ignored
+    }
+
+    // Ctrl-only shortcuts
+    if mods.ctrl && !mods.alt && !mods.shift {
+        if ch == 'i' {
+            app.details_open = !app.details_open
+            return .Handled { action: "toggle_inspector" }
+        }
+        if ch == 't' {
+            let target = resolve_target_message_guid(app)
+            let .Some(guid) = target else { return .Rejected { reason: .MessageNotFound } }
+            if app.tapback_picker_guid is .Some(open_guid) && open_guid == guid {
+                app.tapback_picker_guid = .None
+            } else {
+                app.tapback_picker_guid = .Some(guid)
+            }
+            return .Handled { action: "toggle_tapback_picker" }
+        }
+        if ch == 'r' {
+            let target = resolve_target_message_guid(app)
+            let .Some(guid) = target else { return .Rejected { reason: .MessageNotFound } }
+            let .Some(cid) = app.selected_chat_id.clone() else { return .Rejected { reason: .ChatNotFound } }
+            set_draft_reply(mut app, cid, guid)
+            return .Handled { action: "start_reply" }
+        }
+        if ch == 'n' {
+            app.new_chat_open = true
+            return .Handled { action: "open_new_chat" }
+        }
+        if ch == 'k' || ch == 'f' {
+            app.search_focused = true
+            app.sidebar_collapsed = false
+            return .Handled { action: "focus_search" }
+        }
+        if ch == 'b' {
+            toggle_draft_bold(mut app)
+            return .Handled { action: "toggle_bold" }
+        }
+        if ch == 'u' {
+            toggle_draft_underline(mut app)
+            return .Handled { action: "toggle_underline" }
+        }
+    }
+
+    .Ignored
+}
+
+priv fn handle_escape_dismiss(mut app: UiAppState) -> ShortcutOutcome {
+    if app.auth_modal_open {
+        app.close_auth_modal()
+        return .Handled { action: "dismiss_auth_modal" }
+    }
+    if app.message_context_menu is .Some(_) {
+        app.message_context_menu = .None
+        return .Handled { action: "dismiss_context_menu" }
+    }
+    if app.filter_menu_open {
+        app.filter_menu_open = false
+        return .Handled { action: "dismiss_filter_menu" }
+    }
+    if app.key_verify_modal_open {
+        app.key_verify_modal_open = false
+        return .Handled { action: "dismiss_key_verify" }
+    }
+    if app.send_later_picker_open {
+        app.send_later_picker_open = false
+        return .Handled { action: "dismiss_send_later_picker" }
+    }
+    if app.effect_picker_open {
+        app.effect_picker_open = false
+        return .Handled { action: "dismiss_effect_picker" }
+    }
+    if app.emoji_picker_open {
+        app.emoji_picker_open = false
+        return .Handled { action: "dismiss_emoji_picker" }
+    }
+    if app.send_menu_open {
+        app.send_menu_open = false
+        return .Handled { action: "dismiss_send_menu" }
+    }
+    if app.tapback_picker_guid is .Some(_) {
+        app.tapback_picker_guid = .None
+        return .Handled { action: "dismiss_tapback_picker" }
+    }
+    if app.focused_thread_guid is .Some(_) {
+        app.focused_thread_guid = .None
+        return .Handled { action: "dismiss_thread_focus" }
+    }
+    if app.selected_chat_id is .Some(cid) {
+        if clear_draft_banner(mut app, cid.clone()) {
+            return .Handled { action: "dismiss_composer_banner" }
+        }
+    }
+    if app.in_chat_search_open {
+        app.in_chat_search_open = false
+        app.in_chat_search_query = ""
+        return .Handled { action: "dismiss_in_chat_search" }
+    }
+    if app.details_open {
+        app.details_open = false
+        return .Handled { action: "dismiss_details" }
+    }
+    if app.new_chat_open {
+        app.new_chat_open = false
+        return .Handled { action: "dismiss_new_chat" }
+    }
+    if app.settings_open {
+        app.settings_open = false
+        app.auth_confirm_sign_out = false
+        return .Handled { action: "dismiss_settings" }
+    }
+    if app.edit_pins_mode {
+        app.edit_pins_mode = false
+        return .Handled { action: "dismiss_edit_pins" }
+    }
+    .Ignored
+}
+
+priv fn handle_up_arrow_edit(mut app: UiAppState, now_unix_s: u64) -> ShortcutOutcome {
+    let .Some(cid) = app.selected_chat_id.clone() else {
+        return .Rejected { reason: .ChatNotFound }
+    }
+    if app.drafts.get_view(cid) is .Some(d) {
+        if !d.is_empty() && d.editing_guid is .None {
+            return .Ignored
+        }
+    }
+
+    // Scan newest-to-oldest for the most recent outgoing active non-scheduled message.
+    let n = app.messages.len()
+    let found_idx: Option<u64> = .None
+    loop (rem: u64 = n) {
+        if rem == 0 { break }
+        let idx = rem - 1
+        let m = app.messages[idx]
+        if m.chat_id == cid && m.is_from_me && m.send_later is .None && m.unsend_state is .Active {
+            found_idx = .Some(idx)
+            break
+        }
+        continue(rem - 1)
+    }
+
+    let .Some(idx) = found_idx else { return .Rejected { reason: .MessageNotFound } }
+    let msg = app.messages[idx]
+    let sent_s = msg.timestamp_ns / 1_000_000_000
+    if now_unix_s > sent_s && (now_unix_s - sent_s) > EDIT_WINDOW_SECS {
+        return .Rejected { reason: .EditWindowExpired }
+    }
+    if msg.edits.len() >= MAX_EDITS_PER_MESSAGE {
+        return .Rejected { reason: .EditLimitReached }
+    }
+
+    let current_text = if msg.text is .Some(t) { t.clone() } else { "" }
+    let draft = app.drafts.get_cloned(cid) ?? DraftState {}
+    draft.editing_guid = .Some(msg.guid.clone())
+    draft.reply_to_guid = .None
+    draft.text = current_text
+    app.drafts.insert(cid, move draft)
+    .Handled { action: "edit_last_sent" }
+}
+
+priv fn cycle_selected_chat(
+    mut app: UiAppState,
+    step_back: bool,
+    now_unix_s: u64,
+) -> ShortcutOutcome {
+    let ids = app.filtered_chat_ids(app.active_filter, now_unix_s)
+    if ids.is_empty() {
+        return .Ignored
+    }
+    let cur_idx: u64 = 0
+    let has_cur = false
+    if app.selected_chat_id is .Some(cur) {
+        for i in 0..ids.len() {
+            if ids[i] == cur {
+                cur_idx = i
+                has_cur = true
+                break
+            }
+        }
+    }
+    let next_idx = if !has_cur {
+        0
+    } else if step_back {
+        if cur_idx == 0 { ids.len() - 1 } else { cur_idx - 1 }
+    } else {
+        (cur_idx + 1) % ids.len()
+    }
+    app.selected_chat_id = .Some(ids[next_idx].clone())
+    app.selected_message_guid = .None
+    app.message_context_menu = .None
+    app.timeline_scroll_y = 0.0
+    .Handled { action: if step_back { "prev_chat" } else { "next_chat" } }
+}
+
+priv fn resolve_target_message_guid(app: UiAppState) -> Option<str> {
+    if app.selected_message_guid is .Some(g) {
+        return .Some(g.clone())
+    }
+    let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+    let n = app.messages.len()
+    loop (rem: u64 = n) {
+        if rem == 0 { break .None }
+        let idx = rem - 1
+        let m = app.messages[idx]
+        if m.chat_id == cid && m.unsend_state is .Active && m.send_later is .None {
+            break .Some(m.guid.clone())
+        }
+        continue(rem - 1)
+    }
+}
+
+priv fn set_draft_reply(mut app: UiAppState, cid: str, guid: str) {
+    let draft = app.drafts.get_cloned(cid) ?? DraftState {}
+    draft.reply_to_guid = .Some(guid.clone())
+    draft.editing_guid = .None
+    app.drafts.insert(cid.clone(), move draft)
+}
+
+priv fn clear_draft_banner(mut app: UiAppState, cid: str) -> bool {
+    let .Some(draft) = app.drafts.get_cloned(cid) else { return false }
+    let was_editing = draft.editing_guid is .Some(_)
+    let had_banner = was_editing
+        || draft.reply_to_guid is .Some(_)
+        || draft.send_later_at_unix_s is .Some(_)
+        || draft.pending_attachment_path is .Some(_)
+    if !had_banner {
+        return false
+    }
+    if was_editing {
+        draft.text = ""
+    }
+    draft.editing_guid = .None
+    draft.reply_to_guid = .None
+    draft.send_later_at_unix_s = .None
+    draft.pending_attachment_path = .None
+    app.drafts.insert(cid.clone(), move draft)
+    true
+}
+
+priv fn toggle_draft_bold(mut app: UiAppState) {
+    let .Some(cid) = app.selected_chat_id.clone() else { return }
+    let draft = app.drafts.get_cloned(cid) ?? DraftState {}
+    draft.style.bold = !draft.style.bold
+    draft.show_rich_toolbar = true
+    app.drafts.insert(cid, move draft)
+}
+
+priv fn toggle_draft_italic(mut app: UiAppState) {
+    let .Some(cid) = app.selected_chat_id.clone() else { return }
+    let draft = app.drafts.get_cloned(cid) ?? DraftState {}
+    draft.style.italic = !draft.style.italic
+    draft.show_rich_toolbar = true
+    app.drafts.insert(cid, move draft)
+}
+
+priv fn toggle_draft_underline(mut app: UiAppState) {
+    let .Some(cid) = app.selected_chat_id.clone() else { return }
+    let draft = app.drafts.get_cloned(cid) ?? DraftState {}
+    draft.style.underline = !draft.style.underline
+    draft.show_rich_toolbar = true
+    app.drafts.insert(cid, move draft)
+}

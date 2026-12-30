@@ -1,0 +1,385 @@
+namespace enclave_ui
+
+// Deterministic text measurement for layout: Inter advance widths (OFL 1.1) in thousandths of an
+// em, used to size bubbles, wrap message bodies, and place the caret before the GPU host shapes
+// the final glyphs. The host re-measures every run and never lets it leave its box, so a different
+// system font only changes spacing, never clipping.
+
+/// Font weight carried by `DrawCmd.StyledText`.
+@derive(Copy, Eq, Show)
+pub enum TextWeight {
+    Regular
+    Medium
+    Semibold
+    Bold
+}
+
+/// Horizontal alignment of a `DrawCmd.StyledText` run inside its box.
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Start
+    Center
+    End
+}
+
+/// One wrapped, sanitized line and its measured advance width in points.
+pub struct TextLine {
+    pub text: str
+    pub width: f64
+}
+
+/// Code point covered by index 0 of the advance tables.
+priv const ADV_FIRST: u32 = 0x20
+priv const ADV_COUNT: u32 = 352
+
+/// Inter Regular advances for U+0020..U+017F (1/1000 em).
+priv const ADV_REGULAR: [u16; 352] = [
+    281, 288, 466, 633, 642, 982, 644, 300, 365, 365, 501, 662, 288, 460, 288, 360,
+    631, 407, 610, 618, 646, 593, 620, 566, 619, 620, 288, 302, 662, 662, 662, 511,
+    966, 690, 654, 730, 722, 601, 590, 746, 743, 269, 571, 672, 565, 903, 753, 765,
+    639, 765, 644, 642, 646, 744, 690, 985, 682, 679, 629, 365, 360, 365, 471, 456,
+    323, 562, 612, 571, 612, 583, 370, 613, 591, 242, 242, 549, 242, 876, 591, 600,
+    612, 612, 376, 528, 327, 591, 562, 818, 546, 562, 552, 426, 333, 426, 662, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    281, 288, 571, 611, 725, 550, 270, 568, 591, 914, 454, 583, 662, 600, 666, 478,
+    456, 662, 442, 446, 323, 586, 603, 288, 268, 304, 482, 583, 802, 847, 882, 511,
+    690, 690, 690, 690, 690, 690, 994, 730, 601, 601, 601, 601, 269, 269, 269, 269,
+    735, 753, 765, 765, 765, 765, 765, 662, 765, 744, 744, 744, 744, 679, 636, 616,
+    562, 562, 562, 562, 562, 562, 917, 571, 583, 583, 583, 583, 242, 242, 242, 242,
+    583, 591, 600, 600, 600, 600, 600, 662, 600, 591, 591, 591, 591, 562, 612, 562,
+    690, 562, 690, 562, 690, 562, 730, 571, 730, 571, 730, 571, 730, 571, 722, 710,
+    735, 612, 601, 583, 601, 583, 601, 583, 601, 583, 601, 583, 746, 613, 746, 613,
+    746, 613, 746, 613, 743, 591, 776, 591, 269, 242, 269, 242, 269, 242, 269, 242,
+    269, 242, 839, 484, 571, 242, 672, 549, 525, 565, 242, 565, 242, 565, 340, 562,
+    359, 595, 242, 753, 591, 753, 591, 753, 591, 600, 753, 591, 765, 600, 765, 600,
+    765, 600, 1005, 1000, 644, 376, 644, 376, 644, 376, 642, 528, 642, 528, 642, 528,
+    642, 528, 646, 327, 646, 376, 646, 327, 744, 591, 744, 591, 744, 591, 744, 591,
+    744, 591, 744, 591, 985, 818, 679, 562, 679, 629, 552, 629, 552, 629, 552, 314,
+]
+
+/// Inter Medium advances for U+0020..U+017F (1/1000 em).
+priv const ADV_MEDIUM: [u16; 352] = [
+    267, 304, 495, 639, 646, 993, 653, 313, 369, 369, 521, 667, 303, 462, 303, 370,
+    646, 415, 616, 627, 656, 603, 630, 571, 629, 630, 303, 315, 667, 667, 667, 527,
+    982, 709, 657, 733, 722, 603, 589, 748, 745, 272, 575, 688, 565, 913, 756, 767,
+    642, 769, 648, 646, 653, 740, 709, 1003, 701, 696, 641, 369, 370, 369, 477, 463,
+    337, 568, 618, 577, 618, 587, 379, 620, 602, 252, 252, 559, 252, 888, 602, 604,
+    618, 618, 387, 539, 340, 602, 575, 829, 557, 575, 559, 440, 346, 440, 667, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    267, 304, 577, 620, 737, 557, 293, 568, 602, 914, 457, 608, 667, 600, 665, 465,
+    457, 667, 448, 455, 337, 600, 601, 303, 300, 314, 485, 608, 817, 858, 895, 527,
+    709, 709, 709, 709, 709, 709, 1003, 733, 603, 603, 603, 603, 272, 272, 272, 272,
+    743, 756, 767, 767, 767, 767, 767, 667, 767, 740, 740, 740, 740, 696, 647, 630,
+    568, 568, 568, 568, 568, 568, 915, 577, 587, 587, 587, 587, 252, 252, 252, 252,
+    588, 602, 604, 604, 604, 604, 604, 667, 604, 602, 602, 602, 602, 575, 618, 575,
+    709, 568, 709, 568, 709, 568, 733, 577, 733, 577, 733, 577, 733, 577, 722, 725,
+    743, 618, 603, 587, 603, 587, 603, 587, 603, 587, 603, 587, 748, 620, 748, 620,
+    748, 620, 748, 620, 745, 602, 787, 602, 272, 252, 272, 252, 272, 252, 272, 252,
+    272, 252, 848, 504, 575, 252, 688, 559, 546, 565, 252, 565, 252, 565, 358, 567,
+    389, 598, 252, 756, 602, 756, 602, 756, 602, 600, 756, 602, 767, 604, 767, 604,
+    767, 604, 1009, 996, 648, 387, 648, 387, 648, 387, 646, 539, 646, 539, 646, 539,
+    646, 539, 653, 340, 653, 398, 653, 340, 740, 602, 740, 602, 740, 602, 740, 602,
+    740, 602, 740, 602, 1003, 829, 696, 575, 696, 641, 559, 641, 559, 641, 559, 325,
+]
+
+/// Inter SemiBold advances for U+0020..U+017F (1/1000 em).
+priv const ADV_SEMIBOLD: [u16; 352] = [
+    252, 321, 523, 644, 650, 1004, 663, 326, 373, 373, 540, 673, 319, 465, 319, 379,
+    660, 423, 623, 636, 666, 612, 640, 576, 640, 640, 319, 329, 673, 673, 673, 543,
+    999, 728, 659, 737, 722, 605, 588, 749, 746, 277, 580, 703, 565, 922, 759, 769,
+    645, 773, 652, 650, 660, 736, 728, 1020, 720, 713, 652, 373, 379, 373, 481, 469,
+    351, 574, 624, 583, 624, 591, 389, 625, 612, 262, 262, 569, 262, 900, 612, 609,
+    624, 624, 397, 549, 353, 612, 587, 839, 569, 588, 566, 455, 359, 455, 673, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    252, 321, 583, 629, 749, 563, 316, 568, 612, 914, 460, 634, 673, 600, 664, 452,
+    458, 673, 454, 463, 351, 614, 600, 319, 332, 324, 487, 634, 831, 870, 907, 543,
+    728, 728, 728, 728, 728, 728, 1013, 737, 605, 605, 605, 605, 277, 277, 277, 277,
+    751, 759, 769, 769, 769, 769, 769, 673, 769, 736, 736, 736, 736, 713, 658, 644,
+    574, 574, 574, 574, 574, 574, 913, 583, 591, 591, 591, 591, 262, 262, 262, 262,
+    594, 612, 609, 609, 609, 609, 609, 673, 609, 612, 612, 612, 612, 588, 624, 588,
+    728, 574, 728, 574, 728, 574, 737, 583, 737, 583, 737, 583, 737, 583, 722, 739,
+    751, 624, 605, 591, 605, 591, 605, 591, 605, 591, 605, 591, 749, 625, 749, 625,
+    749, 625, 749, 625, 746, 612, 797, 612, 277, 262, 277, 262, 277, 262, 277, 262,
+    277, 262, 856, 523, 580, 262, 703, 569, 566, 565, 262, 565, 262, 565, 377, 573,
+    419, 602, 262, 759, 612, 759, 612, 759, 612, 600, 759, 612, 769, 609, 769, 609,
+    769, 609, 1014, 992, 652, 397, 652, 397, 652, 397, 650, 549, 650, 549, 650, 549,
+    650, 549, 660, 353, 660, 419, 660, 353, 736, 612, 736, 612, 736, 612, 736, 612,
+    736, 612, 736, 612, 1020, 839, 713, 588, 713, 652, 566, 652, 566, 652, 566, 334,
+]
+
+/// Inter Bold advances for U+0020..U+017F (1/1000 em).
+priv const ADV_BOLD: [u16; 352] = [
+    237, 338, 552, 649, 655, 1016, 672, 339, 377, 377, 559, 679, 334, 468, 334, 388,
+    674, 431, 630, 646, 676, 622, 649, 582, 651, 649, 334, 343, 679, 679, 679, 560,
+    1016, 747, 662, 740, 722, 607, 587, 750, 747, 281, 584, 719, 565, 932, 762, 771,
+    648, 777, 657, 655, 667, 732, 747, 1038, 738, 731, 664, 377, 388, 377, 487, 476,
+    365, 581, 630, 588, 630, 596, 398, 632, 623, 271, 271, 580, 271, 913, 623, 613,
+    630, 630, 407, 560, 366, 623, 600, 850, 580, 602, 573, 469, 372, 469, 679, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    237, 338, 588, 639, 762, 570, 339, 568, 623, 914, 464, 660, 679, 600, 662, 439,
+    459, 679, 460, 472, 365, 628, 599, 334, 364, 333, 490, 660, 846, 881, 920, 560,
+    747, 747, 747, 747, 747, 747, 1022, 740, 607, 607, 607, 607, 281, 281, 281, 281,
+    760, 762, 771, 771, 771, 771, 771, 679, 771, 732, 732, 732, 732, 731, 669, 657,
+    581, 581, 581, 581, 581, 581, 910, 588, 596, 596, 596, 596, 271, 271, 271, 271,
+    599, 623, 613, 613, 613, 613, 613, 679, 613, 623, 623, 623, 623, 602, 630, 602,
+    747, 581, 747, 581, 747, 581, 740, 588, 740, 588, 740, 588, 740, 588, 722, 754,
+    760, 630, 607, 596, 607, 596, 607, 596, 607, 596, 607, 596, 750, 632, 750, 632,
+    750, 632, 750, 632, 747, 623, 807, 623, 281, 271, 281, 271, 281, 271, 281, 271,
+    281, 271, 865, 542, 584, 271, 719, 580, 586, 565, 271, 565, 271, 565, 395, 578,
+    449, 605, 271, 762, 623, 762, 623, 762, 623, 600, 762, 623, 771, 613, 771, 613,
+    771, 613, 1018, 988, 657, 407, 657, 407, 657, 407, 655, 560, 655, 560, 655, 560,
+    655, 560, 667, 366, 667, 441, 667, 366, 732, 623, 732, 623, 732, 623, 732, 623,
+    732, 623, 732, 623, 1038, 850, 731, 602, 731, 664, 573, 664, 573, 664, 573, 345,
+]
+
+priv fn is_wide_scalar(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE4Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0x20000u32 && cp <= 0x3FFFDu32)
+}
+
+/// Returns true for code points normally drawn from a color emoji font.
+priv fn is_emoji_scalar(cp: u32) -> bool {
+    (cp >= 0x1F000u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+        || (cp >= 0x2B00u32 && cp <= 0x2BFFu32)
+        || (cp >= 0x2300u32 && cp <= 0x23FFu32)
+}
+
+/// Combining marks, variation selectors, and emoji skin-tone modifiers add no advance.
+priv fn is_zero_width_scalar(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || cp == 0x20E3u32
+        || (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
+}
+
+priv fn scalar_advance_milli(cp: u32, weight: TextWeight) -> u64 {
+    if cp >= ADV_FIRST && cp < ADV_FIRST + ADV_COUNT {
+        let idx = (cp - ADV_FIRST).to_u64()
+        let adv = match weight {
+            .Regular => ADV_REGULAR[idx]
+            .Medium => ADV_MEDIUM[idx]
+            .Semibold => ADV_SEMIBOLD[idx]
+            .Bold => ADV_BOLD[idx]
+        }
+        return adv.to_u64()
+    }
+    if is_zero_width_scalar(cp) {
+        return 0
+    }
+    if is_emoji_scalar(cp) {
+        return 1250
+    }
+    if is_wide_scalar(cp) {
+        return 1000
+    }
+    match cp {
+        0x2010 => 358
+        0x2011 => 358
+        0x2012 => 648
+        0x2013 => 500
+        0x2014 => 1000
+        0x2015 => 1000
+        0x2018 => 261
+        0x2019 => 261
+        0x201A => 241
+        0x201C => 440
+        0x201D => 440
+        0x201E => 421
+        0x2020 => 491
+        0x2021 => 491
+        0x2022 => 562
+        0x2026 => 864
+        _ => 640
+    }
+}
+
+/// Measure the advance width of a single-line run in points.
+pub fn measure_text(s: str, font_pt: f64, weight: TextWeight) -> f64 {
+    let milli: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0 {
+            break
+        }
+        milli += scalar_advance_milli(dec.c, weight)
+        pos += dec.len
+    }
+    milli.to_f64() * font_pt / 1000.0
+}
+
+/// Longest prefix of `s` (on a scalar boundary) not wider than `max_w`, but at least one scalar.
+priv fn fitting_prefix_len(s: str, font_pt: f64, weight: TextWeight, max_w: f64) -> u64 {
+    let budget = max_w * 1000.0 / max_f64(font_pt, 1.0)
+    let milli: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0 {
+            break
+        }
+        milli += scalar_advance_milli(dec.c, weight)
+        if milli.to_f64() > budget && pos > 0 {
+            return pos
+        }
+        pos += dec.len
+    }
+    pos
+}
+
+/// Greedy word wrap of raw text into sanitized lines no wider than `max_w`.
+///
+/// Explicit newlines start a new line, words longer than a line are split between scalars, and at
+/// most `max_lines` lines are returned; the last one then ends in an ellipsis if text was dropped.
+pub fn wrap_text(raw: str, font_pt: f64, weight: TextWeight, max_w: f64, max_lines: u64) -> Vec<TextLine> {
+    let out: Vec<TextLine> = []
+    let space_w = measure_text(" ", font_pt, weight)
+    for para in raw.split("\n") {
+        let clean = sanitize_scene_text(para)
+        let cur = ""
+        let cur_w = 0.0
+        for word_ref in clean.split(" ") {
+            let word = word_ref.clone()
+            let word_w = measure_text(word, font_pt, weight)
+            if !cur.is_empty() && cur_w + space_w + word_w <= max_w {
+                cur.push(" ")
+                cur.push(word)
+                cur_w += space_w + word_w
+                continue
+            }
+            if !cur.is_empty() {
+                out.push(TextLine { text: cur, width: cur_w })
+                cur = ""
+                cur_w = 0.0
+                if out.len() > max_lines {
+                    return truncate_lines(move out, font_pt, weight, max_w, max_lines)
+                }
+            }
+            while word_w > max_w && !word.is_empty() {
+                let cut = fitting_prefix_len(word, font_pt, weight, max_w)
+                if cut >= word.len() {
+                    break
+                }
+                let head = word[0..cut].clone()
+                let head_w = measure_text(head, font_pt, weight)
+                out.push(TextLine { text: head, width: head_w })
+                if out.len() > max_lines {
+                    return truncate_lines(move out, font_pt, weight, max_w, max_lines)
+                }
+                word = word[cut..word.len()].clone()
+                word_w = measure_text(word, font_pt, weight)
+            }
+            cur = word
+            cur_w = word_w
+        }
+        out.push(TextLine { text: cur, width: cur_w })
+        if out.len() > max_lines {
+            return truncate_lines(move out, font_pt, weight, max_w, max_lines)
+        }
+    }
+    out
+}
+
+priv fn truncate_lines(
+    move lines: Vec<TextLine>,
+    font_pt: f64,
+    weight: TextWeight,
+    max_w: f64,
+    max_lines: u64,
+) -> Vec<TextLine> {
+    lines.truncate(max_lines)
+    if max_lines > 0 && lines.len() == max_lines {
+        let last = lines[max_lines - 1].text.clone()
+        lines[max_lines - 1] = ellipsize(last, font_pt, weight, max_w)
+    }
+    lines
+}
+
+/// Append an ellipsis to `s`, dropping trailing scalars until the result fits `max_w`.
+priv fn ellipsize(s: str, font_pt: f64, weight: TextWeight, max_w: f64) -> TextLine {
+    let dots_w = measure_text("…", font_pt, weight)
+    let keep = if measure_text(s, font_pt, weight) + dots_w <= max_w {
+        s.len()
+    } else {
+        fitting_prefix_len(s, font_pt, weight, max_f64(max_w - dots_w, 1.0))
+    }
+    let text = "${s[0..keep].trim()}…"
+    let width = measure_text(text, font_pt, weight)
+    TextLine { text, width }
+}
+
+/// Widest line of a wrapped block.
+priv fn max_line_width(lines: [TextLine]) -> f64 {
+    let w = 0.0
+    for l in lines {
+        w = max_f64(w, l.width)
+    }
+    w
+}
+
+/// Number of emoji if `s` holds nothing but one to three emoji (drawn oversized, without a bubble).
+pub fn jumbo_emoji_count(s: str) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0 {
+            return 0
+        }
+        if is_emoji_scalar(dec.c) && !is_zero_width_scalar(dec.c) {
+            count += 1
+            if count > 3 {
+                return 0
+            }
+        } else if !is_zero_width_scalar(dec.c) && dec.c != 0x20u32 && dec.c != 0x200Du32 {
+            return 0
+        }
+        pos += dec.len
+    }
+    count
+}
+
+test "text metrics: measuring, wrapping, hard splits, ellipsis, and emoji detection" {
+    assert measure_text("", 15.0, .Regular) == 0.0
+    assert measure_text("iiii", 15.0, .Regular) < measure_text("MMMM", 15.0, .Regular)
+    assert measure_text("Hello", 15.0, .Bold) > measure_text("Hello", 15.0, .Regular)
+
+    let body = "The quick brown fox jumps over the lazy dog and keeps running"
+    let lines = wrap_text(body, 15.0, .Regular, 160.0, 50)
+    assert lines.len() > 1
+    let joined = ""
+    for l in lines {
+        assert l.width <= 160.0
+        if !joined.is_empty() { joined.push(" ") }
+        joined.push(l.text)
+    }
+    assert joined == body
+
+    // A word wider than the line is split between scalars and loses nothing.
+    let long = "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaéééééééééééééééé"
+    let parts = wrap_text(long, 15.0, .Regular, 90.0, 50)
+    let glued = ""
+    for l in parts {
+        assert l.width <= 90.0
+        glued.push(l.text)
+    }
+    assert glued == long
+
+    let capped = wrap_text(body, 15.0, .Regular, 160.0, 2)
+    assert capped.len() == 2 && capped[1].text.ends_with("…") && capped[1].width <= 160.0
+    assert wrap_text("one\ntwo", 15.0, .Regular, 400.0, 9).len() == 2
+    assert wrap_text("fits", 15.0, .Regular, 400.0, 1)[0].text == "fits"
+
+    assert jumbo_emoji_count("🚀") == 1 && jumbo_emoji_count("👍🏽 ❤️") == 2
+    assert jumbo_emoji_count("🚀 go") == 0 && jumbo_emoji_count("🚀🚀🚀🚀") == 0 && jumbo_emoji_count("") == 0
+}

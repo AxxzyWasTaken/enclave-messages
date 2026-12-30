@@ -1,0 +1,3109 @@
+namespace enclave_imagent
+
+// ============================================================================
+// Stage 2 Comprehensive Unit, Adversarial & Integration Tests
+// ============================================================================
+// Covers:
+//   1. `enclave_wire`: pure zero-capability parsers/serializers for all macOS 27.2
+//      payloads (attributedBody spans, classic + 2006/3006 custom emoji + 2007/3007
+//      sticker tapbacks, Send Later, Polls + vote aggregation, Transcript
+//      Backgrounds, Audio Messages, Rich Links, Attachments + Live Photo pairing,
+//      Receipts c=101..=104, and all 9 Cross-Device Sync events).
+//   2. `enclave_blastdoor`: Known vs Unknown Sender isolation profiles,
+//      EnhancedLinkSecurity stripping, adversarial size/depth/UTF-8/NUL/bidi/control/
+//      URL-scheme bounds, and Linux seccomp-bpf + Landlock launch contracts.
+//   3. `enclave_store`: real SQLite 3 WAL + FTS5 persistence across reopen,
+//      7-mode screening + 30-day soft-delete/purge, 4-layer dedup, edits & unsends
+//      scrubbing FTS5 via triggers, attachments MMCS + Live Photo pairing,
+//      out-of-order tapbacks, Send Later queue, Polls, two-stage CloudKit staging
+//      that NEVER advances zone cursors on decrypt failure, and idempotent outbox_escrow.
+//   4. `enclave_imagent`: deterministic single-owner daemon, BlastDoor inbound routing,
+//      commit-then-ack FlushStorageAck (c=160), multi-client multiplexing, tick()
+//      scheduler, real mode-0600 Unix domain socket + SO_PEERCRED enforcement, and
+//      UnixBridgeTransport NDJSON framing over kernel socketpair.
+
+priv fn test_chat(
+    id: str,
+    title: str,
+    known: bool,
+    unread: u64,
+    last_ns: u64,
+) -> enclave_blood.ChatSummary {
+    enclave_blood.ChatSummary {
+        id: id.clone()
+        display_title: title.clone()
+        participants: ["mailto:$id@example.com"]
+        service: .IMessage
+        encryption: .Pq3Tetra
+        last_message_ns: last_ns
+        unread_count: unread
+        is_known_sender: known
+    }
+}
+
+priv fn make_repeated_ascii(ch: u8, count: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        b.push_byte(ch)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "wire: attributedBody spans, rich link, audio, attachments, and UTF-8 boundary checks" {
+    let text = "Hi Alice! Check https://aurora.example 😀"
+    // "Hi" = [0..2], "Alice" = [3..8], "https://aurora.example" = [16..38]
+    let spans: Vec<enclave_wire.AttributedSpan> = [
+        enclave_wire.AttributedSpan { start_byte: 0, end_byte: 2, kind: .Bold }
+        enclave_wire.AttributedSpan { start_byte: 3, end_byte: 8, kind: .Italic }
+        enclave_wire.AttributedSpan { start_byte: 0, end_byte: 2, kind: .Underline }
+        enclave_wire.AttributedSpan { start_byte: 3, end_byte: 8, kind: .Strikethrough }
+        enclave_wire.AttributedSpan {
+            start_byte: 16
+            end_byte: 38
+            kind: .Link { url: "https://aurora.example" }
+        }
+        enclave_wire.AttributedSpan {
+            start_byte: 3
+            end_byte: 8
+            kind: .Mention { handle_uri: "mailto:alice@example.com", display: "Alice" }
+        }
+        enclave_wire.AttributedSpan { start_byte: 0, end_byte: 2, kind: .Effect(.Ripple) }
+        enclave_wire.AttributedSpan {
+            start_byte: 38
+            end_byte: 39
+            kind: .AttachmentRef { part_index: 0, guid: "att-photo-1" }
+        }
+    ]
+    let body = enclave_wire.AttributedBody { text: text.clone(), spans }
+    assert (try body.validate()).is_ok()
+
+    // Mid-UTF-8-codepoint offset inside the 4-byte emoji at the end MUST fail.
+    let emoji_mid = text.len() - 2
+    let bad_body = enclave_wire.AttributedBody {
+        text: text.clone()
+        spans: [enclave_wire.AttributedSpan { start_byte: emoji_mid, end_byte: text.len(), kind: .Bold }]
+    }
+    let bad_res = try bad_body.validate()
+    assert bad_res == .Err(.InvalidSpanBounds)
+
+    let payload = enclave_wire.WirePayload.TextMessage {
+        body
+        subject: .Some("Release Notes")
+        reply_to_guid: .Some("parent-msg-0")
+        reply_to_part: 1
+        effect: .Some(.Bubble(.Slam))
+        rich_link: .Some(enclave_wire.RichLinkWire {
+            url: "https://aurora.example"
+            domain: "aurora.example"
+            title: "Aurora Spec"
+            summary: .Some("Clean-room architecture")
+            site_name: .Some("Aurora")
+            hero_image_guid: .Some("hero-1")
+            has_hero_image: true
+        })
+        audio: .Some(enclave_wire.AudioWireMeta {
+            duration_ms: 8750
+            mime_type: "audio/x-caf"
+            codec: "opus"
+            peaks: [12, 54, 99, 41, 18]
+            transcript: .Some("Testing audio transcript round-trip")
+            expire_after_play_s: 120
+            kept: true
+        })
+        attachments: [
+            enclave_wire.WireAttachment {
+                guid: "att-photo-1"
+                part_index: 0
+                filename: "IMG_0001.HEIC"
+                mime_type: "image/heic"
+                uti: "public.heic"
+                kind: .Photo
+                size_bytes: 1_420_000
+                width_px: 4032
+                height_px: 3024
+                mmcs_url: "https://mmcs.example/obj/1"
+                mmcs_owner: "owner-1"
+                mmcs_sig_hex: "aabbcc"
+                mmcs_state: .Available
+                live_photo_pair_guid: .Some("att-mov-1")
+                asset_identifier: .Some("LP-ASSET-42")
+            }
+        ]
+        poster_ref: .Some("poster-42")
+        plugin_bundle_id: .Some("com.example.extension")
+    }
+
+    let encoded = enclave_wire.encode_wire_payload(payload.clone())?
+    assert !encoded.is_empty()
+    let decoded = enclave_wire.decode_wire_payload(encoded)?
+    assert decoded == payload
+
+    // Verify all 7 MMCS state tags round-trip and reject unknown values.
+    let states: Vec<enclave_wire.MmcsState> = [
+        .Pending
+        .Uploading
+        .Uploaded
+        .Downloading
+        .Available
+        .RefreshRequired
+        .Failed
+    ]
+    for st in states {
+        let tag = enclave_wire.mmcs_state_tag(st)
+        assert (try enclave_wire.parse_mmcs_state(tag)) == .Ok(st)
+    }
+    assert (try enclave_wire.parse_mmcs_state("bogus_state")) == .Err(.InvalidFieldValue)
+}
+
+test "wire: classic, custom emoji 2006/3006, and sticker 2007/3007 tapbacks" {
+    assert enclave_wire.tapback_amt_code(.Classic(.Heart), false) == 2000
+    assert enclave_wire.tapback_amt_code(.Classic(.Heart), true) == 3000
+    assert enclave_wire.tapback_amt_code(.CustomEmoji("🔥"), false) == 2006
+    assert enclave_wire.tapback_amt_code(.CustomEmoji("🔥"), true) == 3006
+    let sticker_meta = enclave_wire.StickerTapbackMeta {
+        sticker_guid: "stk-guid-77"
+        sticker_hash: "deadbeef01"
+        pack_id: "pack-aurora"
+        scale_milli: 1250
+        rotation_mdeg: -15000
+    }
+    assert enclave_wire.tapback_amt_code(.Sticker(sticker_meta.clone()), false) == 2007
+    assert enclave_wire.tapback_amt_code(.Sticker(sticker_meta.clone()), true) == 3007
+
+    assert (try enclave_wire.decode_tapback_amt(2006)) == .Ok((false, 2006))
+    assert (try enclave_wire.decode_tapback_amt(3007)) == .Ok((true, 2007))
+    assert (try enclave_wire.decode_tapback_amt(1999)) == .Err(.InvalidTapbackCode)
+    assert (try enclave_wire.decode_tapback_amt(2008)) == .Err(.InvalidTapbackCode)
+    assert (try enclave_wire.decode_tapback_amt(3008)) == .Err(.InvalidTapbackCode)
+
+    let cases: Vec<enclave_wire.WirePayload> = [
+        .Tapback(enclave_wire.TapbackEnvelope {
+            amt: 2000
+            target_guid: "msg-1"
+            part_index: 0
+            summary_text: "Loved a message"
+            kind: .Classic(.Heart)
+            is_remove: false
+        })
+        .Tapback(enclave_wire.TapbackEnvelope {
+            amt: 2006
+            target_guid: "msg-1"
+            part_index: 0
+            summary_text: "Reacted 🔥"
+            kind: .CustomEmoji("🔥")
+            is_remove: false
+        })
+        .Tapback(enclave_wire.TapbackEnvelope {
+            amt: 3006
+            target_guid: "msg-1"
+            part_index: 0
+            summary_text: "Removed 🔥"
+            kind: .CustomEmoji("🔥")
+            is_remove: true
+        })
+        .Tapback(enclave_wire.TapbackEnvelope {
+            amt: 2007
+            target_guid: "msg-1"
+            part_index: 1
+            summary_text: "Sticker tapback"
+            kind: .Sticker(sticker_meta.clone())
+            is_remove: false
+        })
+        .Tapback(enclave_wire.TapbackEnvelope {
+            amt: 3007
+            target_guid: "msg-1"
+            part_index: 1
+            summary_text: "Removed sticker"
+            kind: .Sticker(sticker_meta)
+            is_remove: true
+        })
+    ]
+
+    for c in cases {
+        let enc = enclave_wire.encode_wire_payload(c)?
+        assert !enc.is_empty()
+        assert enclave_wire.decode_wire_payload(enc)? == c
+    }
+}
+
+test "wire: send later, polls + vote aggregation, backgrounds, receipts, and all 9 sync events" {
+    // 1. Send Later Schedule / Edit / Cancel round-trip.
+    let sl_payloads: Vec<enclave_wire.WirePayload> = [
+        .SendLater(.Schedule {
+            schedule_id: "sched-1"
+            send_at_unix_s: 1_760_010_000
+            body: enclave_wire.AttributedBody.plain("Happy birthday!")
+            subject: .Some("Scheduled")
+            server_held: true
+        })
+        .SendLater(.Edit {
+            schedule_id: "sched-1"
+            target_guid: "sched-1"
+            new_send_at_unix_s: 1_760_020_000
+            new_body: enclave_wire.AttributedBody.plain("Happy birthday updated!")
+        })
+        .SendLater(.Cancel {
+            schedule_id: "sched-1"
+            target_guid: "sched-1"
+        })
+    ]
+    for p in sl_payloads {
+        let raw = enclave_wire.encode_wire_payload(p)?
+        assert enclave_wire.decode_wire_payload(raw)? == p
+    }
+
+    // 2. Polls Create / AddChoice / Vote round-trip + deterministic aggregation.
+    let opts: Vec<enclave_wire.PollWireOption> = [
+        enclave_wire.PollWireOption { id: "opt-a", label: "Ramen" }
+        enclave_wire.PollWireOption { id: "opt-b", label: "Sushi" }
+        enclave_wire.PollWireOption { id: "opt-c", label: "Tacos" }
+    ]
+    let poll_payloads: Vec<enclave_wire.WirePayload> = [
+        .Poll(.Create {
+            poll_id: "poll-lunch"
+            question: "Dinner?"
+            options: opts.clone()
+            allow_multiple: false
+            allow_add_choice: true
+        })
+        .Poll(.AddChoice {
+            poll_id: "poll-lunch"
+            option: enclave_wire.PollWireOption { id: "opt-d", label: "Pizza" }
+        })
+        .Poll(.Vote(enclave_wire.PollVoteRecord {
+            poll_id: "poll-lunch"
+            option_id: "opt-b"
+            voter_uri: "mailto:me@example.com"
+            add: true
+            timestamp_ns: 100
+        }))
+    ]
+    for p in poll_payloads {
+        let raw = enclave_wire.encode_wire_payload(p)?
+        assert enclave_wire.decode_wire_payload(raw)? == p
+    }
+
+    // Single-choice aggregation: me switches opt-a -> opt-b; alice votes opt-c then un-votes opt-c.
+    let votes: Vec<enclave_wire.PollVoteRecord> = [
+        enclave_wire.PollVoteRecord { poll_id: "poll-lunch", option_id: "opt-a", voter_uri: "mailto:me@example.com", add: true, timestamp_ns: 1 }
+        enclave_wire.PollVoteRecord { poll_id: "poll-lunch", option_id: "opt-b", voter_uri: "mailto:me@example.com", add: true, timestamp_ns: 2 }
+        enclave_wire.PollVoteRecord { poll_id: "poll-lunch", option_id: "opt-c", voter_uri: "mailto:alice@example.com", add: true, timestamp_ns: 3 }
+        enclave_wire.PollVoteRecord { poll_id: "poll-lunch", option_id: "opt-c", voter_uri: "mailto:alice@example.com", add: false, timestamp_ns: 4 }
+        enclave_wire.PollVoteRecord { poll_id: "poll-lunch", option_id: "opt-b", voter_uri: "mailto:bob@example.com", add: true, timestamp_ns: 5 }
+    ]
+    let card_single = enclave_wire.aggregate_poll_votes(
+        "poll-lunch",
+        "Dinner?",
+        opts.view_of(),
+        false,
+        votes.view_of(),
+        "mailto:me@example.com",
+    )
+    assert card_single.options[0].voter_count == 0
+    assert !card_single.options[0].voted_by_me
+    assert card_single.options[1].voter_count == 2
+    assert card_single.options[1].voted_by_me
+    assert card_single.options[2].voter_count == 0
+
+    // Multi-choice aggregation keeps both opt-a and opt-b for `me`.
+    let card_multi = enclave_wire.aggregate_poll_votes(
+        "poll-lunch",
+        "Dinner?",
+        opts.view_of(),
+        true,
+        votes.view_of(),
+        "mailto:me@example.com",
+    )
+    assert card_multi.options[0].voter_count == 1
+    assert card_multi.options[0].voted_by_me
+    assert card_multi.options[1].voter_count == 2
+    assert card_multi.options[1].voted_by_me
+
+    // 3. Transcript Background round-trip.
+    let bg_p = enclave_wire.WirePayload.TranscriptBackground(enclave_wire.BackgroundWire {
+        action: .Set
+        preset: .Aurora
+        asset_guid: .Some("bg-asset-1")
+        tint_hex: .Some("#102B2B")
+        version: 2
+        sensitive_flagged: false
+    })
+    let bg_raw = enclave_wire.encode_wire_payload(bg_p)?
+    assert enclave_wire.decode_wire_payload(bg_raw)? == bg_p
+
+    // 4. All 4 Receipts (c=101..=104).
+    let receipt_kinds: Vec<enclave_wire.ReceiptKind> = [.Delivered, .Read, .Played, .Saved]
+    let expected_rcodes: Vec<u32> = [101, 102, 103, 104]
+    for i in 0..receipt_kinds.len() {
+        assert receipt_kinds[i].command_code() == expected_rcodes[i]
+        let rp = enclave_wire.WirePayload.Receipt {
+            kind: receipt_kinds[i]
+            target_guid: "msg-r-$i"
+            sender_uri: "mailto:peer@example.com"
+            timestamp_ns: 1_760_000_000_000_000_000 + i
+        }
+        let raw = enclave_wire.encode_wire_payload(rp)?
+        assert enclave_wire.decode_wire_payload(raw)? == rp
+    }
+
+    // 5. All 9 Cross-Device Sync events (c=105/111/119/124/125/127/131/132/160).
+    let syncs: Vec<enclave_wire.SyncEvent> = [
+        .PeerMessageSync { guid: "g105", chat_id: "c1", sender: "me", text: "synced", timestamp_ns: 105 }
+        .ReadStateSync { chat_id: "c1", up_to_guid: "g105", timestamp_ns: 111 }
+        .DeleteSync { chat_id: "c1", target_guid: .Some("g105"), recoverable: true, deleted_at_unix_s: 119 }
+        .MarkUnreadSync { chat_id: "c1", unread: true, timestamp_ns: 124 }
+        .ChatStateSync {
+            chat_id: "c1"
+            is_muted: .Some(true)
+            is_pinned: .Some(true)
+            pin_order: .Some(2)
+            read_receipts: .Some(false)
+        }
+        .NicknameShareSync {
+            sender_uri: "mailto:alice@example.com"
+            display_name: "Alice"
+            record_id: "ck-nick-1"
+            key_tag: "tag-1"
+            accepted: true
+        }
+        .SpamReportPrimary { chat_id: "c-spam", sender_uri: "spammer", message_guid: "m-spam", reason: "phishing" }
+        .SpamReportSecondary { chat_id: "c-spam", sender_uri: "spammer", message_guid: "m-spam", report_token: "rtok-1" }
+        .StorageFlushAck { batch_id: "b-1", highest_token: "tok-99", committed_count: 14 }
+    ]
+    let expected_scodes: Vec<u32> = [105, 111, 119, 124, 125, 127, 131, 132, 160]
+    for i in 0..syncs.len() {
+        assert syncs[i].command_code() == expected_scodes[i]
+        let sp = enclave_wire.WirePayload.Sync(syncs[i].clone())
+        let raw = enclave_wire.encode_wire_payload(sp)?
+        assert enclave_wire.decode_wire_payload(raw)? == sp
+    }
+}
+
+test "blastdoor: Known vs Unknown Sender isolation, adversarial bounds, and Linux sandbox contract" {
+    // Rich payload containing a link span, rich link card, poster, plugin, attachment MMCS URL,
+    // plus bidi spoofing (U+202E RLO) and control char (BEL 0x07).
+    let spoofed = "Click \u{202E}here\u{0007} https://safe.example/x"
+    let rich_msg = enclave_wire.WirePayload.TextMessage {
+        body: enclave_wire.AttributedBody {
+            text: spoofed.clone()
+            spans: [
+                enclave_wire.AttributedSpan { start_byte: 0, end_byte: 5, kind: .Bold }
+                enclave_wire.AttributedSpan {
+                    start_byte: spoofed.len() - 22
+                    end_byte: spoofed.len()
+                    kind: .Link { url: "https://safe.example/x" }
+                }
+            ]
+        }
+        rich_link: .Some(enclave_wire.RichLinkWire {
+            url: "https://safe.example/x"
+            domain: "safe.example"
+            title: "Safe \u{2066}Title"
+            has_hero_image: true
+        })
+        attachments: [
+            enclave_wire.WireAttachment {
+                guid: "att-u1"
+                filename: "invoice.pdf"
+                mime_type: "application/pdf"
+                kind: .Document
+                size_bytes: 2048
+                mmcs_url: "https://mmcs.example/secret"
+                mmcs_owner: "owner-u"
+                mmcs_sig_hex: "cafe"
+            }
+        ]
+        poster_ref: .Some("poster-untrusted")
+        plugin_bundle_id: .Some("com.untrusted.plugin")
+    }
+    let raw_str = enclave_wire.encode_wire_payload(rich_msg)?
+    let raw_bytes = std.bytes.of_str(raw_str)
+
+    // 1. Known Sender keeps rich link, link span, poster, plugin, and MMCS URL — while still
+    // stripping bidi RLO/LRI and C0 control chars!
+    let known_q = enclave_blastdoor.quarantine_bytes(.KnownSender, raw_bytes.view_of())?
+    assert known_q.report.stripped_bidi_chars >= 2
+    assert known_q.report.stripped_control_chars >= 1
+    assert known_q.report.stripped_rich_links == 0
+    assert known_q.report.stripped_link_spans == 0
+    assert known_q.report.stripped_posters == 0
+    assert known_q.report.stripped_plugins == 0
+    assert known_q.report.neutered_attachments == 0
+    match known_q.payload {
+        .TextMessage { rich_link, poster_ref, plugin_bundle_id, attachments, .. } => {
+            assert rich_link.is_some()
+            assert poster_ref.is_some()
+            assert plugin_bundle_id.is_some()
+            assert attachments.len() == 1 && !attachments[0].mmcs_url.is_empty()
+        }
+        _ => assert false
+    }
+
+    // 2. Unknown Sender (`EnhancedLinkSecurity`) strips rich link, link span, poster, plugin,
+    // AND neuters attachment MMCS URL/owner/sig!
+    let unknown_q = enclave_blastdoor.quarantine_bytes(.UnknownSender, raw_bytes.view_of())?
+    assert unknown_q.report.stripped_rich_links == 1
+    assert unknown_q.report.stripped_link_spans == 1
+    assert unknown_q.report.stripped_posters == 1
+    assert unknown_q.report.stripped_plugins == 1
+    assert unknown_q.report.neutered_attachments == 1
+    match unknown_q.payload {
+        .TextMessage { body, rich_link, poster_ref, plugin_bundle_id, attachments, .. } => {
+            assert rich_link.is_none()
+            assert poster_ref.is_none()
+            assert plugin_bundle_id.is_none()
+            assert !body.text.contains("\u{202E}")
+            assert attachments.len() == 1
+            assert attachments[0].mmcs_url.is_empty()
+            assert attachments[0].mmcs_owner.is_empty()
+            assert attachments[0].mmcs_sig_hex.is_empty()
+            for sp in body.spans {
+                assert !(sp.kind is .Link { .. })
+            }
+        }
+        _ => assert false
+    }
+
+    // 3. Unknown Sender blocks Poll, TranscriptBackground, and Sync payloads fail-closed.
+    let bg_wire = enclave_wire.WirePayload.TranscriptBackground(enclave_wire.BackgroundWire {
+        action: .Set
+        preset: .Water
+    })
+    assert (try enclave_blastdoor.apply_profile_policy(.UnknownSender, bg_wire)) == .Err(.BlockedForUnknownSender)
+    assert (try enclave_blastdoor.apply_profile_policy(.KnownSender, bg_wire)).is_ok()
+
+    let poll_wire = enclave_wire.WirePayload.Poll(.Create {
+        poll_id: "p1"
+        question: "Q?"
+        options: [enclave_wire.PollWireOption { id: "o1", label: "Yes" }]
+    })
+    assert (try enclave_blastdoor.apply_profile_policy(.UnknownSender, poll_wire)).is_err()
+
+    // 4. Adversarial boundary failures: empty, invalid UTF-8, NUL byte, depth, oversize, unsafe URL.
+    let empty_slice: Vec<u8> = []
+    assert (try enclave_blastdoor.quarantine_bytes(.UnknownSender, empty_slice.view_of())) == .Err(.EmptyInput)
+
+    let bad_utf8: Vec<u8> = [0xFF, 0xFE, 0xFD]
+    assert (try enclave_blastdoor.quarantine_bytes(.KnownSender, bad_utf8.view_of())) == .Err(.InvalidUtf8)
+
+    let nul_bytes: Vec<u8> = ['{', '"', 'a', '"', ':', 0, '}']
+    assert (try enclave_blastdoor.quarantine_bytes(.KnownSender, nul_bytes.view_of())) == .Err(.EmbeddedNulByte)
+
+    let deep_json = std.bytes.of_str("[[[[[[[[[1]]]]]]]]]")
+    assert (try enclave_blastdoor.quarantine_bytes(.UnknownSender, deep_json.view_of())) == .Err(.NestingDepthExceeded)
+
+    let over_unknown = make_repeated_ascii('a', enclave_blastdoor.UNKNOWN_MAX_PAYLOAD_BYTES + 1)
+    assert (try enclave_blastdoor.quarantine_bytes(.UnknownSender, over_unknown.view_of())) == .Err(.PayloadTooLarge)
+
+    assert enclave_blastdoor.is_safe_preview_url("https://aurora.example/spec")
+    assert !enclave_blastdoor.is_safe_preview_url("javascript:alert(1)")
+    assert !enclave_blastdoor.is_safe_preview_url("file:///etc/passwd")
+    assert !enclave_blastdoor.is_safe_preview_url("data:text/html,<h1>x</h1>")
+
+    let xss_msg = enclave_wire.WirePayload.TextMessage {
+        body: enclave_wire.AttributedBody.plain("xss")
+        rich_link: .Some(enclave_wire.RichLinkWire {
+            url: "javascript:alert(1)"
+            domain: "evil"
+            title: "Evil"
+        })
+    }
+    let xss_q = enclave_blastdoor.apply_profile_policy(.KnownSender, xss_msg)?
+    assert xss_q.report.stripped_rich_links == 1
+    match xss_q.payload {
+        .TextMessage { rich_link, .. } => assert rich_link.is_none()
+        _ => assert false
+    }
+
+    // 5. Linux seccomp-bpf + Landlock worker sandbox contract verification.
+    let known_pol = enclave_blastdoor.linux_sandbox_policy(.KnownSender)
+    let unknown_pol = enclave_blastdoor.linux_sandbox_policy(.UnknownSender)
+    assert known_pol.no_new_privs && unknown_pol.no_new_privs
+    assert known_pol.seccomp_default_action == "KILL_PROCESS"
+    assert unknown_pol.landlock_fs_mode == "deny_all"
+    assert unknown_pol.rlimit_as_bytes < known_pol.rlimit_as_bytes
+    assert unknown_pol.denied_syscalls.contains("execve")
+    assert unknown_pol.denied_syscalls.contains("socket")
+    assert unknown_pol.denied_syscalls.contains("connect")
+
+    let contract = enclave_blastdoor.worker_launch_contract(.UnknownSender, "/usr/libexec/enclave-blastdoor")
+    let contract_json = enclave_blastdoor.encode_launch_contract(contract)
+    assert contract_json.contains("\"worker_name\":\"enclave-blastdoor-unknown\"")
+    assert contract_json.contains("\"ipc_socket_type\":\"SOCK_SEQPACKET\"")
+    assert contract_json.contains("\"seccomp_default\":\"KILL_PROCESS\"")
+}
+
+test "store: SQLite WAL persistence across reopen, 7-mode screening, 4-layer dedup, edits, and FTS5 unsend scrubbing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("enclave-store-wal-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("messages.sqlite3")?
+        let now_s: u64 = 1_760_000_000
+        let now_ns: u64 = now_s * 1_000_000_000
+
+        {
+            let store = enclave_store.MessageStore.open(db_path)?
+            defer enclave_store.MessageStore.close(move store)
+
+            let st0 = store.stats(now_s)?
+            assert st0.journal_mode == "wal"
+            assert st0.schema_version == enclave_store.STORE_SCHEMA_VERSION
+
+            // Seed conversations covering all 7 SidebarFilter modes.
+            let c_known = test_chat("chat-known", "Alice", true, 2, now_ns)
+            let c_unknown = test_chat("chat-unknown", "Unknown Caller", false, 1, now_ns - 10)
+            let c_draft = test_chat("chat-draft", "Bob", true, 0, now_ns - 20)
+            let c_spam = test_chat("chat-spam", "Lottery", false, 0, now_ns - 30)
+            let c_del = test_chat("chat-del", "Temp Thread", true, 0, now_ns - 40)
+
+            store.upsert_conversation(c_known, 0)?
+            store.upsert_conversation(c_unknown, -1)?
+            store.upsert_conversation(c_draft, -1)?
+            store.upsert_conversation(c_spam, -1)?
+            store.upsert_conversation(c_del, -1)?
+            store.set_chat_draft("chat-draft", "unsent draft text", "")?
+            store.mark_chat_spam("chat-spam", true)?
+            store.soft_delete_conversation("chat-del", now_s)?
+
+            let all_c = store.list_conversations_filtered(.All, now_s)?
+            let known_c = store.list_conversations_filtered(.KnownSenders, now_s)?
+            let unknown_c = store.list_conversations_filtered(.UnknownSenders, now_s)?
+            let unread_c = store.list_conversations_filtered(.Unread, now_s)?
+            let draft_c = store.list_conversations_filtered(.Drafts, now_s)?
+            let spam_c = store.list_conversations_filtered(.Spam, now_s)?
+            let del_c = store.list_conversations_filtered(.RecentlyDeleted, now_s)?
+
+            assert all_c.len() == 3
+            assert known_c.len() == 2
+            assert unknown_c.len() == 1 && unknown_c[0].id == "chat-unknown"
+            assert unread_c.len() == 2
+            assert draft_c.len() == 1 && draft_c[0].id == "chat-draft"
+            assert spam_c.len() == 1 && spam_c[0].id == "chat-spam"
+            assert del_c.len() == 1 && del_c[0].id == "chat-del"
+
+            // Recovering within 30 days succeeds; expired (> 30 days) fails & purges cleanly.
+            store.recover_conversation("chat-del", now_s + 100)?
+            store.soft_delete_conversation("chat-del", now_s)?
+            let expired_ts = now_s + enclave_store.RECENTLY_DELETED_RETENTION_SECS + 10
+            assert (try store.recover_conversation("chat-del", expired_ts)) == .Err(.RecentlyDeletedExpired)
+            let purged = store.purge_expired_deleted_ids(expired_ts)?.len()
+            assert purged == 1
+
+            // 4-layer deduplication verification.
+            let m1 = enclave_store.MessageIngest {
+                guid: "msg-1"
+                chat_id: "chat-known"
+                sender: "mailto:alice@example.com"
+                is_from_me: false
+                service: .IMessage
+                ts_ns: now_ns
+                text: "Original alpha quantum beacon"
+                subject: "Quantum Subject"
+                audio_json: "{\"duration_ms\":5000,\"peaks\":[10,40],\"transcript\":\"secret voice passphrase\",\"kept\":false}"
+                audio_transcript: "secret voice passphrase"
+                endpoint_dedup_key: "ep-key-1"
+                replay_sender_key: "sender-alice-dev1"
+                replay_counter: 10
+                ck_change_tag: "ck-tag-1"
+            }
+            assert store.ingest_message(m1)? == .Inserted
+            // Layer 1: duplicate GUID.
+            assert store.ingest_message(m1)? == .DuplicateGuid
+            // Layer 2: duplicate endpoint transport key with distinct GUID.
+            let m2 = enclave_store.MessageIngest {
+                guid: "msg-2"
+                chat_id: "chat-known"
+                sender: "mailto:alice@example.com"
+                is_from_me: false
+                service: .IMessage
+                ts_ns: now_ns + 1
+                text: "Duplicate transport frame"
+                endpoint_dedup_key: "ep-key-1"
+                replay_sender_key: "sender-alice-dev1"
+                replay_counter: 11
+            }
+            assert store.ingest_message(m2)? == .DuplicateEndpoint
+            // Layer 3: replayed / regressed sender counter.
+            let m3 = enclave_store.MessageIngest {
+                guid: "msg-3"
+                chat_id: "chat-known"
+                sender: "mailto:alice@example.com"
+                is_from_me: false
+                service: .IMessage
+                ts_ns: now_ns + 2
+                text: "Replayed counter frame"
+                endpoint_dedup_key: "ep-key-3"
+                replay_sender_key: "sender-alice-dev1"
+                replay_counter: 9
+            }
+            assert store.ingest_message(m3)? == .ReplayRejected
+
+            // Persist a second message that will survive reopen for FTS5 durability check.
+            let m_keep = enclave_store.MessageIngest {
+                guid: "msg-keep"
+                chat_id: "chat-known"
+                sender: "mailto:alice@example.com"
+                is_from_me: false
+                service: .IMessage
+                ts_ns: now_ns + 5
+                text: "Durable wal persistence aurora"
+                endpoint_dedup_key: "ep-keep"
+                replay_sender_key: "sender-alice-dev1"
+                replay_counter: 12
+            }
+            assert store.ingest_message(m_keep)? == .Inserted
+
+            // Verify FTS5 indexes body, subject, and audio transcript!
+            let hits_orig = store.search_messages("quantum", .Some("chat-known"), 10)?
+            assert hits_orig.len() == 1 && hits_orig[0].guid == "msg-1"
+            let hits_audio = store.search_messages("passphrase", .None, 10)?
+            assert hits_audio.len() == 1 && hits_audio[0].guid == "msg-1"
+
+            // Edit updates FTS5 (`quantum` removed from body, `nebula` added!).
+            store.record_edit("msg-1", "Edited nebula signal", now_ns + 20)?
+            let hits_nebula = store.search_messages("nebula", .None, 10)?
+            assert hits_nebula.len() == 1 && hits_nebula[0].guid == "msg-1"
+
+            // Receipt c=104 (Saved) marks audio kept!
+            store.record_receipt("msg-1", "mailto:me@example.com", .Saved, now_ns + 25)?
+
+            // Unsend MUST scrub body, subject, AND audio_transcript out of FTS5 via `messages_au` trigger!
+            store.record_unsend("msg-1")?
+            let hits_after_unsend_body = store.search_messages("nebula", .None, 10)?
+            let hits_after_unsend_audio = store.search_messages("passphrase", .None, 10)?
+            let hits_after_unsend_subj = store.search_messages("Quantum", .None, 10)?
+            assert hits_after_unsend_body.is_empty()
+            assert hits_after_unsend_audio.is_empty()
+            assert hits_after_unsend_subj.is_empty()
+
+            assert store.checkpoint_wal()?
+        }
+
+        // Reopen the exact same on-disk WAL database from scratch and verify durability!
+        {
+            let reopened = enclave_store.MessageStore.open(db_path)?
+            defer enclave_store.MessageStore.close(move reopened)
+
+            let st1 = reopened.stats(now_s)?
+            assert st1.journal_mode == "wal"
+            assert st1.messages == 2
+            let fts_reopen = reopened.search_messages("aurora", .None, 10)?
+            assert fts_reopen.len() == 1 && fts_reopen[0].guid == "msg-keep"
+            let fts_scrubbed = reopened.search_messages("nebula", .None, 10)?
+            assert fts_scrubbed.is_empty()
+            let app = reopened.load_app_store("mailto:me@example.com", now_s)?
+            assert app.chats.len() == 4
+            assert app.messages.len() == 2
+        }
+    }
+}
+
+test "store: attachments Live Photo pairing, out-of-order tapbacks, send later, polls, CloudKit cursor-hold, and outbox_escrow" {
+    provide { std.sys.MemFs } {
+        let store = enclave_store.MessageStore.open_memory()?
+        defer enclave_store.MessageStore.close(move store)
+        let now_s: u64 = 1_760_000_000
+        let now_ns: u64 = now_s * 1_000_000_000
+
+        store.upsert_conversation(test_chat("chat-1", "Alice", true, 0, now_ns), -1)?
+
+        // 1. Out-of-order Tapbacks applied BEFORE the target message even arrives!
+        store.apply_tapback(enclave_wire.TapbackEnvelope {
+            amt: 2006
+            target_guid: "msg-future"
+            kind: .CustomEmoji("🚀")
+            is_remove: false
+        }, "mailto:alice@example.com", now_ns)?
+        store.apply_tapback(enclave_wire.TapbackEnvelope {
+            amt: 2007
+            target_guid: "msg-future"
+            kind: .Sticker(enclave_wire.StickerTapbackMeta {
+                sticker_guid: "stk-1"
+                sticker_hash: "a1b2"
+            })
+            is_remove: false
+        }, "mailto:bob@example.com", now_ns + 1)?
+        let active_tb = store.list_active_tapbacks("msg-future", "mailto:me@example.com")?
+        assert active_tb.len() == 2
+        // Remove alice's custom emoji (amt 3006).
+        store.apply_tapback(enclave_wire.TapbackEnvelope {
+            amt: 3006
+            target_guid: "msg-future"
+            kind: .CustomEmoji("🚀")
+            is_remove: true
+        }, "mailto:alice@example.com", now_ns + 2)?
+        let active_tb2 = store.list_active_tapbacks("msg-future", "mailto:me@example.com")?
+        assert active_tb2.len() == 1
+
+        // 2. Attachments MMCS transitions + symmetric Live Photo pairing.
+        assert store.ingest_message(enclave_store.MessageIngest {
+            guid: "msg-lp"
+            chat_id: "chat-1"
+            sender: "mailto:alice@example.com"
+            is_from_me: false
+            service: .IMessage
+            ts_ns: now_ns + 10
+            text: "Live Photo"
+        })? == .Inserted
+        store.upsert_attachment(enclave_store.StoredAttachment {
+            guid: "lp-heic"
+            msg_guid: "msg-lp"
+            part_index: 0
+            filename: "IMG_10.HEIC"
+            kind: .Photo
+            size_bytes: 500_000
+            mmcs_state: .Downloading
+        })?
+        store.upsert_attachment(enclave_store.StoredAttachment {
+            guid: "lp-mov"
+            msg_guid: "msg-lp"
+            part_index: 1
+            filename: "IMG_10.MOV"
+            kind: .Video
+            size_bytes: 1_200_000
+            mmcs_state: .Pending
+        })?
+        store.update_attachment_mmcs("lp-heic", .Available)?
+        store.update_attachment_mmcs("lp-mov", .Available)?
+        store.pair_live_photo("lp-heic", "lp-mov", "APPLE-LP-UUID-1")?
+        let atts = store.list_attachments_for_message("msg-lp")?
+        assert atts.len() == 2
+        assert atts[0].live_photo_pair_guid == "lp-mov"
+        assert atts[1].live_photo_pair_guid == "lp-heic"
+        assert atts[0].asset_identifier == "APPLE-LP-UUID-1"
+        assert atts[1].asset_identifier == "APPLE-LP-UUID-1"
+        assert atts[0].mmcs_state == .Available
+
+        // 3. Send Later queue lifecycle: enqueue -> reschedule -> cancel / due collection.
+        store.enqueue_send_later(enclave_store.SendLaterRecord {
+            guid: "sl-due"
+            chat_id: "chat-1"
+            sender: "mailto:me@example.com"
+            service: .IMessage
+            text: "Due soon"
+            send_at_unix_s: now_s + 300
+        }, now_s)?
+        store.reschedule_send_later("sl-due", now_s + 120, now_s)?
+        store.enqueue_send_later(enclave_store.SendLaterRecord {
+            guid: "sl-cancel"
+            chat_id: "chat-1"
+            sender: "mailto:me@example.com"
+            service: .IMessage
+            text: "Cancel me"
+            send_at_unix_s: now_s + 60
+        }, now_s)?
+        store.cancel_send_later("sl-cancel", now_s)?
+        let due0 = store.list_due_local_send_later(now_s + 100)?
+        assert due0.is_empty()
+        let due1 = store.list_due_local_send_later(now_s + 120)?
+        assert due1.len() == 1 && due1[0].guid == "sl-due"
+        store.mark_send_later_dispatched("sl-due", now_s + 120)?
+        assert store.list_due_local_send_later(now_s + 120)?.is_empty()
+
+        // 4. Polls stored in SQLite + tallying.
+        store.apply_poll_payload("msg-poll", "chat-1", "mailto:me@example.com", .Create {
+            poll_id: "poll-db-1"
+            question: "Lunch?"
+            options: [
+                enclave_wire.PollWireOption { id: "o1", label: "Pho" }
+                enclave_wire.PollWireOption { id: "o2", label: "Burgers" }
+            ]
+            allow_multiple: false
+            allow_add_choice: true
+        }, now_ns)?
+        store.apply_poll_payload("msg-poll-add", "chat-1", "mailto:alice@example.com", .AddChoice {
+            poll_id: "poll-db-1"
+            option: enclave_wire.PollWireOption { id: "o3", label: "Salad" }
+        }, now_ns + 1)?
+        store.apply_poll_payload("msg-v1", "chat-1", "mailto:me@example.com", .Vote(enclave_wire.PollVoteRecord {
+            poll_id: "poll-db-1"
+            option_id: "o1"
+            voter_uri: "mailto:me@example.com"
+            add: true
+            timestamp_ns: now_ns + 2
+        }), now_ns + 2)?
+        store.apply_poll_payload("msg-v2", "chat-1", "mailto:me@example.com", .Vote(enclave_wire.PollVoteRecord {
+            poll_id: "poll-db-1"
+            option_id: "o3"
+            voter_uri: "mailto:me@example.com"
+            add: true
+            timestamp_ns: now_ns + 3
+        }), now_ns + 3)?
+        let tallied = store.tally_poll("poll-db-1", "mailto:me@example.com")?
+        assert tallied.options.len() == 3
+        assert tallied.options[0].voter_count == 0
+        assert tallied.options[2].voter_count == 1 && tallied.options[2].voted_by_me
+
+        // 5. Two-stage CloudKit RemoteRecord staging: NEVER advance cursor on decrypt failure!
+        let ck_recs: Vec<enclave_store.CloudKitRemoteRecord> = [
+            enclave_store.CloudKitRemoteRecord {
+                zone_name: "Messages"
+                record_name: "rec-ok-1"
+                guid: "ck-m1"
+                record_type: "Message"
+                change_tag: "ct1"
+                decrypt_ok: true
+                payload_json: "{\"v\":1}"
+            }
+            enclave_store.CloudKitRemoteRecord {
+                zone_name: "Messages"
+                record_name: "rec-locked-2"
+                guid: "ck-m2"
+                record_type: "Message"
+                change_tag: "ct2"
+                decrypt_ok: false
+                payload_json: ""
+            }
+        ]
+        let stage1 = store.stage_cloudkit_batch("Messages", "tok-v2", ck_recs.view_of(), now_ns)?
+        assert !stage1.cursor_advanced
+        assert stage1.active_token == ""
+        assert stage1.staged_count == 2
+        assert stage1.failed_decrypt_count == 1
+
+        let cur1 = store.get_cloudkit_cursor("Messages")?
+        assert cur1.change_token == ""
+        assert cur1.held_on_decrypt_failure
+        assert cur1.pending_failed_count == 1
+
+        // Resolving the failed decrypt marks decrypt_ok=1 while holding the cursor until
+        // ALL staged records are actually imported (CRIT-1 / H-1)!
+        let res_ck = store.resolve_cloudkit_decrypt(enclave_store.CloudKitDecryptResolution {
+            zone_name: "Messages"
+            record_name: "rec-locked-2"
+            decrypted_payload_json: "{\"v\":1,\"recovered\":true}"
+            proposed_token: "tok-v2"
+        }, now_ns + 50)?
+        assert !res_ck.cursor_advanced
+        assert res_ck.failed_decrypt_count == 0
+        let cur_pre_imp = store.get_cloudkit_cursor("Messages")?
+        assert cur_pre_imp.change_token == ""
+
+        let unimported = store.list_unimported_cloudkit_records("Messages")?
+        assert unimported.len() == 2
+        for rec in unimported {
+            store.mark_cloudkit_imported("Messages", rec.record_name)?
+        }
+        let after_imp = store.list_unimported_cloudkit_records("Messages")?
+        assert after_imp.is_empty()
+        let adv_ck = store.try_advance_cloudkit_cursor("Messages", "tok-v2", now_ns + 60)?
+        assert adv_ck.cursor_advanced
+        assert adv_ck.active_token == "tok-v2"
+        let cur2 = store.get_cloudkit_cursor("Messages")?
+        assert cur2.change_token == "tok-v2"
+        assert !cur2.held_on_decrypt_failure
+
+        // 6. Idempotent `outbox_escrow` (duplicate-free enqueue + retry + sent/failed).
+        let enq1 = store.enqueue_outbox("out-1", "chat-1", .IMessage, "{\"text\":\"hi\"}", now_s)?
+        let enq_dup = store.enqueue_outbox("out-1", "chat-1", .IMessage, "{\"text\":\"hi\"}", now_s)?
+        assert enq1
+        assert !enq_dup
+
+        let claimed1 = store.claim_due_outbox(now_s, 3)?
+        assert claimed1.len() == 1 && claimed1[0].attempt_count == 1
+        store.mark_outbox_retry("out-1", now_s + 30, "apns timeout", now_s)?
+        let claimed_early = store.claim_due_outbox(now_s + 10, 3)?
+        assert claimed_early.is_empty()
+        let claimed2 = store.claim_due_outbox(now_s + 30, 3)?
+        assert claimed2.len() == 1 && claimed2[0].attempt_count == 2
+        store.mark_outbox_sent("out-1", now_s + 31)?
+        let claimed3 = store.claim_due_outbox(now_s + 100, 3)?
+        assert claimed3.is_empty()
+
+        assert store.enqueue_outbox("out-2", "chat-1", .Sms, "{}", now_s)?
+        store.mark_outbox_failed("out-2", "carrier rejected", now_s + 1)?
+        let claimed4 = store.claim_due_outbox(now_s + 500, 3)?
+        assert claimed4.is_empty()
+    }
+}
+
+test "imagent: mock smoke, BlastDoor quarantine, commit-then-ack c=160, multi-client fanout, and tick scheduler" {
+    provide { std.sys.MemFs } {
+        // 1. Run built-in `--mock-smoke` verification.
+        let smoke = run_mock_smoke()?
+        assert smoke.contains("\"ok\":true")
+        assert smoke.contains("\"quarantined_known\":2")
+        assert smoke.contains("\"quarantined_unknown\":1")
+        assert smoke.contains("\"flushes_acked\":1")
+        assert smoke.contains("\"held_ck_zones\":1")
+
+        // 2. Live multi-client + BlastDoor + StorageBatchComplete -> FlushStorageAck + tick().
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let now_s: u64 = 1_760_100_000
+        let now_ns: u64 = now_s * 1_000_000_000
+
+        let known_payload = enclave_wire.encode_wire_payload(.TextMessage {
+            body: enclave_wire.AttributedBody.plain("Known rich link")
+            rich_link: .Some(enclave_wire.RichLinkWire {
+                url: "https://aurora.example/known"
+                domain: "aurora.example"
+                title: "Known Card"
+            })
+        })?
+        let unknown_payload = enclave_wire.encode_wire_payload(.TextMessage {
+            body: enclave_wire.AttributedBody.plain("Unknown rich link")
+            rich_link: .Some(enclave_wire.RichLinkWire {
+                url: "https://phish.example/trap"
+                domain: "phish.example"
+                title: "Trap Card"
+            })
+        })?
+
+        let known_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+            guid: "m-known"
+            chat_id: "chat-known"
+            sender: "mailto:alice@example.com"
+            is_from_me: false
+            service: .IMessage
+            timestamp_ns: now_ns
+            encryption: .Pq3Tetra
+            signature_verified: true
+            replay_sender_key: "imessage:mailto:alice@example.com"
+            replay_counter: 1
+            payload_json: known_payload
+        })?
+        let unknown_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+            guid: "m-unknown"
+            chat_id: "chat-unknown"
+            sender: "mailto:stranger@example.com"
+            is_from_me: false
+            service: .IMessage
+            timestamp_ns: now_ns + 1
+            encryption: .NgmEc
+            signature_verified: true
+            replay_sender_key: "imessage:mailto:stranger@example.com"
+            replay_counter: 1
+            payload_json: unknown_payload
+        })?
+        let batch_ev = enclave_blood.encode_bridge_event(.StorageBatchComplete {
+            batch_id: "batch-42"
+            highest_token: "tok-42"
+            message_count: 2
+        })?
+        bus.with_mutex { mut b =>
+            b.push_incoming(known_ev)
+            b.push_incoming(unknown_ev)
+            b.push_incoming(batch_ev)
+        }
+
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("mailto:me@example.com", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+
+            daemon.upsert_conversation(test_chat("chat-known", "Alice", true, 0, now_ns), 0)?
+            daemon.upsert_conversation(test_chat("chat-unknown", "Stranger", false, 0, now_ns), -1)?
+
+            // Register two simultaneous clients (UI unfiltered + CLI filtered to `chat-known`).
+            let ui_id = daemon.register_client("ui", 1000, 501, .None)
+            let cli_id = daemon.register_client("cli", 1000, 502, .Some("chat-known"))
+
+            let pumped = daemon.pump_bridge_events(now_s)?
+            assert pumped == 3
+
+            // Known message keeps `link_preview`; Unknown message had `link_preview` stripped by BlastDoor!
+            let saw_known = false
+            let saw_unknown = false
+            for m in daemon.app.messages {
+                if m.guid == "m-known" {
+                    assert m.link_preview.is_some()
+                    saw_known = true
+                }
+                if m.guid == "m-unknown" {
+                    assert m.link_preview.is_none()
+                    saw_unknown = true
+                }
+            }
+            assert saw_known && saw_unknown
+
+            // Client fanout respects per-client chat filter and monotonic cursors.
+            let ui_evs = daemon.drain_client_events(ui_id)
+            let cli_evs = daemon.drain_client_events(cli_id)
+            assert ui_evs.len() > cli_evs.len()
+            for ev in cli_evs {
+                assert ev.chat_id.is_empty() || ev.chat_id == "chat-known"
+                assert ev.chat_id != "chat-unknown"
+            }
+            // Second drain with no new events returns empty.
+            assert daemon.drain_client_events(ui_id).is_empty()
+
+            // Enqueue a due Send Later message and verify `tick()` fires it + keepalive!
+            let sl_reply = daemon.handle_client_rpc(
+                "{\"op\":\"schedule_send_later\",\"chat_id\":\"chat-known\",\"guid\":\"sl-1\",\"text\":\"Scheduled hello\",\"send_at_unix_s\":1760100120}",
+                1000,
+                501,
+                now_s,
+            )
+            assert sl_reply.contains("\"ok\":true")
+            let ticked = daemon.tick(now_s + 180, true)?
+            assert ticked >= 2
+
+            // Unknown RPC op fails gracefully without crashing daemon.
+            let bad_rpc = daemon.handle_client_rpc("{\"op\":\"nonexistent_op\"}", 1000, 501, now_s)
+            assert bad_rpc.contains("\"ok\":false")
+            assert daemon.unregister_client(cli_id)
+        }
+
+        // Verify FlushStorageAck (c=160), SendMessage (from Send Later tick), and SessionKeepalive
+        // were all emitted over the single bridge bus!
+        bus.with_mutex { mut b =>
+            let saw_flush_ack = false
+            let saw_send_msg = false
+            let saw_keepalive = false
+            for frame in b.outgoing_frames {
+                if frame.contains("flush_storage_ack") { saw_flush_ack = true }
+                if frame.contains("send_message") && frame.contains("sl-1") { saw_send_msg = true }
+                if frame.contains("session_keepalive") { saw_keepalive = true }
+            }
+            assert saw_flush_ack
+            assert saw_send_msg
+            assert saw_keepalive
+        }
+    }
+}
+
+test "imagent: mode-0600 Unix domain socket, SO_PEERCRED enforcement, and UnixBridgeTransport framing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("enclave-unix-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = tmp.join("imagent.sock")?
+
+        // 1. Verify mode-0600 listener bind + real connect + accept + kernel SO_PEERCRED.
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 8, 0o600)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client_conn = std.sys.Unix.connect(sock_path)?
+        defer std.sys.Net.close_quiet(move client_conn)
+        let server_conn = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move server_conn)
+
+        let peer = std.sys.Unix.peer(server_conn)?
+        let my_uid = peer.uid()
+
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let now_s: u64 = 1_760_200_000
+
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("mailto:me@example.com", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+
+            // 2. Unauthorized UID MUST be rejected immediately by `serve_unix_client_fd`!
+            let wrong_uid = if my_uid == 0 { 1 } else { my_uid + 1 }
+            let unauth_res = try serve_unix_client_fd(mut daemon, server_conn, .Some(wrong_uid), now_s)
+            assert unauth_res == .Err(.UnauthorizedPeer { uid: my_uid, expected_uid: wrong_uid })
+
+            // 3. Authorized UID serves multiple NDJSON RPC lines cleanly over Unix stream socket.
+            write_ndjson_line(client_conn, "{\"op\":\"subscribe\",\"role\":\"ui\"}")?
+            write_ndjson_line(client_conn, "{\"op\":\"status\"}")?
+            std.sys.Net.shutdown_write(client_conn)?
+
+            let served = serve_unix_client_fd(mut daemon, server_conn, .Some(my_uid), now_s)?
+            assert served == 2
+
+            let r1 = read_ndjson_line(client_conn, MAX_CLIENT_FRAME_BYTES)? ?? ""
+            let r2 = read_ndjson_line(client_conn, MAX_CLIENT_FRAME_BYTES)? ?? ""
+            assert r1.contains("\"op\":\"subscribe\"") && r1.contains("\"ok\":true")
+            assert r2.contains("\"op\":\"status\"") && r2.contains("\"connected_clients\":1")
+        }
+
+        // 4. Real `UnixBridgeTransport` NDJSON framing over `std.sys.Unix.pair()`:
+        // verify ZERO double-`\n` empty frames when sending consecutive commands!
+        let (daemon_end, worker_end) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move daemon_end)
+        defer std.sys.Net.close_quiet(move worker_end)
+
+        provide {
+            UnixBridgeTransport(daemon_end),
+        } {
+            enclave_blood.send_bridge_command(.SessionKeepalive { request_id: 77 })?
+            enclave_blood.send_bridge_command(.SendAudioSavedReceipt {
+                request_id: 78
+                chat_id: "chat-1"
+                guid: "msg-audio-1"
+            })?
+            // Verify raw wire bytes contain NO `\n\n` (zero empty frames!).
+            let raw_rx = std.bytes.Bytes.with_capacity(512)
+            let got = std.sys.Net.recv_upto(worker_end, mut raw_rx, 512)?
+            assert got > 0
+            let raw_wire = raw_rx.to_str()?
+            assert !raw_wire.contains("\n\n")
+            let lines = raw_wire.lines()
+            assert lines.len() == 2
+            assert lines[0].contains("\"kind\":\"session_keepalive\"") && lines[0].contains("\"id\":77")
+            assert lines[1].contains("\"kind\":\"send_audio_saved_receipt\"") && lines[1].contains("\"id\":78")
+
+            let worker_tx = enclave_blood.encode_bridge_event(.WorkerResponse {
+                request_id: 77
+                ok: true
+                result_json: "{\"pong\":true}"
+            })?
+            write_ndjson_line(worker_end, worker_tx)?
+
+            let ev_res = enclave_blood.poll_bridge_event()?
+            assert ev_res == .Some(.WorkerResponse {
+                request_id: 77
+                ok: true
+                result_json: "{\"pong\":true}"
+            })
+        }
+
+        // 5. Verify `ensure_private_runtime_dir` rejects world-writable `/tmp` and
+        // accepts a newly created mode-0700 private directory.
+        let tmp_reject = try ensure_private_runtime_dir("/tmp")
+        assert tmp_reject is .Err(.Io { .. })
+        let priv_dir = tmp.join("run0700")?
+        ensure_private_runtime_dir(priv_dir)?
+        let st = std.sys.Fs.lstat(priv_dir)?
+        assert st.kind is std.sys.FileKind.Dir
+        assert (st.mode & 0o777) == 0o700
+        let def_bridge = resolve_default_bridge_socket_path()?
+        assert !def_bridge.starts_with("/tmp/")
+    }
+}
+
+test "imagent: delivery_updated saved status, GUID rebind vs mutation preservation, and StatusKit/snapshot RPCs" {
+    provide { std.sys.MemFs } {
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let now_s: u64 = 1_760_300_000
+
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("tel:+15550100000", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+
+            let up = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-e2e\",\"display_title\":\"Bob\",\"participant\":\"tel:+15550109999\"}",
+                1000,
+                1,
+                now_s,
+            )
+            assert up.contains("\"ok\":true")
+
+            // Send message -> simulate SendConfirmed rebinding tmp-1 -> wire-1.
+            let send_rep = daemon.handle_client_rpc(
+                "{\"op\":\"send_message\",\"guid\":\"tmp-1\",\"chat_id\":\"chat-e2e\",\"text\":\"Hello bridge\",\"service\":\"imessage\"}",
+                1000,
+                1,
+                now_s,
+            )
+            assert send_rep.contains("\"ok\":true")
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"id\":1,\"kind\":\"send_confirmed\",\"chat_id\":\"chat-e2e\",\"client_temp_guid\":\"tmp-1\",\"wire_guid\":\"wire-1\",\"service\":\"imessage\"}\n")
+            }
+            assert daemon.pump_bridge_events(now_s)? == 1
+            assert daemon.app.messages[0].guid == "wire-1"
+
+            // Edit message -> SendConfirmed with mutation guid MUST NOT overwrite `wire-1`!
+            let edit_rep = daemon.handle_client_rpc(
+                "{\"op\":\"edit_message\",\"guid\":\"wire-1\",\"chat_id\":\"chat-e2e\",\"new_text\":\"Hello edited\"}",
+                1000,
+                1,
+                now_s + 5,
+            )
+            assert edit_rep.contains("\"ok\":true")
+            // Also ingest an audio message so `.Saved` receipt applies only to audio messages!
+            let audio_payload = enclave_wire.encode_wire_payload(.TextMessage {
+                body: enclave_wire.AttributedBody.plain("")
+                audio: .Some(enclave_wire.AudioWireMeta {
+                    duration_ms: 3000
+                    peaks: [20, 60, 40]
+                    expire_after_play_s: 120
+                })
+            })?
+            let audio_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "wire-audio-1"
+                chat_id: "chat-e2e"
+                sender: "tel:+15550109999"
+                is_from_me: false
+                service: .IMessage
+                timestamp_ns: now_s * 1_000_000_000 + 8
+                encryption: .Pq3Tetra
+                signature_verified: true
+                replay_sender_key: "imessage:tel:+15550109999"
+                replay_counter: 1
+                payload_json: audio_payload
+            })?
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"id\":2,\"kind\":\"send_confirmed\",\"chat_id\":\"chat-e2e\",\"client_temp_guid\":\"wire-1\",\"wire_guid\":\"mut-edit-99\",\"service\":\"imessage\"}\n")
+                b.push_incoming(audio_ev)
+                b.push_incoming("{\"v\":1,\"kind\":\"delivery_updated\",\"chat_id\":\"chat-e2e\",\"guid\":\"wire-audio-1\",\"status\":\"saved\",\"timestamp_ns\":1760300010000000000}\n")
+                b.push_incoming("{\"v\":1,\"kind\":\"focus_status_updated\",\"handle_uri\":\"tel:+15550109999\",\"is_available\":false,\"focus_mode_id\":\"com.apple.donotdisturb.mode.default\"}\n")
+            }
+            assert daemon.pump_bridge_events(now_s + 10)? == 4
+            assert daemon.app.messages[0].guid == "wire-1"
+            let audio_saved = for m in daemon.app.messages {
+                if m.guid == "wire-audio-1" { break m.delivery == .Saved }
+            } else { false }
+            assert audio_saved
+
+            let snap = daemon.handle_client_rpc("{\"op\":\"get_snapshot\"}", 1000, 1, now_s + 10)
+            assert snap.contains("\"delivery\":\"saved\"")
+            assert snap.contains("\"focus_silenced\":true")
+            assert snap.contains("\"com.apple.donotdisturb.mode.default\"")
+        }
+    }
+}
+
+test "blastdoor: H7 strict https URL validation, attributedBody span remapping, and known-sender MMCS URL guard" {
+    // 1. Strict HTTPS-only public hostname validation (no http, userinfo, backslashes, IP literals, localhost, .local/.internal).
+    assert enclave_blastdoor.is_safe_preview_url("https://aurora.example/pq3")
+    assert enclave_blastdoor.is_safe_preview_url("https://p01-content.icloud.com/enclave/asset")
+    assert !enclave_blastdoor.is_safe_preview_url("http://aurora.example/insecure")
+    assert !enclave_blastdoor.is_safe_preview_url("https://good.example@evil.example/phish")
+    assert !enclave_blastdoor.is_safe_preview_url("https://good.example\\evil.example/path")
+    assert !enclave_blastdoor.is_safe_preview_url("https://127.0.0.1/ssrf")
+    assert !enclave_blastdoor.is_safe_preview_url("https://10.0.0.5/internal")
+    assert !enclave_blastdoor.is_safe_preview_url("https://192.168.1.1/router")
+    assert !enclave_blastdoor.is_safe_preview_url("https://172.16.0.9/vpc")
+    assert !enclave_blastdoor.is_safe_preview_url("https://169.254.169.254/latest/meta-data")
+    assert !enclave_blastdoor.is_safe_preview_url("https://localhost/admin")
+    assert !enclave_blastdoor.is_safe_preview_url("https://macbook.local/share")
+    assert !enclave_blastdoor.is_safe_preview_url("https://api.corp.internal/secret")
+    assert !enclave_blastdoor.is_safe_preview_url("https://intranet/only-one-label")
+    assert !enclave_blastdoor.is_safe_preview_url("https://[::1]/loopback")
+    assert !enclave_blastdoor.is_safe_preview_url("https://0x7f000001/hex-ip")
+
+    // 2. AttributedBody span byte remapping after stripping leading bidi override (\u{202E} = 3 UTF-8 bytes)
+    // and dropping Link spans whose interior was altered by bidi stripping.
+    provide { enclave_blastdoor.BlastDoor.InProcess } {
+        let raw_text = "\u{202E}Hello \u{202E}link"
+        // Byte offsets in raw_text:
+        // [0..3]: \u{202E}, [3..8]: "Hello", [8..9]: " ", [9..12]: \u{202E}, [12..16]: "link"
+        let wire = enclave_wire.encode_wire_payload(.TextMessage {
+            body: enclave_wire.AttributedBody {
+                text: raw_text,
+                spans: [
+                    enclave_wire.AttributedSpan { start_byte: 3, end_byte: 8, kind: .Bold },
+                    enclave_wire.AttributedSpan { start_byte: 9, end_byte: 16, kind: .Link { url: "https://aurora.example/ok" } },
+                ],
+            },
+        })?
+        let raw_bytes = std.bytes.of_str(wire)
+        let q = enclave_blastdoor.BlastDoor.quarantine(.KnownSender, raw_bytes.view_of())?
+        match q.payload {
+            .TextMessage { body, .. } => {
+                assert body.text == "Hello link"
+                // Bold span remaps cleanly from [3..8] -> [0..5]; altered Link span dropped!
+                assert body.spans.len() == 1
+                assert body.spans[0].start_byte == 0 && body.spans[0].end_byte == 5
+                assert body.spans[0].kind == .Bold
+            }
+            _ => assert false
+        }
+
+        // 3. KnownSender attachment with unsafe non-HTTPS / loopback MMCS URL fails closed!
+        let bad_mmcs = enclave_wire.encode_wire_payload(.TextMessage {
+            body: enclave_wire.AttributedBody.plain("Check photo"),
+            attachments: [enclave_wire.WireAttachment {
+                guid: "att-ssrf",
+                filename: "pic.jpg",
+                mime_type: "image/jpeg",
+                uti: "public.jpeg",
+                kind: .Photo,
+                size_bytes: 128,
+                mmcs_url: "http://127.0.0.1/ssrf",
+                mmcs_state: .Available,
+            }],
+        })?
+        let bad_mmcs_bytes = std.bytes.of_str(bad_mmcs)
+        let bad_res = try enclave_blastdoor.BlastDoor.quarantine(.KnownSender, bad_mmcs_bytes.view_of())
+        assert bad_res is .Err(.UnsafeUrlScheme { .. })
+
+        // 4. Poll.Vote and TranscriptBackground string fields strip bidi/control characters.
+        let poll_wire = enclave_wire.encode_wire_payload(.Poll(.Vote(enclave_wire.PollVoteRecord {
+            poll_id: "p-\u{202E}1",
+            option_id: "opt-\u{202E}a",
+            voter_uri: "alice\u{202E}@example.com",
+            add: true,
+            timestamp_ns: 1,
+        })))?
+        let poll_bytes = std.bytes.of_str(poll_wire)
+        let q_poll = enclave_blastdoor.BlastDoor.quarantine(.KnownSender, poll_bytes.view_of())?
+        match q_poll.payload {
+            .Poll(.Vote(v)) => {
+                assert v.poll_id == "p-1"
+                assert v.option_id == "opt-a"
+                assert v.voter_uri == "alice@example.com"
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "store: M4/M6/M9/H4/H5/L4 edit/unsend/receipt guards, Focus reopen, outbox leases, CloudKit reset, Drafts spam filter, i64 overflow" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("enclave-store-adv-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("adv.db")?
+        let now_s: u64 = 1_760_400_000
+        let now_ns: u64 = now_s * 1_000_000_000
+
+        {
+            let store = enclave_store.MessageStore.open(db_path)?
+            defer enclave_store.MessageStore.close(move store)
+
+            store.upsert_conversation(test_chat("chat-1", "Alice", true, 0, now_ns), 0)?
+            let _ = store.ingest_message(enclave_store.MessageIngest {
+                guid: "m-1",
+                chat_id: "chat-1",
+                sender: "mailto:me@example.com",
+                is_from_me: true,
+                service: .IMessage,
+                ts_ns: now_ns,
+                text: "Secret message",
+                audio_json: "{\"duration_ms\":4000,\"peaks\":[50],\"transcript\":\"secret audio\",\"kept\":false}",
+                audio_transcript: "secret audio",
+                delivery: .Sent,
+            })?
+
+            // M4: record_receipt(.Saved) MUST NOT be downgraded by a subsequent .Read receipt.
+            store.record_receipt("m-1", "mailto:alice@example.com", .Saved, now_ns + 100)?
+            store.record_receipt("m-1", "mailto:alice@example.com", .Read, now_ns + 200)?
+            let app_saved = store.load_app_store("mailto:me@example.com", now_s)?
+            assert app_saved.messages.len() == 1 && app_saved.messages[0].delivery == .Saved
+
+            // M4: record_unsend scrubs conversations.last_preview and blocks subsequent record_edit.
+            store.record_unsend("m-1")?
+            let app_after_unsend = store.load_app_store("mailto:me@example.com", now_s)?
+            assert app_after_unsend.chats[0].last_preview.is_empty()
+            let edit_unsent = try store.record_edit("m-1", "Cannot revive", now_ns + 300)
+            assert edit_unsent is .Err(.InvalidInput { .. })
+
+            // M9: u64 timestamps exceeding i64::MAX fail closed with InvalidInput.
+            let overflow_res = try store.ingest_message(enclave_store.MessageIngest {
+                guid: "m-overflow",
+                chat_id: "chat-1",
+                sender: "mailto:alice@example.com",
+                is_from_me: false,
+                service: .IMessage,
+                ts_ns: 9_223_372_036_854_775_808,
+                text: "overflow",
+            })
+            assert overflow_res is .Err(.InvalidInput { .. })
+
+            // L4: Drafts filter excludes spam chats even when a draft is saved.
+            store.upsert_conversation(test_chat("chat-spam", "Spammer", false, 0, now_ns), -1)?
+            store.set_chat_draft("chat-spam", "unfinished draft", "")?
+            store.mark_chat_spam("chat-spam", true)?
+            let drafts = store.list_conversations_filtered(.Drafts, now_s)?
+            for dc in drafts {
+                assert dc.id != "chat-spam"
+            }
+
+            // H4: Outbox in-flight lease prevents double claim before 30s and reclaims at +31s (attempt 1 -> 2).
+            assert store.enqueue_outbox("out-lease", "chat-1", .IMessage, "{}", now_s)?
+            store.mark_outbox_in_flight("out-lease", now_s)?
+            assert store.claim_due_outbox(now_s + 10, 5)?.is_empty()
+            let reclaimed = store.claim_due_outbox(now_s + 31, 5)?
+            assert reclaimed.len() == 1 && reclaimed[0].msg_guid == "out-lease" && reclaimed[0].attempt_count == 2
+
+            // H5: stage_cloudkit_batch resets imported = 0 when change_tag/payload changes.
+            let rec_v1: Vec<enclave_store.CloudKitRemoteRecord> = [enclave_store.CloudKitRemoteRecord {
+                zone_name: "Messages",
+                record_name: "ck-r1",
+                guid: "g-1",
+                record_type: "Message",
+                parent_id: "chat-1",
+                change_tag: "ct-1",
+                modified_by_device: "mac",
+                decrypt_ok: true,
+                payload_json: "{\"v\":1}",
+            }]
+            let _ = store.stage_cloudkit_batch("Messages", "tok-1", rec_v1.view_of(), now_ns)?
+            store.mark_cloudkit_imported("Messages", "ck-r1")?
+            assert store.list_unimported_cloudkit_records("Messages")?.is_empty()
+            let rec_v2: Vec<enclave_store.CloudKitRemoteRecord> = [enclave_store.CloudKitRemoteRecord {
+                zone_name: "Messages",
+                record_name: "ck-r1",
+                guid: "g-1",
+                record_type: "Message",
+                parent_id: "chat-1",
+                change_tag: "ct-2",
+                modified_by_device: "mac",
+                decrypt_ok: true,
+                payload_json: "{\"v\":2}",
+            }]
+            let _ = store.stage_cloudkit_batch("Messages", "tok-2", rec_v2.view_of(), now_ns + 10)?
+            assert store.list_unimported_cloudkit_records("Messages")?.len() == 1
+
+            // M6: Focus status persists in SQLite across reopen and expires stale records.
+            store.set_focus_status("tel:+15550109999", false, "com.apple.focus.work", now_s + 3600, now_s)?
+            store.set_focus_status("tel:+15550100001", false, "com.apple.focus.expired", now_s - 10, now_s)?
+            assert store.checkpoint_wal()?
+        }
+
+        // Reopen WAL DB and verify active Focus status survived while expired entry was excluded.
+        let store2 = enclave_store.MessageStore.open(db_path)?
+        defer enclave_store.MessageStore.close(move store2)
+        let focus_map = store2.load_active_focus_statuses(now_s)?
+        assert focus_map.lookup("tel:+15550109999") == .Some("com.apple.focus.work")
+        assert focus_map.lookup("tel:+15550100001").is_none()
+    }
+}
+
+test "imagent: C4/H4/H5/H6/H9/H10/L1/M6 strict RPC, signature/replay fail-closed, CloudKit quarantine, sync parity, and Focus reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("enclave-daemon-adv-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("daemon-adv.db")?
+        let now_s: u64 = 1_760_500_000
+        let now_ns: u64 = now_s * 1_000_000_000
+
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+
+        let bus_layer1 = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer1),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open(db_path, "tel:+15550100000", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+
+            // H9 & L1: Strict JSON & enum validation + fail-closed defaults.
+            let bad_sk_missing = daemon.handle_client_rpc("{\"op\":\"statuskit_publish\",\"channel_id\":\"c\"}", 1000, 1, now_s)
+            assert bad_sk_missing.contains("\"ok\":false")
+            let bad_sk_type = daemon.handle_client_rpc("{\"op\":\"statuskit_publish\",\"channel_id\":\"c\",\"is_available\":\"false\"}", 1000, 1, now_s)
+            assert bad_sk_type.contains("\"ok\":false")
+            let bad_known_type = daemon.handle_client_rpc("{\"op\":\"upsert_conversation\",\"chat_id\":\"c1\",\"is_known_sender\":\"false\"}", 1000, 1, now_s)
+            assert bad_known_type.contains("\"ok\":false")
+            let bad_svc = daemon.handle_client_rpc("{\"op\":\"upsert_conversation\",\"chat_id\":\"c1\",\"service\":\"pigeon\"}", 1000, 1, now_s)
+            assert bad_svc.contains("\"ok\":false")
+            let bad_filter = daemon.handle_client_rpc("{\"op\":\"list_chats\",\"filter\":\"bogus\"}", 1000, 1, now_s)
+            assert bad_filter.contains("\"ok\":false")
+            let bad_att_kind = daemon.handle_client_rpc("{\"op\":\"upsert_attachment\",\"guid\":\"a1\",\"msg_guid\":\"m1\",\"kind\":\"exe\"}", 1000, 1, now_s)
+            assert bad_att_kind.contains("\"ok\":false")
+            let bad_trailing = daemon.handle_client_rpc("{\"op\":\"ping\"} trailing", 1000, 1, now_s)
+            assert bad_trailing.contains("\"ok\":false")
+
+            // H9: Omitting `is_known_sender` defaults to FALSE (fail-closed) and encryption defaults to Unknown.
+            let def_up = daemon.handle_client_rpc("{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-unk\",\"display_title\":\"Unknown\"}", 1000, 1, now_s)
+            assert def_up.contains("\"ok\":true")
+            assert !daemon.app.chats[0].is_known_sender
+            let bad_empty_stk = daemon.handle_client_rpc("{\"op\":\"toggle_tapback\",\"chat_id\":\"chat-unk\",\"guid\":\"m1\",\"reaction\":\"sticker:\"}", 1000, 1, now_s)
+            assert bad_empty_stk.contains("\"ok\":false")
+            let bad_empty_emj = daemon.handle_client_rpc("{\"op\":\"toggle_tapback\",\"chat_id\":\"chat-unk\",\"guid\":\"m1\",\"reaction\":\"emoji:\"}", 1000, 1, now_s)
+            assert bad_empty_emj.contains("\"ok\":false")
+
+            // Setup known pinned chat for H6/H10/C4/H5/M6 tests.
+            let up_alice = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-alice\",\"display_title\":\"Alice\",\"participant\":\"tel:+15550109999\",\"service\":\"imessage\",\"is_known_sender\":true,\"pin_order\":0}",
+                1000,
+                1,
+                now_s,
+            )
+            assert up_alice.contains("\"ok\":true")
+
+            // H3/H10: IncomingWire enforces trusted outer `signature_verified` and Layer 3
+            // `replay_sender_key`/`replay_counter` (ignoring any spoofed keys inside `payload_json`)!
+            let unsigned_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-unsigned",
+                chat_id: "chat-alice",
+                sender: "tel:+15550109999",
+                is_from_me: false,
+                service: .IMessage,
+                timestamp_ns: now_ns,
+                encryption: .Pq3Tetra,
+                signature_verified: false,
+                replay_sender_key: "imessage:tel:+15550109999",
+                replay_counter: 9,
+                payload_json: "{\"v\":1,\"kind\":\"text\",\"body\":{\"text\":\"Spoofed\",\"spans\":[]},\"signature_verified\":true}",
+            })?
+            let replay_ok_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-replay-1",
+                chat_id: "chat-alice",
+                sender: "tel:+15550109999",
+                is_from_me: false,
+                service: .IMessage,
+                timestamp_ns: now_ns + 1,
+                encryption: .Pq3Tetra,
+                signature_verified: true,
+                replay_sender_key: "sk-alice",
+                replay_counter: 10,
+                payload_json: "{\"v\":1,\"kind\":\"text\",\"body\":{\"text\":\"Signed ok\",\"spans\":[]}}",
+            })?
+            let replay_dup_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-replay-dup",
+                chat_id: "chat-alice",
+                sender: "tel:+15550109999",
+                is_from_me: false,
+                service: .IMessage,
+                timestamp_ns: now_ns + 2,
+                encryption: .Pq3Tetra,
+                signature_verified: true,
+                replay_sender_key: "sk-alice",
+                replay_counter: 10,
+                payload_json: "{\"v\":1,\"kind\":\"text\",\"body\":{\"text\":\"Replayed\",\"spans\":[]}}",
+            })?
+            bus.with_mutex { mut b =>
+                b.push_incoming(unsigned_ev)
+                b.push_incoming(replay_ok_ev)
+                b.push_incoming(replay_dup_ev)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 3
+            assert daemon.total_blastdoor_rejected >= 1
+            assert daemon.app.messages.len() == 1 && daemon.app.messages[0].guid == "m-replay-1"
+
+            // H6: Absent Tapback remove MUST NOT add; NicknameShareSync preserves pin; PeerMessageSync + DeleteSync update AppStore.
+            let absent_rm = enclave_wire.encode_wire_payload(.Tapback(enclave_wire.TapbackEnvelope {
+                amt: enclave_wire.tapback_amt_code(.Classic(.Heart), true),
+                target_guid: "m-replay-1",
+                kind: .Classic(.Heart),
+                is_remove: true,
+            }))?
+            let nick_sync = enclave_wire.encode_wire_payload(.Sync(.NicknameShareSync {
+                sender_uri: "tel:+15550109999",
+                display_name: "Alice Verified",
+                record_id: "rec-nick-1",
+                key_tag: "tag-nick-1",
+                accepted: true,
+            }))?
+            let peer_sync = enclave_wire.encode_wire_payload(.Sync(.PeerMessageSync {
+                guid: "m-peer-1",
+                chat_id: "chat-alice",
+                sender: "tel:+15550100000",
+                text: "From my iPad",
+                timestamp_ns: now_ns + 10,
+            }))?
+            let del_sync = enclave_wire.encode_wire_payload(.Sync(.DeleteSync {
+                chat_id: "chat-alice",
+                target_guid: .Some("m-peer-1"),
+                recoverable: true,
+                deleted_at_unix_s: now_s,
+            }))?
+            let ev_rm = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "ev-rm", chat_id: "chat-alice", sender: "tel:+15550109999",
+                is_from_me: false, service: .IMessage, timestamp_ns: now_ns + 3,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-alice", replay_counter: 11, payload_json: absent_rm,
+            })?
+            let ev_nick_peer = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "ev-nick-peer", chat_id: "chat-alice", sender: "tel:+15550109999",
+                is_from_me: false, service: .IMessage, timestamp_ns: now_ns + 4,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-alice", replay_counter: 12, payload_json: nick_sync.clone(),
+            })?
+            let ev_nick_self = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "ev-nick-self", chat_id: "chat-alice", sender: "tel:+15550100000",
+                is_from_me: true, service: .IMessage, timestamp_ns: now_ns + 4,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-self", replay_counter: 1, payload_json: nick_sync,
+            })?
+            let ev_peer = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "ev-peer", chat_id: "chat-alice", sender: "tel:+15550100000",
+                is_from_me: true, service: .IMessage, timestamp_ns: now_ns + 5,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-self", replay_counter: 2, payload_json: peer_sync,
+            })?
+            let ev_del = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "ev-del", chat_id: "chat-alice", sender: "tel:+15550100000",
+                is_from_me: true, service: .IMessage, timestamp_ns: now_ns + 6,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-self", replay_counter: 3, payload_json: del_sync,
+            })?
+            // H-2: Peer NicknameShareSync with accepted=true MUST NOT overwrite display_title!
+            bus.with_mutex { mut b =>
+                b.push_incoming(ev_rm)
+                b.push_incoming(ev_nick_peer)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 2
+            let peer_unchanged = for sc in daemon.app.chats {
+                if sc.id == "chat-alice" {
+                    break sc.display_title == "Alice"
+                }
+            } else {
+                false
+            }
+            assert peer_unchanged
+            // Self-device NicknameShareSync with accepted=true applies the verified rename.
+            bus.with_mutex { mut b =>
+                b.push_incoming(ev_nick_self)
+                b.push_incoming(ev_peer)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 2
+            assert daemon.app.messages[0].reactions.is_empty()
+            assert daemon.app.messages.len() == 2
+            let stored_app = daemon.store.load_app_store("tel:+15550100000", now_s)?
+            assert stored_app.pinned_chat_ids.contains("chat-alice")
+            let alice_checked = false
+            for sc in stored_app.chats {
+                if sc.id == "chat-alice" {
+                    assert sc.display_title == "Alice Verified"
+                    alice_checked = true
+                }
+            }
+            assert alice_checked
+            bus.with_mutex { mut b =>
+                b.push_incoming(ev_del)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 1
+            let peer_scrubbed = for m in daemon.app.messages {
+                if m.guid == "m-peer-1" {
+                    break m.unsend_state == .Unsent && m.text.is_none()
+                }
+            } else {
+                false
+            }
+            assert peer_scrubbed
+            let preview_rolled_back = for c in daemon.app.chats {
+                if c.id == "chat-alice" {
+                    break c.last_preview == "Signed ok"
+                }
+            } else {
+                false
+            }
+            assert preview_rolled_back
+
+            // C4 & H5: Multi-record CloudKit batch holds cursor until failed record is decrypted,
+            // and resolve_cloudkit_decrypt quarantines through BlastDoor before marking imported=1.
+            let ck_ok_payload = enclave_wire.encode_wire_payload(.TextMessage {
+                body: enclave_wire.AttributedBody.plain("CloudKit restored msg 1"),
+            })?
+            let ck_r1 = enclave_blood.encode_bridge_event(.CloudKitRecordStaged {
+                zone_name: "Messages", record_name: "ck-1", guid: "m-ck-1",
+                record_type: "Message", parent_id: "chat-alice", change_tag: "t1",
+                modified_by_device: "mac", decrypt_ok: true, payload_json: ck_ok_payload,
+                next_change_token: "tok-batch-1",
+            })?
+            let ck_r2 = enclave_blood.encode_bridge_event(.CloudKitRecordStaged {
+                zone_name: "Messages", record_name: "ck-2", guid: "m-ck-2",
+                record_type: "Message", parent_id: "chat-alice", change_tag: "t2",
+                modified_by_device: "mac", decrypt_ok: false, payload_json: "",
+                next_change_token: "tok-batch-1",
+            })?
+            let ck_done = enclave_blood.encode_bridge_event(.CloudKitRecordsStaged {
+                zone_name: "Messages", record_count: 2, deleted_count: 0,
+                next_token_b64: .Some("tok-batch-1"),
+            })?
+            bus.with_mutex { mut b =>
+                b.push_incoming(ck_r1)
+                b.push_incoming(ck_r2)
+                b.push_incoming(ck_done)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 3
+            let st_held = daemon.status(now_s)?
+            assert st_held.store.held_cloudkit_zones == 1
+
+            // Malformed decrypted JSON MUST fail closed before marking decrypt_ok=1 or advancing cursor!
+            let ck_bad = daemon.handle_client_rpc(
+                "{\"op\":\"resolve_cloudkit_decrypt\",\"zone_name\":\"Messages\",\"record_name\":\"ck-2\",\"payload_json\":\"{not-valid-wire}\",\"next_token\":\"tok-batch-1\"}",
+                1000,
+                1,
+                now_s,
+            )
+            assert ck_bad.contains("\"ok\":false")
+            assert ck_bad.contains("blastdoor:")
+            assert daemon.status(now_s)?.store.held_cloudkit_zones == 1
+            assert daemon.status(now_s)?.store.staged_cloudkit == 1
+            assert daemon.store.list_unimported_cloudkit_records("Messages")?.is_empty()
+
+            // Valid decrypted JSON quarantines & ingests ck-2 into SQLite + AppStore (ck-1 was already
+            // ingested during CloudKitRecordsStaged!) and advances cursor once 0 unimported rows remain!
+            let ck_good = daemon.handle_client_rpc(
+                "{\"op\":\"resolve_cloudkit_decrypt\",\"zone_name\":\"Messages\",\"record_name\":\"ck-2\",\"payload_json\":\"{\\\"v\\\":1,\\\"kind\\\":\\\"text\\\",\\\"body\\\":{\\\"text\\\":\\\"CloudKit restored msg 2\\\",\\\"spans\\\":[]}}\",\"next_token\":\"tok-batch-1\"}",
+                1000,
+                1,
+                now_s,
+            )
+            assert ck_good.contains("advanced=true,imported=1,skipped=0")
+            assert daemon.status(now_s)?.store.held_cloudkit_zones == 0
+            assert daemon.store.list_unimported_cloudkit_records("Messages")?.is_empty()
+            let snap_ck = daemon.handle_client_rpc("{\"op\":\"get_snapshot\"}", 1000, 1, now_s)
+            assert snap_ck.contains("CloudKit restored msg 1")
+            assert snap_ck.contains("CloudKit restored msg 2")
+
+            // H4: tick() retries claimed due outbox entries (attempt_count >= 1).
+            assert daemon.store.enqueue_outbox("m-retry-outbox", "chat-alice", .IMessage, "{}", now_s)?
+            let _ = daemon.tick(now_s + 5, false)?
+            let saw_retry_cmd = bus.with_mutex { b =>
+                for f in b.outgoing_frames {
+                    if f.contains("\"kind\":\"retry_message\"") && f.contains("m-retry-outbox") {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            assert saw_retry_cmd
+
+            // M6: Persist Focus status via FocusStatusUpdated before closing daemon.
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"kind\":\"focus_status_updated\",\"handle_uri\":\"tel:+15550109999\",\"is_available\":false,\"focus_mode_id\":\"com.apple.focus.work\",\"expires_at_unix_s\":1760503600}\n")
+            }
+            assert daemon.pump_bridge_events(now_s)? == 1
+        }
+
+        // M6: Reopen daemon on same WAL DB and verify Focus status survived restart!
+        let bus_layer2 = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer2),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon2 = ImAgentDaemon.open(db_path, "tel:+15550100000", now_s + 10)?
+            defer ImAgentDaemon.close(move daemon2)
+            let snap2 = daemon2.handle_client_rpc("{\"op\":\"get_snapshot\"}", 1000, 1, now_s + 10)
+            assert snap2.contains("\"focus_silenced\":true")
+            assert snap2.contains("com.apple.focus.work")
+        }
+    }
+}
+
+test "imagent: C1/H1 fail-closed Unix daemon checks and private runtime dir traversal/symlink guards" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("enclave-sec-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let now_s: u64 = 1_760_600_000
+
+        // 1. ensure_private_runtime_dir rejects path traversal (`..`), root, and symlink dirs.
+        assert (try ensure_private_runtime_dir("/tmp/../var")).is_err()
+        assert (try ensure_private_runtime_dir("/")).is_err()
+        let real_dir = tmp.join("real0700")?
+        ensure_private_runtime_dir(real_dir)?
+        let link_dir = tmp.join("symdir")?
+        let ln_cmd = std.sys.command("ln")
+        ln_cmd.args.push("-s")
+        ln_cmd.args.push(real_dir.clone())
+        ln_cmd.args.push(link_dir.clone())
+        let _ = std.sys.Process.run(ln_cmd)?
+        assert (try ensure_private_runtime_dir(link_dir)).is_err()
+
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("tel:+15550100000", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+
+            // 2. C1: run_unix_daemon MUST fail closed when allowed_uid is .None!
+            let sock_c1 = tmp.join("real0700/c1.sock")?
+            let res_c1 = try run_unix_daemon(mut daemon, sock_c1, .None, 1)
+            assert res_c1 is .Err(.InvalidRequest { .. })
+
+            // 3. H1: run_unix_daemon MUST refuse to unlink a pre-existing regular file!
+            let victim = tmp.join("real0700/victim.txt")?
+            std.sys.write_text(victim, "precious data")?
+            let my_uid = current_effective_uid()?
+            let res_h1 = try run_unix_daemon(mut daemon, victim, .Some(my_uid), 1)
+            assert res_h1 is .Err(.InvalidRequest { .. })
+            assert std.sys.Fs.read_text(victim)? == "precious data"
+        }
+    }
+}
+
+test "round2: CRIT-1, H-1..H-9, M-1..M-16 security regressions across blastdoor, store, crypto_bridge, and imagent" {
+    // 1. H-5 & M-15: Hex/octal/mixed-radix IPv4 SSRF, localhost.localdomain, BiDi/C1 URLs,
+    // mismatched RichLink domain, and attachment path-traversal filename checks.
+    assert !enclave_blastdoor.is_safe_preview_url("https://0x7f.0.0.1/ssrf")
+    assert !enclave_blastdoor.is_safe_preview_url("https://0x7f.1/ssrf")
+    assert !enclave_blastdoor.is_safe_preview_url("https://0177.0.0.0x1/ssrf")
+    assert !enclave_blastdoor.is_safe_preview_url("https://0xa9.0xfe.0xa9.0xfe/meta")
+    assert !enclave_blastdoor.is_safe_preview_url("https://0x0a.0.0.1/int")
+    assert !enclave_blastdoor.is_safe_preview_url("https://0xc0.0xa8.0x01.0x01/lan")
+    assert !enclave_blastdoor.is_safe_preview_url("https://0xac.0x10.0x00.0x01/vpc")
+    assert !enclave_blastdoor.is_safe_preview_url("https://0x64.0x40.0x00.0x01/cgnat")
+    assert !enclave_blastdoor.is_safe_preview_url("https://0x00.0.0.0/zero")
+    assert !enclave_blastdoor.is_safe_preview_url("https://localhost.localdomain/admin")
+    assert !enclave_blastdoor.is_safe_preview_url("https://1.2.3.4/numeric-ipv4")
+    assert !enclave_blastdoor.is_safe_preview_url("https://aurora.example/\u{202E}evil")
+    assert !enclave_blastdoor.is_safe_preview_url("https://aurora.example/\u{0085}c1")
+    assert enclave_blastdoor.is_safe_preview_url("https://aurora.example/valid-path")
+
+    // H-4: Bounded audio `expire_after_play_s` prevents u64 overflow DoS crash.
+    let bad_audio_wire = enclave_wire.encode_wire_payload(.TextMessage {
+        body: enclave_wire.AttributedBody.plain("overflow audio")
+        audio: .Some(enclave_wire.AudioWireMeta {
+            duration_ms: 1000
+            peaks: [10]
+            expire_after_play_s: 18_446_744_075
+        })
+    })?
+    let bad_audio_bytes = std.bytes.of_str(bad_audio_wire)
+    assert (try enclave_blastdoor.quarantine_bytes(.UnknownSender, bad_audio_bytes.view_of())) == .Err(.InvalidFieldValue)
+
+    // M-15: RichLink domain mismatch is stripped; attachment filename `../` fails closed.
+    let mismatch_rl = enclave_wire.WirePayload.TextMessage {
+        body: enclave_wire.AttributedBody.plain("spoofed card")
+        rich_link: .Some(enclave_wire.RichLinkWire {
+            url: "https://evil.example/phish"
+            domain: "apple.com"
+            title: "Spoofed"
+        })
+    }
+    let rl_q = enclave_blastdoor.apply_profile_policy(.KnownSender, mismatch_rl)?
+    assert rl_q.report.stripped_rich_links == 1
+    let trav_att = enclave_wire.WirePayload.TextMessage {
+        body: enclave_wire.AttributedBody.plain("traversal")
+        attachments: [enclave_wire.WireAttachment {
+            guid: "att-trav"
+            filename: "../etc/passwd"
+            mime_type: "text/plain"
+            kind: .Document
+            size_bytes: 10
+        }]
+    }
+    assert (try enclave_blastdoor.apply_profile_policy(.KnownSender, trav_att)) == .Err(.InvalidFieldValue)
+
+    // M-12: `encode_bridge_event(.WorkerResponse)` rejects literal `\n` / `\r` inside result_json!
+    let split_resp = try enclave_blood.encode_bridge_event(.WorkerResponse {
+        request_id: 9
+        ok: true
+        result_json: "{\n\"a\":1}"
+    })
+    assert split_resp == .Err(.InvalidJson)
+
+    // 2. Store + Daemon Round-2 security regressions.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("enclave-r2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("r2.db")?
+        let now_s: u64 = 1_761_000_000
+        let now_ns: u64 = now_s * 1_000_000_000
+
+        // M-1: Default DB path is persistent (never under /tmp or volatile runtime dir).
+        let def_db = resolve_default_db_path()?
+        assert !def_db.starts_with("/tmp/") && !def_db.starts_with("/run/user/")
+
+        // H-3/H-7/H-8/H-9 in MessageStore.
+        {
+            let store = enclave_store.MessageStore.open(db_path)?
+            defer enclave_store.MessageStore.close(move store)
+
+            store.upsert_conversation(test_chat("chat-a", "Alice", true, 0, now_ns), 0)?
+            store.upsert_conversation(test_chat("chat-b", "Bob", true, 0, now_ns), -1)?
+
+            // H-3: replay_counter == 0 with non-empty replay_sender_key MUST be ReplayRejected!
+            let rc0 = store.ingest_message(enclave_store.MessageIngest {
+                guid: "m-rc0"
+                chat_id: "chat-a"
+                sender: "mailto:alice@example.com"
+                is_from_me: false
+                service: .IMessage
+                ts_ns: now_ns
+                text: "zero counter"
+                replay_sender_key: "imessage:mailto:alice@example.com"
+                replay_counter: 0
+            })?
+            assert rc0 == .ReplayRejected
+
+            // H-8: Cross-message attachment GUID overwrite rejected!
+            assert store.ingest_message(enclave_store.MessageIngest {
+                guid: "m-att-1"
+                chat_id: "chat-a"
+                sender: "mailto:alice@example.com"
+                is_from_me: false
+                service: .IMessage
+                ts_ns: now_ns + 1
+                text: "msg 1"
+                audio_json: "{\"duration_ms\":2000,\"peaks\":[30],\"transcript\":\"secret transcript\",\"kept\":false}"
+                audio_transcript: "secret transcript"
+            })? == .Inserted
+            assert store.ingest_message(enclave_store.MessageIngest {
+                guid: "m-att-2"
+                chat_id: "chat-b"
+                sender: "mailto:bob@example.com"
+                is_from_me: false
+                service: .IMessage
+                ts_ns: now_ns + 2
+                text: "msg 2"
+            })? == .Inserted
+            store.upsert_attachment(enclave_store.StoredAttachment {
+                guid: "shared-att-guid"
+                msg_guid: "m-att-1"
+                filename: "legit.jpg"
+                kind: .Photo
+                size_bytes: 100
+            })?
+            let hijack_att = try store.upsert_attachment(enclave_store.StoredAttachment {
+                guid: "shared-att-guid"
+                msg_guid: "m-att-2"
+                filename: "hijack.jpg"
+                kind: .Photo
+                size_bytes: 100
+            })
+            assert hijack_att is .Err(.Constraint { .. })
+
+            // H-8: Unsend scrubs audio_json, message_edits, and attachments!
+            store.record_edit("m-att-1", "edited secret text", now_ns + 3)?
+            store.record_unsend("m-att-1")?
+            let app_scrub = store.load_app_store("mailto:me@example.com", now_s)?
+            for m in app_scrub.messages {
+                if m.guid == "m-att-1" {
+                    assert m.unsend_state == .Unsent
+                    assert m.text.is_none()
+                    assert m.audio.is_none()
+                    assert m.edits.is_empty()
+                    assert m.attachments.is_empty()
+                }
+            }
+            assert store.list_attachments_for_message("m-att-1")?.is_empty()
+
+            // H-7: apply_tapback replaces sender's prior active reaction kind in SQLite.
+            store.apply_tapback(enclave_wire.TapbackEnvelope {
+                amt: 2000, target_guid: "m-att-2", kind: .Classic(.Heart), is_remove: false,
+            }, "mailto:bob@example.com", now_ns + 4)?
+            store.apply_tapback(enclave_wire.TapbackEnvelope {
+                amt: 2001, target_guid: "m-att-2", kind: .Classic(.Like), is_remove: false,
+            }, "mailto:bob@example.com", now_ns + 5)?
+            let active_r = store.list_active_tapbacks("m-att-2", "mailto:me@example.com")?
+            assert active_r.len() == 1
+            assert active_r[0].reaction == .Classic(.Like)
+
+            // H-7: Exhausted outbox row transitions to failed_permanent (never stuck in_flight),
+            // and sent rows cannot regress back to partial_failure!
+            assert store.enqueue_outbox("out-exh", "chat-a", .IMessage, "{}", now_s)?
+            let c1 = store.claim_due_outbox(now_s, 1)?
+            assert c1.len() == 1
+            // Lease expires at +31s; with max_attempts = 1, claiming again transitions to failed_permanent!
+            let c2 = store.claim_due_outbox(now_s + 31, 1)?
+            assert c2.is_empty()
+            assert store.stats(now_s + 31)?.pending_outbox == 0
+
+            assert store.enqueue_outbox("out-sent", "chat-a", .IMessage, "{}", now_s)?
+            let _ = store.claim_due_outbox(now_s, 3)?
+            store.mark_outbox_sent("out-sent", now_s + 1)?
+            assert (try store.mark_outbox_retry("out-sent", now_s + 30, "stale", now_s + 2)).is_err()
+
+            // H-9: Cross-zone rec.zone_name rejected in stage_cloudkit_batch!
+            let cross_recs: Vec<enclave_store.CloudKitRemoteRecord> = [enclave_store.CloudKitRemoteRecord {
+                zone_name: "ZoneB",
+                record_name: "ck-cross",
+                guid: "g-cross",
+                record_type: "Message",
+                change_tag: "ct",
+                decrypt_ok: false,
+                payload_json: "",
+            }]
+            assert (try store.stage_cloudkit_batch("ZoneA", "tok-a", cross_recs.view_of(), now_ns)).is_err()
+        }
+
+        // H-1, H-2, H-7, M-10, M-13 in ImAgentDaemon.
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("tel:+15550100000", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+
+            let _ = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-alice\",\"display_title\":\"Alice\",\"participant\":\"tel:+15550109999\",\"service\":\"imessage\",\"is_known_sender\":true}",
+                1000, 1, now_s,
+            )
+            let _ = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-stranger\",\"display_title\":\"Stranger\",\"participant\":\"tel:+15550108888\",\"service\":\"imessage\",\"is_known_sender\":false}",
+                1000, 1, now_s,
+            )
+
+            // M-10: Duplicate top-level JSON keys & excessive nesting rejected; arbitrary reaction rejected.
+            assert daemon.handle_client_rpc("{\"op\":\"ping\",\"op\":\"status\"}", 1000, 1, now_s).contains("duplicate_json_key")
+            assert daemon.handle_client_rpc("{\"op\":\"toggle_tapback\",\"chat_id\":\"chat-alice\",\"guid\":\"m1\",\"reaction\":\"bogus_arbitrary_text\"}", 1000, 1, now_s).contains("\"ok\":false")
+
+            // H-2: Seed Alice's message; Malloy (different sender) MUST NOT be able to edit/unsend it
+            // or inject PeerMessageSync / SendLater with is_from_me=false!
+            let orig_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-alice-1", chat_id: "chat-alice", sender: "tel:+15550109999",
+                is_from_me: false, service: .IMessage, timestamp_ns: now_ns,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-a", replay_counter: 1,
+                payload_json: "{\"v\":1,\"kind\":\"text\",\"body\":{\"text\":\"Alice original\",\"spans\":[]}}",
+            })?
+            let spoof_edit = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-edit-spoof", chat_id: "chat-alice", sender: "tel:+15550107777",
+                is_from_me: false, service: .IMessage, timestamp_ns: now_ns + 1,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-m", replay_counter: 1,
+                payload_json: enclave_wire.encode_wire_payload(.Edit {
+                    target_guid: "m-alice-1", part_index: 0,
+                    new_body: enclave_wire.AttributedBody.plain("Hacked"),
+                    edited_at_ns: now_ns + 1,
+                })?,
+            })?
+            let spoof_sync = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-sync-spoof", chat_id: "chat-alice", sender: "tel:+15550109999",
+                is_from_me: false, service: .IMessage, timestamp_ns: now_ns + 2,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-a", replay_counter: 2,
+                payload_json: enclave_wire.encode_wire_payload(.Sync(.PeerMessageSync {
+                    guid: "m-injected-self", chat_id: "chat-alice",
+                    sender: "tel:+15550100000", text: "Fake self message", timestamp_ns: now_ns + 2,
+                }))?,
+            })?
+            bus.with_mutex { mut b =>
+                b.push_incoming(orig_ev)
+                b.push_incoming(spoof_edit)
+                b.push_incoming(spoof_sync)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 3
+            assert daemon.app.messages.len() == 1
+            assert daemon.app.messages[0].text == .Some("Alice original")
+
+            // M-13: keep_audio rejects non-audio message!
+            let ka_non_audio = daemon.handle_client_rpc(
+                "{\"op\":\"keep_audio\",\"chat_id\":\"chat-alice\",\"guid\":\"m-alice-1\"}",
+                1000, 1, now_s,
+            )
+            assert ka_non_audio.contains("NotAudioMessage")
+
+            // H-1: resolve_cloudkit_decrypt for UnknownSender chat MUST enforce UnknownSender
+            // BlastDoor profile (rejecting Poll even if payload claims `"is_from_me":true`)!
+            let ck_unk = enclave_blood.encode_bridge_event(.CloudKitRecordStaged {
+                zone_name: "Messages", record_name: "ck-unk-poll", guid: "m-ck-unk",
+                record_type: "Message", parent_id: "chat-stranger", change_tag: "t1",
+                modified_by_device: "mac", decrypt_ok: false, payload_json: "",
+                next_change_token: "tok-unk",
+            })?
+            bus.with_mutex { mut b => b.push_incoming(ck_unk) }
+            assert daemon.pump_bridge_events(now_s)? == 1
+            let poll_spoof = "{\"v\":1,\"kind\":\"poll_create\",\"is_from_me\":true,\"poll_id\":\"p1\",\"question\":\"Q?\",\"options\":[{\"id\":\"o1\",\"label\":\"A\"}]}"
+            let ck_unk_rep = daemon.handle_client_rpc(
+                "{\"op\":\"resolve_cloudkit_decrypt\",\"zone_name\":\"Messages\",\"record_name\":\"ck-unk-poll\",\"payload_json\":\"{\\\"v\\\":1,\\\"kind\\\":\\\"poll_create\\\",\\\"is_from_me\\\":true,\\\"poll_id\\\":\\\"p1\\\",\\\"question\\\":\\\"Q?\\\",\\\"options\\\":[{\\\"id\\\":\\\"o1\\\",\\\"label\\\":\\\"A\\\"}]}\",\"next_token\":\"tok-unk\"}",
+                1000, 1, now_s,
+            )
+            assert ck_unk_rep.contains("\"ok\":false") && ck_unk_rep.contains("blastdoor:")
+            assert daemon.status(now_s)?.store.held_cloudkit_zones == 1
+            let _ = poll_spoof
+
+            // H-7: SendFailed(can_fallback_sms:true) preserves outbox retryable state instead of clobbering!
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"id\":1,\"kind\":\"send_failed\",\"chat_id\":\"chat-alice\",\"guid\":\"m-retry-sms\",\"reason\":\"apns_unreachable\",\"can_fallback_sms\":true}\n")
+            }
+            let send_r = daemon.handle_client_rpc(
+                "{\"op\":\"send_message\",\"guid\":\"m-retry-sms\",\"chat_id\":\"chat-alice\",\"text\":\"Retry me\",\"service\":\"imessage\"}",
+                1000, 1, now_s,
+            )
+            assert send_r.contains("retryable:")
+            // Outbox row MUST remain retryable (pending_outbox == 1) so tick() / retry can recover it!
+            assert daemon.status(now_s)?.store.pending_outbox == 1
+        }
+    }
+}
+
+test "round2-pass2: C-1, H-2, H-3, H-7, H-8, H-11, NEW-C, NEW-D regressions" {
+    provide { std.sys.Host } {
+        let now_s: u64 = 1_762_000_000
+        let now_ns: u64 = now_s * 1_000_000_000
+
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("tel:+15550100000", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+
+            let _ = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-a\",\"display_title\":\"Alice\",\"participant\":\"tel:+15550109999\",\"service\":\"imessage\",\"is_known_sender\":true}",
+                1000, 1, now_s,
+            )
+            let _ = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-b\",\"display_title\":\"Bob\",\"participant\":\"tel:+15550108888\",\"service\":\"imessage\",\"is_known_sender\":true}",
+                1000, 1, now_s,
+            )
+
+            // 1. H-2: Self-handle spoofing (!is_from_me && sender == self_handle) rejected!
+            let self_spoof = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-self-spoof", chat_id: "chat-a", sender: "TEL:+15550100000",
+                is_from_me: false, service: .IMessage, timestamp_ns: now_ns,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-spoof", replay_counter: 1,
+                payload_json: "{\"v\":1,\"kind\":\"text\",\"body\":{\"text\":\"Spoofed self\",\"spans\":[]}}",
+            })?
+            // Seed a legitimate outgoing message in chat-a and a legitimate incoming message in chat-a.
+            let legit_in = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-a-1", chat_id: "chat-a", sender: "tel:+15550109999",
+                is_from_me: false, service: .IMessage, timestamp_ns: now_ns + 1,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "SK-ALICE", replay_counter: 10,
+                payload_json: "{\"v\":1,\"kind\":\"text\",\"body\":{\"text\":\"Real Alice\",\"spans\":[]}}",
+            })?
+            bus.with_mutex { mut b =>
+                b.push_incoming(self_spoof)
+                b.push_incoming(legit_in)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 2
+            assert daemon.app.messages.len() == 1
+            assert daemon.app.messages[0].guid == "m-a-1"
+
+            // 2. H-3: Non-TextMessage (.Tapback) replay with same/older counter (and case-folded key) rejected!
+            let tb_replay = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "ev-tb-replay", chat_id: "chat-a", sender: "tel:+15550109999",
+                is_from_me: false, service: .IMessage, timestamp_ns: now_ns + 2,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-alice", replay_counter: 10,
+                payload_json: enclave_wire.encode_wire_payload(.Tapback(enclave_wire.TapbackEnvelope {
+                    amt: 2000, target_guid: "m-a-1", kind: .Classic(.Heart), is_remove: false,
+                }))?,
+            })?
+            // 3. H-2: Cross-chat .Tapback (chat-b targeting chat-a's message) rejected!
+            let tb_cross = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "ev-tb-cross", chat_id: "chat-b", sender: "tel:+15550108888",
+                is_from_me: false, service: .IMessage, timestamp_ns: now_ns + 3,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-bob", replay_counter: 1,
+                payload_json: enclave_wire.encode_wire_payload(.Tapback(enclave_wire.TapbackEnvelope {
+                    amt: 2000, target_guid: "m-a-1", kind: .Classic(.Like), is_remove: false,
+                }))?,
+            })?
+            bus.with_mutex { mut b =>
+                b.push_incoming(tb_replay)
+                b.push_incoming(tb_cross)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 2
+            assert daemon.app.messages[0].reactions.is_empty()
+
+            // 4. H-11: StorageBatchComplete withholds FlushStorageAck after wire failure or short commit count!
+            let bad_batch = enclave_blood.encode_bridge_event(.StorageBatchComplete {
+                batch_id: "batch-1",
+                highest_token: "tok-1",
+                message_count: 2,
+            })?
+            bus.with_mutex { mut b =>
+                b.outgoing_frames.clear()
+                b.push_incoming(bad_batch)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 1
+            let flushed_after_err = bus.with_mutex { b =>
+                for f in b.outgoing_frames {
+                    if f.contains("\"flush_storage_ack\"") { break true }
+                } else {
+                    false
+                }
+            }
+            assert !flushed_after_err
+
+            // Clean batch of 1 wire -> FlushStorageAck MUST be emitted!
+            let clean_wire = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-a-2", chat_id: "chat-a", sender: "tel:+15550109999",
+                is_from_me: false, service: .IMessage, timestamp_ns: now_ns + 10,
+                encryption: .Pq3Tetra, signature_verified: true,
+                replay_sender_key: "sk-alice", replay_counter: 11,
+                payload_json: "{\"v\":1,\"kind\":\"text\",\"body\":{\"text\":\"Clean batch\",\"spans\":[]}}",
+            })?
+            let clean_batch = enclave_blood.encode_bridge_event(.StorageBatchComplete {
+                batch_id: "batch-2",
+                highest_token: "tok-2",
+                message_count: 1,
+            })?
+            bus.with_mutex { mut b =>
+                b.outgoing_frames.clear()
+                b.push_incoming(clean_wire)
+                b.push_incoming(clean_batch)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 2
+            let flushed_clean = bus.with_mutex { b =>
+                for f in b.outgoing_frames {
+                    if f.contains("\"flush_storage_ack\"") { break true }
+                } else {
+                    false
+                }
+            }
+            assert flushed_clean
+
+            // 5. NEW-D: Cross-chat edit_message & retry_message rejected with ChatIdMismatch!
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"id\":1,\"kind\":\"send_failed\",\"chat_id\":\"chat-a\",\"guid\":\"m-self-1\",\"reason\":\"net\",\"can_fallback_sms\":true}\n")
+            }
+            let _ = daemon.handle_client_rpc(
+                "{\"op\":\"send_message\",\"guid\":\"m-self-1\",\"chat_id\":\"chat-a\",\"text\":\"My secret\",\"service\":\"imessage\"}",
+                1000, 1, now_s,
+            )
+            let bad_edit_chat = daemon.handle_client_rpc(
+                "{\"op\":\"edit_message\",\"chat_id\":\"chat-b\",\"guid\":\"m-self-1\",\"new_text\":\"Hijack\"}",
+                1000, 1, now_s,
+            )
+            assert bad_edit_chat.contains("ChatIdMismatch")
+            let bad_retry_chat = daemon.handle_client_rpc(
+                "{\"op\":\"retry_message\",\"chat_id\":\"chat-b\",\"guid\":\"m-self-1\"}",
+                1000, 1, now_s,
+            )
+            assert bad_retry_chat.contains("ChatIdMismatch")
+
+            // 6. H-8: record_unsend deletes outbox_escrow AND upsert_attachment rejects traversal / missing msg!
+            assert daemon.status(now_s)?.store.pending_outbox == 1
+            daemon.store.record_unsend("m-self-1")?
+            assert daemon.status(now_s)?.store.pending_outbox == 0
+
+            let bad_att_name = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_attachment\",\"guid\":\"a1\",\"msg_guid\":\"m-a-1\",\"filename\":\"../etc/passwd\",\"kind\":\"document\",\"size_bytes\":10}",
+                1000, 1, now_s,
+            )
+            assert bad_att_name.contains("\"ok\":false")
+            let bad_att_msg = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_attachment\",\"guid\":\"a2\",\"msg_guid\":\"no-such-msg\",\"filename\":\"ok.txt\",\"kind\":\"document\",\"size_bytes\":10}",
+                1000, 1, now_s,
+            )
+            assert bad_att_msg.contains("\"ok\":false")
+
+            // 7. H-8: tick() evicts 30-day expired deleted chats/messages from RAM!
+            let _ = daemon.handle_client_rpc(
+                "{\"op\":\"soft_delete_chat\",\"chat_id\":\"chat-b\"}",
+                1000, 1, now_s,
+            )
+            let _ = daemon.tick(now_s + 31 * 86_400, false)?
+            let chat_b_still_in_ram = for c in daemon.app.chats {
+                if c.id == "chat-b" { break true }
+            } else {
+                false
+            }
+            assert !chat_b_still_in_ram
+
+            // 8. C-1: chatManateeZone imports cleanly, AND CloudKitRecordsStaged withholds cursor on missing staged record,
+            // AND out-of-order Edit stays unimported and holds cursor!
+            let cs_payload = enclave_wire.encode_wire_payload(.Sync(.ChatStateSync {
+                chat_id: "chat-a",
+                is_pinned: .Some(true),
+            }))?
+            let ck_chat = enclave_blood.encode_bridge_event(.CloudKitRecordStaged {
+                zone_name: "chatManateeZone", record_name: "ck-chat-1", guid: "g-chat-1",
+                record_type: "chat", parent_id: "chat-a", change_tag: "t1",
+                modified_by_device: "mac", decrypt_ok: true, payload_json: cs_payload,
+                next_change_token: "tok-chat-1",
+            })?
+            let ck_chat_done = enclave_blood.encode_bridge_event(.CloudKitRecordsStaged {
+                zone_name: "chatManateeZone", record_count: 1, deleted_count: 0,
+                next_token_b64: .Some("tok-chat-1"),
+            })?
+            // Short batch (record_count = 2, only 1 staged) -> cursor MUST NOT advance!
+            let ck_short_done = enclave_blood.encode_bridge_event(.CloudKitRecordsStaged {
+                zone_name: "Messages", record_count: 2, deleted_count: 0,
+                next_token_b64: .Some("tok-short-2"),
+            })?
+            // Out-of-order Edit for nonexistent target_guid -> stays imported=0 and holds cursor!
+            let ooo_edit = enclave_wire.encode_wire_payload(.Edit {
+                target_guid: "future-msg-not-yet-arrived", part_index: 0,
+                new_body: enclave_wire.AttributedBody.plain("Edited early"),
+                edited_at_ns: now_ns + 50,
+            })?
+            let ck_ooo = enclave_blood.encode_bridge_event(.CloudKitRecordStaged {
+                zone_name: "scheduledMessageZone", record_name: "ck-ooo-1", guid: "g-ooo-1",
+                record_type: "scheduledMessage", parent_id: "chat-a", change_tag: "t1",
+                modified_by_device: "mac", decrypt_ok: true, payload_json: ooo_edit,
+                next_change_token: "tok-ooo-1",
+            })?
+            let ck_ooo_done = enclave_blood.encode_bridge_event(.CloudKitRecordsStaged {
+                zone_name: "scheduledMessageZone", record_count: 1, deleted_count: 0,
+                next_token_b64: .Some("tok-ooo-1"),
+            })?
+            bus.with_mutex { mut b =>
+                b.push_incoming(ck_chat)
+                b.push_incoming(ck_chat_done)
+                b.push_incoming(ck_short_done)
+                b.push_incoming(ck_ooo)
+                b.push_incoming(ck_ooo_done)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 5
+            assert daemon.app.pinned_chat_ids.contains("chat-a")
+            assert daemon.store.list_unimported_cloudkit_records("chatManateeZone")?.is_empty()
+            assert daemon.store.get_cloudkit_cursor("chatManateeZone")?.change_token == "tok-chat-1"
+            assert daemon.store.get_cloudkit_cursor("Messages")?.change_token == ""
+            // scheduledMessageZone MUST hold cursor with 1 unimported out-of-order record!
+            assert daemon.store.list_unimported_cloudkit_records("scheduledMessageZone")?.len() == 1
+            assert daemon.store.get_cloudkit_cursor("scheduledMessageZone")?.change_token == ""
+            assert daemon.status(now_s)?.store.staged_cloudkit == 1
+
+            // 9. NEW-C: Cross-client poll_events / unsubscribe hijacking rejected!
+            let sub_a = daemon.handle_client_rpc("{\"op\":\"subscribe\"}", 1000, 1, now_s)
+            assert sub_a.contains("\"ok\":true")
+            let sub_cur = std.json.Cursor.new(std.bytes.of_str(sub_a).view_of())
+            let sub_detail = sub_cur.field("detail")?.as_str()?
+            assert sub_detail.starts_with("client_id=")
+            let victim_cid = std.num.parse_u64(sub_detail[10..sub_detail.len()])?
+            let owned_a: Vec<u64> = [victim_cid]
+            let owned_b: Vec<u64> = []
+            let hijack_poll = handle_client_rpc_scoped(
+                mut daemon,
+                "{\"op\":\"poll_events\",\"client_id\":$victim_cid,\"limit\":10}",
+                1000, 2, now_s, .Some(owned_b.view_of()),
+            )
+            assert hijack_poll.contains("unauthorized_client_id")
+            let hijack_unsub = handle_client_rpc_scoped(
+                mut daemon,
+                "{\"op\":\"unsubscribe\",\"client_id\":$victim_cid}",
+                1000, 2, now_s, .Some(owned_b.view_of()),
+            )
+            assert hijack_unsub.contains("unauthorized_client_id")
+            // Owner A can still poll and unsubscribe cleanly!
+            let owner_poll = handle_client_rpc_scoped(
+                mut daemon,
+                "{\"op\":\"poll_events\",\"client_id\":$victim_cid,\"limit\":10}",
+                1000, 1, now_s, .Some(owned_a.view_of()),
+            )
+            assert owner_poll.contains("\"ok\":true")
+        }
+    }
+}
+
+test "imagent: scoped snapshots page one conversation, resolve names and report unchanged state" {
+    provide { std.sys.Host } {
+        let bus_shared = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus { connected: false }))
+        let now_s: u64 = 1_760_400_000
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_shared),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("mailto:me@example.com", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+            for name in ["old", "new", "gone"] {
+                let rep = daemon.handle_client_rpc("{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-$name\",\"display_title\":\"$name\",\"participant\":\"tel:+15550100$name\"}", 1000, 1, now_s)
+                assert rep.contains("\"ok\":true")
+            }
+            for i in 0u64..5 {
+                daemon.app.messages.push(enclave_blood.MessageItem {
+                    guid: "m-$i",
+                    chat_id: if i == 0 { "chat-old" } else { "chat-new" },
+                    sender: "TEL:+15550100New",
+                    is_from_me: false,
+                    service: .IMessage,
+                    text: .Some("hello $i"),
+                    timestamp_ns: (now_s + i) * 1_000_000_000,
+                    delivery: .Delivered,
+                })
+            }
+            for c in mut daemon.app.chats {
+                c.last_message_ns = if c.id == "chat-new" { 30 } else if c.id == "chat-old" { 20 } else { 40 }
+                if c.id == "chat-new" { c.unread_count = 4 }
+                if c.id == "chat-gone" { c.deleted_at_unix_s = .Some(now_s) }
+            }
+            daemon.contact_names.insert("tel:+15550100new", "Nadia")
+
+            // `""` opens the most recent conversation that is not deleted, newest messages first to go in.
+            let first = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"\",\"limit\":3}", 1000, 1, now_s)
+            assert first.contains("\"loaded_chat_id\":\"chat-new\"")
+            assert first.contains("\"m-4\"") && first.contains("\"m-2\"")
+            assert !first.contains("\"m-1\"") && !first.contains("\"m-0\"")
+            assert first.contains("\"truncated\":true")
+            assert first.contains("\"tel:+15550100new\":\"Nadia\"")
+            assert first.contains("\"deleted_at_unix_s\":$now_s")
+
+            let all = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"chat-new\",\"limit\":4}", 1000, 1, now_s)
+            assert all.contains("\"truncated\":false") && all.contains("\"m-1\"")
+            let tag_at = all.find("\"etag\":\"") ?? 0
+            assert tag_at > 0
+            let tag = all[tag_at + 8..all.len() - 2]
+            let again = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"chat-new\",\"limit\":4,\"etag\":\"$tag\"}", 1000, 1, now_s)
+            assert again.contains("\"unchanged\":true") && !again.contains("m-4")
+
+            // Without a bridge a read receipt cannot go out, but the badge can be cleared here.
+            let sync = daemon.handle_client_rpc("{\"op\":\"mark_read\",\"chat_id\":\"chat-new\"}", 1000, 1, now_s)
+            assert sync.contains("\"ok\":false")
+            let local = daemon.handle_client_rpc("{\"op\":\"mark_read\",\"chat_id\":\"chat-new\",\"local_only\":true}", 1000, 1, now_s)
+            assert local.contains("\"ok\":true")
+            let after = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"chat-new\",\"limit\":4,\"etag\":\"$tag\"}", 1000, 1, now_s)
+            assert !after.contains("\"unchanged\"") && !after.contains("\"unread_count\":4")
+
+            // The unscoped form keeps its old shape.
+            let full = daemon.handle_client_rpc("{\"op\":\"get_snapshot\"}", 1000, 1, now_s)
+            assert full.contains("\"m-0\"") && full.contains("\"m-4\"") && !full.contains("\"etag\"")
+        }
+    }
+}
+
+test "imagent: send_attachment persists available attachment row, rebinds wire guid, and broadcasts update" {
+    provide { std.sys.Host } {
+        let bus = enclave_blood.MemoryBridgeBus.new()
+        bus.push_incoming(enclave_blood.encode_bridge_event(.AttachmentSent {
+            request_id: 1,
+            chat_id: "chat-att-1",
+            client_temp_guid: "tmp-att-1",
+            wire_guid: "WIRE-ATT-1",
+            attachment_guid: "WIRE-ATT-1:0",
+            local_name: "WIRE-ATT-1_0_sunset.png",
+            filename: "sunset.png",
+            mime_type: "image/png",
+            attachment_kind: "photo",
+            size_bytes: 2048,
+            width_px: 640,
+            height_px: 480,
+        })?)
+        bus.push_incoming(enclave_blood.encode_bridge_event(.SendConfirmed {
+            request_id: 1,
+            chat_id: "chat-att-1",
+            client_temp_guid: "tmp-att-1",
+            wire_guid: "WIRE-ATT-1",
+            service: .IMessage,
+        })?)
+        let bus_shared = Shared.new(Mutex.new(move bus))
+        let bus_check = bus_shared.share()
+        defer Shared.release_mutex(move bus_check)
+        let now_s: u64 = 1_760_500_000
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_shared),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("mailto:me@example.com", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+            let up = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-att-1\",\"display_title\":\"Alex\",\"participant\":\"tel:+15551234567\"}",
+                1000, 1, now_s,
+            )
+            assert up.contains("\"ok\":true")
+
+            // Traversal path is rejected fail-closed.
+            let bad = daemon.handle_client_rpc(
+                "{\"op\":\"send_attachment\",\"guid\":\"tmp-bad\",\"chat_id\":\"chat-att-1\",\"service\":\"imessage\",\"file_path\":\"/tmp/../etc/passwd\"}",
+                1000, 1, now_s,
+            )
+            assert bad.contains("\"ok\":false") && bad.contains("invalid_file_path")
+
+            // Valid attachment with caption and reply_to_guid succeeds end-to-end.
+            let rep = daemon.handle_client_rpc(
+                "{\"op\":\"send_attachment\",\"guid\":\"tmp-att-1\",\"chat_id\":\"chat-att-1\",\"service\":\"imessage\",\"file_path\":\"/tmp/sunset.png\",\"caption\":\"Golden hour\",\"reply_to_guid\":\"ORIG-1\"}",
+                1000, 1, now_s,
+            )
+            assert rep.contains("\"ok\":true")
+            assert rep.contains("\"guid\":\"WIRE-ATT-1\"")
+
+            // Bridge received a properly encoded send_attachment command.
+            let sent_frames = bus_check.with_mutex { b => b.outgoing_frames.clone() }
+            assert sent_frames.len() == 1
+            assert sent_frames[0].contains("\"kind\":\"send_attachment\"")
+            assert sent_frames[0].contains("\"file_path\":\"/tmp/sunset.png\"")
+            assert sent_frames[0].contains("\"caption\":\"Golden hour\"")
+            assert sent_frames[0].contains("\"reply_to_guid\":\"ORIG-1\"")
+
+            // Snapshot exposes the rebound message with available attachment metadata and local_name.
+            let snap = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"chat-att-1\"}", 1000, 1, now_s)
+            assert snap.contains("\"guid\":\"WIRE-ATT-1\"")
+            assert snap.contains("\"WIRE-ATT-1:0\"")
+            assert snap.contains("\"filename\":\"sunset.png\"")
+            assert snap.contains("\"local_name\":\"WIRE-ATT-1_0_sunset.png\"")
+            assert snap.contains("\"width_px\":640")
+            assert snap.contains("\"height_px\":480")
+
+            // SQLite persisted the attachment row under the rebound wire_guid with mmcs_state = available.
+            let reloaded = daemon.store.load_app_store("mailto:me@example.com", now_s)?
+            let found_att = false
+            for m in reloaded.messages {
+                if m.guid == "WIRE-ATT-1" {
+                    assert m.attachments.len() == 1
+                    let a = m.attachments[0]
+                    assert a.guid == "WIRE-ATT-1:0"
+                    assert a.filename == "sunset.png"
+                    assert a.local_name == "WIRE-ATT-1_0_sunset.png"
+                    assert a.width_px == 640 && a.height_px == 480
+                    found_att = true
+                }
+            }
+            assert found_att
+        }
+    }
+}
+
+test "stage-2 audio Parity: SendAudioMessage encode, .Audio auto-download, send_audio_message RPC & sole-attachment rebind" {
+    provide { std.sys.Host } {
+        let now_s: u64 = 1_760_500_000
+        let now_ns = now_s * 1_000_000_000
+
+        // 1. BridgeCommand.SendAudioMessage JSON wire encoding (rejects > 128 peaks)
+        let cmd_json = enclave_blood.encode_bridge_command(.SendAudioMessage {
+            request_id: 42
+            chat_id: "chat-alice"
+            client_temp_guid: "tmp-audio-1"
+            service: .IMessage
+            audio_path: "/tmp/voice_note.caf"
+            duration_ms: 4200
+            peaks: [10u8, 45u8, 90u8, 25u8]
+            reply_to_guid: .Some("m-parent")
+            recipients: ["tel:+15550109999"]
+            group_id: .None
+        })?
+        assert cmd_json.contains("\"kind\":\"send_audio_message\"")
+        assert cmd_json.contains("\"audio_path\":\"/tmp/voice_note.caf\"")
+        assert cmd_json.contains("\"duration_ms\":4200")
+        assert cmd_json.contains("\"peaks\":[10,45,90,25]")
+        assert cmd_json.contains("\"reply_to_guid\":\"m-parent\"")
+
+        let too_many_peaks: Vec<u8> = []
+        for _ in 0..129 {
+            too_many_peaks.push(50u8)
+        }
+        assert (try enclave_blood.encode_bridge_command(.SendAudioMessage {
+            request_id: 43
+            chat_id: "chat-alice"
+            client_temp_guid: "tmp-audio-bad"
+            service: .IMessage
+            audio_path: "/tmp/voice_note.caf"
+            duration_ms: 1000
+            peaks: too_many_peaks
+        })) is .Err(.InvalidFieldValue)
+
+        // 2. Inbound audio message from known sender triggers FetchAttachment automatically
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("tel:+15550100000", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+
+            let _ = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"tel:+15550109999\",\"display_title\":\"Alice\",\"participant\":\"tel:+15550109999\",\"service\":\"imessage\",\"is_known_sender\":true}",
+                1000, 1, now_s,
+            )
+            let _ = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"tel:+15550108888\",\"display_title\":\"Stranger\",\"participant\":\"tel:+15550108888\",\"service\":\"imessage\",\"is_known_sender\":false}",
+                1000, 1, now_s,
+            )
+
+            let ready_ev = enclave_blood.encode_bridge_event(.EngineReady {
+                self_handle: "tel:+15550100000"
+                pq3_active: true
+                sep_baa_active: true
+                sms_relay_available: false
+                connection: "connected"
+            })?
+            let in_audio_wire = enclave_wire.encode_wire_payload(.TextMessage {
+                body: enclave_wire.AttributedBody.plain("")
+                audio: .Some(enclave_wire.AudioWireMeta {
+                    duration_ms: 6500
+                    peaks: [12u8, 48u8, 84u8]
+                    transcript: .Some("Hey, quick voice note")
+                })
+                attachments: [enclave_wire.WireAttachment {
+                    guid: "att-in-audio-1"
+                    filename: "Audio Message.caf"
+                    mime_type: "audio/x-caf"
+                    kind: .Audio
+                    size_bytes: 16384
+                    mmcs_url: "https://mmcs.example.invalid/audio1"
+                    mmcs_owner: "owner1"
+                    mmcs_sig_hex: "deadbeef"
+                    mmcs_state: .Pending
+                }]
+            })?
+            let known_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-in-audio-1"
+                chat_id: "tel:+15550109999"
+                sender: "tel:+15550109999"
+                is_from_me: false
+                service: .IMessage
+                timestamp_ns: now_ns
+                encryption: .Pq3Tetra
+                signature_verified: true
+                replay_sender_key: "sk-a"
+                replay_counter: 1
+                payload_json: in_audio_wire.clone()
+                participants: ["tel:+15550109999"]
+            })?
+            let stranger_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "m-in-audio-stranger"
+                chat_id: "tel:+15550108888"
+                sender: "tel:+15550108888"
+                is_from_me: false
+                service: .IMessage
+                timestamp_ns: now_ns + 1
+                encryption: .Pq3Tetra
+                signature_verified: true
+                replay_sender_key: "sk-s"
+                replay_counter: 1
+                payload_json: in_audio_wire
+                participants: ["tel:+15550108888"]
+            })?
+            bus.with_mutex { mut b =>
+                b.push_incoming(ready_ev)
+                b.push_incoming(known_ev)
+                b.push_incoming(stranger_ev)
+            }
+            assert daemon.pump_bridge_events(now_s)? == 3
+            let sent_fetch = false
+            let fetched_stranger = false
+            bus.with_mutex { mut b =>
+                for c in b.outgoing_frames {
+                    if c.contains("\"kind\":\"fetch_attachment\"") && c.contains("\"attachment_guid\":\"att-in-audio-1\"") {
+                        if c.contains("\"msg_guid\":\"m-in-audio-1\"") {
+                            sent_fetch = true
+                        }
+                        if c.contains("\"msg_guid\":\"m-in-audio-stranger\"") {
+                            fetched_stranger = true
+                        }
+                    }
+                }
+            }
+            assert sent_fetch && !fetched_stranger
+
+            // Snapshot carries audio_transcript and audio_peaks
+            let snap_in = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"tel:+15550109999\"}", 1000, 1, now_s)
+            assert snap_in.contains("\"audio_transcript\":\"Hey, quick voice note\"")
+            assert snap_in.contains("\"audio_peaks\":[12,48,84]")
+
+            // 3. Outgoing send_audio_message RPC + rebound wire_guid + AttachmentDownloaded fallback
+            let bad_path = daemon.handle_client_rpc(
+                "{\"op\":\"send_audio_message\",\"guid\":\"aud-bad\",\"chat_id\":\"tel:+15550109999\",\"audio_path\":\"../etc/passwd.caf\"}",
+                1000, 1, now_s,
+            )
+            assert bad_path.contains("\"ok\":false") && bad_path.contains("invalid_audio_path")
+
+            // Queue SendConfirmed (rebound to WIRE-AUD-1) + AttachmentDownloaded (referencing WIRE-AUD-1:0)
+            let conf_ev = enclave_blood.encode_bridge_event(.SendConfirmed {
+                request_id: 2
+                chat_id: "tel:+15550109999"
+                client_temp_guid: "aud-local-1"
+                wire_guid: "WIRE-AUD-1"
+                service: .IMessage
+            })?
+            let dl_ev = enclave_blood.encode_bridge_event(.AttachmentDownloaded {
+                msg_guid: "WIRE-AUD-1"
+                attachment_guid: "WIRE-AUD-1:0"
+                file_name: "wire_aud_1_voice.caf"
+                ok: true
+            })?
+            bus.with_mutex { mut b =>
+                b.push_incoming(conf_ev)
+                b.push_incoming(dl_ev)
+            }
+            let send_rep = daemon.handle_client_rpc(
+                "{\"op\":\"send_audio_message\",\"guid\":\"aud-local-1\",\"chat_id\":\"tel:+15550109999\",\"service\":\"imessage\",\"audio_path\":\"/tmp/rec_01.caf\",\"duration_ms\":3100,\"peaks\":[20,60,95]}",
+                1000, 1, now_s,
+            )
+            assert send_rep.contains("\"ok\":true") && send_rep.contains("WIRE-AUD-1")
+            let snap_out = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"tel:+15550109999\"}", 1000, 1, now_s)
+            assert snap_out.contains("\"WIRE-AUD-1\"")
+            assert snap_out.contains("\"audio_peaks\":[20,60,95]")
+            assert snap_out.contains("\"local_name\":\"wire_aud_1_voice.caf\"")
+        }
+    }
+}
+
+test "imagent: unsend_message enforces outbound-only & 2-min window and inbound peer unsend updates state" {
+    provide { std.sys.Host } {
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus { connected: true }))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        let now_s: u64 = 1_760_500_000
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("mailto:me@example.com", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+            let up = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-u\",\"display_title\":\"Alice\",\"participant\":\"mailto:alice@example.com\"}",
+                1000, 1, now_s,
+            )
+            assert up.contains("\"ok\":true")
+
+            // Seed 3 messages: recent own, expired own (>120s), and inbound peer.
+            let m_mine = enclave_blood.MessageItem {
+                guid: "u-mine-ok",
+                chat_id: "chat-u",
+                sender: "mailto:me@example.com",
+                is_from_me: true,
+                service: .IMessage,
+                text: .Some("Retract me"),
+                timestamp_ns: (now_s - 30) * 1_000_000_000,
+                delivery: .Delivered,
+            }
+            let m_old = enclave_blood.MessageItem {
+                guid: "u-mine-old",
+                chat_id: "chat-u",
+                sender: "mailto:me@example.com",
+                is_from_me: true,
+                service: .IMessage,
+                text: .Some("Too old to retract"),
+                timestamp_ns: (now_s - 300) * 1_000_000_000,
+                delivery: .Delivered,
+            }
+            let m_peer = enclave_blood.MessageItem {
+                guid: "u-peer",
+                chat_id: "chat-u",
+                sender: "mailto:alice@example.com",
+                is_from_me: false,
+                service: .IMessage,
+                text: .Some("Peer message"),
+                timestamp_ns: (now_s - 10) * 1_000_000_000,
+                delivery: .Delivered,
+            }
+            let _ = daemon.store.ingest_message(enclave_store.MessageIngest {
+                guid: m_old.guid.clone(), chat_id: m_old.chat_id.clone(), sender: m_old.sender.clone(),
+                is_from_me: m_old.is_from_me, service: m_old.service, ts_ns: m_old.timestamp_ns,
+                text: "Too old to retract", delivery: m_old.delivery,
+            })?
+            let _ = daemon.store.ingest_message(enclave_store.MessageIngest {
+                guid: m_mine.guid.clone(), chat_id: m_mine.chat_id.clone(), sender: m_mine.sender.clone(),
+                is_from_me: m_mine.is_from_me, service: m_mine.service, ts_ns: m_mine.timestamp_ns,
+                text: "Retract me", delivery: m_mine.delivery,
+            })?
+            let _ = daemon.store.ingest_message(enclave_store.MessageIngest {
+                guid: m_peer.guid.clone(), chat_id: m_peer.chat_id.clone(), sender: m_peer.sender.clone(),
+                is_from_me: m_peer.is_from_me, service: m_peer.service, ts_ns: m_peer.timestamp_ns,
+                text: "Peer message", delivery: m_peer.delivery,
+            })?
+            daemon.app.messages.push(m_old)
+            daemon.app.messages.push(m_mine)
+            daemon.app.messages.push(m_peer)
+
+            // Peer message rejected as outbound-only.
+            let r_peer = daemon.handle_client_rpc("{\"op\":\"unsend_message\",\"chat_id\":\"chat-u\",\"guid\":\"u-peer\"}", 1000, 1, now_s)
+            assert r_peer.contains("\"ok\":false") && r_peer.contains("NotOutgoingMessage")
+
+            // Own message outside 2-minute window rejected.
+            let r_old = daemon.handle_client_rpc("{\"op\":\"unsend_message\",\"chat_id\":\"chat-u\",\"guid\":\"u-mine-old\"}", 1000, 1, now_s)
+            assert r_old.contains("\"ok\":false") && r_old.contains("UnsendWindowExpired")
+
+            // Own recent message succeeds: sends bridge command and marks unsent in snapshot + SQLite.
+            let r_ok = daemon.handle_client_rpc("{\"op\":\"unsend_message\",\"chat_id\":\"chat-u\",\"guid\":\"u-mine-ok\"}", 1000, 1, now_s)
+            assert r_ok.contains("\"ok\":true") && r_ok.contains("unsent")
+            let sent_bridge = bus.with_mutex { b =>
+                for f in b.outgoing_frames {
+                    if f.contains("\"unsend_message\"") && f.contains("u-mine-ok") { break true }
+                } else { false }
+            }
+            assert sent_bridge
+            let snap1 = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"chat-u\",\"limit\":10}", 1000, 1, now_s)
+            assert snap1.contains("\"guid\":\"u-mine-ok\"") && snap1.contains("\"is_unsent\":true")
+
+            // Inbound peer unsend via IncomingWire marks peer message unsent.
+            let unsend_wire = enclave_wire.encode_wire_payload(.Unsend {
+                target_guid: "u-peer",
+                part_index: 0,
+                retracted_at_ns: now_s * 1_000_000_000,
+            })?
+            let peer_unsend_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "u-peer-retract",
+                chat_id: "chat-u",
+                sender: "mailto:alice@example.com",
+                is_from_me: false,
+                service: .IMessage,
+                timestamp_ns: now_s * 1_000_000_000,
+                encryption: .Pq3Tetra,
+                signature_verified: true,
+                replay_sender_key: "sk-alice-unsend",
+                replay_counter: 1,
+                payload_json: unsend_wire,
+            })?
+            bus.with_mutex { mut b => b.push_incoming(peer_unsend_ev) }
+            assert daemon.pump_bridge_events(now_s)? == 1
+            let peer_unsent = for m in daemon.app.messages {
+                if m.guid == "u-peer" { break m.unsend_state == .Unsent }
+            } else { false }
+            assert peer_unsent
+        }
+    }
+}
+
+test "imagent: send_typing dispatches bridge command and inbound typing auto-expires after 60s" {
+    provide { std.sys.Host } {
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus { connected: true }))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        let now_s: u64 = 1_760_510_000
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("mailto:me@example.com", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+            let up = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-t\",\"display_title\":\"Bob\",\"participant\":\"mailto:bob@example.com\"}",
+                1000, 1, now_s,
+            )
+            assert up.contains("\"ok\":true")
+            let mk = daemon.handle_client_rpc("{\"op\":\"mark_sender_known\",\"chat_id\":\"chat-t\"}", 1000, 1, now_s)
+            assert mk.contains("\"ok\":true")
+
+            // Outbound typing start & stop via send_typing RPC.
+            let t_on = daemon.handle_client_rpc("{\"op\":\"send_typing\",\"chat_id\":\"chat-t\",\"is_typing\":true}", 1000, 1, now_s)
+            assert t_on.contains("\"ok\":true") && t_on.contains("\"sent\"")
+            let t_off = daemon.handle_client_rpc("{\"op\":\"send_typing\",\"chat_id\":\"chat-t\",\"is_typing\":false}", 1000, 1, now_s)
+            assert t_off.contains("\"ok\":true") && t_off.contains("\"sent\"")
+
+            let (saw_on, saw_off) = bus.with_mutex { b =>
+                let on = false
+                let off = false
+                for f in b.outgoing_frames {
+                    if f.contains("\"send_typing\"") && f.contains("\"is_typing\":true") { on = true }
+                    if f.contains("\"send_typing\"") && f.contains("\"is_typing\":false") { off = true }
+                }
+                (on, off)
+            }
+            assert saw_on && saw_off
+
+            // Inbound peer typing is active for 59s and expires cleanly at 60s.
+            let peer_ev = enclave_blood.encode_bridge_event(.PeerTyping {
+                chat_id: "chat-t",
+                sender: "mailto:bob@example.com",
+                is_typing: true,
+            })?
+            bus.with_mutex { mut b => b.push_incoming(peer_ev) }
+            assert daemon.pump_bridge_events(now_s)? == 1
+
+            let snap_active = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"chat-t\",\"limit\":10}", 1000, 1, now_s + 59)
+            assert snap_active.contains("\"typing\":[\"mailto:bob@example.com\"]")
+            let snap_expired = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"chat-t\",\"limit\":10}", 1000, 1, now_s + 60)
+            assert !snap_expired.contains("\"typing\":[")
+        }
+    }
+}
+
+test "imagent: mark_read honors per-chat read_receipts policy and snapshot exposes delivery_ts_ns" {
+    provide { std.sys.Host } {
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus { connected: true }))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        let now_s: u64 = 1_760_520_000
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("mailto:me@example.com", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+            let up = daemon.handle_client_rpc(
+                "{\"op\":\"upsert_conversation\",\"chat_id\":\"chat-rr\",\"display_title\":\"Cara\",\"participant\":\"mailto:cara@example.com\"}",
+                1000, 1, now_s,
+            )
+            assert up.contains("\"ok\":true")
+            let read_ts_ns: u64 = (now_s - 5) * 1_000_000_000
+            let m_out = enclave_blood.MessageItem {
+                guid: "rr-out-1",
+                chat_id: "chat-rr",
+                sender: "mailto:me@example.com",
+                is_from_me: true,
+                service: .IMessage,
+                text: .Some("Did you see this?"),
+                timestamp_ns: (now_s - 60) * 1_000_000_000,
+                delivery: .Read { timestamp_ns: read_ts_ns },
+            }
+            let m_in = enclave_blood.MessageItem {
+                guid: "rr-in-1",
+                chat_id: "chat-rr",
+                sender: "mailto:cara@example.com",
+                is_from_me: false,
+                service: .IMessage,
+                text: .Some("Yes!"),
+                timestamp_ns: (now_s - 2) * 1_000_000_000,
+                delivery: .Delivered,
+            }
+            let _ = daemon.store.ingest_message(enclave_store.MessageIngest {
+                guid: m_out.guid.clone(), chat_id: m_out.chat_id.clone(), sender: m_out.sender.clone(),
+                is_from_me: m_out.is_from_me, service: m_out.service, ts_ns: m_out.timestamp_ns,
+                text: "Did you see this?", delivery: m_out.delivery,
+            })?
+            let _ = daemon.store.ingest_message(enclave_store.MessageIngest {
+                guid: m_in.guid.clone(), chat_id: m_in.chat_id.clone(), sender: m_in.sender.clone(),
+                is_from_me: m_in.is_from_me, service: m_in.service, ts_ns: m_in.timestamp_ns,
+                text: "Yes!", delivery: m_in.delivery,
+            })?
+            daemon.app.messages.push(m_out)
+            daemon.app.messages.push(m_in)
+            for c in mut daemon.app.chats {
+                if c.id == "chat-rr" { c.unread_count = 1 }
+            }
+
+            // Disable per-chat read receipts and verify snapshot + mark_read bridge payload.
+            let rr_off = daemon.handle_client_rpc("{\"op\":\"set_read_receipts\",\"chat_id\":\"chat-rr\",\"enabled\":false}", 1000, 1, now_s)
+            assert rr_off.contains("\"ok\":true")
+            let snap = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"chat-rr\",\"limit\":10}", 1000, 1, now_s)
+            assert snap.contains("\"global_send_read_receipts\":true")
+            assert snap.contains("\"read_receipts_override\":false")
+            assert snap.contains("\"delivery_ts_ns\":$read_ts_ns")
+
+            let mr1 = daemon.handle_client_rpc("{\"op\":\"mark_read\",\"chat_id\":\"chat-rr\"}", 1000, 1, now_s)
+            assert mr1.contains("\"ok\":true")
+            let saw_rr_false = bus.with_mutex { b =>
+                for f in b.outgoing_frames {
+                    if f.contains("\"sync_read_state\"") && f.contains("\"send_read_receipt\":false") && f.contains("rr-in-1") {
+                        break true
+                    }
+                } else { false }
+            }
+            assert saw_rr_false
+
+            // Re-enable per-chat read receipts and verify mark_read sends send_read_receipt=true.
+            let rr_on = daemon.handle_client_rpc("{\"op\":\"set_read_receipts\",\"chat_id\":\"chat-rr\",\"enabled\":true}", 1000, 1, now_s)
+            assert rr_on.contains("\"ok\":true")
+            let mr2 = daemon.handle_client_rpc("{\"op\":\"mark_read\",\"chat_id\":\"chat-rr\"}", 1000, 1, now_s)
+            assert mr2.contains("\"ok\":true")
+            let saw_rr_true = bus.with_mutex { b =>
+                for f in b.outgoing_frames {
+                    if f.contains("\"sync_read_state\"") && f.contains("\"send_read_receipt\":true") {
+                        break true
+                    }
+                } else { false }
+            }
+            assert saw_rr_true
+        }
+    }
+}
+
+test "imagent: auth RPC forwarding, snapshot auth state, ETag invalidation, and zero secret persistence" {
+    provide { std.sys.Host } {
+        // 1. BridgeCommand & BridgeEvent wire roundtrips for all 5 auth ops + AuthStatusUpdated
+        let cmd_st = enclave_blood.encode_bridge_command(.AuthStatus { request_id: 10 })?
+        assert cmd_st.contains("\"kind\":\"auth_status\"") && cmd_st.contains("\"id\":10")
+        let cmd_in = enclave_blood.encode_bridge_command(.AuthSignIn {
+            request_id: 11,
+            apple_id: "alice@icloud.com",
+            password: "pw-test-value",
+        })?
+        assert cmd_in.contains("\"kind\":\"auth_sign_in\"") && cmd_in.contains("\"apple_id\":\"alice@icloud.com\"")
+        let cmd_2fa = enclave_blood.encode_bridge_command(.AuthSubmit2fa { request_id: 12, code: "123456" })?
+        assert cmd_2fa.contains("\"kind\":\"auth_submit_2fa\"")
+        let cmd_hdl = enclave_blood.encode_bridge_command(.AuthSetDefaultHandle {
+            request_id: 13,
+            handle: "tel:+15550101234",
+        })?
+        assert cmd_hdl.contains("\"kind\":\"auth_set_default_handle\"")
+        let cmd_out = enclave_blood.encode_bridge_command(.AuthSignOut { request_id: 14 })?
+        assert cmd_out.contains("\"kind\":\"auth_sign_out\"")
+
+        let auth_ev_json = enclave_blood.encode_bridge_event(.AuthStatusUpdated {
+            state: "signed_in",
+            apple_id: "alice@icloud.com",
+            confirmed_handles: ["mailto:alice@icloud.com", "tel:+15550101234"],
+            default_handle: "mailto:alice@icloud.com",
+            apns_connected: true,
+            connection: "connected",
+            error: .None,
+        })?
+        let auth_ev = enclave_blood.decode_bridge_event(auth_ev_json)?
+        assert auth_ev is .AuthStatusUpdated { state: "signed_in", apns_connected: true, .. }
+
+        // 2. End-to-end daemon RPC forwarding + snapshot propagation + zero secret persistence
+        let tmp = std.r#test.TempDir.with_prefix("enclave-auth-daemon-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("auth-daemon.db")?
+        let now_s: u64 = 1_762_100_000
+        let secret_pw = "sUp3r-Secr3t-Pw-42!"
+        let secret_code = "492817"
+
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open(db_path, "mailto:enclave@local", now_s)?
+            defer ImAgentDaemon.close(move daemon)
+            let ui_id = daemon.register_client("ui", 1000, 1, .None)
+
+            // Unsolicited AuthStatusUpdated from bridge worker updates daemon & event ring
+            bus.with_mutex { mut b =>
+                b.push_incoming(auth_ev_json.clone())
+            }
+            assert daemon.pump_bridge_events(now_s)? == 1
+            assert daemon.auth_state == "signed_in"
+            assert daemon.auth_apns_connected
+            assert daemon.self_handle == "mailto:alice@icloud.com"
+
+            // Step A: auth_status -> signed_out response (req_id = 1)
+            let res_st = "{\"v\":1,\"id\":1,\"kind\":\"response\",\"ok\":true,\"result\":{\"state\":\"signed_out\",\"apple_id\":\"\",\"confirmed_handles\":[],\"default_handle\":\"\",\"apns_connected\":false,\"connection\":\"\"}}"
+            bus.with_mutex { mut b => b.push_incoming(res_st) }
+            let rep_st = daemon.handle_client_rpc("{\"op\":\"auth_status\"}", 1000, 1, now_s)
+            assert rep_st.contains("\"ok\":true") && rep_st.contains("\"signed_out\"")
+
+            let snap_out = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"\",\"limit\":10}", 1000, 1, now_s)
+            assert snap_out.contains("\"auth_state\":\"signed_out\"")
+            assert snap_out.contains("\"auth_apns_connected\":false")
+            let etag_idx = snap_out.find("\"etag\":\"") ?? 0
+            assert etag_idx > 0
+            let etag_out = snap_out[etag_idx + 8..snap_out.len() - 2]
+
+            // Step B: auth_sign_in -> needs_2fa response (req_id = 2)
+            let res_in = "{\"v\":1,\"id\":2,\"kind\":\"response\",\"ok\":true,\"result\":{\"state\":\"needs_2fa\",\"apple_id\":\"alice@icloud.com\",\"confirmed_handles\":[],\"default_handle\":\"\",\"apns_connected\":false,\"connection\":\"\"}}"
+            bus.with_mutex { mut b => b.push_incoming(res_in) }
+            let rep_in = daemon.handle_client_rpc(
+                "{\"op\":\"auth_sign_in\",\"apple_id\":\"alice@icloud.com\",\"password\":\"$secret_pw\"}",
+                1000, 1, now_s,
+            )
+            assert rep_in.contains("\"ok\":true") && rep_in.contains("\"needs_2fa\"")
+            assert !rep_in.contains(secret_pw)
+            // ETag must change after auth state change
+            let snap_2fa = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"\",\"limit\":10,\"etag\":\"$etag_out\"}", 1000, 1, now_s)
+            assert !snap_2fa.contains("\"unchanged\":true")
+            assert snap_2fa.contains("\"auth_state\":\"needs_2fa\"")
+            assert snap_2fa.contains("\"auth_apple_id\":\"alice@icloud.com\"")
+            assert !snap_2fa.contains(secret_pw)
+
+            // Step C: auth_submit_2fa -> signed_in response (req_id = 3)
+            let res_2fa = "{\"v\":1,\"id\":3,\"kind\":\"response\",\"ok\":true,\"result\":{\"state\":\"signed_in\",\"apple_id\":\"alice@icloud.com\",\"confirmed_handles\":[\"mailto:alice@icloud.com\",\"tel:+15550101234\"],\"default_handle\":\"mailto:alice@icloud.com\",\"apns_connected\":true,\"connection\":\"connected\"}}"
+            bus.with_mutex { mut b => b.push_incoming(res_2fa) }
+            let rep_2fa = daemon.handle_client_rpc(
+                "{\"op\":\"auth_submit_2fa\",\"code\":\"$secret_code\"}",
+                1000, 1, now_s,
+            )
+            assert rep_2fa.contains("\"ok\":true") && rep_2fa.contains("\"signed_in\"")
+            assert !rep_2fa.contains(secret_code)
+
+            let snap_in = daemon.handle_client_rpc("{\"op\":\"get_snapshot\"}", 1000, 1, now_s)
+            assert snap_in.contains("\"auth_state\":\"signed_in\"")
+            assert snap_in.contains("\"auth_default_handle\":\"mailto:alice@icloud.com\"")
+            assert snap_in.contains("\"auth_apns_connected\":true")
+            assert snap_in.contains("\"tel:+15550101234\"")
+            assert !snap_in.contains(secret_pw) && !snap_in.contains(secret_code)
+
+            // Step D: auth_set_default_handle -> updates default handle & self_handle (req_id = 4)
+            let res_hdl = "{\"v\":1,\"id\":4,\"kind\":\"response\",\"ok\":true,\"result\":{\"state\":\"signed_in\",\"apple_id\":\"alice@icloud.com\",\"confirmed_handles\":[\"mailto:alice@icloud.com\",\"tel:+15550101234\"],\"default_handle\":\"tel:+15550101234\",\"apns_connected\":true,\"connection\":\"connected\"}}"
+            bus.with_mutex { mut b => b.push_incoming(res_hdl) }
+            let rep_hdl = daemon.handle_client_rpc(
+                "{\"op\":\"auth_set_default_handle\",\"handle\":\"tel:+15550101234\"}",
+                1000, 1, now_s,
+            )
+            assert rep_hdl.contains("\"ok\":true") && daemon.self_handle == "tel:+15550101234"
+
+            // Step E: auth_sign_out -> clears auth state & disconnects APNs (req_id = 5)
+            let res_out = "{\"v\":1,\"id\":5,\"kind\":\"response\",\"ok\":true,\"result\":{\"state\":\"signed_out\",\"apple_id\":\"\",\"confirmed_handles\":[],\"default_handle\":\"\",\"apns_connected\":false,\"connection\":\"\"}}"
+            bus.with_mutex { mut b => b.push_incoming(res_out) }
+            let rep_out = daemon.handle_client_rpc("{\"op\":\"auth_sign_out\"}", 1000, 1, now_s)
+            assert rep_out.contains("\"ok\":true") && daemon.auth_state == "signed_out"
+            assert !daemon.auth_apns_connected && daemon.connection.is_empty()
+
+            // Verify zero secrets leaked into client event ring
+            let drained = daemon.drain_client_events(ui_id)
+            assert !drained.is_empty()
+            for dev in drained {
+                assert !dev.detail.contains(secret_pw) && !dev.detail.contains(secret_code)
+            }
+        }
+
+        // Verify zero secrets persisted in raw SQLite DB file on disk!
+        let db_raw = std.sys.Fs.read(db_path)?
+        assert db_raw.len() > 0
+        let pw_bytes = std.bytes.of_str(secret_pw)
+        let code_bytes = std.bytes.of_str(secret_code)
+        assert !raw_bytes_contain(db_raw.view_of(), pw_bytes.view_of())
+        assert !raw_bytes_contain(db_raw.view_of(), code_bytes.view_of())
+    }
+}
+
+priv fn raw_bytes_contain(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let limit = hay.len() - needle.len()
+    for start in 0..=limit {
+        let hit = for j in 0..needle.len() {
+            if hay[start + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if hit {
+            return true
+        }
+    }
+    false
+}

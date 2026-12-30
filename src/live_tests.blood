@@ -1,0 +1,343 @@
+namespace enclave_imagent
+
+// Tests for conversations over an engine that holds a real iMessage connection.
+
+priv const NOW: u64 = 1_760_500_000
+
+priv fn wire_text(text: str, att: str) -> str fails { enclave_wire.WireError } {
+    let atts: Vec<enclave_wire.WireAttachment> = []
+    if !att.is_empty() {
+        atts.push(enclave_wire.WireAttachment {
+            guid: att.clone(),
+            filename: "IMG 1.HEIC",
+            mime_type: "image/heic",
+            uti: "public.heic",
+            size_bytes: 1200,
+            width_px: 40,
+            height_px: 30,
+            kind: .Photo,
+        })
+    }
+    enclave_wire.encode_wire_payload(.TextMessage {
+        body: enclave_wire.AttributedBody.plain(text),
+        attachments: atts,
+    })?
+}
+
+/// One incoming live event as the engine writes it.
+priv fn incoming(
+    guid: str,
+    chat_id: str,
+    sender: str,
+    people: Vec<str>,
+    group_name: Option<str>,
+    counter: u64,
+    payload_json: str,
+) -> str fails { enclave_blood.BridgeError } {
+    enclave_blood.encode_bridge_event(.IncomingWire {
+        guid: guid.clone(),
+        chat_id: chat_id.clone(),
+        sender: sender.clone(),
+        is_from_me: sender == "tel:+15550100000",
+        service: .IMessage,
+        timestamp_ns: (NOW + counter) * 1_000_000_000,
+        encryption: .NgmEc,
+        signature_verified: true,
+        replay_sender_key: "imessage:$sender",
+        replay_counter: counter,
+        payload_json: payload_json.clone(),
+        participants: people.clone(),
+        group_name: group_name.clone(),
+    })?
+}
+
+priv fn last_frame(bus: Shared<Mutex<enclave_blood.MemoryBridgeBus>>, kind: str) -> str {
+    bus.with_mutex { b =>
+        let i = b.outgoing_frames.len()
+        while i > 0 {
+            i -= 1
+            if b.outgoing_frames[i].contains("\"kind\":\"$kind\"") {
+                return b.outgoing_frames[i].clone()
+            }
+        }
+        ""
+    }
+}
+
+priv fn frame_id(frame: str) -> str {
+    let at = (frame.find("\"id\":") ?? 0) + 5
+    let end = at
+    while end < frame.len() && frame.byte(end) >= '0' && frame.byte(end) <= '9' {
+        end += 1
+    }
+    frame[at..end].clone()
+}
+
+test "live: addresses match across notations but never across full numbers" {
+    assert handles_match("tel:+15551230001", "TEL:+1 (555) 123-0001")
+    assert handles_match("iMessage;-;+15551230001", "tel:+15551230001")
+    assert handles_match("tel:5551230001", "tel:+15551230001")
+    assert !handles_match("tel:+15551230001", "tel:+495551230001")
+    assert !handles_match("tel:112", "tel:+15551230112")
+    assert handles_match("mailto:Ann@Example.com", "ann@example.com")
+    assert !handles_match("mailto:ann@example.com", "mailto:bob@example.com")
+
+    let me = "tel:+447700900123"
+    assert parse_new_recipient(" +1 (555) 123-0001 ", me) == .Some("tel:+15551230001")
+    assert parse_new_recipient("07700 900456", me) == .Some("tel:+447700900456")
+    assert parse_new_recipient("0049 171 2345678", me) == .Some("tel:+491712345678")
+    assert parse_new_recipient("5551230001", "tel:+15550100000") == .Some("tel:+15551230001")
+    assert parse_new_recipient("Ann@Example.com", me) == .Some("mailto:ann@example.com")
+    for bad in ["", "ann", "12", "ann@", "@example.com", "a@b@c.com", "+1555abc0001", "5551230001;x"] {
+        assert parse_new_recipient(bad, me).is_none()
+    }
+    // Without an own number there is no country to assume.
+    assert parse_new_recipient("5551230001", "mailto:me@example.com").is_none()
+}
+
+test "live: sends queue, survive a lost connection, and settle on the engine's answer" {
+    provide { std.sys.MemFs } {
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("tel:+15550100000", NOW)?
+            defer ImAgentDaemon.close(move daemon)
+            daemon.upsert_conversation(enclave_blood.ChatSummary {
+                id: "GROUP-1",
+                display_title: "Trip",
+                participants: ["tel:+15551230001", "mailto:bob@example.com"],
+                is_group: true,
+            }, -1)?
+
+            // Not connected yet: the message is kept, nothing goes out and nothing fails.
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"kind\":\"engine_ready\",\"self_handle\":\"tel:+15550100000\",\"pq3_active\":true,\"sep_baa_active\":false,\"sms_relay_available\":false,\"connection\":\"connecting\"}\n")
+            }
+            assert daemon.pump_bridge_events(NOW)? == 1
+            let send = "{\"op\":\"send_message\",\"guid\":\"local-1\",\"chat_id\":\"GROUP-1\",\"text\":\"On my way\",\"service\":\"imessage\"}"
+            assert daemon.handle_client_rpc(send, 1000, 1, NOW).contains("\"ok\":true")
+            assert last_frame(bus, "retry_message").is_empty() && last_frame(bus, "send_message").is_empty()
+            assert daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"\"}", 1000, 1, NOW).contains("\"connection\":\"connecting\"")
+
+            // The connection comes up: it goes out by itself, with everyone's address.
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"kind\":\"session_lifecycle\",\"state\":\"connected\",\"token_rotated\":false,\"re_registration_required\":false,\"detail\":\"\"}\n")
+            }
+            let _ = daemon.pump_bridge_events(NOW + 1)?
+            let out = last_frame(bus, "retry_message")
+            assert out.contains("\"guid\":\"local-1\"") && out.contains("\"text\":\"On my way\"")
+            assert out.contains("\"recipients\":[\"tel:+15551230001\",\"mailto:bob@example.com\"]")
+            assert out.contains("\"group_id\":\"GROUP-1\"")
+
+            // The connection drops mid-send: still sending, and sent again a moment later.
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"id\":${frame_id(out)},\"kind\":\"send_failed\",\"chat_id\":\"GROUP-1\",\"guid\":\"local-1\",\"reason\":\"the connection to iMessage was lost\",\"can_fallback_sms\":false}\n")
+            }
+            let _ = daemon.pump_bridge_events(NOW + 2)?
+            assert daemon.app.messages[0].delivery is .Sending
+            let _ = daemon.tick(NOW + 3, false)?
+            assert last_frame(bus, "retry_message") == out
+            let _ = daemon.tick(NOW + 8, false)?
+            let again = last_frame(bus, "retry_message")
+            assert again != out && again.contains("\"guid\":\"local-1\"")
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"id\":${frame_id(again)},\"kind\":\"send_confirmed\",\"chat_id\":\"GROUP-1\",\"client_temp_guid\":\"local-1\",\"wire_guid\":\"WIRE-1\",\"service\":\"imessage\"}\n")
+                // The receipt names a person, not the group.
+                b.push_incoming("{\"v\":1,\"kind\":\"delivery_updated\",\"chat_id\":\"tel:+15551230001\",\"guid\":\"WIRE-1\",\"status\":\"delivered\",\"timestamp_ns\":1760500009000000000}\n")
+            }
+            assert daemon.pump_bridge_events(NOW + 9)? == 2
+            assert daemon.app.messages[0].guid == "WIRE-1"
+            assert daemon.app.messages[0].delivery is .Delivered
+            let frames_before = bus.with_mutex { b => b.outgoing_frames.len() }
+            let _ = daemon.tick(NOW + 60, false)?
+            assert bus.with_mutex { b => b.outgoing_frames.len() } == frames_before
+
+            // An edit shows up once the engine confirms it, and not at all when it fails.
+            let edit = "{\"op\":\"edit_message\",\"guid\":\"WIRE-1\",\"chat_id\":\"GROUP-1\",\"new_text\":\"Almost there\"}"
+            assert daemon.handle_client_rpc(edit, 1000, 1, NOW + 61).contains("\"ok\":true")
+            assert daemon.app.messages[0].text == .Some("On my way")
+            let e1 = last_frame(bus, "edit_message")
+            assert e1.contains("\"recipients\":[")
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"id\":${frame_id(e1)},\"kind\":\"send_failed\",\"chat_id\":\"GROUP-1\",\"guid\":\"WIRE-1\",\"reason\":\"no devices\",\"can_fallback_sms\":false}\n")
+            }
+            let _ = daemon.pump_bridge_events(NOW + 62)?
+            assert daemon.app.messages[0].text == .Some("On my way")
+            assert daemon.app.messages[0].delivery is .Delivered
+            assert daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"\"}", 1000, 1, NOW + 62).contains("\"problem\":\"Edit not sent: no devices\"")
+            assert daemon.handle_client_rpc(edit, 1000, 1, NOW + 63).contains("\"ok\":true")
+            let e2_id = frame_id(last_frame(bus, "edit_message"))
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"id\":$e2_id,\"kind\":\"send_confirmed\",\"chat_id\":\"GROUP-1\",\"client_temp_guid\":\"WIRE-1\",\"wire_guid\":\"EDIT-9\",\"service\":\"imessage\"}\n")
+            }
+            let _ = daemon.pump_bridge_events(NOW + 64)?
+            assert daemon.app.messages[0].text == .Some("Almost there") && daemon.app.messages[0].guid == "WIRE-1"
+
+            // A tapback quotes the message for devices that cannot show it.
+            assert daemon.handle_client_rpc("{\"op\":\"toggle_tapback\",\"guid\":\"WIRE-1\",\"chat_id\":\"GROUP-1\",\"reaction\":\"heart\"}", 1000, 1, NOW + 65).contains("\"ok\":true")
+            let tb = last_frame(bus, "toggle_tapback")
+            assert tb.contains("\"target_text\":\"Almost there\"") && tb.contains("\"group_id\":\"GROUP-1\"")
+            assert daemon.app.messages[0].reactions.is_empty()
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"id\":${frame_id(tb)},\"kind\":\"send_confirmed\",\"chat_id\":\"GROUP-1\",\"client_temp_guid\":\"WIRE-1\",\"wire_guid\":\"TB-9\",\"service\":\"imessage\"}\n")
+            }
+            let _ = daemon.pump_bridge_events(NOW + 66)?
+            assert daemon.app.messages[0].reactions.len() == 1
+
+            // Send Later is held here and leaves with the group's addresses.
+            let later = NOW + 1000
+            assert daemon.handle_client_rpc("{\"op\":\"schedule_send_later\",\"guid\":\"local-2\",\"chat_id\":\"GROUP-1\",\"text\":\"Good night\",\"send_at_unix_s\":$later}", 1000, 1, NOW + 70).contains("\"ok\":true")
+            assert last_frame(bus, "schedule_send_later").is_empty()
+            let _ = daemon.tick(NOW + 71, false)?
+            assert last_frame(bus, "send_message").is_empty()
+            let _ = daemon.tick(later, false)?
+            let sl = last_frame(bus, "send_message")
+            assert sl.contains("Good night") && sl.contains("\"recipients\":[") && sl.contains("\"group_id\":\"GROUP-1\"")
+
+            // Offline for too long: shown as not delivered, and a retry puts it back in the queue.
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"kind\":\"session_lifecycle\",\"state\":\"reconnecting\",\"token_rotated\":false,\"re_registration_required\":false,\"detail\":\"\"}\n")
+            }
+            let t2 = later + 100
+            let _ = daemon.pump_bridge_events(t2)?
+            assert daemon.handle_client_rpc("{\"op\":\"send_message\",\"guid\":\"local-3\",\"chat_id\":\"GROUP-1\",\"text\":\"Hello?\"}", 1000, 1, t2).contains("\"ok\":true")
+            let _ = daemon.tick(t2 + 300, false)?
+            let n = daemon.app.messages.len()
+            assert daemon.app.messages[n - 1].delivery is .Sending
+            let _ = daemon.tick(t2 + 601, false)?
+            assert daemon.app.messages[n - 1].delivery is .Failed
+            assert daemon.handle_client_rpc("{\"op\":\"retry_message\",\"guid\":\"local-3\",\"chat_id\":\"GROUP-1\"}", 1000, 1, t2 + 602).contains("\"ok\":true")
+            assert daemon.app.messages[n - 1].delivery is .Sending
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"kind\":\"session_lifecycle\",\"state\":\"connected\",\"token_rotated\":false,\"re_registration_required\":false,\"detail\":\"\"}\n")
+            }
+            let _ = daemon.pump_bridge_events(t2 + 603)?
+            assert last_frame(bus, "retry_message").contains("\"guid\":\"local-3\"")
+        }
+    }
+}
+
+test "live: incoming messages find their conversation, pictures download, reads are reported" {
+    provide { std.sys.MemFs } {
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("tel:+15550100000", NOW)?
+            defer ImAgentDaemon.close(move daemon)
+            // As imported: the id is Stage 1's own, the member is an address.
+            daemon.upsert_conversation(enclave_blood.ChatSummary {
+                id: "iMessage;-;+15551230001",
+                display_title: "Ann",
+                participants: ["tel:+15551230001"],
+            }, 0)?
+            daemon.contact_names.insert("mailto:bob@example.com", "Bob")
+            let ann: Vec<str> = ["tel:+15551230001"]
+            let trio: Vec<str> = ["tel:+15551230001", "mailto:bob@example.com"]
+            let hi = wire_text("Hi", "")?
+            let pic = wire_text("", "M-2:0")?
+            let e1 = incoming("M-1", "tel:+15551230001", "tel:+15551230001", ann, .None, 1, hi)?
+            let e2 = incoming("M-2", "tel:+15551230001", "tel:+15551230001", ann, .None, 2, pic)?
+            let e3 = incoming("M-3", "GID-7", "mailto:bob@example.com", trio, .None, 3, hi)?
+            let e4 = incoming("M-4", "gid-7", "tel:+15551230001", trio, .Some("Climbing"), 4, hi)?
+            let e5 = incoming("M-5", "tel:+15559990000", "tel:+15559990000", ["tel:+15559990000"], .None, 5, wire_text("", "M-5:0")?)?
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"kind\":\"engine_ready\",\"self_handle\":\"tel:+15550100000\",\"pq3_active\":true,\"sep_baa_active\":false,\"sms_relay_available\":false,\"connection\":\"connected\"}\n")
+                b.push_incoming("{\"v\":1,\"kind\":\"peer_typing\",\"chat_id\":\"tel:+15551230001\",\"sender\":\"tel:+15551230001\",\"is_typing\":true}\n")
+            }
+            let _ = daemon.pump_bridge_events(NOW)?
+            let snap0 = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"\"}", 1000, 1, NOW)
+            assert snap0.contains("\"typing\":[\"tel:+15551230001\"]")
+            assert !daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"\"}", 1000, 1, NOW + 61).contains("\"typing\"")
+            bus.with_mutex { mut b =>
+                b.push_incoming(e1)
+                b.push_incoming(e2)
+            }
+            let _ = daemon.pump_bridge_events(NOW + 2)?
+            // Same conversation, no second one, and the picture is asked for.
+            assert daemon.app.chats.len() == 1 && daemon.app.chats[0].unread_count == 2
+            assert daemon.app.chats[0].last_preview == "[Attachment]"
+            assert last_frame(bus, "fetch_attachment").contains("\"attachment_guid\":\"M-2:0\"")
+
+            bus.with_mutex { mut b =>
+                b.push_incoming(e3)
+                b.push_incoming(e4)
+                b.push_incoming(e5)
+            }
+            let _ = daemon.pump_bridge_events(NOW + 5)?
+            assert daemon.app.chats.len() == 3
+            let group = daemon.app.chats[1].clone()
+            assert group.id == "GID-7" && group.is_group && group.participants.len() == 2
+            assert group.display_title == "Climbing" && group.is_known_sender
+            // Nothing is downloaded for a stranger.
+            let stranger = daemon.app.chats[2].clone()
+            assert !stranger.is_known_sender && !stranger.is_group
+            assert !last_frame(bus, "fetch_attachment").contains("M-5")
+
+            // The finished download is linked by its bare name; a path is refused.
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"kind\":\"attachment_downloaded\",\"msg_guid\":\"M-2\",\"attachment_guid\":\"M-2:0\",\"file_name\":\"../../etc/passwd\",\"ok\":true}\n")
+            }
+            let _ = try daemon.pump_bridge_events(NOW + 6)
+            assert daemon.app.messages[1].attachments[0].local_name.is_empty()
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"kind\":\"attachment_downloaded\",\"msg_guid\":\"M-2\",\"attachment_guid\":\"M-2:0\",\"file_name\":\"M-2_0_IMG 1.HEIC\",\"ok\":true}\n")
+            }
+            let _ = daemon.pump_bridge_events(NOW + 7)?
+            let snap = daemon.handle_client_rpc("{\"op\":\"get_snapshot\",\"chat_id\":\"iMessage;-;+15551230001\"}", 1000, 1, NOW + 7)
+            assert snap.contains("\"local_name\":\"M-2_0_IMG 1.HEIC\"") && snap.contains("\"width_px\":40")
+
+            // Reading: receipt for the newest message, and none when the user turned them off here.
+            assert daemon.handle_client_rpc("{\"op\":\"mark_read\",\"chat_id\":\"iMessage;-;+15551230001\"}", 1000, 1, NOW + 8).contains("\"ok\":true")
+            let r1 = last_frame(bus, "sync_read_state")
+            assert r1.contains("\"last_read_guid\":\"M-2\"") && r1.contains("\"send_read_receipt\":true")
+            assert r1.contains("\"participants\":[\"tel:+15551230001\"]")
+            assert daemon.app.chats[0].unread_count == 0
+            daemon.app.set_read_receipts_override("GID-7", .Some(false))?
+            assert daemon.handle_client_rpc("{\"op\":\"mark_read\",\"chat_id\":\"GID-7\"}", 1000, 1, NOW + 8).contains("\"ok\":true")
+            assert last_frame(bus, "sync_read_state").contains("\"send_read_receipt\":false")
+
+            // Read on the phone: the badge goes here too.
+            assert daemon.app.chats[2].unread_count == 1
+            bus.with_mutex { mut b =>
+                b.push_incoming("{\"v\":1,\"kind\":\"delivery_updated\",\"chat_id\":\"tel:+15550100000\",\"guid\":\"M-5\",\"status\":\"read\",\"timestamp_ns\":1760500009000000000}\n")
+            }
+            let _ = daemon.pump_bridge_events(NOW + 9)?
+            assert daemon.app.chats[2].unread_count == 0
+
+            // A new conversation: existing people are found, new ones get their own.
+            let known = daemon.handle_client_rpc("{\"op\":\"start_conversation\",\"handle\":\"(555) 123-0001\"}", 1000, 1, NOW + 10)
+            assert known.contains("\"guid\":\"iMessage;-;+15551230001\"")
+            let fresh = daemon.handle_client_rpc("{\"op\":\"start_conversation\",\"handle\":\"bob@example.com\"}", 1000, 1, NOW + 10)
+            assert fresh.contains("\"guid\":\"mailto:bob@example.com\"")
+            assert daemon.app.chats[3].display_title == "Bob" && daemon.app.chats[3].is_known_sender
+            assert daemon.handle_client_rpc("{\"op\":\"start_conversation\",\"handle\":\"nonsense\"}", 1000, 1, NOW + 10).contains("\"ok\":false")
+            assert daemon.handle_client_rpc("{\"op\":\"send_message\",\"guid\":\"local-9\",\"chat_id\":\"mailto:bob@example.com\",\"text\":\"Hey\"}", 1000, 1, NOW + 11).contains("\"ok\":true")
+            let sent = last_frame(bus, "retry_message")
+            assert sent.contains("\"recipients\":[\"mailto:bob@example.com\"]") && !sent.contains("group_id")
+
+            // Typing goes to people the user knows, not to strangers.
+            assert daemon.handle_client_rpc("{\"op\":\"set_typing\",\"chat_id\":\"tel:+15559990000\",\"is_typing\":true}", 1000, 1, NOW + 12).contains("ignored")
+            assert daemon.handle_client_rpc("{\"op\":\"set_typing\",\"chat_id\":\"GID-7\",\"is_typing\":true}", 1000, 1, NOW + 12).contains("sent")
+            assert last_frame(bus, "send_typing").contains("\"group_id\":\"GID-7\"")
+
+            // Somebody else cannot unsend Ann's message, she can.
+            let uns = enclave_wire.encode_wire_payload(.Unsend { target_guid: "M-1", part_index: 0, retracted_at_ns: 0 })?
+            let u1 = incoming("U-1", "mailto:bob@example.com", "mailto:bob@example.com", ["mailto:bob@example.com"], .None, 20, uns)?
+            let u2 = incoming("U-2", "tel:+15551230001", "tel:+15551230001", ann, .None, 21, uns)?
+            bus.with_mutex { mut b => b.push_incoming(u1) }
+            let _ = daemon.pump_bridge_events(NOW + 13)?
+            assert daemon.app.messages[0].unsend_state is .Active
+            bus.with_mutex { mut b => b.push_incoming(u2) }
+            let _ = daemon.pump_bridge_events(NOW + 14)?
+            assert daemon.app.messages[0].unsend_state is .Unsent
+        }
+    }
+}

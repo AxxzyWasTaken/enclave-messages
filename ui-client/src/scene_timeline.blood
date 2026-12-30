@@ -1,0 +1,1502 @@
+namespace enclave_ui
+
+// Message timeline: anchored to the newest message and clipped to the conversation pane.
+
+/// Widest the message column grows on a large window.
+const TIMELINE_MAX_COLUMN_PT: f64 = 896.0
+const BUBBLE_PAD_X_PT: f64 = 13.0
+const BUBBLE_PAD_Y_PT: f64 = 8.0
+const BUBBLE_MIN_W_PT: f64 = 38.0
+const TIMELINE_PART_GAP_PT: f64 = 4.0
+
+/// Everything a timeline row needs besides the app state.
+priv struct TimelineCtx {
+    column_x: f64
+    column_w: f64
+    stage_h: f64
+    is_group: bool
+    /// Newest delivered outgoing message; only this one shows its Delivered/Read state.
+    status_guid: str
+    now_unix_s: u64
+    msg_index: Map<str, u64>
+    tokens: ThemeTokens
+}
+
+/// Pane area where messages may be drawn. In glass mode it reaches under the header and the
+/// composer (never past them); in flat mode it is exactly the space between the two bars.
+priv fn timeline_clip_rect(layout: SplitLayout, tokens: ThemeTokens) -> Rect {
+    let s = layout.stage_rect
+    let (top, bottom) = if tokens.style is .TahoeGlass {
+        (layout.header_rect.y + 6.0, layout.composer_rect.max_y() - 6.0)
+    } else {
+        (layout.header_rect.max_y(), layout.composer_rect.y)
+    }
+    Rect { x: s.x, y: top, w: s.w, h: max_f64(bottom - top, 1.0) }
+}
+
+priv fn timeline_view_height(layout: SplitLayout) -> f64 {
+    max_f64(layout.stage_rect.h - layout.timeline_top_inset - layout.timeline_bottom_inset, 40.0)
+}
+
+priv fn build_timeline_ctx(
+    app: UiAppState,
+    chat_id: str,
+    layout: SplitLayout,
+    tokens: ThemeTokens,
+    now_unix_s: u64,
+) -> TimelineCtx {
+    let column_w = min_f64(layout.stage_rect.w, TIMELINE_MAX_COLUMN_PT)
+    let msg_index: Map<str, u64> = Map.new()
+    let status_guid = ""
+    for i in 0..app.messages.len() {
+        let m = app.messages[i]
+        if m.chat_id != chat_id {
+            continue
+        }
+        msg_index.insert(m.guid.clone(), i)
+        if m.is_from_me && m.send_later is .None && m.unsend_state is .Active {
+            status_guid = m.guid.clone()
+        }
+    }
+    let is_group = if find_chat_view(app.chats, chat_id) is .Some(c) { c.is_group } else { false }
+    TimelineCtx {
+        column_x: layout.stage_rect.x + (layout.stage_rect.w - column_w) * 0.5
+        column_w
+        stage_h: layout.stage_rect.h
+        is_group
+        status_guid
+        now_unix_s
+        msg_index
+        tokens: tokens.clone()
+    }
+}
+
+/// Rows of the conversation, reduced to one thread while thread focus is active.
+priv fn visible_timeline_rows(app: UiAppState, chat_id: str, now_unix_s: u64) -> Vec<TimelineRow> {
+    let rows = build_timeline_rows_for_chat(app, chat_id, now_unix_s)
+    let .Some(origin) = app.focused_thread_guid.clone() else { return rows }
+    let members: Map<str, u64> = Map.new()
+    members.insert(origin.clone(), 0)
+    for m in app.messages {
+        if m.reply_to_guid is .Some(parent) && parent == origin {
+            members.insert(m.guid.clone(), 0)
+        }
+    }
+    let out: Vec<TimelineRow> = []
+    for row in move rows {
+        let keep = if row is .Message { guid, .. } { members.get_view(guid) is .Some(_) } else { false }
+        if keep {
+            out.push(move row)
+        }
+    }
+    out
+}
+
+/// Limit a wanted scroll offset (distance above the newest message) to the content that exists.
+priv fn clamp_timeline_scroll(app: UiAppState, wanted: f64, now_unix_s: u64) -> f64 {
+    let .Some(cid) = app.selected_chat_id.clone() else { return 0.0 }
+    if !(wanted > 0.0) {
+        return 0.0
+    }
+    let layout = app.current_layout()
+    let view_h = timeline_view_height(layout)
+    let ctx = build_timeline_ctx(app, cid, layout, theme_tokens(app.dark, app.visual_style), now_unix_s)
+    let rows = visible_timeline_rows(app, cid, now_unix_s)
+    let total = 0.0
+    loop (left: u64 = rows.len()) {
+        if left == 0 {
+            break
+        }
+        total += measure_timeline_row(app, ctx, rows[left - 1])
+        if total - view_h >= wanted {
+            return wanted
+        }
+        continue(left - 1)
+    }
+    max_f64(total - view_h, 0.0)
+}
+
+/// Scroll offset that places message `guid` in the middle of the view, if it is loaded.
+priv fn timeline_scroll_for_guid(app: UiAppState, guid: str, now_unix_s: u64) -> Option<f64> {
+    let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+    let layout = app.current_layout()
+    let ctx = build_timeline_ctx(app, cid, layout, theme_tokens(app.dark, app.visual_style), now_unix_s)
+    let rows = visible_timeline_rows(app, cid, now_unix_s)
+    let below = 0.0
+    loop (left: u64 = rows.len()) {
+        if left == 0 {
+            break .None
+        }
+        let h = measure_timeline_row(app, ctx, rows[left - 1])
+        let hit = match rows[left - 1] {
+            .Message { guid: g, .. } => g == guid
+            .ScheduledBubble { guid: g, .. } => g == guid
+            _ => false
+        }
+        if hit {
+            break .Some(clamp_timeline_scroll(app, below + h * 0.5 - timeline_view_height(layout) * 0.5, now_unix_s))
+        }
+        below += h
+        continue(left - 1)
+    }
+}
+
+priv fn measure_timeline_row(app: UiAppState, ctx: TimelineCtx, row: TimelineRow) -> f64 {
+    let scratch: Vec<DrawCmd> = []
+    emit_timeline_row(mut scratch, app, ctx, row, 0.0)
+}
+
+priv fn emit_timeline(
+    mut cmds: Vec<DrawCmd>,
+    app: UiAppState,
+    layout: SplitLayout,
+    tokens: ThemeTokens,
+    now_unix_s: u64,
+) {
+    let stage = layout.stage_rect
+    let .Some(cid) = app.selected_chat_id.clone() else {
+        emit_empty_stage(mut cmds, layout, tokens, "No Conversation Selected")
+        return
+    }
+    if app.focused_thread_guid is .Some(_) {
+        cmds.push(.Scrim { rect: stage, color_rgba8: tokens.scrim_color.to_rgba8(), layer_z: 5 })
+    }
+    let rows = visible_timeline_rows(app, cid, now_unix_s)
+    if rows.is_empty() {
+        emit_empty_stage(mut cmds, layout, tokens, "No Messages Yet")
+        return
+    }
+    let ctx = build_timeline_ctx(app, cid, layout, tokens, now_unix_s)
+    let clip = timeline_clip_rect(layout, tokens)
+    let glassy = tokens.style is .TahoeGlass
+    cmds.push(.PushClip {
+        rect: clip
+        feather_top: if glassy { 26.0 } else { 0.0 }
+        feather_bottom: if glassy { 26.0 } else { 0.0 }
+    })
+
+    for (idx, y) in place_timeline_rows(app, ctx, layout, clip, rows) {
+        let _ = emit_timeline_row(mut cmds, app, ctx, rows[idx], y)
+    }
+    cmds.push(.PopClip)
+    if app.timeline_scroll_y > 0.0 {
+        emit_jump_to_latest(mut cmds, layout, tokens)
+    }
+}
+
+/// Index and top edge of every row that touches the clip area, newest first.
+priv fn place_timeline_rows(
+    app: UiAppState,
+    ctx: TimelineCtx,
+    layout: SplitLayout,
+    clip: Rect,
+    rows: [TimelineRow],
+) -> Vec<(u64, f64)> {
+    // Walk up from the newest message until the clip area is filled.
+    let bottom = layout.stage_rect.max_y() - layout.timeline_bottom_inset + app.timeline_scroll_y
+    let placed: Vec<(u64, f64)> = []
+    let reached_top = loop (left: u64 = rows.len()) {
+        if left == 0 {
+            break true
+        }
+        let h = measure_timeline_row(app, ctx, rows[left - 1])
+        bottom -= h
+        if bottom < clip.max_y() + 40.0 {
+            placed.push((left - 1, bottom))
+        }
+        if bottom < clip.y - 40.0 {
+            break false
+        }
+        continue(left - 1)
+    }
+    // A conversation shorter than the view starts at the top, like Messages.
+    let shift = if reached_top && app.timeline_scroll_y == 0.0 && bottom > layout.timeline_top_inset {
+        layout.timeline_top_inset - bottom
+    } else {
+        0.0
+    }
+    let out: Vec<(u64, f64)> = []
+    for (idx, y) in placed {
+        out.push((idx, y + shift))
+    }
+    out
+}
+
+/// Failed message whose "Try Again" caption is at a point of the window.
+priv fn failed_message_at(app: UiAppState, x: f64, y: f64, now_unix_s: u64) -> Option<str> {
+    let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+    if app.live_link.is_empty() {
+        return .None
+    }
+    let layout = app.current_layout()
+    let tokens = theme_tokens(app.dark, app.visual_style)
+    let clip = timeline_clip_rect(layout, tokens)
+    if !clip.contains_point(x, y) {
+        return .None
+    }
+    let ctx = build_timeline_ctx(app, cid, layout, tokens, now_unix_s)
+    let rows = visible_timeline_rows(app, cid, now_unix_s)
+    for (idx, top) in place_timeline_rows(app, ctx, layout, clip, rows) {
+        if !(rows[idx] is .Message { .. }) { continue }
+        let drawn: Vec<DrawCmd> = []
+        let h = emit_timeline_row(mut drawn, app, ctx, rows[idx], top)
+        if y < top || y > top + h { continue }
+        for cmd in drawn {
+            if cmd is .StyledText { x: tx, y: ty, box_w, text, .. } && text.ends_with(RETRY_LABEL) {
+                if x >= tx && x <= tx + box_w && y >= ty - 2.0 && y <= ty + 17.0 {
+                    return if rows[idx] is .Message { guid, .. } { .Some(guid.clone()) } else { .None }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Pending (undownloaded) video, photo, or audio attachment card at a point of the window.
+priv fn pending_attachment_at(app: UiAppState, x: f64, y: f64, now_unix_s: u64) -> Option<(str, str)> {
+    let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+    if app.live_link.is_empty() {
+        return .None
+    }
+    let layout = app.current_layout()
+    let tokens = theme_tokens(app.dark, app.visual_style)
+    let clip = timeline_clip_rect(layout, tokens)
+    if !clip.contains_point(x, y) {
+        return .None
+    }
+    let ctx = build_timeline_ctx(app, cid, layout, tokens, now_unix_s)
+    let rows = visible_timeline_rows(app, cid, now_unix_s)
+    for (idx, top) in place_timeline_rows(app, ctx, layout, clip, rows) {
+        let .Message { guid, .. } = rows[idx] else { continue }
+        let .Some(mi) = ctx.msg_index.get_cloned(guid) else { continue }
+        let msg = app.messages[mi]
+        let has_pending = for att in msg.attachments {
+            if att.local_name.is_empty() && (att.kind is .Video | .Photo | .Screenshot | .Audio) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_pending { continue }
+        let drawn: Vec<DrawCmd> = []
+        let h = emit_timeline_row(mut drawn, app, ctx, rows[idx], top)
+        if y < top || y > top + h { continue }
+        for cmd in drawn {
+            let hit = match cmd {
+                .FlatPanel { role, rect, .. } => (role == "video_card" || role == "audio_pending_card") && rect.contains_point(x, y)
+                .PhotoCard { rect, .. } => rect.contains_point(x, y)
+                _ => false
+            }
+            if hit {
+                for att in msg.attachments {
+                    if att.local_name.is_empty() && (att.kind is .Video | .Photo | .Screenshot | .Audio) {
+                        return .Some((msg.guid.clone(), att.guid.clone()))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Active timeline message bubble or attachment card under window coordinate `(x, y)`.
+pub fn message_at(app: UiAppState, x: f64, y: f64, now_unix_s: u64) -> Option<str> {
+    let .Some(cid) = app.selected_chat_id.clone() else { return .None }
+    let layout = app.current_layout()
+    let tokens = theme_tokens(app.dark, app.visual_style)
+    let clip = timeline_clip_rect(layout, tokens)
+    if !clip.contains_point(x, y) {
+        return .None
+    }
+    let ctx = build_timeline_ctx(app, cid, layout, tokens, now_unix_s)
+    let rows = visible_timeline_rows(app, cid, now_unix_s)
+    for (idx, top) in place_timeline_rows(app, ctx, layout, clip, rows) {
+        let .Message { guid, .. } = rows[idx] else { continue }
+        let .Some(mi) = ctx.msg_index.get_cloned(guid) else { continue }
+        let msg = app.messages[mi]
+        if !(msg.unsend_state is .Active) || msg.send_later is .Some(_) {
+            continue
+        }
+        let drawn: Vec<DrawCmd> = []
+        let h = emit_timeline_row(mut drawn, app, ctx, rows[idx], top)
+        if y < top || y > top + h { continue }
+        for cmd in drawn {
+            let hit = match cmd {
+                .MessageBubble { rect, .. } => rect.contains_point(x, y)
+                .PhotoCard { rect, .. } => rect.contains_point(x, y)
+                .AudioCard { rect, .. } => rect.contains_point(x, y)
+                .PollCardDraw { rect, .. } => rect.contains_point(x, y)
+                .FlatPanel { role, rect, .. } => {
+                    (role == "video_card" || role == "file_card" || role == "link_card")
+                        && rect.contains_point(x, y)
+                }
+                .StyledText { x: tx, y: ty, box_w, font_pt, .. } => {
+                    font_pt >= 36.0 && x >= tx && x <= tx + box_w && y >= ty && y <= ty + font_pt * 1.25
+                }
+                _ => false
+            }
+            if hit {
+                return .Some(guid.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Round button that returns to the newest message, shown while scrolled up.
+priv fn jump_to_latest_rect(layout: SplitLayout) -> Rect {
+    Rect { x: layout.stage_rect.max_x() - 54.0, y: layout.composer_rect.y - 48.0, w: 34.0, h: 34.0 }
+}
+
+priv fn emit_jump_to_latest(mut cmds: Vec<DrawCmd>, layout: SplitLayout, tokens: ThemeTokens) {
+    let r = jump_to_latest_rect(layout)
+    let fill = if tokens.dark { Color.hex(0x343438) } else { Color.hex(0xFFFFFF) }
+    push_panel(
+        mut cmds,
+        "jump_to_latest",
+        r,
+        17.0,
+        PanelPaint { fill, stroke: tokens.compose_well_stroke, stroke_w: 0.75 },
+        7,
+    )
+    let c = tokens.incoming_text_primary.to_rgba8()
+    let cx = rect_center_x(r)
+    let cy = rect_center_y(r)
+    cmds.push(.DividerLine { kind: "chevron", x0: cx - 6.0, y0: cy - 2.5, x1: cx, y1: cy + 3.5, thickness: 2.0, color_rgba8: c })
+    cmds.push(.DividerLine { kind: "chevron", x0: cx, y0: cy + 3.5, x1: cx + 6.0, y1: cy - 2.5, thickness: 2.0, color_rgba8: c })
+}
+
+priv fn emit_empty_stage(mut cmds: Vec<DrawCmd>, layout: SplitLayout, tokens: ThemeTokens, label: str) {
+    let s = layout.stage_rect
+    let cy = rect_center_y(s)
+    push_icon(mut cmds, rect_center_x(s), cy - 26.0, 44.0, ICON_BUBBLE, tokens.text_tertiary)
+    push_text(
+        mut cmds,
+        s.x + 20.0,
+        cy + 8.0,
+        s.w - 40.0,
+        TextSpec { pt: 15.0, weight: .Medium, align: .Center, color: tokens.text_tertiary },
+        label,
+    )
+}
+
+/// Append one row at `y` and return the vertical space it takes, including the gap below it.
+priv fn emit_timeline_row(mut cmds: Vec<DrawCmd>, app: UiAppState, ctx: TimelineCtx, row: TimelineRow, y: f64) -> f64 {
+    let t = ctx.tokens
+    match row {
+        .DateDivider { label_bold, label_time } => {
+            emit_centered_pair(mut cmds, ctx, y + 14.0, label_bold, label_time)
+            42.0
+        }
+        .ServiceTransition { label, .. } => {
+            emit_centered_pair(mut cmds, ctx, y + 6.0, label, "")
+            28.0
+        }
+        .TypingIndicator { senders } => {
+            let x = ctx.column_x + TIMELINE_ROW_PAD_X_PT + (if ctx.is_group { GROUP_AVATAR_GUTTER_PT } else { 0.0 })
+            let r = Rect { x, y: y + 4.0, w: 60.0, h: 36.0 }
+            if ctx.is_group && !senders.is_empty() {
+                let av = Rect {
+                    x: ctx.column_x + TIMELINE_ROW_PAD_X_PT
+                    y: r.max_y() - GROUP_AVATAR_SIZE_PT
+                    w: GROUP_AVATAR_SIZE_PT
+                    h: GROUP_AVATAR_SIZE_PT
+                }
+                push_person_avatar(mut cmds, senders[0], app.display_name_for(senders[0]), app.avatar_for(senders[0]), av)
+            }
+            push_bubble(mut cmds, "typing", r, false, .IMessage, .Solo, 1.0, ctx)
+            emit_typing_dots(mut cmds, rect_center_x(r), rect_center_y(r), 8.0, 11.5, ctx.now_unix_s, t)
+            48.0
+        }
+        .ScheduledBubble { guid, header_label, .. } => emit_scheduled_row(mut cmds, app, ctx, guid, header_label, y)
+        .Message { guid, is_from_me, service, cluster, show_sender_label, show_avatar, show_reply_quote, reply_count, clock_label, .. } => {
+            let .Some(mi) = ctx.msg_index.get_cloned(guid) else { return 0.0 }
+            emit_message_row(
+                mut cmds,
+                app,
+                ctx,
+                app.messages[mi],
+                MessageRowSpec { is_from_me, service, cluster, show_sender_label, show_avatar, show_reply_quote, reply_count },
+                clock_label,
+                y,
+            )
+        }
+    }
+}
+
+/// Centered caption with an emphasized first part (`Today` `3:12 PM`).
+priv fn emit_centered_pair(mut cmds: Vec<DrawCmd>, ctx: TimelineCtx, y: f64, bold: str, rest: str) {
+    let color = ctx.tokens.incoming_text_secondary
+    let bold_w = measure_text(bold, 11.0, .Semibold)
+    let rest_w = if rest.is_empty() { 0.0 } else { measure_text(rest, 11.0, .Regular) + 4.0 }
+    let x = ctx.column_x + (ctx.column_w - bold_w - rest_w) * 0.5
+    push_text(
+        mut cmds,
+        x,
+        y,
+        bold_w + 1.0,
+        TextSpec { pt: 11.0, weight: .Semibold, align: .End, color, ellipsis: false },
+        bold,
+    )
+    push_text(mut cmds, x + bold_w + 5.0, y, rest_w + 2.0, TextSpec { pt: 11.0, color, ellipsis: false }, rest)
+}
+
+@derive(Copy)
+priv struct MessageRowSpec {
+    is_from_me: bool
+    service: ServiceKind
+    cluster: ClusterPos
+    show_sender_label: bool
+    show_avatar: bool
+    show_reply_quote: bool
+    reply_count: u64
+}
+
+/// Bubble body colored by the viewport-anchored gradient.
+priv fn push_bubble(
+    mut cmds: Vec<DrawCmd>,
+    guid: str,
+    r: Rect,
+    is_from_me: bool,
+    service: ServiceKind,
+    cluster: ClusterPos,
+    alpha: f64,
+    ctx: TimelineCtx,
+) {
+    let t = ctx.tokens
+    let shape = bubble_shape_for(BubbleShapeSpec { is_from_me, cluster, is_scheduled: false }, t)
+    let stops = viewport_gradient_for(t, is_from_me, service, 0.0, ctx.stage_h).bubble_stops(r.y, r.max_y())
+    let tail: Option<CubicBezier> = if shape.has_tail { .Some(compute_bubble_tail_bezier(r, is_from_me)) } else { .None }
+    cmds.push(.MessageBubble {
+        guid: guid.clone()
+        rect: r
+        shape
+        grad_top_rgba8: stops.top.to_rgba8()
+        grad_bottom_rgba8: stops.bottom.to_rgba8()
+        stroke_rgba8: if is_from_me { 0 } else { t.incoming_bubble_stroke.to_rgba8() }
+        tail
+        dash_len: 0.0
+        dash_gap: 0.0
+        dissolve_alpha: alpha
+        effect_tag: ""
+    })
+}
+
+/// x of a part of width `w`: right-aligned for my messages, else at the incoming edge.
+priv fn part_x(ctx: TimelineCtx, m: BubbleRowMetrics, is_from_me: bool, w: f64) -> f64 {
+    if is_from_me { ctx.column_x + m.content_right - w } else { ctx.column_x + m.content_left + m.group_indent }
+}
+
+priv fn emit_message_row(
+    mut cmds: Vec<DrawCmd>,
+    app: UiAppState,
+    ctx: TimelineCtx,
+    msg: MessageItem,
+    spec: MessageRowSpec,
+    clock_label: str,
+    y: f64,
+) -> f64 {
+    let t = ctx.tokens
+    let mine = spec.is_from_me
+    let m = compute_bubble_row_metrics(BubbleRowInput {
+        stage_width: ctx.column_w
+        is_group: ctx.is_group
+        is_from_me: mine
+        timestamp_reveal_px: app.timestamp_reveal_px
+    })
+    if !(msg.unsend_state is .Active) {
+        let alpha = if msg.unsend_state is .Dissolving { progress_pct } {
+            clamp_unit(1.0 - progress_pct.to_f64() / 200.0)
+        } else {
+            1.0
+        }
+        let who = if mine { "You" } else { app.display_name_for(msg.sender) }
+        push_text(
+            mut cmds,
+            ctx.column_x + 40.0,
+            y + 6.0,
+            ctx.column_w - 80.0,
+            TextSpec { pt: 11.5, align: .Center, color: t.incoming_text_secondary.with_alpha(t.incoming_text_secondary.a * alpha) },
+            "$who unsent a message",
+        )
+        return 32.0
+    }
+
+    let cy = y
+    let edge_x = part_x(ctx, m, mine, 0.0)
+    let groups = group_tapbacks(msg.reactions)
+    if spec.show_sender_label {
+        push_text(
+            mut cmds,
+            edge_x + 12.0,
+            cy,
+            m.bubble_max_width,
+            TextSpec { pt: 11.5, color: t.incoming_text_secondary },
+            app.display_name_for(msg.sender),
+        )
+        cy += 18.0
+    }
+    if spec.show_reply_quote && msg.reply_to_guid is .Some(parent) {
+        cy += emit_reply_quote(mut cmds, app, ctx, m, parent, mine, cy)
+    }
+    if !groups.is_empty() {
+        // Badges stand out above the body; under a sender label they only need room if they reach it.
+        let label_w = measure_text(app.display_name_for(msg.sender), 11.5, .Regular) + 12.0
+        let text_only = msg.attachments.is_empty() && msg.audio is .None && msg.poll is .None
+        let body_w = if text_only { min_f64(measure_text(msg.text ?? "", t.font_body_pt, .Regular), m.bubble_max_width) } else { 200.0 }
+        let clear = spec.show_sender_label && !spec.show_reply_quote && label_w + 24.0 < body_w
+        cy += if clear { 0.0 } else { 13.0 }
+    }
+
+    // Parts from top to bottom; `anchor` is the last drawn one and carries avatar and tapbacks.
+    let first_body_y = cy
+    let anchor: Option<Rect> = .None
+    if emit_photos_part(mut cmds, app, ctx, m, msg, mine, cy) is .Some(r) {
+        anchor = .Some(r)
+        cy = r.max_y() + TIMELINE_PART_GAP_PT
+    }
+    let audio_att: Option<AttachmentSummary> = for att in msg.attachments {
+        if att.kind is .Audio {
+            break .Some(att.clone())
+        }
+    } else {
+        .None
+    }
+    let audio_att_guid = match audio_att {
+        .Some(aa) => aa.guid.clone()
+        .None => ""
+    }
+    let audio_pending = match audio_att {
+        .Some(aa) => aa.local_name.is_empty() && !(msg.delivery is .Sending)
+        .None => false
+    }
+    if audio_pending {
+        if audio_att is .Some(aa) {
+            let r = emit_audio_pending_part(mut cmds, ctx, m, aa, mine, cy)
+            anchor = .Some(r)
+            cy = r.max_y() + TIMELINE_PART_GAP_PT
+        }
+    } else if msg.audio is .Some(aud) {
+        let r = emit_audio_part(mut cmds, ctx, m, msg.guid, aud, spec, cy)
+        if audio_att is .Some(aa) && !aa.local_name.is_empty() {
+            push_audio_source(mut cmds, IMAGE_SOURCE_ATTACHMENTS, aa.local_name, r, aud.duration_ms)
+        }
+        anchor = .Some(r)
+        cy = r.max_y() + TIMELINE_PART_GAP_PT
+    } else if audio_att is .Some(aa) {
+        let fallback_aud = AudioMessageMeta { duration_ms: 1000 }
+        let r = emit_audio_part(mut cmds, ctx, m, msg.guid, fallback_aud, spec, cy)
+        if !aa.local_name.is_empty() {
+            push_audio_source(mut cmds, IMAGE_SOURCE_ATTACHMENTS, aa.local_name, r, fallback_aud.duration_ms)
+        }
+        anchor = .Some(r)
+        cy = r.max_y() + TIMELINE_PART_GAP_PT
+    }
+    for att in msg.attachments {
+        if att.kind is .Photo | .Screenshot || (!audio_att_guid.is_empty() && att.guid == audio_att_guid) {
+            continue
+        }
+        let r = if att.kind is .Video {
+            emit_video_part(mut cmds, ctx, m, att, mine, cy)
+        } else {
+            emit_file_part(mut cmds, ctx, m, att, mine, cy)
+        }
+        anchor = .Some(r)
+        cy = r.max_y() + TIMELINE_PART_GAP_PT
+    }
+    if msg.poll is .Some(poll) {
+        let r = emit_poll_part(mut cmds, ctx, m, poll, mine, cy)
+        anchor = .Some(r)
+        cy = r.max_y() + TIMELINE_PART_GAP_PT
+    }
+    let text = if msg.poll is .Some(_) { "" } else if msg.text is .Some(tx) { tx.trim() } else { "" }
+    if msg.edit_history_expanded {
+        for rev in msg.edits {
+            let lines = wrap_text(rev.text, 13.0, .Regular, m.bubble_max_width, 4)
+            for l in lines {
+                push_text(
+                    mut cmds,
+                    if mine { edge_x - m.bubble_max_width } else { edge_x + 12.0 },
+                    cy,
+                    m.bubble_max_width,
+                    TextSpec { pt: 13.0, align: if mine { .End } else { .Start }, color: t.incoming_text_secondary },
+                    l.text,
+                )
+                cy += 17.0
+            }
+            cy += 2.0
+        }
+    }
+    if !text.is_empty() {
+        let r = emit_text_part(mut cmds, ctx, m, msg, text, spec, cy)
+        anchor = .Some(r)
+        cy = r.max_y() + TIMELINE_PART_GAP_PT
+    }
+    if msg.link_preview is .Some(lp) {
+        let r = emit_link_part(mut cmds, ctx, m, lp, mine, cy)
+        anchor = .Some(r)
+        cy = r.max_y() + TIMELINE_PART_GAP_PT
+    }
+    let body = if anchor is .Some(r) {
+        r
+    } else {
+        // Nothing drawable (an unsupported message type): say so instead of leaving a gap.
+        let w = 190.0
+        let r = Rect { x: part_x(ctx, m, mine, w), y: cy, w, h: 22.0 }
+        push_text(
+            mut cmds,
+            r.x,
+            r.y + 2.0,
+            r.w,
+            TextSpec { pt: 12.0, align: if mine { .End } else { .Start }, color: t.text_tertiary },
+            "Message can't be shown",
+        )
+        cy = r.max_y() + TIMELINE_PART_GAP_PT
+        r
+    }
+    cy -= TIMELINE_PART_GAP_PT
+
+    if spec.show_avatar {
+        let av = Rect {
+            x: ctx.column_x + m.content_left
+            y: body.max_y() - GROUP_AVATAR_SIZE_PT
+            w: GROUP_AVATAR_SIZE_PT
+            h: GROUP_AVATAR_SIZE_PT
+        }
+        push_person_avatar(mut cmds, msg.sender, app.display_name_for(msg.sender), app.avatar_for(msg.sender), av)
+    }
+    emit_tapbacks(mut cmds, msg.guid, groups, body, first_body_y, mine, t)
+    if app.timestamp_reveal_px > 2.0 {
+        push_text(
+            mut cmds,
+            ctx.column_x + m.timestamp_column_x - 6.0,
+            body.max_y() - 25.0,
+            TIMESTAMP_REVEAL_MAX_PT + 4.0,
+            TextSpec { pt: t.font_timestamp_pt, color: t.text_tertiary, ellipsis: false },
+            clock_label,
+        )
+    }
+    cy += emit_message_labels(mut cmds, app, ctx, m, msg, spec, cy)
+    cy - y + vertical_gap_after_cluster(spec.cluster)
+}
+
+const RETRY_LABEL: str = "Try Again"
+
+/// Small captions under a message: replies, edited, delivery state, failure.
+priv fn emit_message_labels(
+    mut cmds: Vec<DrawCmd>,
+    app: UiAppState,
+    ctx: TimelineCtx,
+    m: BubbleRowMetrics,
+    msg: MessageItem,
+    spec: MessageRowSpec,
+    y: f64,
+) -> f64 {
+    let t = ctx.tokens
+    let mine = spec.is_from_me
+    let labels: Vec<(str, Color, TextWeight)> = []
+    if spec.reply_count > 0 && app.focused_thread_guid is .None {
+        let n = spec.reply_count
+        labels.push((if n == 1 { "1 Reply" } else { "$n Replies" }, t.imessage_blue_solid, .Semibold))
+    }
+    if !msg.edits.is_empty() {
+        labels.push(("Edited", t.imessage_blue_solid, .Medium))
+    }
+    if msg.delivery is .Failed {
+        // Bridge error codes (`failed:not connected: …`) stay in the model; only prose is shown.
+        let reason = msg.failed_reason ?? ""
+        let is_code = reason.is_empty() || ascii_find_ignore_case(reason, ":") is .Some(_)
+        let what = if is_code { "Not Delivered" } else { "Not Delivered: $reason" }
+        labels.push((if mine && !app.live_link.is_empty() { "$what · $RETRY_LABEL" } else { what }, t.destructive_red, .Semibold))
+    } else if mine && msg.guid == ctx.status_guid {
+        let state = match msg.delivery {
+            .Delivered => "Delivered"
+            .Read { timestamp_ns } => {
+                if timestamp_ns > 0 {
+                    "Read ${format_clock_time(app.local_s(timestamp_ns / 1_000_000_000))}"
+                } else {
+                    "Read"
+                }
+            }
+            .Played => "Played"
+            .Sending => "Sending…"
+            .Sent => "Sent"
+            _ => ""
+        }
+        if !state.is_empty() {
+            labels.push((state, t.incoming_text_secondary, .Medium))
+        }
+    }
+    let w = m.bubble_max_width
+    let x = if mine { part_x(ctx, m, true, w) - 4.0 } else { part_x(ctx, m, false, w) + 12.0 }
+    let used = 0.0
+    for (text, color, weight) in labels {
+        push_text(
+            mut cmds,
+            x,
+            y + 3.0 + used,
+            w,
+            TextSpec { pt: 11.0, weight, align: if mine { .End } else { .Start }, color },
+            text,
+        )
+        used += 15.0
+    }
+    if used > 0.0 { used + 3.0 } else { 0.0 }
+}
+
+/// Quoted original above a reply. Returns its height including the gap.
+priv fn emit_reply_quote(
+    mut cmds: Vec<DrawCmd>,
+    app: UiAppState,
+    ctx: TimelineCtx,
+    m: BubbleRowMetrics,
+    parent_guid: str,
+    mine: bool,
+    y: f64,
+) -> f64 {
+    let t = ctx.tokens
+    let who = "Reply"
+    let quoted = "Original message not loaded"
+    let parent_idx = ctx.msg_index.get_cloned(parent_guid)
+    if parent_idx is .None {
+        let core = reply_thread_key(parent_guid)
+        if !core.is_empty() {
+            parent_idx = ctx.msg_index.get_cloned(core)
+        }
+    }
+    if parent_idx is .Some(pi) {
+        let p = app.messages[pi]
+        who = if p.is_from_me { "You" } else { app.display_name_for(p.sender) }
+        quoted = message_summary(p)
+    }
+    let line = wrap_text(quoted, 12.5, .Regular, m.bubble_max_width - 60.0, 1)
+    let quote_w = if line.is_empty() { 0.0 } else { line[0].width }
+    let who_w = measure_text(who, 11.0, .Semibold)
+    let w = max_f64(quote_w, who_w) + 26.0
+    let r = Rect { x: part_x(ctx, m, mine, w), y, w, h: 42.0 }
+    push_panel(
+        mut cmds,
+        "reply_quote",
+        r,
+        min_f64(t.bubble_radius_outer, 14.0),
+        PanelPaint { fill: t.card_fill, stroke: t.reply_thread_line, stroke_w: 1.0 },
+        2,
+    )
+    push_text(
+        mut cmds,
+        r.x + 12.0,
+        r.y + 6.0,
+        r.w - 22.0,
+        TextSpec { pt: 11.0, weight: .Semibold, color: t.incoming_text_secondary },
+        who,
+    )
+    if !line.is_empty() {
+        push_text(
+            mut cmds,
+            r.x + 12.0,
+            r.y + 20.0,
+            r.w - 22.0,
+            TextSpec { pt: 12.5, color: t.incoming_text_secondary },
+            line[0].text,
+        )
+    }
+    48.0
+}
+
+/// One-line description of a message for quotes and banners.
+priv fn message_summary(m: MessageItem) -> str {
+    if !(m.unsend_state is .Active) {
+        return "Message unsent"
+    }
+    if m.poll is .Some(p) {
+        return "Poll: ${p.question}"
+    }
+    if m.text is .Some(t) && !t.trim().is_empty() {
+        return sanitize_scene_text(t).trim()
+    }
+    if m.audio is .Some(_) {
+        return "Audio Message"
+    }
+    if !m.attachments.is_empty() {
+        let a = m.attachments[0]
+        return if a.kind is .Photo | .Screenshot { "Photo" } else { a.filename.clone() }
+    }
+    "Message"
+}
+
+priv fn emit_text_part(
+    mut cmds: Vec<DrawCmd>,
+    ctx: TimelineCtx,
+    m: BubbleRowMetrics,
+    msg: MessageItem,
+    text: str,
+    spec: MessageRowSpec,
+    y: f64,
+) -> Rect {
+    let t = ctx.tokens
+    let mine = spec.is_from_me
+    if jumbo_emoji_count(text) > 0 {
+        let pt = 44.0
+        let w = measure_text(text, pt, .Regular) + 6.0
+        let r = Rect { x: part_x(ctx, m, mine, w), y, w, h: 56.0 }
+        push_text(mut cmds, r.x, r.y, r.w, TextSpec { pt, color: t.incoming_text_primary, ellipsis: false }, text)
+        return r
+    }
+    let lines = wrap_text(text, t.font_body_pt, .Regular, m.bubble_max_width - BUBBLE_PAD_X_PT * 2.0, 2000)
+    let subject_w = 0.0
+    let subject = ""
+    if msg.subject is .Some(s) && !s.trim().is_empty() {
+        let l = ellipsize_to_fit(s, t.font_body_pt, .Semibold, m.bubble_max_width - BUBBLE_PAD_X_PT * 2.0)
+        subject = l.text
+        subject_w = l.width
+    }
+    let head_h = if subject.is_empty() { 0.0 } else { BODY_LINE_PT }
+    let w = max_f64(max_f64(max_line_width(lines), subject_w) + BUBBLE_PAD_X_PT * 2.0 + 1.0, BUBBLE_MIN_W_PT)
+    let h = head_h + lines.len().to_f64() * BODY_LINE_PT + BUBBLE_PAD_Y_PT * 2.0
+    let r = Rect { x: part_x(ctx, m, mine, w), y, w, h }
+    push_bubble(mut cmds, msg.guid, r, mine, spec.service, spec.cluster, 1.0, ctx)
+    let color = if mine { t.outgoing_text_primary } else { t.incoming_text_primary }
+    if !subject.is_empty() {
+        push_text(
+            mut cmds,
+            r.x + BUBBLE_PAD_X_PT,
+            r.y + BUBBLE_PAD_Y_PT,
+            w - BUBBLE_PAD_X_PT * 2.0 + 2.0,
+            TextSpec { pt: t.font_body_pt, weight: .Semibold, color, ellipsis: false },
+            subject,
+        )
+    }
+    // One centered line in a minimum-width bubble, otherwise left-aligned text.
+    let tiny = w <= BUBBLE_MIN_W_PT
+    for i in 0..lines.len() {
+        push_text(
+            mut cmds,
+            if tiny { r.x } else { r.x + BUBBLE_PAD_X_PT },
+            r.y + BUBBLE_PAD_Y_PT + head_h + i.to_f64() * BODY_LINE_PT,
+            if tiny { w } else { w - BUBBLE_PAD_X_PT * 2.0 + 2.0 },
+            TextSpec { pt: t.font_body_pt, align: if tiny { .Center } else { .Start }, color, ellipsis: false },
+            lines[i].text,
+        )
+    }
+    r
+}
+
+/// The text itself when it fits, else an ellipsized version.
+priv fn ellipsize_to_fit(s: str, pt: f64, weight: TextWeight, max_w: f64) -> TextLine {
+    let clean = sanitize_scene_text(s).trim()
+    let width = measure_text(clean, pt, weight)
+    if width <= max_w { TextLine { text: clean, width } } else { ellipsize(clean, pt, weight, max_w) }
+}
+
+priv fn emit_photos_part(
+    mut cmds: Vec<DrawCmd>,
+    app: UiAppState,
+    ctx: TimelineCtx,
+    m: BubbleRowMetrics,
+    msg: MessageItem,
+    mine: bool,
+    y: f64,
+) -> Option<Rect> {
+    let .Some(probe) = compute_photo_group_layout(msg.attachments, 0.0, y, msg.stack_top_index) else { return .None }
+    let x = part_x(ctx, m, mine, probe.bounds.w)
+    let .Some(pg) = compute_photo_group_layout(msg.attachments, x, y, msg.stack_top_index) else { return .None }
+    let t = ctx.tokens
+    let tiles = pg.tiles.clone()
+    tiles.sort_by { a, b => if a.z_order < b.z_order { .Less } else if a.z_order > b.z_order { .Greater } else { .Equal } }
+    for tile in tiles {
+        if app.demo_artwork {
+            cmds.push(.Artwork {
+                rect: tile.rect
+                rotation_deg: tile.rotation_deg
+                corner_radius: tile.corner_radius
+                style: (tile.index % 4).to_u8()
+            })
+            continue
+        }
+        cmds.push(.PhotoCard {
+            guid: msg.guid.clone()
+            tile_index: tile.index
+            rect: tile.rect
+            rotation_deg: tile.rotation_deg
+            corner_radius: tile.corner_radius
+            z_order: tile.z_order
+        })
+        // The host covers the card with the picture when it has it. Until then an upright,
+        // uncovered card names the file.
+        if tile.rotation_deg == 0.0 && tile.rect.w >= 120.0 && tile.index < msg.attachments.len() {
+            push_icon(mut cmds, rect_center_x(tile.rect), rect_center_y(tile.rect) - 10.0, 34.0, ICON_PHOTO, t.incoming_text_secondary)
+            push_text(
+                mut cmds,
+                tile.rect.x + 14.0,
+                rect_center_y(tile.rect) + 16.0,
+                tile.rect.w - 28.0,
+                TextSpec { pt: 12.0, align: .Center, color: t.incoming_text_secondary },
+                msg.attachments[tile.index].filename,
+            )
+        } else if tile.rotation_deg == 0.0 {
+            push_icon(mut cmds, rect_center_x(tile.rect), rect_center_y(tile.rect), 22.0, ICON_PHOTO, t.incoming_text_secondary)
+        }
+        if tile.index < msg.attachments.len() {
+            push_image(
+                mut cmds,
+                IMAGE_SOURCE_ATTACHMENTS,
+                msg.attachments[tile.index].local_name,
+                tile.rect,
+                tile.rotation_deg,
+                tile.corner_radius,
+            )
+        }
+    }
+    let bounds = pg.bounds
+    if pg.kind is .Stack {
+        let n = pg.tiles.len()
+        push_text(
+            mut cmds,
+            bounds.x + 14.0,
+            bounds.max_y() - 6.0,
+            228.0,
+            TextSpec { pt: 12.0, weight: .Medium, align: .Center, color: t.incoming_text_secondary },
+            "$n Photos",
+        )
+        bounds = Rect { h: bounds.h + 12.0, ..bounds }
+    } else if pg.kind is .Grid && pg.overflow_badge is .Some(more) && !tiles.is_empty() {
+        let last = tiles[tiles.len() - 1].rect
+        push_panel(mut cmds, "photo_overflow", last, 6.0, PanelPaint { fill: Color.rgba(0.0, 0.0, 0.0, 0.5) }, 3)
+        push_text(
+            mut cmds,
+            last.x,
+            rect_center_y(last) - 13.0,
+            last.w,
+            TextSpec { pt: 20.0, weight: .Semibold, align: .Center, color: Color.hex(0xFFFFFF) },
+            "+$more",
+        )
+    }
+    .Some(bounds)
+}
+
+priv fn emit_audio_part(
+    mut cmds: Vec<DrawCmd>,
+    ctx: TimelineCtx,
+    m: BubbleRowMetrics,
+    guid: str,
+    aud: AudioMessageMeta,
+    spec: MessageRowSpec,
+    y: f64,
+) -> Rect {
+    let t = ctx.tokens
+    let mine = spec.is_from_me
+    let w = min_f64(268.0, m.bubble_max_width)
+    let transcript: Vec<TextLine> = if aud.transcript_expanded && aud.transcript is .Some(tr) {
+        wrap_text(tr, 13.0, .Regular, w - 30.0, 40)
+    } else {
+        []
+    }
+    let extra = if transcript.is_empty() { 0.0 } else { transcript.len().to_f64() * 17.0 + 10.0 }
+    let r = Rect { x: part_x(ctx, m, mine, w), y, w, h: 48.0 + extra }
+    let stops = viewport_gradient_for(t, mine, spec.service, 0.0, ctx.stage_h).bubble_stops(r.y, r.max_y())
+    cmds.push(.AudioCard {
+        guid: guid.clone()
+        rect: r
+        bar_count: if aud.waveform_peaks.is_empty() { 30 } else { aud.waveform_peaks.len() }
+        speed_label: aud.speed.label()
+        kept: aud.kept
+        transcript_expanded: aud.transcript_expanded
+        fill_rgba8: stops.top.lerp(stops.bottom, 0.5).to_rgba8()
+    })
+    let fg = if mine { t.outgoing_text_primary } else { t.incoming_text_primary }
+    let play = Rect { x: r.x + 9.0, y: r.y + 9.0, w: 30.0, h: 30.0 }
+    push_panel(
+        mut cmds,
+        "audio_play",
+        play,
+        15.0,
+        PanelPaint { fill: if mine { Color.rgba(1.0, 1.0, 1.0, 0.22) } else { t.imessage_blue_solid } },
+        3,
+    )
+    push_icon(
+        mut cmds,
+        rect_center_x(play) + (if aud.is_playing { 0.0 } else { 1.0 }),
+        rect_center_y(play),
+        15.0,
+        if aud.is_playing { ICON_PAUSE } else { ICON_PLAY },
+        t.outgoing_text_primary,
+    )
+
+    let time_w = 36.0
+    let wave_x = play.max_x() + 10.0
+    let wave_w = r.max_x() - time_w - 16.0 - wave_x
+    let stride = 5.0
+    let bars = max_f64(wave_w / stride, 1.0).to_u64()
+    let progress = if aud.duration_ms == 0 { 0.0 } else { aud.played_ms.to_f64() / aud.duration_ms.to_f64() }
+    let seed = fnv1a_hash(guid)
+    for i in 0..bars {
+        let level = if aud.waveform_peaks.is_empty() {
+            // No recorded levels: a flat, clearly neutral line rather than an invented waveform.
+            0.16 + ((seed >> (i % 24)) & 3).to_f64() * 0.03
+        } else {
+            let k = i * aud.waveform_peaks.len() / bars
+            clamp_f64(aud.waveform_peaks[k].to_f64() / 100.0, 0.12, 1.0)
+        }
+        let bh = 26.0 * level
+        let played = i.to_f64() / bars.to_f64() < progress
+        push_panel(
+            mut cmds,
+            "audio_bar",
+            Rect { x: wave_x + i.to_f64() * stride, y: r.y + 24.0 - bh * 0.5, w: 3.0, h: max_f64(bh, 3.0) },
+            1.5,
+            PanelPaint { fill: fg.with_alpha(if played { 1.0 } else { 0.5 }) },
+            3,
+        )
+    }
+    push_text(
+        mut cmds,
+        r.max_x() - time_w - 12.0,
+        r.y + 16.0,
+        time_w,
+        TextSpec { pt: 12.0, weight: .Medium, align: .End, color: fg.with_alpha(0.85), ellipsis: false },
+        format_duration_mmss(aud.duration_ms),
+    )
+    for i in 0..transcript.len() {
+        push_text(
+            mut cmds,
+            r.x + 14.0,
+            r.y + 48.0 + i.to_f64() * 17.0,
+            r.w - 28.0,
+            TextSpec { pt: 13.0, color: fg.with_alpha(0.9) },
+            transcript[i].text,
+        )
+    }
+    r
+}
+
+priv fn emit_audio_pending_part(
+    mut cmds: Vec<DrawCmd>,
+    ctx: TimelineCtx,
+    m: BubbleRowMetrics,
+    att: AttachmentSummary,
+    mine: bool,
+    y: f64,
+) -> Rect {
+    let w = clamp_f64(min_f64(288.0, m.bubble_max_width), 230.0, 320.0)
+    let r = Rect { x: part_x(ctx, m, mine, w), y, w, h: 56.0 }
+    let title = if att.filename.is_empty() { "Audio Message" } else { att.filename.clone() }
+    let size = format_file_size(att.size_bytes)
+    let subtitle = if size.is_empty() { "Tap to Download · Audio Message" } else { "Tap to Download · Audio Message · $size" }
+    emit_info_card(mut cmds, "audio_pending_card", r, ICON_MICROPHONE, title, subtitle, ctx.tokens)
+    r
+}
+
+/// Card with a leading icon tile, a title and a subtitle (files and links).
+priv fn emit_info_card(
+    mut cmds: Vec<DrawCmd>,
+    role: str,
+    r: Rect,
+    icon: u16,
+    title: str,
+    subtitle: str,
+    t: ThemeTokens,
+) {
+    push_panel(
+        mut cmds,
+        role,
+        r,
+        min_f64(t.bubble_radius_outer, 14.0),
+        PanelPaint { fill: t.incoming_bubble_fill, stroke: t.card_stroke, stroke_w: 0.75 },
+        2,
+    )
+    let tile = Rect { x: r.x + 10.0, y: rect_center_y(r) - 18.0, w: 36.0, h: 36.0 }
+    push_panel(mut cmds, "card_icon", tile, 9.0, PanelPaint { fill: t.imessage_blue_solid.with_alpha(0.18) }, 3)
+    push_icon(mut cmds, rect_center_x(tile), rect_center_y(tile), 20.0, icon, t.imessage_blue_solid)
+    push_text(
+        mut cmds,
+        tile.max_x() + 10.0,
+        rect_center_y(r) - 18.0,
+        r.w - 68.0,
+        TextSpec { pt: 13.5, weight: .Semibold, color: t.incoming_text_primary },
+        title,
+    )
+    push_text(
+        mut cmds,
+        tile.max_x() + 10.0,
+        rect_center_y(r) + 1.0,
+        r.w - 68.0,
+        TextSpec { pt: 12.0, color: t.incoming_text_secondary },
+        subtitle,
+    )
+}
+
+priv fn format_file_size(bytes: u64) -> str {
+    if bytes == 0 {
+        ""
+    } else if bytes < 1000 {
+        "$bytes bytes"
+    } else if bytes < 1_000_000 {
+        "${bytes / 1000} KB"
+    } else {
+        "${bytes / 1_000_000}.${bytes % 1_000_000 / 100_000} MB"
+    }
+}
+
+priv fn attachment_icon(kind: AttachmentKind) -> u16 {
+    match kind {
+        .Photo | .Screenshot => ICON_PHOTO
+        .Video => ICON_CAMERA
+        .Audio => ICON_MICROPHONE
+        .Location => ICON_MAP_PIN
+        .WalletPass => ICON_WALLET
+        _ => ICON_DOCUMENT
+    }
+}
+
+priv fn attachment_label(kind: AttachmentKind) -> str {
+    match kind {
+        .Photo => "Photo"
+        .Screenshot => "Screenshot"
+        .Video => "Video"
+        .Audio => "Audio"
+        .Location => "Location"
+        .WalletPass => "Wallet Pass"
+        .Collaboration => "Collaboration"
+        _ => "Document"
+    }
+}
+
+priv fn attachment_subtitle(att: AttachmentSummary) -> str {
+    let size = format_file_size(att.size_bytes)
+    let kind = attachment_label(att.kind)
+    if size.is_empty() { kind } else { "$kind · $size" }
+}
+
+priv fn emit_video_part(
+    mut cmds: Vec<DrawCmd>,
+    ctx: TimelineCtx,
+    m: BubbleRowMetrics,
+    att: AttachmentSummary,
+    mine: bool,
+    y: f64,
+) -> Rect {
+    let t = ctx.tokens
+    let max_w = min_f64(260.0, m.bubble_max_width)
+    let max_h = 320.0
+    let w = 240.0
+    let h = 180.0
+    if att.width_px > 0 && att.height_px > 0 {
+        let ratio = clamp_f64(att.width_px.to_f64() / att.height_px.to_f64(), 0.45, 2.2)
+        if ratio >= 1.0 {
+            w = max_w
+            h = clamp_f64(w / ratio, 120.0, max_h)
+        } else {
+            h = max_h
+            w = clamp_f64(h * ratio, 160.0, max_w)
+        }
+    }
+    let r = Rect { x: part_x(ctx, m, mine, w), y, w, h }
+    let radius = 16.0
+    let card_bg = if t.dark { Color.hex(0x16181F) } else { Color.hex(0x1E222B) }
+    let card_stroke = Color.rgba(1.0, 1.0, 1.0, if t.dark { 0.14 } else { 0.20 })
+    push_panel(
+        mut cmds,
+        "video_card",
+        r,
+        radius,
+        PanelPaint { fill: card_bg, stroke: card_stroke, stroke_w: 0.75 },
+        2,
+    )
+    let cx = rect_center_x(r)
+    let cy = rect_center_y(r)
+    if !att.local_name.is_empty() {
+        push_image(mut cmds, IMAGE_SOURCE_ATTACHMENTS, att.local_name, r, 0.0, radius)
+        // Frosted circular play badge centered over the poster frame.
+        let play = Rect { x: cx - 23.0, y: cy - 23.0, w: 46.0, h: 46.0 }
+        push_panel(
+            mut cmds,
+            "video_play_badge",
+            play,
+            23.0,
+            PanelPaint {
+                fill: Color.rgba(0.0, 0.0, 0.0, 0.56)
+                stroke: Color.rgba(1.0, 1.0, 1.0, 0.36)
+                stroke_w: 1.25
+            },
+            3,
+        )
+        push_icon(mut cmds, cx + 1.5, cy, 20.0, ICON_PLAY, Color.hex(0xFFFFFF))
+        let size_txt = format_file_size(att.size_bytes)
+        let badge = if size_txt.is_empty() { "Video" } else { size_txt }
+        let pill_w = clamp_f64(measure_text(badge, 11.0, .Semibold) + 16.0, 44.0, r.w - 20.0)
+        let pill = Rect { x: r.max_x() - pill_w - 10.0, y: r.max_y() - 30.0, w: pill_w, h: 20.0 }
+        push_panel(
+            mut cmds,
+            "video_badge",
+            pill,
+            10.0,
+            PanelPaint { fill: Color.rgba(0.0, 0.0, 0.0, 0.60) },
+            3,
+        )
+        push_text(
+            mut cmds,
+            pill.x + 4.0,
+            pill.y + 3.0,
+            pill.w - 8.0,
+            TextSpec { pt: 11.0, weight: .Semibold, align: .Center, color: Color.hex(0xFFFFFF), ellipsis: false },
+            badge,
+        )
+    } else {
+        // Video not downloaded yet: clear tap-to-download poster placeholder.
+        let badge_r = Rect { x: cx - 22.0, y: cy - 34.0, w: 44.0, h: 44.0 }
+        push_panel(
+            mut cmds,
+            "video_pending_badge",
+            badge_r,
+            22.0,
+            PanelPaint {
+                fill: t.imessage_blue_solid.with_alpha(0.24)
+                stroke: t.imessage_blue_solid.with_alpha(0.60)
+                stroke_w: 1.0
+            },
+            3,
+        )
+        push_icon(mut cmds, cx, rect_center_y(badge_r), 20.0, ICON_CAMERA, t.imessage_blue_solid)
+        let title = if att.filename.is_empty() { "Video" } else { att.filename.clone() }
+        push_text(
+            mut cmds,
+            r.x + 14.0,
+            badge_r.max_y() + 8.0,
+            r.w - 28.0,
+            TextSpec { pt: 12.5, weight: .Semibold, align: .Center, color: Color.hex(0xFFFFFF) },
+            title,
+        )
+        let sub = attachment_subtitle(att)
+        push_text(
+            mut cmds,
+            r.x + 14.0,
+            badge_r.max_y() + 26.0,
+            r.w - 28.0,
+            TextSpec { pt: 11.5, align: .Center, color: Color.rgba(1.0, 1.0, 1.0, 0.72) },
+            "Tap to Download · $sub",
+        )
+    }
+    r
+}
+
+priv fn emit_file_part(mut cmds: Vec<DrawCmd>, ctx: TimelineCtx, m: BubbleRowMetrics, att: AttachmentSummary, mine: bool, y: f64) -> Rect {
+    let name = if att.filename.is_empty() { attachment_label(att.kind) } else { att.filename.clone() }
+    let w = clamp_f64(measure_text(name, 13.5, .Semibold) + 72.0, 200.0, min_f64(m.bubble_max_width, 320.0))
+    let r = Rect { x: part_x(ctx, m, mine, w), y, w, h: 56.0 }
+    emit_info_card(mut cmds, "file_card", r, attachment_icon(att.kind), name, attachment_subtitle(att), ctx.tokens)
+    r
+}
+
+priv fn emit_link_part(mut cmds: Vec<DrawCmd>, ctx: TimelineCtx, m: BubbleRowMetrics, lp: LinkPreviewCard, mine: bool, y: f64) -> Rect {
+    let title = if lp.title.is_empty() { lp.url.clone() } else { lp.title.clone() }
+    let w = clamp_f64(measure_text(title, 13.5, .Semibold) + 72.0, 220.0, min_f64(m.bubble_max_width, 340.0))
+    let r = Rect { x: part_x(ctx, m, mine, w), y, w, h: 56.0 }
+    emit_info_card(mut cmds, "link_card", r, ICON_LINK, title, lp.domain, ctx.tokens)
+    r
+}
+
+priv fn emit_poll_part(mut cmds: Vec<DrawCmd>, ctx: TimelineCtx, m: BubbleRowMetrics, poll: PollCard, mine: bool, y: f64) -> Rect {
+    let t = ctx.tokens
+    let w = min_f64(300.0, m.bubble_max_width)
+    let x = part_x(ctx, m, mine, w)
+    let q_lines = wrap_text(poll.question, 15.0, .Semibold, w - 32.0, 3)
+    let head_h = 32.0 + q_lines.len().to_f64() * 20.0 + 6.0
+    let option_h = 38.0
+    let shares = compute_poll_bar_layout(poll, x, y, w)
+    let votes = shares.total_votes
+    let r = Rect { x, y, w, h: head_h + poll.options.len().to_f64() * (option_h + 6.0) + 28.0 }
+    cmds.push(.PollCardDraw {
+        poll_id: poll.poll_id.clone()
+        rect: r
+        option_count: poll.options.len()
+        total_votes: votes
+        fill_rgba8: t.incoming_bubble_fill.to_rgba8()
+        accent_rgba8: t.imessage_blue_solid.to_rgba8()
+    })
+    push_icon(mut cmds, r.x + 23.0, r.y + 20.0, 14.0, ICON_POLL_BARS, t.imessage_blue_solid)
+    push_text(
+        mut cmds,
+        r.x + 34.0,
+        r.y + 13.0,
+        w - 50.0,
+        TextSpec { pt: 11.0, weight: .Bold, color: t.imessage_blue_solid },
+        "POLL",
+    )
+    for i in 0..q_lines.len() {
+        push_text(
+            mut cmds,
+            r.x + 16.0,
+            r.y + 32.0 + i.to_f64() * 20.0,
+            w - 30.0,
+            TextSpec { pt: 15.0, weight: .Semibold, color: t.incoming_text_primary },
+            q_lines[i].text,
+        )
+    }
+    let track = if t.dark { Color.rgba(1.0, 1.0, 1.0, 0.075) } else { Color.rgba(0.0, 0.0, 0.0, 0.05) }
+    for i in 0..shares.bars.len() {
+        let o = shares.bars[i]
+        let or = Rect { x: r.x + 12.0, y: r.y + head_h + i.to_f64() * (option_h + 6.0), w: w - 24.0, h: option_h }
+        push_panel(mut cmds, "poll_track", or, 11.0, PanelPaint { fill: track }, 3)
+        if o.voter_count > 0 {
+            let fill_w = max_f64(or.w * o.pct.to_f64() / 100.0, 22.0)
+            push_panel(
+                mut cmds,
+                "poll_bar",
+                Rect { w: fill_w, ..or },
+                11.0,
+                PanelPaint { fill: t.imessage_blue_solid.with_alpha(if o.voted_by_me { 0.55 } else { 0.30 }) },
+                3,
+            )
+        }
+        let tx = or.x + 12.0
+        if o.voted_by_me {
+            push_icon(mut cmds, or.x + 18.0, rect_center_y(or), 14.0, ICON_CHECK, t.incoming_text_primary)
+            tx = or.x + 32.0
+        }
+        push_text(
+            mut cmds,
+            tx,
+            or.y + 10.0,
+            or.max_x() - 40.0 - tx,
+            TextSpec { pt: 13.5, weight: if o.voted_by_me { .Semibold } else { .Medium }, color: t.incoming_text_primary },
+            o.label,
+        )
+        push_text(
+            mut cmds,
+            or.max_x() - 40.0,
+            or.y + 10.0,
+            28.0,
+            TextSpec { pt: 13.0, weight: .Semibold, align: .End, color: t.incoming_text_secondary },
+            "${o.voter_count}",
+        )
+    }
+    push_text(
+        mut cmds,
+        r.x + 16.0,
+        r.max_y() - 25.0,
+        w - 32.0,
+        TextSpec { pt: 11.5, color: t.incoming_text_secondary },
+        if votes == 1 { "1 vote" } else { "$votes votes" },
+    )
+    r
+}
+
+priv fn tapback_icon(c: ClassicTapback) -> u16 {
+    match c {
+        .Heart => ICON_HEART
+        .Like => ICON_THUMB_UP
+        .Dislike => ICON_THUMB_DOWN
+        .Laugh => ICON_HAHA
+        .Emphasize => ICON_EXCLAIM
+        .Question => ICON_QUESTION
+    }
+}
+
+/// Reaction badges on the inner top corner of a message.
+priv fn emit_tapbacks(
+    mut cmds: Vec<DrawCmd>,
+    guid: str,
+    groups: [GroupedTapback],
+    body: Rect,
+    first_y: f64,
+    mine: bool,
+    t: ThemeTokens,
+) {
+    let size = 28.0
+    let y = first_y - 15.0
+    let shown = if groups.len > 4 { 4 } else { groups.len }
+    let cursor = if mine { body.x + 8.0 } else { body.max_x() - 8.0 }
+    for i in 0..shown {
+        let g = groups[i]
+        let w = if g.count > 1 { size + 12.0 } else { size }
+        // The inner corner faces the middle of the pane; further badges stack outward from it.
+        let x = if mine { cursor - w * 0.6 } else { cursor - w * 0.4 }
+        cursor = if mine { cursor - w + 4.0 } else { cursor + w - 4.0 }
+        let r = Rect { x, y, w, h: size }
+        cmds.push(.TapbackBadge {
+            message_guid: guid.clone()
+            rect: r
+            reaction_tag: g.reaction.tag()
+            count: g.count
+            is_mine: g.includes_me
+            fill_rgba8: (if g.includes_me { t.tapback_mine_bg } else { t.tapback_peer_bg }).to_rgba8()
+            cutout_pt: TAPBACK_BADGE_CUTOUT_PT
+        })
+        let fg = if g.includes_me { t.outgoing_text_primary } else { t.incoming_text_secondary }
+        let icon_cx = r.x + size * 0.5
+        match g.reaction {
+            .Classic(c) => {
+                let color = if c is .Heart && !g.includes_me { t.heart_accent } else { fg }
+                push_icon(mut cmds, icon_cx, rect_center_y(r), 16.0, tapback_icon(c), color)
+            }
+            .Emoji(e) => push_text(
+                mut cmds,
+                r.x,
+                rect_center_y(r) - line_box_height(15.0) * 0.5,
+                size,
+                TextSpec { pt: 15.0, align: .Center, color: fg, ellipsis: false },
+                e,
+            )
+            .Sticker(_) => push_icon(mut cmds, icon_cx, rect_center_y(r), 16.0, ICON_SPARKLES, fg)
+        }
+        if g.count > 1 {
+            push_text(
+                mut cmds,
+                r.x + size - 4.0,
+                rect_center_y(r) - 7.5,
+                14.0,
+                TextSpec { pt: 11.5, weight: .Semibold, color: fg, ellipsis: false },
+                "${g.count}",
+            )
+        }
+    }
+}
+
+priv fn emit_scheduled_row(mut cmds: Vec<DrawCmd>, app: UiAppState, ctx: TimelineCtx, guid: str, header: str, y: f64) -> f64 {
+    let t = ctx.tokens
+    let m = compute_bubble_row_metrics(BubbleRowInput {
+        stage_width: ctx.column_w
+        is_group: ctx.is_group
+        is_from_me: true
+        timestamp_reveal_px: app.timestamp_reveal_px
+    })
+    let text = ""
+    if ctx.msg_index.get_cloned(guid) is .Some(mi) {
+        text = message_summary(app.messages[mi])
+    }
+    let lines = wrap_text(text, t.font_body_pt, .Regular, m.bubble_max_width - 26.0, 40)
+    let w = max_f64(max_line_width(lines) + 27.0, 60.0)
+    push_text(
+        mut cmds,
+        part_x(ctx, m, true, m.bubble_max_width) - 4.0,
+        y + 4.0,
+        m.bubble_max_width,
+        TextSpec { pt: 11.0, weight: .Medium, align: .End, color: t.incoming_text_secondary },
+        header,
+    )
+    let r = Rect { x: part_x(ctx, m, true, w), y: y + 22.0, w, h: lines.len().to_f64() * BODY_LINE_PT + 16.0 }
+    cmds.push(.MessageBubble {
+        guid: guid.clone()
+        rect: r
+        shape: bubble_shape_for(BubbleShapeSpec { is_from_me: true, cluster: .Solo, is_scheduled: true }, t)
+        grad_top_rgba8: t.send_later_fill.to_rgba8()
+        grad_bottom_rgba8: t.send_later_fill.to_rgba8()
+        stroke_rgba8: t.send_later_stroke.to_rgba8()
+        tail: .None
+        dash_len: SEND_LATER_DASH_LEN_PT
+        dash_gap: SEND_LATER_DASH_GAP_PT
+        dissolve_alpha: 1.0
+        effect_tag: "send_later"
+    })
+    for i in 0..lines.len() {
+        push_text(
+            mut cmds,
+            r.x + 13.0,
+            r.y + 8.0 + i.to_f64() * BODY_LINE_PT,
+            w - 24.0,
+            TextSpec { pt: t.font_body_pt, color: t.imessage_blue_solid, ellipsis: false },
+            lines[i].text,
+        )
+    }
+    22.0 + r.h + INTER_CLUSTER_GAP_PT
+}

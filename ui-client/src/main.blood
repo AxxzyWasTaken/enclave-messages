@@ -1,0 +1,925 @@
+namespace enclave_ui
+
+// Runnable CLI / Headless Preview & Verification Driver for the macOS 27.2 UI Client.
+// Modes:
+//   --demo-scene         Emit Tahoe Liquid Glass 3-pane GPU display list JSON
+//   --demo-scene-flat    Emit Native Flat Breeze display list JSON (0 glass passes)
+//   --demo-scene-binary  Emit compact binary display list stats + header round-trip
+//   --verify-shortcuts   Run end-to-end macOS 27.2 shortcut dispatcher verification
+//   --verify-3pane       Verify 680pt / 960pt / 1280pt adaptive 3-pane layout breakpoints
+//   --verify-all         Run full headless verification across all 16 macOS 27.2 UI features
+//   --tui-preview        Render 3-pane terminal preview frame
+//   --connect <path>     Connect to a live enclave-imagent Unix socket
+
+/// Reference timestamp used for deterministic demo & verification runs (`2026-12-29 20:00:00 UTC`).
+pub const DEMO_NOW_UNIX_S: u64 = 1_798_574_400
+
+/// Build a richly populated macOS 27.2 Messages demo state covering all 16 UI features.
+pub fn build_demo_app_state(now_unix_s: u64) -> UiAppState {
+    let app = UiAppState.new()
+    app.viewport_w = 1280.0
+    app.viewport_h = 800.0
+    app.details_open = true
+    app.active_details_tab = .Info
+    app.dark = true
+    app.visual_style = .TahoeGlass
+
+    let base_ns = (now_unix_s - 3600) * 1_000_000_000
+
+    app.chats.push(ChatSummary {
+        id: "chat-aurora-team"
+        display_title: "Aurora Kernel Team"
+        participants: ["alice@example.com", "bob@example.com", "carol@example.com", "dave@example.com"]
+        is_group: true
+        service: .IMessage
+        encryption: .Pq3Tetra
+        key_verification: .NotVerified
+        key_verification_code: "APKT-9421-8831"
+        device_fingerprints: [
+            DeviceKeyFingerprint {
+                device_label: "M4 Max J616C"
+                protocol_tag: "PQ3 / ML-KEM-768"
+                fingerprint_prefix: "9421:8831:FA02"
+                verified: false
+            }
+        ]
+        background: .Aurora
+        last_message_ns: (now_unix_s - 90) * 1_000_000_000
+        last_preview: "Benchmarks look green at 120Hz"
+        unread_count: 2
+        is_known_sender: true
+        active_typers: ["alice@example.com"]
+    })
+    app.chats.push(ChatSummary {
+        id: "chat-sam"
+        display_title: "Sam Rivera"
+        participants: ["+15550101234"]
+        is_group: false
+        service: .Rcs
+        encryption: .UnencryptedSms
+        key_verification: .Unavailable
+        background: .Sky
+        last_message_ns: (now_unix_s - 240) * 1_000_000_000
+        last_preview: "Are we still on for coffee?"
+        unread_count: 1
+        is_known_sender: true
+    })
+    app.chats.push(ChatSummary {
+        id: "chat-unknown"
+        display_title: "+1 (555) 019-8842"
+        participants: ["+15550198842"]
+        is_group: false
+        service: .Sms
+        encryption: .UnencryptedSms
+        last_message_ns: (now_unix_s - 600) * 1_000_000_000
+        last_preview: "Your package arrives at 4 PM"
+        unread_count: 1
+        is_known_sender: false
+    })
+    app.chats.push(ChatSummary {
+        id: "chat-spam"
+        display_title: "Promo Alert"
+        participants: ["promo@spam.invalid"]
+        is_group: false
+        service: .Sms
+        encryption: .UnencryptedSms
+        last_message_ns: (now_unix_s - 1200) * 1_000_000_000
+        last_preview: "Limited offer click now"
+        unread_count: 0
+        is_known_sender: false
+        is_spam: true
+    })
+    app.chats.push(ChatSummary {
+        id: "chat-deleted"
+        display_title: "Old Thread"
+        participants: ["old@example.com"]
+        is_group: false
+        service: .IMessage
+        encryption: .Pq3Tetra
+        is_known_sender: true
+        last_message_ns: (now_unix_s - 86_400 * 5) * 1_000_000_000
+        last_preview: "Archived conversation"
+        deleted_at_unix_s: .Some(now_unix_s - 86_400 * 3)
+    })
+
+    app.pinned_chat_ids = ["chat-aurora-team", "chat-sam"]
+    app.selected_chat_id = .Some("chat-aurora-team")
+
+    // Draft in chat-sam for Drafts filter + "Draft:" preview prefix.
+    app.drafts.insert("chat-sam", DraftState {
+        text: "Yes, see you at 5!"
+        send_later_at_unix_s: .Some(now_unix_s + 3600)
+    })
+
+    // Messages in chat-aurora-team covering clustering, service transition, photo stack,
+    // audio note + transcript, poll, replies, tapbacks, link preview, documents, and Send Later.
+    app.messages.push(MessageItem {
+        guid: "msg-01"
+        chat_id: "chat-aurora-team"
+        sender: "alice@example.com"
+        is_from_me: false
+        service: .IMessage
+        text: .Some("New Vulkan Liquid Glass render pass is live")
+        timestamp_ns: base_ns
+        attachments: [
+            AttachmentSummary { guid: "att-p1", filename: "tahoe_frame_1.png", kind: .Photo, size_bytes: 240_000, width_px: 1280, height_px: 800 },
+            AttachmentSummary { guid: "att-p2", filename: "tahoe_frame_2.png", kind: .Screenshot, size_bytes: 210_000, width_px: 1280, height_px: 800 },
+            AttachmentSummary { guid: "att-p3", filename: "tahoe_frame_3.png", kind: .Photo, size_bytes: 220_000, width_px: 1280, height_px: 800 },
+        ]
+        link_preview: .Some(LinkPreviewCard {
+            url: "https://aurorasilicon.org/docs/glass"
+            domain: "aurorasilicon.org"
+            title: "Aurora Vulkan Liquid Glass Architecture"
+            has_hero_image: true
+        })
+        reactions: [
+            ActiveReaction { sender: "bob@example.com", is_from_me: false, reaction: .Classic(.Heart) },
+            ActiveReaction { sender: "me", is_from_me: true, reaction: .Classic(.Heart) },
+        ]
+        delivery: .Delivered
+    })
+    app.messages.push(MessageItem {
+        guid: "msg-02"
+        chat_id: "chat-aurora-team"
+        sender: "alice@example.com"
+        is_from_me: false
+        service: .IMessage
+        text: .Some("Check the audio walkthrough and spec doc")
+        timestamp_ns: base_ns + 45 * 1_000_000_000
+        audio: .Some(AudioMessageMeta {
+            duration_ms: 18_400
+            speed: .X1
+            kept: false
+            waveform_peaks: [12, 24, 40, 62, 55, 48, 70, 82, 60, 44, 30, 22]
+            transcript: .Some("Glass passes drop to zero in Breeze Native Flat mode.")
+            transcript_expanded: false
+        })
+        attachments: [
+            AttachmentSummary { guid: "att-doc1", filename: "ui_spec.pdf", kind: .Document, size_bytes: 84_000 },
+            AttachmentSummary { guid: "att-col1", filename: "roadmap.collab", kind: .Collaboration, size_bytes: 12_000 },
+            AttachmentSummary { guid: "att-loc1", filename: "cupertino_pin.loc", kind: .Location, size_bytes: 512 },
+            AttachmentSummary { guid: "att-wal1", filename: "conf_badge.pkpass", kind: .WalletPass, size_bytes: 4096 },
+        ]
+        delivery: .Delivered
+    })
+    app.messages.push(MessageItem {
+        guid: "msg-03"
+        chat_id: "chat-aurora-team"
+        sender: "me"
+        is_from_me: true
+        service: .IMessage
+        text: .Some("Testing reply thread and inline edit window")
+        timestamp_ns: (now_unix_s - 90) * 1_000_000_000
+        reply_to_guid: .Some("msg-01")
+        effect: .Some(.Bubble(.Gentle))
+        delivery: .Delivered
+    })
+    app.messages.push(MessageItem {
+        guid: "msg-04"
+        chat_id: "chat-aurora-team"
+        sender: "bob@example.com"
+        is_from_me: false
+        service: .Rcs
+        text: .Some("RCS fallback check from travel phone")
+        timestamp_ns: (now_unix_s - 60) * 1_000_000_000
+        reply_to_guid: .Some("msg-01")
+        delivery: .Delivered
+    })
+    app.messages.push(MessageItem {
+        guid: "msg-poll-01"
+        chat_id: "chat-aurora-team"
+        sender: "me"
+        is_from_me: true
+        service: .IMessage
+        text: .Some("Poll: Default visual preset?")
+        timestamp_ns: (now_unix_s - 45) * 1_000_000_000
+        poll: .Some(PollCard {
+            poll_id: "poll-theme-01"
+            question: "Default visual preset?"
+            options: [
+                PollOption { id: "opt_1", label: "Tahoe Liquid Glass", voter_count: 3, voted_by_me: true },
+                PollOption { id: "opt_2", label: "Native Flat Breeze", voter_count: 1, voted_by_me: false },
+            ]
+        })
+        delivery: .Delivered
+    })
+    app.messages.push(MessageItem {
+        guid: "msg-sched-01"
+        chat_id: "chat-aurora-team"
+        sender: "me"
+        is_from_me: true
+        service: .IMessage
+        text: .Some("Good morning team — daily build ready!")
+        timestamp_ns: now_unix_s * 1_000_000_000
+        delivery: .Scheduled { send_at_unix_s: now_unix_s + 7200 }
+        send_later: .Some(SendLaterSchedule { send_at_unix_s: now_unix_s + 7200, editable: true })
+    })
+
+    app
+}
+
+priv fn run_verify_3pane(now_unix_s: u64) -> (bool, str) {
+    let app = build_demo_app_state(now_unix_s)
+    app.details_open = true
+
+    // 1. Wide desktop (>= 1120 pt) -> docked 340 pt Inspector
+    app.resize_viewport(1280.0, 800.0)
+    let wide = app.current_layout()
+    let wide_ok = wide.mode is .SplitWithInspector
+        && wide.inspector_docked
+        && !wide.modal_sheet_open
+        && wide.inspector_rect.w == INSPECTOR_DOCK_WIDTH_PT
+
+    // 2. Medium desktop (740..1120 pt) -> 2-pane + modal sheet fallback
+    app.resize_viewport(960.0, 720.0)
+    let mid = app.current_layout()
+    let mid_ok = mid.mode is .SplitTwoPane && !mid.inspector_docked && mid.modal_sheet_open
+
+    // 3. Compact (< 740 pt) -> single pane + back chevron + modal sheet fallback
+    app.resize_viewport(680.0, 720.0)
+    let compact = app.current_layout()
+    let compact_ok = compact.mode is .CompactSingle && compact.show_compact_back_chevron && compact.modal_sheet_open
+
+    // 4. Native Flat Breeze has strictly 0 glass passes
+    app.resize_viewport(1280.0, 800.0)
+    let glass_scene = build_render_scene(app, now_unix_s)
+    app.visual_style = .NativeFlat
+    let flat_scene = build_render_scene(app, now_unix_s)
+    let flat_ok = glass_scene.glass_pass_count >= 4 && flat_scene.glass_pass_count == 0
+
+    let drag_ok = is_window_drag_backdrop(wide, wide.header_rect.x + 150.0, wide.header_rect.y + 20.0)
+    let ok = wide_ok && mid_ok && compact_ok && flat_ok && drag_ok
+    let status = if ok { "PASS" } else { "FAIL" }
+    (ok, "verify-3pane: $status (wide_340pt=$wide_ok mid_sheet=$mid_ok compact=$compact_ok glass_passes=${glass_scene.glass_pass_count} flat_passes=${flat_scene.glass_pass_count} drag=$drag_ok)\n")
+}
+
+priv fn run_verify_shortcuts(now_unix_s: u64) -> (bool, str) {
+    let app = build_demo_app_state(now_unix_s)
+    app.details_open = false
+    let ok = true
+
+    // Ctrl+Alt+S -> sidebar collapse
+    let r1 = dispatch_shortcut(mut app, .Char('s'), KeyModifiers { ctrl: true, alt: true }, now_unix_s)
+    if !(r1 is .Handled { .. }) || !app.sidebar_collapsed { ok = false }
+    let _ = dispatch_shortcut(mut app, .Char('s'), KeyModifiers { ctrl: true, alt: true }, now_unix_s)
+
+    // Ctrl+Alt+T -> Show Times 0 <-> 58 pt
+    let r2 = dispatch_shortcut(mut app, .Char('t'), KeyModifiers { ctrl: true, alt: true }, now_unix_s)
+    if !(r2 is .Handled { .. }) || app.timestamp_reveal_px != TIMESTAMP_REVEAL_MAX_PT { ok = false }
+
+    // Ctrl+I -> Inspector toggle
+    let r3 = dispatch_shortcut(mut app, .Char('i'), KeyModifiers { ctrl: true }, now_unix_s)
+    if !(r3 is .Handled { .. }) || !app.details_open { ok = false }
+
+    // Ctrl+T -> Tapback picker on last message
+    let r4 = dispatch_shortcut(mut app, .Char('t'), KeyModifiers { ctrl: true }, now_unix_s)
+    if !(r4 is .Handled { .. }) || app.tapback_picker_guid is .None { ok = false }
+
+    // Ctrl+Shift+M (Mute), Ctrl+Shift+U (Unread), Ctrl+Shift+P (Unpin -> Pin)
+    let r5 = dispatch_shortcut(mut app, .Char('m'), KeyModifiers { ctrl: true, shift: true }, now_unix_s)
+    let r6 = dispatch_shortcut(mut app, .Char('u'), KeyModifiers { ctrl: true, shift: true }, now_unix_s)
+    let r7 = dispatch_shortcut(mut app, .Char('p'), KeyModifiers { ctrl: true, shift: true }, now_unix_s)
+    if !(r5 is .Handled { .. }) || !(r6 is .Handled { .. }) || !(r7 is .Handled { .. }) { ok = false }
+
+    // Ctrl+Tab -> cycle chat, Ctrl+Shift+Tab -> cycle back
+    let r8 = dispatch_shortcut(mut app, .Tab, KeyModifiers { ctrl: true }, now_unix_s)
+    let r9 = dispatch_shortcut(mut app, .Tab, KeyModifiers { ctrl: true, shift: true }, now_unix_s)
+    if !(r8 is .Handled { .. }) || !(r9 is .Handled { .. }) { ok = false }
+
+    // Up Arrow -> edit last sent message within 15-min window
+    let r10 = dispatch_shortcut(mut app, .Up, KeyModifiers {}, now_unix_s)
+    if !(r10 is .Handled { .. }) { ok = false }
+
+    // Layered Escape dismissal: tapback -> composer edit banner -> details
+    let e1 = dispatch_shortcut(mut app, .Escape, KeyModifiers {}, now_unix_s)
+    let e2 = dispatch_shortcut(mut app, .Escape, KeyModifiers {}, now_unix_s)
+    let e3 = dispatch_shortcut(mut app, .Escape, KeyModifiers {}, now_unix_s)
+    if !(e1 is .Handled { .. }) || !(e2 is .Handled { .. }) || !(e3 is .Handled { .. }) || app.details_open { ok = false }
+
+    let status = if ok { "PASS" } else { "FAIL" }
+    (ok, "verify-shortcuts: $status (Ctrl+Tab/Alt+S/Alt+T/Shift+P/M/U/Ctrl+T/Ctrl+I/Up/Esc)\n")
+}
+
+priv fn verify_ui_ops(mut app: UiAppState, now_unix_s: u64) -> (u64, u64, u64) fails { UiError } {
+    app.set_sidebar_width(320.0)
+    let _ = app.set_timestamp_reveal_drag(29.0)
+    let _ = app.step_timestamp_reveal(45)
+
+    // Drag-to-pin & reorder
+    app.dragging_unpinned_chat_id = .Some("chat-unknown")
+    let grid = compute_pinned_grid_layout(app.pinned_chat_ids.len(), 20.0, 60.0, 260.0, true)
+    let _ = app.complete_drag_to_pin(grid, grid.drop_zone_rect.x + 10.0, grid.drop_zone_rect.y + 10.0)?
+    app.reorder_pin(0, 1)?
+
+    // Screening + Recently Deleted + swipe + search + NewChatBar
+    app.mark_sender_known("chat-unknown")?
+    app.report_spam("chat-spam", true)?
+    app.soft_delete_chat("chat-sam", now_unix_s)?
+    app.recover_deleted_chat("chat-sam", now_unix_s + 3600)?
+    app.permanently_delete_chat("chat-deleted")?
+    let _ = classify_row_swipe(60.0)
+    let search_hits = search_unified(app, "Tahoe")
+    app.new_chat.add_token("+15550101234", "Sam", .ReachableRcs)
+    let _ = app.new_chat.backspace_empty_query()
+
+    // 7-tab Details + Background + Read Receipts + Contact Key Verification + Show in Conversation + Leave Group
+    app.set_read_receipts_override("chat-aurora-team", .Some(false))?
+    let _ = app.effective_read_receipts("chat-aurora-team")
+    app.set_conversation_background("chat-aurora-team", .Water)?
+    let _ = app.verify_contact_key_code("chat-aurora-team", "APKT-9421-8831")?
+    app.active_details_tab = .Photos
+    let _ = build_details_inspector(app, "chat-aurora-team")?
+    app.show_in_conversation("chat-aurora-team", "msg-01")?
+
+    // Transcript: Photo stack cycle, audio speed/keep/transcript/recorder, poll create/add/vote, thread focus,
+    // Send Later actions + due collection, edit + edit history + unsend dissolve + tapbacks + virtual height index.
+    let _ = app.cycle_photo_stack("msg-01")?
+    let _ = app.cycle_audio_speed("msg-02")?
+    app.keep_audio_message("msg-02")?
+    let _ = app.toggle_audio_transcript("msg-02")?
+    app.voice_recorder_step("chat-aurora-team", .Recording { elapsed_ms: 1500 })
+    app.create_poll_message(NewPollSpec {
+        guid: "msg-poll-02"
+        chat_id: "chat-aurora-team"
+        sender: "me"
+        poll_id: "p2"
+        question: "Lunch?"
+        option_labels: ["Ramen", "Tacos"]
+    }, now_unix_s)?
+    app.add_poll_choice("msg-poll-02", "opt_3", "Sushi")?
+    let _ = app.vote_poll_option("msg-poll-02", "opt_1")?
+    let _ = build_thread_focus(app, "msg-01")?
+    app.schedule_send_later("msg-sched-02", "chat-aurora-team", "me", .IMessage, "Later ping", now_unix_s + 300, now_unix_s)?
+    app.apply_scheduled_action("msg-sched-02", .EditTime { new_send_at_unix_s: now_unix_s + 600 }, now_unix_s)?
+    app.apply_scheduled_action("msg-sched-02", .SendNow, now_unix_s)?
+    app.apply_scheduled_action("msg-sched-01", .Delete, now_unix_s)?
+    let _ = app.collect_due_scheduled(now_unix_s + 9999)
+    app.edit_message("msg-03", "Edited within 15m window", now_unix_s)?
+    let _ = app.toggle_edit_history("msg-03")?
+    let _ = app.toggle_tapback("msg-01", "me", true, .Emoji("🚀"))?
+    app.unsend_message("msg-03", now_unix_s)?
+    let _ = app.step_unsend_dissolves(100)
+    let t_rows = build_timeline_rows_for_chat(app, "chat-aurora-team", now_unix_s)
+    let h_idx = TimelineHeightIndex.from_rows(t_rows)
+    let vis = h_idx.visible_range(0.0, 600.0, 2)
+    app.leave_group_conversation("chat-aurora-team")?
+    (search_hits.len(), vis.start, vis.end)
+}
+
+priv fn verify_ipc_memory_ops(mut app: UiAppState) -> bool fails { IpcError } {
+    // Pure MemoryIpcBus + service-layer IpcTransport.Memory round-trip
+    let pure_bus = MemoryIpcBus.new()
+    pure_bus.push_incoming("{\"v\":1,\"id\":1,\"kind\":\"response\",\"ok\":true}\n")
+    pure_bus.send_command(.SessionKeepalive { request_id: 1 })?
+    let pure_ev = pure_bus.poll_event()?
+    let pure_ok = pure_ev is .Some(.WorkerResponse { request_id: 1, ok: true })
+    let line_buf = std.bytes.Bytes.new()
+    line_buf.push_str("{\"v\":1,\"id\":2,\"kind\":\"response\",\"ok\":true}\n")
+    let line_ok = match extract_next_line(mut line_buf)? {
+        .Some(l) => decode_ipc_event(l)? is .WorkerResponse { request_id: 2, ok: true }
+        .None => false
+    }
+
+    let bus = Shared.new_mutex(MemoryIpcBus.new())
+    defer Shared.release_mutex(move bus)
+    bus.with_mutex { mut b =>
+        b.push_incoming("{\"v\":1,\"kind\":\"engine_ready\",\"self_handle\":\"me@example.com\",\"pq3_active\":true,\"sep_baa_active\":true,\"sms_relay_available\":true}\n")
+    }
+    let layer_ok = provide { IpcTransport.Memory(move bus.share()) } {
+        let conn_up = IpcTransport.is_connected()
+        let sess = IpcSession.new()
+        let rid = sess.alloc_id()
+        send_ipc_command(.SessionConnect { request_id: rid, self_handle: .Some("me@example.com") })?
+        if poll_ipc_event()? is .Some(ev) {
+            apply_ipc_event(mut sess, mut app, ev)
+            conn_up && sess.engine_ready && sess.pq3_active
+        } else {
+            false
+        }
+    }
+    pure_ok && line_ok && layer_ok
+}
+
+priv fn run_verify_all(now_unix_s: u64) -> (bool, str) {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let (p3_ok, p3_out) = run_verify_3pane(now_unix_s)
+    let (sc_ok, sc_out) = run_verify_shortcuts(now_unix_s)
+    out.push_str(p3_out)
+    out.push_str(sc_out)
+
+    let app = build_demo_app_state(now_unix_s)
+    let (hits, vis_start, vis_end) = try {
+        verify_ui_ops(mut app, now_unix_s)?
+    } catch {
+        e => return (false, "verify-all: FAIL (ui: $e)\n")
+    }
+
+    // Display list binary round-trip
+    let scene = build_render_scene(app, now_unix_s)
+    let bin = encode_scene_binary(scene)
+    let hdr = decode_scene_binary_header(bin) catch {
+        e => return (false, "verify-all: FAIL (scene: $e)\n")
+    }
+    let bin_ok = hdr.version == SCENE_SCHEMA_VERSION
+
+    let ipc_ok = verify_ipc_memory_ops(mut app) catch {
+        e => return (false, "verify-all: FAIL (ipc: $e)\n")
+    }
+
+    let all_ok = p3_ok && sc_ok && bin_ok && ipc_ok
+    let status = if all_ok { "PASS" } else { "FAIL" }
+    out.push_str("verify-all: ")
+    out.push_str(status)
+    out.push_str(" (search_hits=")
+    out.push_u64(hits)
+    out.push_str(" vis=")
+    out.push_u64(vis_start)
+    out.push_str("..")
+    out.push_u64(vis_end)
+    out.push_str(" bin_bytes=")
+    out.push_u64(bin.len())
+    out.push_str(" bin_ok=")
+    out.push_str(if bin_ok { "true" } else { "false" })
+    out.push_str(" ipc_ok=")
+    out.push_str(if ipc_ok { "true" } else { "false" })
+    out.push_str(")\n")
+    let text = out.to_str() catch { std.Malformed { .. } => return (false, "verify-all: FAIL (utf8)\n") }
+    (all_ok, text)
+}
+
+priv fn run_live_connect(socket_path: str) -> (bool, str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let conn_res = try UnixIpcConn.connect(socket_path)
+    match move conn_res {
+        .Err(e) => (false, "connect $socket_path: failed ($e)\n")
+        .Ok(conn) => {
+            let reply_res = try conn.call_daemon_rpc(
+                .Subscribe { role: "ui-client", chat_id: .None },
+                5_000_000_000,
+            )
+            conn.close()
+            match move reply_res {
+                .Ok(rep) => (rep.ok, "connect $socket_path: ok (op=${rep.op} ok=${rep.ok} detail=${rep.detail})\n")
+                .Err(e) => (false, "connect $socket_path: rpc failed ($e)\n")
+            }
+        }
+    }
+}
+
+priv fn json_error_line(code: str, include_v: bool) -> str {
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    if include_v {
+        w.field_u64("v", 1)
+    }
+    w.field_bool("ok", false)
+    w.field_str("error", sanitize_scene_text(code))
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn run_live_rpc(socket_path: str, raw_json: str) -> (bool, str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let conn_res = try UnixIpcConn.connect(socket_path)
+    match move conn_res {
+        .Err(e) => (false, json_error_line("connect_failed:$e", true))
+        .Ok(conn) => {
+            let reply_res = try conn.call_raw_rpc(raw_json, 5_000_000_000)
+            conn.close()
+            match move reply_res {
+                .Ok(line) => {
+                    let ok = match try decode_daemon_rpc_reply(line) {
+                        .Ok(rep) => rep.ok
+                        .Err(_) => false
+                    }
+                    (ok, "$line\n")
+                }
+                .Err(e) => (false, json_error_line("rpc_io:$e", true))
+            }
+        }
+    }
+}
+
+priv fn parse_sync_render_flags(
+    args: [str],
+    start_idx: u64,
+) -> (Option<str>, Option<str>, Option<str>, bool) fails { IpcError } {
+    let pref_chat: Option<str> = .None
+    let out_bin: Option<str> = .None
+    let out_json: Option<str> = .None
+    let flat = false
+    let i = start_idx
+    while i < args.len {
+        let a = args[i]
+        if a == "--flat" {
+            flat = true
+            i += 1
+        } else if a == "--chat" || a == "--out-binary" || a == "--out-json" {
+            if i + 1 >= args.len || args[i + 1].is_empty() || args[i + 1].starts_with("-") {
+                fail .InvalidFieldValue
+            }
+            let val = args[i + 1].clone()
+            if a == "--chat" {
+                pref_chat = .Some(val)
+            } else if a == "--out-binary" {
+                out_bin = .Some(val)
+            } else {
+                out_json = .Some(val)
+            }
+            i += 2
+        } else {
+            fail .InvalidFieldValue
+        }
+    }
+    (pref_chat, out_bin, out_json, flat)
+}
+
+priv fn is_forbidden_scene_parent(dir: str) -> bool {
+    dir == "/" || dir == "/tmp" || dir == "/var/tmp" || dir == "/dev/shm"
+}
+
+priv fn open_private_temp_file(parent_dir: str, leaf: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    for attempt in 0..16 {
+        let cand = "$parent_dir/.$leaf.tmp-$pid-$nonce-$attempt"
+        match try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(cand),
+            std.sys.OpenHow.ReadWriteCreateNew,
+            0o600u32,
+        ) {
+            .Ok(fd) => return (cand, move fd)
+            .Err(e) => {
+                if e.kind == .Exists && attempt + 1 < 16 {
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail std.sys.IoError { kind: .Exists, path: "$parent_dir/$leaf" }
+}
+
+/// Write a private scene artifact atomically with mode `0o600` (`O_CREAT|O_EXCL` temp file
+/// + `fstat` verification + `fsync` + atomic `rename_os` + `sync_dir_os`), refusing symlink
+/// ancestors, world-writable parent dirs, symlinks, directories, hardlinks, and loose modes (H-14).
+pub fn write_private_scene_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0u8 {
+            fail std.sys.IoError { kind: .Invalid, path: "" }
+        }
+    }
+    let raw_segs = path.split("/")
+    for seg in raw_segs {
+        if seg == ".." {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+    }
+    let abs_raw = if path.starts_with("/") {
+        path.clone()
+    } else {
+        let cwd = std.sys.Fs.resolve(".")?
+        std.path.join(cwd, path)
+    }
+    let clean_segs: Vec<str> = []
+    for seg in abs_raw.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        clean_segs.push(seg.clone())
+    }
+    if clean_segs.len() < 2 {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let last_idx = clean_segs.len() - 1
+    let parent_dir = ""
+    let parent_mode: u16 = 0u16
+    for i in 0..last_idx {
+        parent_dir = "$parent_dir/${clean_segs[i]}"
+        let st = std.sys.Fs.lstat(parent_dir)?
+        if st.kind == .Symlink || st.kind != .Dir || st.mode == 0u16 {
+            fail std.sys.IoError { kind: .Denied, path: parent_dir.clone() }
+        }
+        if i + 1 < last_idx {
+            // Reject non-sticky world-writable intermediate ancestors.
+            if (st.mode & 0o002u16) != 0u16 && (st.mode & 0o1000u16) == 0u16 {
+                fail std.sys.IoError { kind: .Denied, path: parent_dir.clone() }
+            }
+        }
+        parent_mode = st.mode
+    }
+    if is_forbidden_scene_parent(parent_dir) || (parent_mode & 0o7777u16) != 0o700u16 {
+        fail std.sys.IoError { kind: .Denied, path: parent_dir.clone() }
+    }
+    let leaf = clean_segs[last_idx].clone()
+    let abs_path = "$parent_dir/$leaf"
+
+    // Pre-check existing destination: reject symlinks, directories, hardlinks, and non-0600 modes.
+    if (try std.sys.Fs.lstat(abs_path)) is .Ok(st) {
+        if st.kind != .File {
+            fail std.sys.IoError { kind: .Invalid, path: abs_path.clone() }
+        }
+        if st.nlink > 1 || st.mode == 0u16 || (st.mode & 0o7777u16) != 0o600u16 {
+            fail std.sys.IoError { kind: .Denied, path: abs_path.clone() }
+        }
+    }
+
+    let (tmp_path, fd) = open_private_temp_file(parent_dir, leaf)?
+
+    let wrote_ok = false
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    defer {
+        if !wrote_ok {
+            match try std.sys.Fs.remove_os(tmp_os) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+
+    let fd_st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    if fd_st.kind != .File
+        || (fd_st.nlink > 1)
+        || fd_st.mode == 0u16
+        || (fd_st.mode & 0o7777u16) != 0o600u16
+    {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.IoError { kind: .Denied, path: tmp_path.clone() }
+    }
+
+    if (try std.sys.Fs.write_all(fd, bytes.view_of())) is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    if (try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)) is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    std.sys.Fs.close(move fd)?
+
+    // Re-check destination immediately before rename to catch symlinks/hardlinks/loose-mode races.
+    if (try std.sys.Fs.lstat(abs_path)) is .Ok(st2) {
+        if st2.kind != .File || st2.nlink > 1 || st2.mode == 0u16 || (st2.mode & 0o7777u16) != 0o600u16 {
+            fail std.sys.IoError { kind: .Denied, path: abs_path.clone() }
+        }
+    }
+    std.sys.Fs.rename_os(tmp_os, std.path.OsPath.from_str(abs_path))?
+    wrote_ok = true
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir))?
+}
+
+priv fn run_sync_render(
+    socket_path: str,
+    pref_chat: Option<str>,
+    out_bin: Option<str>,
+    out_json: Option<str>,
+    flat: bool,
+    now_unix_s: u64,
+) -> (bool, str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let conn = match try UnixIpcConn.connect(socket_path) {
+        .Ok(c) => c
+        .Err(e) => return (false, json_error_line("connect_failed:$e", false))
+    }
+    let snap_res = try conn.call_raw_rpc("{\"op\":\"get_snapshot\"}", 5_000_000_000)
+    conn.close()
+    let snap = match move snap_res {
+        .Ok(s) => s
+        .Err(e) => return (false, json_error_line("snapshot_failed:$e", false))
+    }
+    let app = match try hydrate_app_from_snapshot(snap, pref_chat) {
+        .Ok(a) => a
+        .Err(e) => return (false, json_error_line("hydrate_failed:$e", false))
+    }
+    if flat {
+        app.visual_style = .NativeFlat
+    }
+    let scene = build_render_scene(app, now_unix_s)
+    let bin = encode_scene_binary(scene)
+    let hdr = match try decode_scene_binary_header(bin) {
+        .Ok(h) => h
+        .Err(e) => return (false, json_error_line("binary_header_failed:$e", false))
+    }
+    let json_scene = encode_scene_json(scene)
+
+    if out_bin is .Some(bin_path) {
+        if (try write_private_scene_file(bin_path, bin)) is .Err(e) {
+            return (false, json_error_line("write_binary_failed:${e.kind}", false))
+        }
+    }
+    if out_json is .Some(json_path) {
+        if (try write_private_scene_file(json_path, std.bytes.of_str(json_scene))) is .Err(e) {
+            return (false, json_error_line("write_json_failed:${e.kind}", false))
+        }
+    }
+    let focus_silenced_chats: u64 = 0
+    for c in app.chats {
+        if c.focus_silenced {
+            focus_silenced_chats += 1
+        }
+    }
+    (
+        true,
+        "{\"ok\":true,\"chats\":${app.chats.len()},\"messages\":${app.messages.len()},\"focus_silenced_chats\":$focus_silenced_chats,\"glass_passes\":${hdr.glass_pass_count},\"commands\":${hdr.command_count},\"binary_bytes\":${bin.len()}}\n",
+    )
+}
+
+priv fn verify_unix_ipc_checked() -> (bool, str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError, IpcError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("eu")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let sock_dir = std.path.join(dir.path(), "r")
+    std.sys.Fs.create_dir_mode(sock_dir, 0o700u32)?
+    let sock_path = std.path.join(sock_dir, "i.sock")
+
+    let listener = std.sys.Unix.listen_with_mode(sock_path, 4, 0o600)?
+    defer std.sys.Fs.close_quiet(move listener)
+
+    let conn = UnixIpcConn.connect(sock_path)?
+    defer conn.close()
+
+    let server_fd = std.sys.Unix.accept(listener)?
+    defer std.sys.Fs.close_quiet(move server_fd)
+
+    // 1. Bridge-style NDJSON v1 frame round-trip
+    conn.send_command(.SessionKeepalive { request_id: 7 })?
+    let rx = std.bytes.Bytes.with_capacity(256)
+    let n = std.sys.Net.recv_upto(server_fd, mut rx, 256)?
+    let req_ok = if n > 0 {
+        let s = rx.to_str()?
+        s.contains("\"session_keepalive\"")
+    } else {
+        false
+    }
+    let _ = std.sys.Net.send(server_fd, "{\"v\":1,\"id\":7,\"kind\":\"response\",\"ok\":true}\n")?
+    let ev = conn.poll_event()?
+    let ev_ok = ev is .Some(.WorkerResponse { request_id: 7, ok: true })
+
+    // 2. enclave-imagent client RPC ("op": "ping") round-trip over the same mode-0600 socket
+    conn.send_daemon_rpc(.Ping)?
+    let rx2 = std.bytes.Bytes.with_capacity(256)
+    let n2 = std.sys.Net.recv_upto(server_fd, mut rx2, 256)?
+    let rpc_req_ok = if n2 > 0 {
+        let s2 = rx2.to_str()?
+        s2.contains("\"ping\"")
+    } else {
+        false
+    }
+    let _ = std.sys.Net.send(server_fd, "{\"v\":1,\"ok\":true,\"op\":\"ping\",\"detail\":\"pong\"}\n")?
+    let rpc_reply = conn.poll_daemon_rpc_reply()?
+    let rpc_ok = rpc_req_ok && (rpc_reply is .Some(DaemonRpcReply { ok: true, op: "ping", detail: "pong" }))
+
+    let ok = req_ok && ev_ok && rpc_ok
+    let status = if ok { "PASS" } else { "FAIL" }
+    (ok, "verify-unix-ipc: $status (mode=0600 req_ok=$req_ok ev_ok=$ev_ok rpc_ok=$rpc_ok)\n")
+}
+
+priv fn run_verify_unix_ipc() -> (bool, str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    try {
+        verify_unix_ipc_checked()?
+    } catch {
+        std.sys.IoError { kind, .. } => (false, "verify-unix-ipc: FAIL (io: $kind)\n")
+        std.Malformed { .. } => (false, "verify-unix-ipc: FAIL (utf8)\n")
+        e => (false, "verify-unix-ipc: FAIL (ipc: $e)\n")
+    }
+}
+
+/// CLI entrypoint for headless preview, render-scene export, verification, and live IPC connect.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let now_ns = std.sys.Clock.wall().ns
+        let wall_now: u64 = if now_ns < 0 { DEMO_NOW_UNIX_S } else { (now_ns / 1_000_000_000).to_u64() }
+        let now = DEMO_NOW_UNIX_S
+        let mode = if args.len() > 0 { args[0].clone() } else { "--tui-preview" }
+
+        let (exit_code, output): (u8, str) = if mode == "--demo-scene" {
+            if args.len() != 1 {
+                (2u8, "usage: enclave-ui-client --demo-scene\n")
+            } else {
+                let app = build_demo_app_state(now)
+                let scene = build_render_scene(app, now)
+                (0u8, "${encode_scene_json(scene)}\n")
+            }
+        } else if mode == "--demo-scene-flat" {
+            if args.len() != 1 {
+                (2u8, "usage: enclave-ui-client --demo-scene-flat\n")
+            } else {
+                let app = build_demo_app_state(now)
+                app.visual_style = .NativeFlat
+                let scene = build_render_scene(app, now)
+                (0u8, "${encode_scene_json(scene)}\n")
+            }
+        } else if mode == "--demo-scene-binary" {
+            if args.len() != 1 {
+                (2u8, "usage: enclave-ui-client --demo-scene-binary\n")
+            } else {
+                let app = build_demo_app_state(now)
+                let scene = build_render_scene(app, now)
+                let bin = encode_scene_binary(scene)
+                let hdr = decode_scene_binary_header(bin) catch { e => {
+                    std.sys.Stdio.eprintln("binary header decode failed: $e")
+                    return 1
+                } }
+                (0u8, "binary-scene: bytes=${bin.len()} ver=${hdr.version} flags=${hdr.flags} glass_passes=${hdr.glass_pass_count} cmds=${hdr.command_count}\n")
+            }
+        } else if mode == "--verify-shortcuts" {
+            if args.len() != 1 {
+                (2u8, "usage: enclave-ui-client --verify-shortcuts\n")
+            } else {
+                let (ok, s) = run_verify_shortcuts(now)
+                (if ok { 0u8 } else { 1u8 }, s)
+            }
+        } else if mode == "--verify-3pane" {
+            if args.len() != 1 {
+                (2u8, "usage: enclave-ui-client --verify-3pane\n")
+            } else {
+                let (ok, s) = run_verify_3pane(now)
+                (if ok { 0u8 } else { 1u8 }, s)
+            }
+        } else if mode == "--verify-unix-ipc" {
+            if args.len() != 1 {
+                (2u8, "usage: enclave-ui-client --verify-unix-ipc\n")
+            } else {
+                let (ok, s) = run_verify_unix_ipc()
+                (if ok { 0u8 } else { 1u8 }, s)
+            }
+        } else if mode == "--verify-all" {
+            if args.len() != 1 {
+                (2u8, "usage: enclave-ui-client --verify-all\n")
+            } else {
+                let (ok1, s1) = run_verify_all(now)
+                let (ok2, s2) = run_verify_unix_ipc()
+                (if ok1 && ok2 { 0u8 } else { 1u8 }, "$s1$s2")
+            }
+        } else if mode == "--connect" {
+            if args.len() > 2 || (args.len() == 2 && args[1].starts_with("-")) {
+                (2u8, "usage: enclave-ui-client --connect [socket_path]\n")
+            } else {
+                let path_opt: Option<str> = if args.len() == 2 { .Some(args[1].clone()) } else { resolve_default_socket_path() }
+                match path_opt {
+                    .Some(path) => {
+                        let (ok, s) = run_live_connect(path)
+                        (if ok { 0u8 } else { 1u8 }, s)
+                    }
+                    .None => (1u8, "connect: failed (no private runtime directory configured)\n")
+                }
+            }
+        } else if mode == "--rpc" {
+            if args.len() != 3 || args[1].starts_with("-") {
+                (2u8, "{\"v\":1,\"ok\":false,\"error\":\"usage: --rpc <socket> <json>\"}\n")
+            } else {
+                let (ok, s) = run_live_rpc(args[1], args[2])
+                (if ok { 0u8 } else { 1u8 }, s)
+            }
+        } else if mode == "--sync-render" {
+            let (path_opt, flag_start): (Option<str>, u64) = if args.len() > 1 && !args[1].starts_with("-") {
+                (.Some(args[1].clone()), 2)
+            } else {
+                (resolve_default_socket_path(), 1)
+            }
+            match path_opt {
+                .None => (1u8, "{\"ok\":false,\"error\":\"missing_socket_path\"}\n")
+                .Some(path) => {
+                    match try parse_sync_render_flags(args.view_of(), flag_start) {
+                        .Ok((pref_chat, out_bin, out_json, flat)) => {
+                            let (ok, s) = run_sync_render(path, pref_chat, out_bin, out_json, flat, wall_now)
+                            (if ok { 0u8 } else { 1u8 }, s)
+                        }
+                        .Err(_) => (2u8, "{\"ok\":false,\"error\":\"invalid_cli_flags\"}\n")
+                    }
+                }
+            }
+        } else if mode == "--host-stdio" {
+            match try parse_host_stdio_flags(args.view_of(), 1) {
+                .Ok(opts) => {
+                    let init_now = if opts.demo { now } else { wall_now }
+                    return run_host_stdio(opts, init_now)
+                }
+                .Err(_) => (2u8, "usage: enclave-ui-client --host-stdio [--demo | --connect <socket>] [--flat] [--light] [--width W] [--height H]\n")
+            }
+        } else if mode == "--tui-preview" {
+            if args.len() > 1 {
+                (2u8, "usage: enclave-ui-client --tui-preview\n")
+            } else {
+                let app = build_demo_app_state(now)
+                (0u8, render_tui_preview(app, now))
+            }
+        } else {
+            (2u8, "unknown mode '$mode' (expected --demo-scene|--demo-scene-flat|--demo-scene-binary|--verify-shortcuts|--verify-3pane|--verify-unix-ipc|--verify-all|--connect|--rpc|--sync-render|--host-stdio|--tui-preview)\n")
+        }
+
+        try {
+            std.sys.Stdio.write_out(output)?
+            exit_code
+        } catch {
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

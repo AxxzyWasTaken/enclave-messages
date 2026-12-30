@@ -1,0 +1,3350 @@
+namespace enclave_store
+
+// ============================================================================
+// Pure-Blood SQLite 3 WAL + FTS5 Relational Store (`bsqlite`)
+// ============================================================================
+// Clean-room durable storage engine implementing the macOS 27.2 messaging
+// schema:
+//   - WAL + FULL durability + foreign keys (`PRAGMA journal_mode = WAL`)
+//   - Conversations with 7-mode inbox screening (Known/Unknown/Unread/Draft/
+//     Spam/RecentlyDeleted 30-day soft-delete retention)
+//   - Messages with 4-layer deduplication (GUID, endpoint transport key,
+//     per-sender replay counter window, CloudKit record change-tag)
+//   - External-content FTS5 virtual table (`messages_fts`) kept synchronized
+//     by INSERT/UPDATE/DELETE triggers (unsends automatically scrub FTS5!)
+//   - Edits, delivery/read/played/saved receipts, attachments (MMCS + Live
+//     Photo pairing), Tapbacks (classic + 2006/3006 custom emoji + 2007/3007
+//     sticker, out-of-order tolerant), Send Later schedule queue, Polls +
+//     deterministic vote tallying
+//   - Two-stage CloudKit RemoteRecord staging that NEVER advances zone
+//     change cursors when any record fails decryption
+//   - Idempotent `outbox_escrow` queue for duplicate-free guaranteed delivery
+//
+// Zero cryptography or TLS lives in this module.
+
+/// Retention window for Recently Deleted conversations (30 days in seconds).
+pub const RECENTLY_DELETED_RETENTION_SECS: u64 = 30 * 86_400
+
+/// Current SQLite user_version schema number.
+pub const STORE_SCHEMA_VERSION: i64 = 1
+
+/// Maximum unsigned 64-bit integer representable safely in signed SQLite INTEGER columns.
+priv const MAX_SQLITE_U64: u64 = 9_223_372_036_854_775_807
+
+/// Lease window (seconds) before a stale `'in_flight'` outbox item becomes reclaimable.
+pub const OUTBOX_LEASE_SECS: u64 = 30
+
+priv fn checked_i64(v: u64, field: str) -> i64 fails { StoreError } {
+    if v > MAX_SQLITE_U64 {
+        fail .InvalidInput { message: "$field exceeds i64::MAX" }
+    }
+    v.to_i64()
+}
+
+priv fn checked_add_u64(a: u64, b: u64, field: str) -> u64 fails { StoreError } {
+    if a > MAX_SQLITE_U64 - b {
+        fail .InvalidInput { message: "$field addition overflows i64::MAX" }
+    }
+    a + b
+}
+
+priv fn sanitize_fts_query(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_tok = false
+    let tok_count: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            if in_tok {
+                out.push_byte('"')
+                in_tok = false
+            }
+        } else {
+            if !in_tok {
+                if tok_count >= 32 {
+                    break
+                }
+                if tok_count > 0 {
+                    out.push_byte(' ')
+                }
+                out.push_byte('"')
+                in_tok = true
+                tok_count += 1
+            }
+            if b == '"' {
+                out.push_str("\"\"")
+            } else if b != 0 {
+                out.push_byte(b)
+            }
+        }
+    }
+    if in_tok {
+        out.push_byte('"')
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn delivery_rank(tag: str) -> i64 {
+    match tag {
+        "scheduled" => 0
+        "sending" => 1
+        "sent" => 2
+        "delivered" => 3
+        "read" => 4
+        "played" => 5
+        "saved" => 6
+        _ => -1
+    }
+}
+
+/// Typed failure returned by relational store operations.
+@derive(Eq, Show)
+pub enum StoreError {
+    Sql { message: str }
+    NotFound
+    InvalidInput { message: str }
+    Constraint { message: str }
+    RecentlyDeletedExpired
+    Wire { message: str }
+}
+
+/// Result of attempting to ingest a message through the 4-layer dedup pipeline.
+@derive(Copy, Eq, Show)
+pub enum IngestOutcome {
+    Inserted
+    DuplicateGuid
+    DuplicateEndpoint
+    ReplayRejected
+}
+
+/// Stored attachment metadata including MMCS transfer state and Live Photo pairing.
+@derive(Eq, Show)
+pub struct StoredAttachment {
+    pub guid: str
+    pub msg_guid: str
+    pub part_index: u32 = 0
+    pub filename: str
+    pub mime_type: str = ""
+    pub uti: str = ""
+    pub kind: enclave_blood.AttachmentKind = enclave_blood.AttachmentKind.Document
+    pub size_bytes: u64 = 0
+    pub width_px: u32 = 0
+    pub height_px: u32 = 0
+    pub mmcs_url: str = ""
+    pub mmcs_owner: str = ""
+    pub mmcs_sig_hex: str = ""
+    pub mmcs_state: enclave_wire.MmcsState = enclave_wire.MmcsState.Pending
+    pub live_photo_pair_guid: str = ""
+    pub asset_identifier: str = ""
+    pub auto_download_blocked: bool = false
+}
+
+/// Request envelope to persist an inbound or outbound message with 4-layer dedup inputs.
+pub struct MessageIngest {
+    pub guid: str
+    pub chat_id: str
+    pub sender: str
+    pub is_from_me: bool
+    pub service: enclave_blood.ServiceKind
+    pub ts_ns: u64
+    pub text: str = ""
+    pub subject: str = ""
+    pub attributed_json: str = ""
+    pub reply_to_guid: str = ""
+    pub reply_to_part: u32 = 0
+    pub effect_tag: str = ""
+    pub audio_json: str = ""
+    pub audio_transcript: str = ""
+    pub audio_expire_ts_ns: u64 = 0
+    pub audio_kept: bool = false
+    pub link_preview_json: str = ""
+    pub delivery: enclave_blood.DeliveryStatus = enclave_blood.DeliveryStatus.Delivered
+    pub scheduled_send_unix_s: u64 = 0
+    pub endpoint_dedup_key: str = ""
+    pub replay_sender_key: str = ""
+    pub replay_counter: u64 = 0
+    pub ck_change_tag: str = ""
+    pub attachments: Vec<StoredAttachment> = []
+}
+
+/// Ranked FTS5 full-text search hit across message bodies, subjects, and audio transcripts.
+@derive(Eq, Show)
+pub struct SearchHit {
+    pub guid: str
+    pub chat_id: str
+    pub sender: str
+    pub text: str
+    pub subject: str
+    pub audio_transcript: str
+    pub ts_ns: u64
+    pub rank_score: f64
+}
+
+/// Row stored in `send_later_queue`.
+@derive(Eq, Show)
+pub struct SendLaterRecord {
+    pub guid: str
+    pub chat_id: str
+    pub sender: str
+    pub service: enclave_blood.ServiceKind
+    pub text: str
+    pub send_at_unix_s: u64
+    pub state: str = "scheduled"
+    pub server_held: bool = false
+}
+
+/// Row stored in `outbox_escrow` for duplicate-free guaranteed delivery.
+@derive(Eq, Show)
+pub struct OutboxEntry {
+    pub msg_guid: str
+    pub chat_id: str
+    pub service: enclave_blood.ServiceKind
+    pub payload_json: str
+    pub attempt_count: u64
+    pub next_retry_unix_s: u64
+    pub state: str
+    pub last_error: str
+}
+
+/// Staged CloudKit remote record prior to transactional import into the local store.
+@derive(Eq, Show)
+pub struct CloudKitRemoteRecord {
+    pub zone_name: str
+    pub record_name: str
+    pub guid: str
+    pub record_type: str
+    pub parent_id: str = ""
+    pub change_tag: str = ""
+    pub modified_by_device: str = ""
+    pub decrypt_ok: bool
+    pub payload_json: str = ""
+}
+
+/// Persisted CloudKit zone cursor state.
+@derive(Eq, Show)
+pub struct CloudKitCursor {
+    pub zone_name: str
+    pub change_token: str
+    pub held_on_decrypt_failure: bool
+    pub pending_failed_count: u64
+    pub last_sync_ts_ns: u64
+}
+
+/// Parameters for resolving a previously failed CloudKit record decryption.
+@derive(Eq, Show)
+pub struct CloudKitDecryptResolution {
+    pub zone_name: str
+    pub record_name: str
+    pub decrypted_payload_json: str
+    pub proposed_token: str
+}
+
+/// Result of staging a CloudKit batch or resolving a previously failed record decrypt.
+@derive(Eq, Show)
+pub struct CloudKitStageResult {
+    pub cursor_advanced: bool
+    pub active_token: str
+    pub staged_count: u64
+    pub failed_decrypt_count: u64
+}
+
+/// High-level summary metrics returned for daemon status & observability.
+@derive(Eq, Show)
+pub struct StoreStats {
+    pub conversations: u64
+    pub messages: u64
+    pub attachments: u64
+    pub tapbacks: u64
+    pub pending_outbox: u64
+    pub due_send_later: u64
+    pub staged_cloudkit: u64
+    pub held_cloudkit_zones: u64
+    pub journal_mode: str
+    pub schema_version: i64
+}
+
+/// Linear handle to the SQLite 3 WAL + FTS5 message database.
+/// Call `MessageStore.close(move store)` when done.
+pub linear struct MessageStore {
+    priv db: bsqlite.Database
+    priv wal_enabled: bool
+}
+
+// ============================================================================
+// Internal SQL / Mapping Helpers
+// ============================================================================
+
+priv fn map_sql_err(e: bsqlite.Error) -> StoreError {
+    match e {
+        .Constraint => StoreError.Constraint { message: bsqlite.error_text(e) }
+        _ => StoreError.Sql { message: bsqlite.error_text(e) }
+    }
+}
+
+priv fn exec_sql(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let _ = db.exec(sql)?
+    } catch {
+        e => fail map_sql_err(e)
+    }
+}
+
+priv fn exec_p(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    try {
+        db.exec_params(sql, params)?
+    } catch {
+        e => fail map_sql_err(e)
+    }
+}
+
+priv fn query_p(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    try {
+        db.query_params(sql, params)?
+    } catch {
+        e => fail map_sql_err(e)
+    }
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(v) = rs.cell(row, col) else { return "" }
+    match v.as_str() {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(v) = rs.cell(row, col) else { return 0 }
+    v.as_i64() ?? 0
+}
+
+priv fn cell_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let n = cell_i64(rs, row, col)
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    let .Some(v) = rs.cell(row, col) else { return 0.0 }
+    v.as_f64() ?? 0.0
+}
+
+priv fn cell_bool(rs: bsqlite.RowSet, row: u64, col: u64) -> bool {
+    cell_i64(rs, row, col) != 0
+}
+
+priv fn cell_opt_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<u64> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(n) = v.as_i64() else { return .None }
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn cell_opt_bool(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<bool> {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(n) = v.as_i64() else { return .None }
+    .Some(n != 0)
+}
+
+priv fn scalar_u64(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(mut db, sql, params)?
+    if rs.is_empty() { return 0 }
+    cell_u64(rs, 0, 0)
+}
+
+priv fn normalize_replay_key(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? trimmed.clone()
+}
+
+priv fn is_safe_attachment_filename(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." {
+        return false
+    }
+    if name.contains("..") || name.contains("/") || name.contains("\\") {
+        return false
+    }
+    for cp in name.chars() {
+        if cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) {
+            return false
+        }
+        if cp == 0x061C
+            || (cp >= 0x200B && cp <= 0x200F)
+            || (cp >= 0x2028 && cp <= 0x202E)
+            || (cp >= 0x2060 && cp <= 0x206F)
+            || cp == 0xFEFF
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn service_to_tag(s: enclave_blood.ServiceKind) -> str {
+    match s {
+        .IMessage => "imessage"
+        .Sms => "sms"
+        .Rcs => "rcs"
+    }
+}
+
+priv fn tag_to_service(tag: str) -> enclave_blood.ServiceKind {
+    match tag {
+        "sms" => .Sms
+        "rcs" => .Rcs
+        _ => .IMessage
+    }
+}
+
+priv fn encryption_to_tag(e: enclave_blood.EncryptionTier) -> str {
+    match e {
+        .Pq3Tetra => "pq3"
+        .NgmEc => "ngm"
+        .LegacyPair => "legacy"
+        .UnencryptedSms => "sms"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn tag_to_encryption(tag: str) -> enclave_blood.EncryptionTier {
+    match tag {
+        "pq3" => .Pq3Tetra
+        "ngm" => .NgmEc
+        "legacy" => .LegacyPair
+        "sms" => .UnencryptedSms
+        _ => .Unknown
+    }
+}
+
+priv fn kv_to_tag(k: enclave_blood.KeyVerificationState) -> str {
+    match k {
+        .Verified => "verified"
+        .NotVerified => "not_verified"
+        .TurnedOff => "turned_off"
+        .Issue => "issue"
+        .Unavailable => "unavailable"
+    }
+}
+
+priv fn tag_to_kv(tag: str) -> enclave_blood.KeyVerificationState {
+    match tag {
+        "verified" => .Verified
+        "turned_off" => .TurnedOff
+        "issue" => .Issue
+        "unavailable" => .Unavailable
+        _ => .NotVerified
+    }
+}
+
+priv fn bg_to_tag(bg: enclave_blood.ConversationBackground) -> str {
+    match bg {
+        .None => "none"
+        .Color => "color"
+        .Photo => "photo"
+        .Sky => "sky"
+        .Water => "water"
+        .Aurora => "aurora"
+        .Glitter => "glitter"
+        .Playground => "playground"
+    }
+}
+
+priv fn tag_to_bg(tag: str) -> enclave_blood.ConversationBackground {
+    match tag {
+        "color" => .Color
+        "photo" => .Photo
+        "sky" => .Sky
+        "water" => .Water
+        "aurora" => .Aurora
+        "glitter" => .Glitter
+        "playground" => .Playground
+        _ => .None
+    }
+}
+
+fn attachment_kind_to_tag(k: enclave_blood.AttachmentKind) -> str {
+    match k {
+        .Photo => "photo"
+        .Screenshot => "screenshot"
+        .Video => "video"
+        .Audio => "audio"
+        .Document => "document"
+        .Collaboration => "collaboration"
+        .Location => "location"
+        .WalletPass => "wallet_pass"
+    }
+}
+
+priv fn tag_to_attachment_kind(tag: str) -> enclave_blood.AttachmentKind {
+    match tag {
+        "photo" => .Photo
+        "screenshot" => .Screenshot
+        "video" => .Video
+        "audio" => .Audio
+        "collaboration" => .Collaboration
+        "location" => .Location
+        "wallet_pass" => .WalletPass
+        _ => .Document
+    }
+}
+
+priv fn delivery_to_fields(d: enclave_blood.DeliveryStatus) -> (str, i64, i64) fails { StoreError } {
+    match d {
+        .Scheduled { send_at_unix_s } => ("scheduled", 0, checked_i64(send_at_unix_s, "send_at_unix_s")?)
+        .Sending => ("sending", 0, 0)
+        .Sent => ("sent", 0, 0)
+        .Delivered => ("delivered", 0, 0)
+        .Read { timestamp_ns } => ("read", checked_i64(timestamp_ns, "delivery_ts_ns")?, 0)
+        .Played { timestamp_ns } => ("played", checked_i64(timestamp_ns, "delivery_ts_ns")?, 0)
+        .Saved => ("saved", 0, 0)
+        .Failed => ("failed", 0, 0)
+    }
+}
+
+priv fn fields_to_delivery(tag: str, ts_ns: u64, sched_unix_s: u64) -> enclave_blood.DeliveryStatus {
+    match tag {
+        "scheduled" => .Scheduled { send_at_unix_s: sched_unix_s }
+        "sending" => .Sending
+        "sent" => .Sent
+        "read" => .Read { timestamp_ns: ts_ns }
+        "played" => .Played { timestamp_ns: ts_ns }
+        "saved" => .Saved
+        "failed" => .Failed
+        _ => .Delivered
+    }
+}
+
+priv fn receipt_to_tag(k: enclave_wire.ReceiptKind) -> str {
+    match k {
+        .Delivered => "delivered"
+        .Read => "read"
+        .Played => "played"
+        .Saved => "saved"
+    }
+}
+
+priv fn encode_str_vec(items: [str]) -> str {
+    let owned: Vec<str> = []
+    for item in items {
+        owned.push(item.clone())
+    }
+    std.json.encode(owned)
+}
+
+priv fn decode_str_vec(raw: str) -> Vec<str> {
+    if raw.is_empty() { return [] }
+    match try std.json.decode<Vec<str>>(raw) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+}
+
+@derive(std.Json)
+priv struct StoredPollOptionJson {
+    pub id: str
+    pub label: str
+}
+
+priv fn encode_poll_options(opts: [enclave_wire.PollWireOption]) -> str {
+    let out: Vec<StoredPollOptionJson> = []
+    for o in opts {
+        out.push(StoredPollOptionJson { id: o.id.clone(), label: o.label.clone() })
+    }
+    std.json.encode(out)
+}
+
+priv fn decode_poll_options(raw: str) -> Vec<enclave_wire.PollWireOption> {
+    let parsed: Vec<StoredPollOptionJson> = match try std.json.decode<Vec<StoredPollOptionJson>>(raw) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    let out: Vec<enclave_wire.PollWireOption> = []
+    for p in parsed {
+        out.push(enclave_wire.PollWireOption { id: p.id.clone(), label: p.label.clone() })
+    }
+    out
+}
+
+priv fn tapback_reaction_key(kind: enclave_wire.TapbackKind) -> (str, str, str) {
+    match kind {
+        .Classic(.Heart) => ("classic:heart", "", "")
+        .Classic(.Like) => ("classic:like", "", "")
+        .Classic(.Dislike) => ("classic:dislike", "", "")
+        .Classic(.Laugh) => ("classic:laugh", "", "")
+        .Classic(.Emphasize) => ("classic:emphasize", "", "")
+        .Classic(.Question) => ("classic:question", "", "")
+        .CustomEmoji(emoji) => ("emoji:$emoji", emoji.clone(), "")
+        .Sticker(meta) => ("sticker:${meta.sticker_guid}", "", meta.sticker_guid.clone())
+    }
+}
+
+priv fn reaction_from_tapback_row(amt: i64, emoji: str, sticker_guid: str) -> Option<enclave_blood.Reaction> {
+    let base = if amt >= 3000 { amt - 1000 } else { amt }
+    match base {
+        2000 => .Some(.Classic(.Heart))
+        2001 => .Some(.Classic(.Like))
+        2002 => .Some(.Classic(.Dislike))
+        2003 => .Some(.Classic(.Laugh))
+        2004 => .Some(.Classic(.Emphasize))
+        2005 => .Some(.Classic(.Question))
+        2006 => if !emoji.is_empty() { .Some(.Emoji(emoji.clone())) } else { .None }
+        2007 => .Some(.Sticker(sticker_guid.clone()))
+        _ => .None
+    }
+}
+
+// ============================================================================
+// Schema Initialization & Lifecycle
+// ============================================================================
+
+priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut db, "PRAGMA foreign_keys = ON")?
+    exec_sql(mut db, "PRAGMA trusted_schema = OFF")?
+    let uv_rs = query_p(mut db, "PRAGMA user_version", [])?
+    let existing_ver = if !uv_rs.is_empty() { cell_i64(uv_rs, 0, 0) } else { 0 }
+    if existing_ver > STORE_SCHEMA_VERSION {
+        fail .InvalidInput {
+            message: "unsupported newer database schema version $existing_ver (max $STORE_SCHEMA_VERSION)",
+        }
+    }
+    let _ = exec_sql(mut db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try db.exec("ROLLBACK")
+        }
+    }
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS conversations (chat_id TEXT PRIMARY KEY, display_title TEXT NOT NULL, service TEXT NOT NULL DEFAULT 'imessage', encryption TEXT NOT NULL DEFAULT 'pq3', key_verification TEXT NOT NULL DEFAULT 'not_verified', is_group INTEGER NOT NULL DEFAULT 0, participants_json TEXT NOT NULL DEFAULT '[]', is_known_sender INTEGER NOT NULL DEFAULT 1, is_spam INTEGER NOT NULL DEFAULT 0, is_muted INTEGER NOT NULL DEFAULT 0, is_pinned INTEGER NOT NULL DEFAULT 0, pin_order INTEGER NOT NULL DEFAULT -1, read_receipts_override INTEGER, background_preset TEXT NOT NULL DEFAULT 'none', background_json TEXT NOT NULL DEFAULT '', draft_text TEXT NOT NULL DEFAULT '', draft_subject TEXT NOT NULL DEFAULT '', unread_count INTEGER NOT NULL DEFAULT 0, last_message_ns INTEGER NOT NULL DEFAULT 0, last_preview TEXT NOT NULL DEFAULT '', deleted_at_unix_s INTEGER, auto_translate INTEGER NOT NULL DEFAULT 0)",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT NOT NULL UNIQUE, chat_id TEXT NOT NULL REFERENCES conversations(chat_id) ON DELETE CASCADE, sender TEXT NOT NULL, is_from_me INTEGER NOT NULL DEFAULT 0, service TEXT NOT NULL DEFAULT 'imessage', ts_ns INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', attributed_json TEXT NOT NULL DEFAULT '', reply_to_guid TEXT NOT NULL DEFAULT '', reply_to_part INTEGER NOT NULL DEFAULT 0, effect_tag TEXT NOT NULL DEFAULT '', audio_json TEXT NOT NULL DEFAULT '', audio_transcript TEXT NOT NULL DEFAULT '', audio_expire_ts_ns INTEGER NOT NULL DEFAULT 0, audio_kept INTEGER NOT NULL DEFAULT 0, link_preview_json TEXT NOT NULL DEFAULT '', unsend_state TEXT NOT NULL DEFAULT 'active', delivery_state TEXT NOT NULL DEFAULT 'delivered', delivery_ts_ns INTEGER NOT NULL DEFAULT 0, delivery_error TEXT NOT NULL DEFAULT '', scheduled_send_unix_s INTEGER NOT NULL DEFAULT 0, ck_change_tag TEXT NOT NULL DEFAULT '', ck_sync_state INTEGER NOT NULL DEFAULT 0)",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, ts_ns)",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(sender, text, subject, audio_transcript, content='messages', content_rowid='id', tokenize='unicode61 remove_diacritics 1')",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN INSERT INTO messages_fts(rowid, sender, text, subject, audio_transcript) VALUES (new.id, new.sender, new.text, new.subject, new.audio_transcript); END",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, sender, text, subject, audio_transcript) VALUES ('delete', old.id, old.sender, old.text, old.subject, old.audio_transcript); END",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, sender, text, subject, audio_transcript) VALUES ('delete', old.id, old.sender, old.text, old.subject, old.audio_transcript); INSERT INTO messages_fts(rowid, sender, text, subject, audio_transcript) VALUES (new.id, new.sender, new.text, new.subject, new.audio_transcript); END",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS dedup_endpoints (endpoint_key TEXT PRIMARY KEY, msg_guid TEXT NOT NULL, seen_at_ns INTEGER NOT NULL)",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS replay_windows (sender_key TEXT PRIMARY KEY, max_counter INTEGER NOT NULL)",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS message_edits (msg_guid TEXT NOT NULL, edit_seq INTEGER NOT NULL, text TEXT NOT NULL, edited_at_ns INTEGER NOT NULL, PRIMARY KEY (msg_guid, edit_seq))",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS message_receipts (msg_guid TEXT NOT NULL, recipient TEXT NOT NULL, kind TEXT NOT NULL, ts_ns INTEGER NOT NULL, PRIMARY KEY (msg_guid, recipient, kind))",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS attachments (guid TEXT PRIMARY KEY, msg_guid TEXT NOT NULL, part_index INTEGER NOT NULL DEFAULT 0, filename TEXT NOT NULL, mime_type TEXT NOT NULL DEFAULT '', uti TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'document', size_bytes INTEGER NOT NULL DEFAULT 0, width_px INTEGER NOT NULL DEFAULT 0, height_px INTEGER NOT NULL DEFAULT 0, mmcs_url TEXT NOT NULL DEFAULT '', mmcs_owner TEXT NOT NULL DEFAULT '', mmcs_sig_hex TEXT NOT NULL DEFAULT '', mmcs_state TEXT NOT NULL DEFAULT 'pending', live_photo_pair_guid TEXT NOT NULL DEFAULT '', asset_identifier TEXT NOT NULL DEFAULT '', auto_download_blocked INTEGER NOT NULL DEFAULT 0)",
+    )?
+
+    // Transparent migration for stores created before files were linked to attachments.
+    let att_cols = query_p(mut db, "PRAGMA table_info(attachments)", [])?
+    let has_local_name = for i in 0..att_cols.len() {
+        if cell_str(att_cols, i, 1) == "local_name" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_local_name {
+        exec_sql(mut db, "ALTER TABLE attachments ADD COLUMN local_name TEXT NOT NULL DEFAULT ''")?
+    }
+
+    exec_sql(
+        mut db,
+        "CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(msg_guid, part_index)",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS tapbacks (target_guid TEXT NOT NULL, part_index INTEGER NOT NULL, sender TEXT NOT NULL, reaction_key TEXT NOT NULL, amt INTEGER NOT NULL, emoji TEXT NOT NULL DEFAULT '', sticker_guid TEXT NOT NULL DEFAULT '', removed INTEGER NOT NULL DEFAULT 0, ts_ns INTEGER NOT NULL, PRIMARY KEY (target_guid, part_index, sender, reaction_key))",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS send_later_queue (guid TEXT PRIMARY KEY, chat_id TEXT NOT NULL, sender TEXT NOT NULL, service TEXT NOT NULL, text TEXT NOT NULL, send_at_unix_s INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'scheduled', server_held INTEGER NOT NULL DEFAULT 0, updated_at_unix_s INTEGER NOT NULL DEFAULT 0)",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS cloud_remote_records (zone_name TEXT NOT NULL, record_name TEXT NOT NULL, guid TEXT NOT NULL, record_type TEXT NOT NULL, parent_id TEXT NOT NULL DEFAULT '', change_tag TEXT NOT NULL DEFAULT '', modified_by_device TEXT NOT NULL DEFAULT '', decrypt_ok INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL DEFAULT '', imported INTEGER NOT NULL DEFAULT 0, staged_at_ns INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (zone_name, record_name))",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS cloud_zone_cursors (zone_name TEXT PRIMARY KEY, change_token TEXT NOT NULL DEFAULT '', held_on_decrypt_failure INTEGER NOT NULL DEFAULT 0, pending_failed_count INTEGER NOT NULL DEFAULT 0, last_sync_ts_ns INTEGER NOT NULL DEFAULT 0)",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS outbox_escrow (msg_guid TEXT PRIMARY KEY, chat_id TEXT NOT NULL, service TEXT NOT NULL, payload_json TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, next_retry_unix_s INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued', last_error TEXT NOT NULL DEFAULT '', created_at_unix_s INTEGER NOT NULL DEFAULT 0, updated_at_unix_s INTEGER NOT NULL DEFAULT 0)",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS polls (poll_id TEXT PRIMARY KEY, msg_guid TEXT NOT NULL, chat_id TEXT NOT NULL, question TEXT NOT NULL, options_json TEXT NOT NULL, allow_multiple INTEGER NOT NULL DEFAULT 0, allow_add_choice INTEGER NOT NULL DEFAULT 1, creator_uri TEXT NOT NULL DEFAULT '')",
+    )?
+    // Transparent migration for pre-existing v1 DBs created before `allow_add_choice` existed.
+    let poll_cols = query_p(mut db, "PRAGMA table_info(polls)", [])?
+    let has_add_choice = for i in 0..poll_cols.len() {
+        if cell_str(poll_cols, i, 1) == "allow_add_choice" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_add_choice {
+        exec_sql(mut db, "ALTER TABLE polls ADD COLUMN allow_add_choice INTEGER NOT NULL DEFAULT 1")?
+    }
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS poll_votes (poll_id TEXT NOT NULL, option_id TEXT NOT NULL, voter_uri TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, ts_ns INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (poll_id, option_id, voter_uri))",
+    )?
+
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS focus_statuses (handle_uri TEXT PRIMARY KEY, is_available INTEGER NOT NULL DEFAULT 1, focus_mode_id TEXT NOT NULL DEFAULT '', expires_at_unix_s INTEGER NOT NULL DEFAULT 0, updated_at_unix_s INTEGER NOT NULL DEFAULT 0)",
+    )?
+
+    // Display names for raw handles (`handle` is lowercase), filled by the Stage 1 import.
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS contact_names (handle TEXT PRIMARY KEY, display_name TEXT NOT NULL)",
+    )?
+
+    // Contact pictures: bare file names inside `<state_dir>/avatars`, keyed like the names.
+    exec_sql(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS contact_avatars (handle TEXT PRIMARY KEY, file_name TEXT NOT NULL)",
+    )?
+
+    exec_sql(mut db, "PRAGMA user_version = $STORE_SCHEMA_VERSION")?
+    exec_sql(mut db, "COMMIT")?
+    committed = true
+}
+
+/// Open or create a file-backed SQLite 3 WAL + FTS5 message store at `path`.
+pub fn MessageStore.open(path: str) -> MessageStore needs { std.sys.Fs } fails { StoreError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail .InvalidInput { message: "database path must not be empty" }
+    }
+    if trimmed.starts_with("file:") {
+        fail .InvalidInput { message: "SQLite URI paths ('file:') are not permitted" }
+    }
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 0u8 {
+            fail .InvalidInput { message: "database path must not contain NUL bytes" }
+        }
+    }
+    let segs = trimmed.split("/")
+    for seg in segs {
+        if seg == ".." {
+            fail .InvalidInput { message: "database path must not contain '..' traversal" }
+        }
+    }
+    if (try std.sys.Fs.lstat(trimmed)) is .Ok(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            fail .InvalidInput { message: "database path must not be a symlink" }
+        }
+    }
+    let db = try {
+        bsqlite.Database.open_rw(trimmed)?
+    } catch {
+        e => fail map_sql_err(e)
+    }
+    errdefer bsqlite.Database.close(move db)
+    exec_sql(mut db, "PRAGMA busy_timeout = 5000")?
+    let jm_rs = query_p(mut db, "PRAGMA journal_mode = WAL", [])?
+    let jm_val = if !jm_rs.is_empty() { cell_str(jm_rs, 0, 0) } else { "" }
+    if jm_val != "wal" && jm_val != "WAL" {
+        fail .Sql { message: "failed to enable SQLite WAL journal mode (got '$jm_val')" }
+    }
+    exec_sql(mut db, "PRAGMA synchronous = FULL")?
+    init_schema(mut db)?
+    MessageStore { db: move db, wal_enabled: true }
+}
+
+/// Open a private in-memory SQLite 3 + FTS5 message store (deterministic tests & `--mock-smoke`).
+pub fn MessageStore.open_memory() -> MessageStore needs { std.sys.Fs } fails { StoreError } {
+    let db = try {
+        bsqlite.Database.open_memory_rw()?
+    } catch {
+        e => fail map_sql_err(e)
+    }
+    errdefer bsqlite.Database.close(move db)
+    init_schema(mut db)?
+    MessageStore { db: move db, wal_enabled: false }
+}
+
+/// Close the store cleanly, checkpointing WAL frames back into the main database file.
+pub fn MessageStore.close(move store: MessageStore) needs { std.sys.Fs } {
+    let MessageStore { db, .. } = move store
+    bsqlite.Database.close(move db)
+}
+
+/// Run a passive WAL checkpoint (no-op for in-memory stores). Returns true if WAL is active.
+pub fn MessageStore.checkpoint_wal(mut store: MessageStore) -> bool needs { std.sys.Fs } fails { StoreError } {
+    if !store.wal_enabled {
+        return false
+    }
+    let _ = query_p(mut store.db, "PRAGMA wal_checkpoint(PASSIVE)", [])?
+    true
+}
+
+/// Collect high-level database counters and journal/schema diagnostics.
+pub fn MessageStore.stats(mut store: MessageStore, now_unix_s: u64) -> StoreStats needs { std.sys.Fs } fails { StoreError } {
+    let conversations = scalar_u64(mut store.db, "SELECT count(*) FROM conversations", [])?
+    let messages = scalar_u64(mut store.db, "SELECT count(*) FROM messages", [])?
+    let attachments = scalar_u64(mut store.db, "SELECT count(*) FROM attachments", [])?
+    let tapbacks = scalar_u64(mut store.db, "SELECT count(*) FROM tapbacks WHERE removed = 0", [])?
+    let pending_outbox = scalar_u64(
+        mut store.db,
+        "SELECT count(*) FROM outbox_escrow WHERE state IN ('queued', 'in_flight', 'partial_failure')",
+        [],
+    )?
+    let due_send_later = scalar_u64(
+        mut store.db,
+        "SELECT count(*) FROM send_later_queue WHERE state = 'scheduled' AND send_at_unix_s <= ?",
+        [bsqlite.OwnedVal.Int(checked_i64(now_unix_s, "now_unix_s")?)],
+    )?
+    let staged_cloudkit = scalar_u64(
+        mut store.db,
+        "SELECT count(*) FROM cloud_remote_records WHERE imported = 0",
+        [],
+    )?
+    let held_cloudkit_zones = scalar_u64(
+        mut store.db,
+        "SELECT count(*) FROM cloud_zone_cursors WHERE held_on_decrypt_failure = 1",
+        [],
+    )?
+    let jm_rs = query_p(mut store.db, "PRAGMA journal_mode", [])?
+    let journal_mode = if !jm_rs.is_empty() { cell_str(jm_rs, 0, 0) } else { "unknown" }
+    let uv_rs = query_p(mut store.db, "PRAGMA user_version", [])?
+    let schema_version = if !uv_rs.is_empty() { cell_i64(uv_rs, 0, 0) } else { 0 }
+
+    StoreStats {
+        conversations,
+        messages,
+        attachments,
+        tapbacks,
+        pending_outbox,
+        due_send_later,
+        staged_cloudkit,
+        held_cloudkit_zones,
+        journal_mode,
+        schema_version,
+    }
+}
+
+// ============================================================================
+// Conversations & 7-Mode Screening
+// ============================================================================
+
+/// Insert or update a conversation row with all screening, pinning, and encryption metadata.
+pub fn MessageStore.upsert_conversation(
+    mut store: MessageStore,
+    chat: enclave_blood.ChatSummary,
+    pin_order: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    if chat.id.is_empty() {
+        fail .InvalidInput { message: "chat_id must not be empty" }
+    }
+    let rr_val = match chat.read_receipts_override {
+        .Some(v) => bsqlite.OwnedVal.bool(v)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let del_val = match chat.deleted_at_unix_s {
+        .Some(ts) => bsqlite.OwnedVal.Int(checked_i64(ts, "deleted_at_unix_s")?)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let unread_i64 = checked_i64(chat.unread_count, "unread_count")?
+    let last_ns_i64 = checked_i64(chat.last_message_ns, "last_message_ns")?
+    let is_pinned = pin_order >= 0
+    let _ = exec_p(
+        mut store.db,
+        "INSERT INTO conversations (chat_id, display_title, service, encryption, key_verification, is_group, participants_json, is_known_sender, is_spam, is_muted, is_pinned, pin_order, read_receipts_override, background_preset, unread_count, last_message_ns, last_preview, deleted_at_unix_s, auto_translate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET display_title = excluded.display_title, service = excluded.service, encryption = excluded.encryption, key_verification = excluded.key_verification, is_group = excluded.is_group, participants_json = excluded.participants_json, is_known_sender = excluded.is_known_sender, is_spam = excluded.is_spam, is_muted = excluded.is_muted, is_pinned = excluded.is_pinned, pin_order = excluded.pin_order, read_receipts_override = excluded.read_receipts_override, background_preset = excluded.background_preset, unread_count = excluded.unread_count, last_message_ns = excluded.last_message_ns, last_preview = excluded.last_preview, deleted_at_unix_s = excluded.deleted_at_unix_s, auto_translate = excluded.auto_translate",
+        [
+            bsqlite.OwnedVal.text(chat.id),
+            bsqlite.OwnedVal.text(chat.display_title),
+            bsqlite.OwnedVal.text(service_to_tag(chat.service)),
+            bsqlite.OwnedVal.text(encryption_to_tag(chat.encryption)),
+            bsqlite.OwnedVal.text(kv_to_tag(chat.key_verification)),
+            bsqlite.OwnedVal.bool(chat.is_group),
+            bsqlite.OwnedVal.text(encode_str_vec(chat.participants.view_of())),
+            bsqlite.OwnedVal.bool(chat.is_known_sender),
+            bsqlite.OwnedVal.bool(chat.is_spam),
+            bsqlite.OwnedVal.bool(chat.is_muted),
+            bsqlite.OwnedVal.bool(is_pinned),
+            bsqlite.OwnedVal.Int(pin_order),
+            rr_val,
+            bsqlite.OwnedVal.text(bg_to_tag(chat.background)),
+            bsqlite.OwnedVal.Int(unread_i64),
+            bsqlite.OwnedVal.Int(last_ns_i64),
+            bsqlite.OwnedVal.text(chat.last_preview),
+            del_val,
+            bsqlite.OwnedVal.bool(chat.auto_translate),
+        ],
+    )?
+}
+
+/// Update only a conversation's display title (preserving `is_pinned`/`pin_order` and all flags).
+pub fn MessageStore.set_chat_display_title(
+    mut store: MessageStore,
+    chat_id: str,
+    title: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET display_title = ? WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(title), bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Persist StatusKit Focus availability for `handle_uri` in durable SQLite storage.
+pub fn MessageStore.set_focus_status(
+    mut store: MessageStore,
+    handle_uri: str,
+    is_available: bool,
+    focus_mode_id: str,
+    expires_at_unix_s: u64,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    if handle_uri.is_empty() {
+        fail .InvalidInput { message: "focus handle_uri must not be empty" }
+    }
+    let exp_i64 = checked_i64(expires_at_unix_s, "expires_at_unix_s")?
+    let now_i64 = checked_i64(now_unix_s, "updated_at_unix_s")?
+    if is_available {
+        let _ = exec_p(
+            mut store.db,
+            "DELETE FROM focus_statuses WHERE handle_uri = ?",
+            [bsqlite.OwnedVal.text(handle_uri)],
+        )?
+    } else {
+        let eff_mode = if focus_mode_id.is_empty() { "dnd" } else { focus_mode_id }
+        let _ = exec_p(
+            mut store.db,
+            "INSERT INTO focus_statuses (handle_uri, is_available, focus_mode_id, expires_at_unix_s, updated_at_unix_s) VALUES (?, 0, ?, ?, ?) ON CONFLICT(handle_uri) DO UPDATE SET is_available = 0, focus_mode_id = excluded.focus_mode_id, expires_at_unix_s = excluded.expires_at_unix_s, updated_at_unix_s = excluded.updated_at_unix_s",
+            [
+                bsqlite.OwnedVal.text(handle_uri),
+                bsqlite.OwnedVal.text(eff_mode),
+                bsqlite.OwnedVal.Int(exp_i64),
+                bsqlite.OwnedVal.Int(now_i64),
+            ],
+        )?
+    }
+}
+
+/// Load the display names known for raw handles, keyed by lowercase handle.
+pub fn MessageStore.load_contact_names(mut store: MessageStore) -> Map<str, str> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(mut store.db, "SELECT handle, display_name FROM contact_names", [])?
+    let out: Map<str, str> = Map.new()
+    for i in 0..rs.len() {
+        let name = cell_str(rs, i, 1)
+        if !name.trim().is_empty() {
+            out.insert(cell_str(rs, i, 0), name)
+        }
+    }
+    out
+}
+
+/// Load the contact picture file names, keyed by lowercase handle.
+pub fn MessageStore.load_contact_avatars(mut store: MessageStore) -> Map<str, str> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(mut store.db, "SELECT handle, file_name FROM contact_avatars", [])?
+    let out: Map<str, str> = Map.new()
+    for i in 0..rs.len() {
+        let name = cell_str(rs, i, 1)
+        if is_safe_attachment_filename(name) {
+            out.insert(cell_str(rs, i, 0), name)
+        }
+    }
+    out
+}
+
+/// Load all active (unexpired) silenced Focus handles from durable SQLite storage.
+pub fn MessageStore.load_active_focus_statuses(
+    mut store: MessageStore,
+    now_unix_s: u64,
+) -> Map<str, str> needs { std.sys.Fs } fails { StoreError } {
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let rs = query_p(
+        mut store.db,
+        "SELECT handle_uri, focus_mode_id FROM focus_statuses WHERE is_available = 0 AND (expires_at_unix_s = 0 OR expires_at_unix_s > ?)",
+        [bsqlite.OwnedVal.Int(now_i64)],
+    )?
+    let out: Map<str, str> = Map.new()
+    for i in 0..rs.len() {
+        let h = cell_str(rs, i, 0)
+        let m = cell_str(rs, i, 1)
+        if !h.is_empty() {
+            out.insert(h, if m.is_empty() { "dnd" } else { m })
+        }
+    }
+    out
+}
+
+/// Load expiration timestamps (`0` = no expiry) for active silenced Focus handles.
+pub fn MessageStore.load_active_focus_expiries(
+    mut store: MessageStore,
+    now_unix_s: u64,
+) -> Map<str, u64> needs { std.sys.Fs } fails { StoreError } {
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let rs = query_p(
+        mut store.db,
+        "SELECT handle_uri, expires_at_unix_s FROM focus_statuses WHERE is_available = 0 AND (expires_at_unix_s = 0 OR expires_at_unix_s > ?)",
+        [bsqlite.OwnedVal.Int(now_i64)],
+    )?
+    let out: Map<str, u64> = Map.new()
+    for i in 0..rs.len() {
+        let h = cell_str(rs, i, 0)
+        let exp = cell_u64(rs, i, 1)
+        if !h.is_empty() {
+            out.insert(h, exp)
+        }
+    }
+    out
+}
+
+/// Return true if `chat_id` exists in the store as a non-spam Known Sender.
+/// Unknown or unseen chat IDs fail closed to `false` (routing to UnknownSenders BlastDoor!).
+pub fn MessageStore.is_known_sender(mut store: MessageStore, chat_id: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT is_known_sender, is_spam FROM conversations WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if rs.is_empty() { return false }
+    cell_bool(rs, 0, 0) && !cell_bool(rs, 0, 1)
+}
+
+/// Promote a conversation to Known Senders and clear any spam flag.
+pub fn MessageStore.mark_sender_known(mut store: MessageStore, chat_id: str) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET is_known_sender = 1, is_spam = 0 WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Flag or unflag a conversation as spam (automatically unpinning spam threads).
+pub fn MessageStore.mark_chat_spam(mut store: MessageStore, chat_id: str, is_spam: bool) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET is_spam = ?, is_known_sender = CASE WHEN ? = 1 THEN 0 ELSE is_known_sender END, is_pinned = CASE WHEN ? = 1 THEN 0 ELSE is_pinned END, pin_order = CASE WHEN ? = 1 THEN -1 ELSE pin_order END WHERE chat_id = ?",
+        [
+            bsqlite.OwnedVal.bool(is_spam),
+            bsqlite.OwnedVal.bool(is_spam),
+            bsqlite.OwnedVal.bool(is_spam),
+            bsqlite.OwnedVal.bool(is_spam),
+            bsqlite.OwnedVal.text(chat_id),
+        ],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Persist conversation Hide Alerts (`is_muted`) state.
+pub fn MessageStore.set_chat_muted(mut store: MessageStore, chat_id: str, muted: bool) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET is_muted = ? WHERE chat_id = ?",
+        [bsqlite.OwnedVal.bool(muted), bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Persist per-conversation Send Read Receipts override (`None` inherits global).
+pub fn MessageStore.set_chat_read_receipts_override(
+    mut store: MessageStore,
+    chat_id: str,
+    val: Option<bool>,
+) needs { std.sys.Fs } fails { StoreError } {
+    let bound = match val {
+        .Some(v) => bsqlite.OwnedVal.bool(v)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET read_receipts_override = ? WHERE chat_id = ?",
+        [bound, bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Persist conversation pin state and slot order (`pin_order = -1` when unpinned).
+pub fn MessageStore.set_chat_pin(
+    mut store: MessageStore,
+    chat_id: str,
+    pinned: bool,
+    pin_order: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let eff_order = if pinned { pin_order } else { -1 }
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET is_pinned = ?, pin_order = ? WHERE chat_id = ?",
+        [bsqlite.OwnedVal.bool(pinned), bsqlite.OwnedVal.Int(eff_order), bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Persist draft text & optional subject for a conversation.
+pub fn MessageStore.set_chat_draft(
+    mut store: MessageStore,
+    chat_id: str,
+    draft_text: str,
+    draft_subject: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET draft_text = ?, draft_subject = ? WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(draft_text), bsqlite.OwnedVal.text(draft_subject), bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Persist unread badge count for a conversation (including cross-device Mark Read / Mark Unread sync).
+pub fn MessageStore.set_chat_unread(mut store: MessageStore, chat_id: str, unread_count: u64) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET unread_count = ? WHERE chat_id = ?",
+        [bsqlite.OwnedVal.Int(checked_i64(unread_count, "unread_count")?), bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Persist conversation Transcript Background preset and serialized wire JSON.
+pub fn MessageStore.set_chat_background(
+    mut store: MessageStore,
+    chat_id: str,
+    preset: enclave_blood.ConversationBackground,
+    raw_json: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET background_preset = ?, background_json = ? WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(bg_to_tag(preset)), bsqlite.OwnedVal.text(raw_json), bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Soft-delete a conversation into Recently Deleted (30-day retention, unpins automatically).
+pub fn MessageStore.soft_delete_conversation(
+    mut store: MessageStore,
+    chat_id: str,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET deleted_at_unix_s = ?, is_pinned = 0, pin_order = -1 WHERE chat_id = ?",
+        [bsqlite.OwnedVal.Int(checked_i64(now_unix_s, "deleted_at_unix_s")?), bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Recover a soft-deleted conversation if still within the 30-day retention window.
+pub fn MessageStore.recover_conversation(
+    mut store: MessageStore,
+    chat_id: str,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT deleted_at_unix_s FROM conversations WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if rs.is_empty() { fail .NotFound }
+    let .Some(deleted_at) = cell_opt_u64(rs, 0, 0) else { return }
+    if now_unix_s > deleted_at && now_unix_s - deleted_at > RECENTLY_DELETED_RETENTION_SECS {
+        fail .RecentlyDeletedExpired
+    }
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE conversations SET deleted_at_unix_s = NULL WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(chat_id)],
+    )?
+}
+
+/// Permanently purge conversations whose 30-day Recently Deleted retention window has elapsed,
+/// scrubbing all associated child tables (edits, receipts, attachments, tapbacks, polls,
+/// votes, dedup endpoints, Send Later queue, outbox escrow, CloudKit staged payloads, and
+/// messages) transactionally, and returning the purged `chat_id`s so RAM caches can evict them.
+pub fn MessageStore.purge_expired_deleted_ids(mut store: MessageStore, now_unix_s: u64) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    if now_unix_s <= RECENTLY_DELETED_RETENTION_SECS {
+        return []
+    }
+    let cutoff = now_unix_s - RECENTLY_DELETED_RETENTION_SECS
+    let cutoff_i64 = checked_i64(cutoff, "purge_cutoff")?
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let crs = query_p(
+        mut store.db,
+        "SELECT chat_id FROM conversations WHERE deleted_at_unix_s IS NOT NULL AND deleted_at_unix_s < ?",
+        [bsqlite.OwnedVal.Int(cutoff_i64)],
+    )?
+    let purged_ids: Vec<str> = []
+    for i in 0..crs.len() {
+        let cid = cell_str(crs, i, 0)
+        let _ = exec_p(mut store.db, "DELETE FROM poll_votes WHERE poll_id IN (SELECT poll_id FROM polls WHERE chat_id = ?)", [bsqlite.OwnedVal.text(cid)])?
+        let _ = exec_p(mut store.db, "DELETE FROM polls WHERE chat_id = ?", [bsqlite.OwnedVal.text(cid)])?
+        let _ = exec_p(mut store.db, "DELETE FROM message_edits WHERE msg_guid IN (SELECT guid FROM messages WHERE chat_id = ?)", [bsqlite.OwnedVal.text(cid)])?
+        let _ = exec_p(mut store.db, "DELETE FROM message_receipts WHERE msg_guid IN (SELECT guid FROM messages WHERE chat_id = ?)", [bsqlite.OwnedVal.text(cid)])?
+        let _ = exec_p(mut store.db, "DELETE FROM attachments WHERE msg_guid IN (SELECT guid FROM messages WHERE chat_id = ?)", [bsqlite.OwnedVal.text(cid)])?
+        let _ = exec_p(mut store.db, "DELETE FROM tapbacks WHERE target_guid IN (SELECT guid FROM messages WHERE chat_id = ?)", [bsqlite.OwnedVal.text(cid)])?
+        let _ = exec_p(mut store.db, "DELETE FROM dedup_endpoints WHERE msg_guid IN (SELECT guid FROM messages WHERE chat_id = ?)", [bsqlite.OwnedVal.text(cid)])?
+        let _ = exec_p(mut store.db, "DELETE FROM send_later_queue WHERE chat_id = ?", [bsqlite.OwnedVal.text(cid)])?
+        let _ = exec_p(mut store.db, "DELETE FROM outbox_escrow WHERE chat_id = ?", [bsqlite.OwnedVal.text(cid)])?
+        let _ = exec_p(mut store.db, "DELETE FROM cloud_remote_records WHERE parent_id = ? OR guid IN (SELECT guid FROM messages WHERE chat_id = ?)", [bsqlite.OwnedVal.text(cid), bsqlite.OwnedVal.text(cid)])?
+        let _ = exec_p(mut store.db, "DELETE FROM messages WHERE chat_id = ?", [bsqlite.OwnedVal.text(cid)])?
+        let n = exec_p(mut store.db, "DELETE FROM conversations WHERE chat_id = ?", [bsqlite.OwnedVal.text(cid)])?
+        if n > 0 {
+            purged_ids.push(cid)
+        }
+    }
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+    purged_ids
+}
+
+priv fn row_to_chat_summary(rs: bsqlite.RowSet, row: u64) -> enclave_blood.ChatSummary {
+    enclave_blood.ChatSummary {
+        id: cell_str(rs, row, 0),
+        display_title: cell_str(rs, row, 1),
+        service: tag_to_service(cell_str(rs, row, 2)),
+        encryption: tag_to_encryption(cell_str(rs, row, 3)),
+        key_verification: tag_to_kv(cell_str(rs, row, 4)),
+        is_group: cell_bool(rs, row, 5),
+        participants: decode_str_vec(cell_str(rs, row, 6)),
+        is_known_sender: cell_bool(rs, row, 7),
+        is_spam: cell_bool(rs, row, 8),
+        is_muted: cell_bool(rs, row, 9),
+        read_receipts_override: cell_opt_bool(rs, row, 10),
+        background: tag_to_bg(cell_str(rs, row, 11)),
+        unread_count: cell_u64(rs, row, 12),
+        last_message_ns: cell_u64(rs, row, 13),
+        last_preview: cell_str(rs, row, 14),
+        deleted_at_unix_s: cell_opt_u64(rs, row, 15),
+        auto_translate: cell_bool(rs, row, 16),
+    }
+}
+
+/// Query conversations matching one of the 7 macOS 27.2 screening modes, ordered newest-first.
+pub fn MessageStore.list_conversations_filtered(
+    mut store: MessageStore,
+    filter: enclave_blood.SidebarFilter,
+    now_unix_s: u64,
+) -> Vec<enclave_blood.ChatSummary> needs { std.sys.Fs } fails { StoreError } {
+    let base_cols = "SELECT chat_id, display_title, service, encryption, key_verification, is_group, participants_json, is_known_sender, is_spam, is_muted, read_receipts_override, background_preset, unread_count, last_message_ns, last_preview, deleted_at_unix_s, auto_translate FROM conversations "
+    let rs = match filter {
+        .All => query_p(
+            mut store.db,
+            "${base_cols}WHERE deleted_at_unix_s IS NULL AND is_spam = 0 ORDER BY last_message_ns DESC, chat_id ASC",
+            [],
+        )?
+        .KnownSenders => query_p(
+            mut store.db,
+            "${base_cols}WHERE deleted_at_unix_s IS NULL AND is_spam = 0 AND is_known_sender = 1 ORDER BY last_message_ns DESC, chat_id ASC",
+            [],
+        )?
+        .UnknownSenders => query_p(
+            mut store.db,
+            "${base_cols}WHERE deleted_at_unix_s IS NULL AND is_spam = 0 AND is_known_sender = 0 ORDER BY last_message_ns DESC, chat_id ASC",
+            [],
+        )?
+        .Unread => query_p(
+            mut store.db,
+            "${base_cols}WHERE deleted_at_unix_s IS NULL AND is_spam = 0 AND unread_count > 0 ORDER BY last_message_ns DESC, chat_id ASC",
+            [],
+        )?
+        .Drafts => query_p(
+            mut store.db,
+            "${base_cols}WHERE deleted_at_unix_s IS NULL AND is_spam = 0 AND (trim(draft_text) <> '' OR trim(draft_subject) <> '') ORDER BY last_message_ns DESC, chat_id ASC",
+            [],
+        )?
+        .Spam => query_p(
+            mut store.db,
+            "${base_cols}WHERE deleted_at_unix_s IS NULL AND is_spam = 1 ORDER BY last_message_ns DESC, chat_id ASC",
+            [],
+        )?
+        .RecentlyDeleted => {
+            let cutoff: i64 = if now_unix_s > RECENTLY_DELETED_RETENTION_SECS {
+                checked_i64(now_unix_s - RECENTLY_DELETED_RETENTION_SECS, "recently_deleted_cutoff")?
+            } else {
+                0
+            }
+            query_p(
+                mut store.db,
+                "${base_cols}WHERE deleted_at_unix_s IS NOT NULL AND deleted_at_unix_s >= ? ORDER BY deleted_at_unix_s DESC, chat_id ASC",
+                [bsqlite.OwnedVal.Int(cutoff)],
+            )?
+        }
+    }
+    let out: Vec<enclave_blood.ChatSummary> = []
+    for i in 0..rs.len() {
+        out.push(row_to_chat_summary(rs, i))
+    }
+    out
+}
+
+// ============================================================================
+// Messages: 4-Layer Dedup, Edits, Unsends, Receipts & FTS5 Full-Text Search
+// ============================================================================
+
+/// Ensure a conversation row exists (creating an Unknown Sender placeholder if unseen).
+priv fn ensure_conversation_exists(
+    mut db: bsqlite.Database,
+    chat_id: str,
+    sender: str,
+    is_from_me: bool,
+    service: enclave_blood.ServiceKind,
+    ts_ns: u64,
+    preview: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let existing = scalar_u64(
+        mut db,
+        "SELECT count(*) FROM conversations WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if existing > 0 {
+        return
+    }
+    let title = if !sender.is_empty() { sender } else { chat_id }
+    let known = is_from_me
+    let enc = if service is .Sms { "sms" } else { "unknown" }
+    let ts_i64 = checked_i64(ts_ns, "ts_ns")?
+    let _ = exec_p(
+        mut db,
+        "INSERT INTO conversations (chat_id, display_title, service, encryption, is_known_sender, last_message_ns, last_preview, unread_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(chat_id),
+            bsqlite.OwnedVal.text(title),
+            bsqlite.OwnedVal.text(service_to_tag(service)),
+            bsqlite.OwnedVal.text(enc),
+            bsqlite.OwnedVal.bool(known),
+            bsqlite.OwnedVal.Int(ts_i64),
+            bsqlite.OwnedVal.text(preview),
+            bsqlite.OwnedVal.Int(if is_from_me { 0 } else { 1 }),
+        ],
+    )?
+}
+
+/// Insert a message through all deduplication layers transactionally and update
+/// conversation metadata, attachments, and the external-content FTS5 index.
+pub fn MessageStore.ingest_message(
+    mut store: MessageStore,
+    req: MessageIngest,
+) -> IngestOutcome needs { std.sys.Fs } fails { StoreError } {
+    if req.guid.is_empty() || req.chat_id.is_empty() {
+        fail .InvalidInput { message: "message guid and chat_id are required" }
+    }
+
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+
+    // Layer 1: Message GUID deduplication.
+    let existing_guid = scalar_u64(
+        mut store.db,
+        "SELECT count(*) FROM messages WHERE guid = ?",
+        [bsqlite.OwnedVal.text(req.guid)],
+    )?
+    if existing_guid > 0 {
+        exec_sql(mut store.db, "COMMIT")?
+        committed = true
+        return .DuplicateGuid
+    }
+
+    // Layer 2: Transport / endpoint deduplication (e.g. `(device_id, apns_id)`).
+    if !req.endpoint_dedup_key.is_empty() {
+        let existing_ep = scalar_u64(
+            mut store.db,
+            "SELECT count(*) FROM dedup_endpoints WHERE endpoint_key = ?",
+            [bsqlite.OwnedVal.text(req.endpoint_dedup_key)],
+        )?
+        if existing_ep > 0 {
+            exec_sql(mut store.db, "COMMIT")?
+            committed = true
+            return .DuplicateEndpoint
+        }
+    }
+
+    let ts_i64 = checked_i64(req.ts_ns, "ts_ns")?
+    let audio_exp_i64 = checked_i64(req.audio_expire_ts_ns, "audio_expire_ts_ns")?
+    let replay_c_i64 = checked_i64(req.replay_counter, "replay_counter")?
+    let (deliv_tag, deliv_ts, deliv_sched) = delivery_to_fields(req.delivery)?
+    let eff_sched = if req.scheduled_send_unix_s > 0 { checked_i64(req.scheduled_send_unix_s, "scheduled_send_unix_s")? } else { deliv_sched }
+
+    // Layer 3: Monotonic replay counter window per normalized sender identity (fail-closed on counter == 0).
+    let norm_replay_key = normalize_replay_key(req.replay_sender_key)
+    if !norm_replay_key.is_empty() {
+        if req.replay_counter == 0 {
+            exec_sql(mut store.db, "COMMIT")?
+            committed = true
+            return .ReplayRejected
+        }
+        let rs = query_p(
+            mut store.db,
+            "SELECT max_counter FROM replay_windows WHERE sender_key = ?",
+            [bsqlite.OwnedVal.text(norm_replay_key)],
+        )?
+        if !rs.is_empty() {
+            let max_c = cell_u64(rs, 0, 0)
+            if req.replay_counter <= max_c {
+                exec_sql(mut store.db, "COMMIT")?
+                committed = true
+                return .ReplayRejected
+            }
+        }
+        let _ = exec_p(
+            mut store.db,
+            "INSERT INTO replay_windows (sender_key, max_counter) VALUES (?, ?) ON CONFLICT(sender_key) DO UPDATE SET max_counter = excluded.max_counter",
+            [bsqlite.OwnedVal.text(norm_replay_key), bsqlite.OwnedVal.Int(replay_c_i64)],
+        )?
+    }
+
+    let preview = if !req.text.is_empty() {
+        req.text
+    } else if !req.audio_transcript.is_empty() {
+        req.audio_transcript
+    } else if !req.attachments.is_empty() {
+        "[Attachment]"
+    } else {
+        ""
+    }
+    ensure_conversation_exists(mut store.db, req.chat_id, req.sender, req.is_from_me, req.service, req.ts_ns, preview)?
+
+    let _ = exec_p(
+        mut store.db,
+        "INSERT INTO messages (guid, chat_id, sender, is_from_me, service, ts_ns, text, subject, attributed_json, reply_to_guid, reply_to_part, effect_tag, audio_json, audio_transcript, audio_expire_ts_ns, audio_kept, link_preview_json, unsend_state, delivery_state, delivery_ts_ns, scheduled_send_unix_s, ck_change_tag) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(req.guid),
+            bsqlite.OwnedVal.text(req.chat_id),
+            bsqlite.OwnedVal.text(req.sender),
+            bsqlite.OwnedVal.bool(req.is_from_me),
+            bsqlite.OwnedVal.text(service_to_tag(req.service)),
+            bsqlite.OwnedVal.Int(ts_i64),
+            bsqlite.OwnedVal.text(req.text),
+            bsqlite.OwnedVal.text(req.subject),
+            bsqlite.OwnedVal.text(req.attributed_json),
+            bsqlite.OwnedVal.text(req.reply_to_guid),
+            bsqlite.OwnedVal.Int(checked_i64(req.reply_to_part.to_u64(), "reply_to_part")?),
+            bsqlite.OwnedVal.text(req.effect_tag),
+            bsqlite.OwnedVal.text(req.audio_json),
+            bsqlite.OwnedVal.text(req.audio_transcript),
+            bsqlite.OwnedVal.Int(audio_exp_i64),
+            bsqlite.OwnedVal.bool(req.audio_kept),
+            bsqlite.OwnedVal.text(req.link_preview_json),
+            bsqlite.OwnedVal.text(deliv_tag),
+            bsqlite.OwnedVal.Int(deliv_ts),
+            bsqlite.OwnedVal.Int(eff_sched),
+            bsqlite.OwnedVal.text(req.ck_change_tag),
+        ],
+    )?
+
+    if !req.endpoint_dedup_key.is_empty() {
+        let _ = exec_p(
+            mut store.db,
+            "INSERT OR IGNORE INTO dedup_endpoints (endpoint_key, msg_guid, seen_at_ns) VALUES (?, ?, ?)",
+            [bsqlite.OwnedVal.text(req.endpoint_dedup_key), bsqlite.OwnedVal.text(req.guid), bsqlite.OwnedVal.Int(ts_i64)],
+        )?
+    }
+
+    for att in req.attachments {
+        insert_attachment_in_tx(mut store.db, att)?
+    }
+
+    let unread_inc: i64 = if req.is_from_me { 0 } else { 1 }
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE conversations SET last_message_ns = CASE WHEN ? >= last_message_ns THEN ? ELSE last_message_ns END, last_preview = CASE WHEN ? >= last_message_ns THEN ? ELSE last_preview END, unread_count = unread_count + ? WHERE chat_id = ?",
+        [
+            bsqlite.OwnedVal.Int(ts_i64),
+            bsqlite.OwnedVal.Int(ts_i64),
+            bsqlite.OwnedVal.Int(ts_i64),
+            bsqlite.OwnedVal.text(preview),
+            bsqlite.OwnedVal.Int(unread_inc),
+            bsqlite.OwnedVal.text(req.chat_id),
+        ],
+    )?
+
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+    .Inserted
+}
+
+/// Record a message edit revision and update message text (triggers FTS5 re-index automatically).
+/// Rejects edits on already-unsent messages and refreshes `conversations.last_preview` if latest.
+pub fn MessageStore.record_edit(
+    mut store: MessageStore,
+    guid: str,
+    new_text: str,
+    edited_at_ns: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    if new_text.trim().is_empty() {
+        fail .InvalidInput { message: "edited message text must not be empty" }
+    }
+    let edited_i64 = checked_i64(edited_at_ns, "edited_at_ns")?
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let rs = query_p(
+        mut store.db,
+        "SELECT text, chat_id, unsend_state, ts_ns FROM messages WHERE guid = ?",
+        [bsqlite.OwnedVal.text(guid)],
+    )?
+    if rs.is_empty() { fail .NotFound }
+    let prev_text = cell_str(rs, 0, 0)
+    let chat_id = cell_str(rs, 0, 1)
+    let unsend_st = cell_str(rs, 0, 2)
+    let msg_ts_ns = cell_i64(rs, 0, 3)
+    if unsend_st != "active" {
+        fail .InvalidInput { message: "cannot edit unsent message" }
+    }
+    let next_seq = scalar_u64(
+        mut store.db,
+        "SELECT count(*) FROM message_edits WHERE msg_guid = ?",
+        [bsqlite.OwnedVal.text(guid)],
+    )? + 1
+    let _ = exec_p(
+        mut store.db,
+        "INSERT INTO message_edits (msg_guid, edit_seq, text, edited_at_ns) VALUES (?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(guid),
+            bsqlite.OwnedVal.Int(checked_i64(next_seq, "edit_seq")?),
+            bsqlite.OwnedVal.text(prev_text),
+            bsqlite.OwnedVal.Int(edited_i64),
+        ],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE messages SET text = ?, attributed_json = '', link_preview_json = '' WHERE guid = ?",
+        [bsqlite.OwnedVal.text(new_text), bsqlite.OwnedVal.text(guid)],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE conversations SET last_preview = ? WHERE chat_id = ? AND last_message_ns <= ?",
+        [
+            bsqlite.OwnedVal.text(new_text),
+            bsqlite.OwnedVal.text(chat_id),
+            bsqlite.OwnedVal.Int(msg_ts_ns),
+        ],
+    )?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+}
+
+/// Retract / unsend a message: clears text/subject/audio/transcript/links, scrubs edit history,
+/// attachments, tapbacks, and pending Send Later rows, removes terms from FTS5 via trigger,
+/// and updates `conversations.last_preview`.
+pub fn MessageStore.record_unsend(mut store: MessageStore, guid: str) needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let rs = query_p(
+        mut store.db,
+        "SELECT chat_id FROM messages WHERE guid = ?",
+        [bsqlite.OwnedVal.text(guid)],
+    )?
+    if rs.is_empty() { fail .NotFound }
+    let chat_id = cell_str(rs, 0, 0)
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE messages SET text = '', subject = '', attributed_json = '', audio_json = '', audio_transcript = '', audio_expire_ts_ns = 0, audio_kept = 0, link_preview_json = '', unsend_state = 'unsent' WHERE guid = ?",
+        [bsqlite.OwnedVal.text(guid)],
+    )?
+    let _ = exec_p(mut store.db, "DELETE FROM message_edits WHERE msg_guid = ?", [bsqlite.OwnedVal.text(guid)])?
+    let _ = exec_p(mut store.db, "DELETE FROM attachments WHERE msg_guid = ?", [bsqlite.OwnedVal.text(guid)])?
+    let _ = exec_p(mut store.db, "DELETE FROM tapbacks WHERE target_guid = ?", [bsqlite.OwnedVal.text(guid)])?
+    let _ = exec_p(mut store.db, "DELETE FROM send_later_queue WHERE guid = ?", [bsqlite.OwnedVal.text(guid)])?
+    let _ = exec_p(mut store.db, "DELETE FROM outbox_escrow WHERE msg_guid = ?", [bsqlite.OwnedVal.text(guid)])?
+    let _ = exec_p(mut store.db, "DELETE FROM poll_votes WHERE poll_id IN (SELECT poll_id FROM polls WHERE msg_guid = ?)", [bsqlite.OwnedVal.text(guid)])?
+    let _ = exec_p(mut store.db, "DELETE FROM polls WHERE msg_guid = ?", [bsqlite.OwnedVal.text(guid)])?
+    let _ = exec_p(mut store.db, "UPDATE cloud_remote_records SET payload_json = '' WHERE guid = ? OR record_name = ?", [bsqlite.OwnedVal.text(guid), bsqlite.OwnedVal.text(guid)])?
+    let prev_rs = query_p(
+        mut store.db,
+        "SELECT text FROM messages WHERE chat_id = ? AND unsend_state = 'active' ORDER BY ts_ns DESC, id DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(chat_id)],
+    )?
+    let new_preview = if !prev_rs.is_empty() { cell_str(prev_rs, 0, 0) } else { "" }
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE conversations SET last_preview = ? WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(new_preview), bsqlite.OwnedVal.text(chat_id)],
+    )?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+}
+
+/// Standalone Layer 3 monotonic replay-window guard for non-`.TextMessage` wire payloads
+/// (`.Tapback`, `.Edit`, `.Unsend`, `.SendLater`, `.Poll`, `.TranscriptBackground`, `.Receipt`, `.Sync`).
+/// Normalizes `sender_key` (trim + ASCII lowercase) and fails closed on empty key or `counter == 0`.
+pub fn MessageStore.check_and_advance_replay_window(
+    mut store: MessageStore,
+    sender_key: str,
+    counter: u64,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let norm_key = normalize_replay_key(sender_key)
+    if norm_key.is_empty() || counter == 0 {
+        return false
+    }
+    let counter_i64 = checked_i64(counter, "replay_counter")?
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let rs = query_p(
+        mut store.db,
+        "SELECT max_counter FROM replay_windows WHERE sender_key = ?",
+        [bsqlite.OwnedVal.text(norm_key)],
+    )?
+    if !rs.is_empty() {
+        let max_c = cell_u64(rs, 0, 0)
+        if counter <= max_c {
+            exec_sql(mut store.db, "COMMIT")?
+            committed = true
+            return false
+        }
+    }
+    let _ = exec_p(
+        mut store.db,
+        "INSERT INTO replay_windows (sender_key, max_counter) VALUES (?, ?) ON CONFLICT(sender_key) DO UPDATE SET max_counter = excluded.max_counter",
+        [bsqlite.OwnedVal.text(norm_key), bsqlite.OwnedVal.Int(counter_i64)],
+    )?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+    true
+}
+
+/// Look up `(chat_id, sender, is_from_me)` for `guid` to enforce sender/chat authorization.
+pub fn MessageStore.get_message_auth_info(
+    mut store: MessageStore,
+    guid: str,
+) -> Option<(str, str, bool)> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT chat_id, sender, is_from_me FROM messages WHERE guid = ?",
+        [bsqlite.OwnedVal.text(guid)],
+    )?
+    if rs.is_empty() { return .None }
+    .Some((cell_str(rs, 0, 0), cell_str(rs, 0, 1), cell_bool(rs, 0, 2)))
+}
+
+/// Return true if a message with `guid` already exists in `messages` or `send_later_queue`.
+pub fn MessageStore.has_message_guid(
+    mut store: MessageStore,
+    guid: str,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let m = scalar_u64(mut store.db, "SELECT count(*) FROM messages WHERE guid = ?", [bsqlite.OwnedVal.text(guid)])?
+    if m > 0 { return true }
+    let s = scalar_u64(mut store.db, "SELECT count(*) FROM send_later_queue WHERE guid = ?", [bsqlite.OwnedVal.text(guid)])?
+    s > 0
+}
+
+/// Update stored service on both `messages` and `outbox_escrow` (e.g. SMS fallback retry).
+pub fn MessageStore.update_message_service(
+    mut store: MessageStore,
+    guid: str,
+    service: enclave_blood.ServiceKind,
+) needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let stag = service_to_tag(service)
+    let n = exec_p(
+        mut store.db,
+        "UPDATE messages SET service = ? WHERE guid = ?",
+        [bsqlite.OwnedVal.text(stag), bsqlite.OwnedVal.text(guid)],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE outbox_escrow SET service = ? WHERE msg_guid = ?",
+        [bsqlite.OwnedVal.text(stag), bsqlite.OwnedVal.text(guid)],
+    )?
+    if n == 0 { fail .NotFound }
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+}
+
+/// Record a delivery, read, played, or audio-saved receipt (`c=101..=104`) and update message status.
+pub fn MessageStore.record_receipt(
+    mut store: MessageStore,
+    msg_guid: str,
+    recipient: str,
+    kind: enclave_wire.ReceiptKind,
+    ts_ns: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let ts_i64 = checked_i64(ts_ns, "receipt_ts_ns")?
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let mrs = query_p(
+        mut store.db,
+        "SELECT unsend_state, delivery_state, audio_json FROM messages WHERE guid = ?",
+        [bsqlite.OwnedVal.text(msg_guid)],
+    )?
+    if mrs.is_empty() { fail .NotFound }
+    let unsend_st = cell_str(mrs, 0, 0)
+    let cur_deliv = cell_str(mrs, 0, 1)
+    let audio_raw = cell_str(mrs, 0, 2)
+    if unsend_st != "active" {
+        fail .InvalidInput { message: "cannot record receipt for unsent message" }
+    }
+    if (kind is .Saved) && audio_raw.is_empty() {
+        fail .InvalidInput { message: "cannot record audio-saved receipt for non-audio message" }
+    }
+    if (kind is .Saved) && cur_deliv == "failed" {
+        fail .InvalidInput { message: "cannot save failed audio message" }
+    }
+    let kind_tag = receipt_to_tag(kind)
+    let _ = exec_p(
+        mut store.db,
+        "INSERT INTO message_receipts (msg_guid, recipient, kind, ts_ns) VALUES (?, ?, ?, ?) ON CONFLICT(msg_guid, recipient, kind) DO UPDATE SET ts_ns = CASE WHEN excluded.ts_ns >= message_receipts.ts_ns THEN excluded.ts_ns ELSE message_receipts.ts_ns END",
+        [
+            bsqlite.OwnedVal.text(msg_guid),
+            bsqlite.OwnedVal.text(recipient),
+            bsqlite.OwnedVal.text(kind_tag),
+            bsqlite.OwnedVal.Int(ts_i64),
+        ],
+    )?
+    match kind {
+        .Delivered => {
+            let _ = exec_p(
+                mut store.db,
+                "UPDATE messages SET delivery_state = 'delivered', delivery_ts_ns = ? WHERE guid = ? AND delivery_state IN ('scheduled', 'sending', 'sent')",
+                [bsqlite.OwnedVal.Int(ts_i64), bsqlite.OwnedVal.text(msg_guid)],
+            )?
+        }
+        .Read => {
+            let _ = exec_p(
+                mut store.db,
+                "UPDATE messages SET delivery_state = 'read', delivery_ts_ns = ? WHERE guid = ? AND delivery_state NOT IN ('failed', 'played', 'saved')",
+                [bsqlite.OwnedVal.Int(ts_i64), bsqlite.OwnedVal.text(msg_guid)],
+            )?
+        }
+        .Played => {
+            let _ = exec_p(
+                mut store.db,
+                "UPDATE messages SET delivery_state = 'played', delivery_ts_ns = ? WHERE guid = ? AND delivery_state NOT IN ('failed', 'saved')",
+                [bsqlite.OwnedVal.Int(ts_i64), bsqlite.OwnedVal.text(msg_guid)],
+            )?
+        }
+        .Saved => {
+            // Audio message "Keep" prevents expiration (`audio_kept = 1`, clear expire deadline)
+            // and marks the message delivery state as `'saved'`.
+            let _ = exec_p(
+                mut store.db,
+                "UPDATE messages SET audio_kept = 1, audio_expire_ts_ns = 0, delivery_state = 'saved', delivery_ts_ns = ? WHERE guid = ? AND delivery_state <> 'failed'",
+                [bsqlite.OwnedVal.Int(ts_i64), bsqlite.OwnedVal.text(msg_guid)],
+            )?
+        }
+    }
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+}
+
+/// Update message delivery state monotonically inside an immediate transaction
+/// (preventing late `'sent'` from regressing `'delivered'`/`'read'`/`'played'`/`'saved'`,
+/// and preventing `'failed'` from regressing to `'scheduled'`).
+pub fn MessageStore.update_delivery_status(
+    mut store: MessageStore,
+    guid: str,
+    status: enclave_blood.DeliveryStatus,
+    err_msg: Option<str>,
+) needs { std.sys.Fs } fails { StoreError } {
+    let (tag, ts_ns, sched_s) = delivery_to_fields(status)?
+    let err_str = err_msg ?? ""
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let rs = query_p(
+        mut store.db,
+        "SELECT delivery_state, unsend_state, audio_json FROM messages WHERE guid = ?",
+        [bsqlite.OwnedVal.text(guid)],
+    )?
+    if rs.is_empty() { fail .NotFound }
+    let cur_tag = cell_str(rs, 0, 0)
+    let unsend_st = cell_str(rs, 0, 1)
+    let audio_raw = cell_str(rs, 0, 2)
+    if unsend_st != "active" {
+        fail .InvalidInput { message: "cannot update delivery status of unsent message" }
+    }
+    if tag == "saved" && audio_raw.is_empty() {
+        fail .InvalidInput { message: "cannot mark non-audio message as saved" }
+    }
+    let allow = if tag == "failed" {
+        cur_tag != "delivered" && cur_tag != "read" && cur_tag != "played" && cur_tag != "saved"
+    } else if cur_tag == "failed" {
+        tag == "sending"
+    } else {
+        delivery_rank(tag) >= delivery_rank(cur_tag)
+    }
+    if !allow {
+        exec_sql(mut store.db, "COMMIT")?
+        committed = true
+        return
+    }
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE messages SET delivery_state = ?, delivery_ts_ns = ?, scheduled_send_unix_s = ?, delivery_error = ? WHERE guid = ?",
+        [
+            bsqlite.OwnedVal.text(tag),
+            bsqlite.OwnedVal.Int(ts_ns),
+            bsqlite.OwnedVal.Int(sched_s),
+            bsqlite.OwnedVal.text(err_str),
+            bsqlite.OwnedVal.text(guid),
+        ],
+    )?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+}
+
+/// Atomically rebind a client temporary message GUID to its confirmed wire GUID across all tables.
+pub fn MessageStore.rebind_message_guid(
+    mut store: MessageStore,
+    old_guid: str,
+    new_guid: str,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    if old_guid.is_empty() || new_guid.is_empty() || old_guid == new_guid {
+        return false
+    }
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let conflict = scalar_u64(
+        mut store.db,
+        "SELECT count(*) FROM messages WHERE guid = ?",
+        [bsqlite.OwnedVal.text(new_guid)],
+    )?
+    if conflict > 0 {
+        fail .InvalidInput { message: "wire guid already exists in messages table" }
+    }
+    let n_msg = exec_p(
+        mut store.db,
+        "UPDATE messages SET guid = ? WHERE guid = ?",
+        [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE messages SET reply_to_guid = ? WHERE reply_to_guid = ?",
+        [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE message_edits SET msg_guid = ? WHERE msg_guid = ?",
+        [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE message_receipts SET msg_guid = ? WHERE msg_guid = ?",
+        [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE attachments SET msg_guid = ? WHERE msg_guid = ?",
+        [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE tapbacks SET target_guid = ? WHERE target_guid = ?",
+        [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
+    )?
+    let n_sl = exec_p(
+        mut store.db,
+        "UPDATE send_later_queue SET guid = ? WHERE guid = ?",
+        [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE outbox_escrow SET msg_guid = ? WHERE msg_guid = ?",
+        [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE polls SET msg_guid = ? WHERE msg_guid = ?",
+        [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
+    )?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE dedup_endpoints SET msg_guid = ? WHERE msg_guid = ?",
+        [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
+    )?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+    n_msg > 0 || n_sl > 0
+}
+
+/// Replace the members of a conversation (everyone except this account).
+pub fn MessageStore.set_chat_participants(
+    mut store: MessageStore,
+    chat_id: str,
+    participants: [str],
+) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET participants_json = ? WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(encode_str_vec(participants)), bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Update stored Contact Key Verification state for a conversation.
+pub fn MessageStore.set_chat_key_verification(
+    mut store: MessageStore,
+    chat_id: str,
+    state: enclave_blood.KeyVerificationState,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE conversations SET key_verification = ? WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(kv_to_tag(state)), bsqlite.OwnedVal.text(chat_id)],
+    )?
+    n > 0
+}
+
+/// Full-text search via SQLite FTS5 (`bm25` ranked) across body, subject, sender, and audio transcripts.
+/// Excludes unsent messages, spam conversations, and soft-deleted conversations, and safely quotes
+/// FTS5 query tokens so raw operator syntax cannot cause injection or parse errors.
+pub fn MessageStore.search_messages(
+    mut store: MessageStore,
+    fts_query: str,
+    chat_id_filter: Option<str>,
+    limit: u64,
+) -> Vec<SearchHit> needs { std.sys.Fs } fails { StoreError } {
+    let q = sanitize_fts_query(fts_query.trim())
+    if q.is_empty() || limit == 0 {
+        return []
+    }
+    let eff_lim: u64 = if limit > 500 { 500 } else { limit }
+    let lim = checked_i64(eff_lim, "limit")?
+    let rs = match chat_id_filter {
+        .Some(cid) => query_p(
+            mut store.db,
+            "SELECT m.guid, m.chat_id, m.sender, m.text, m.subject, m.audio_transcript, m.ts_ns, bm25(messages_fts) FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid JOIN conversations c ON c.chat_id = m.chat_id WHERE messages_fts MATCH ? AND m.chat_id = ? AND m.unsend_state = 'active' AND c.is_spam = 0 AND c.deleted_at_unix_s IS NULL ORDER BY bm25(messages_fts), m.ts_ns DESC LIMIT ?",
+            [bsqlite.OwnedVal.text(q), bsqlite.OwnedVal.text(cid), bsqlite.OwnedVal.Int(lim)],
+        )?
+        .None => query_p(
+            mut store.db,
+            "SELECT m.guid, m.chat_id, m.sender, m.text, m.subject, m.audio_transcript, m.ts_ns, bm25(messages_fts) FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid JOIN conversations c ON c.chat_id = m.chat_id WHERE messages_fts MATCH ? AND m.unsend_state = 'active' AND c.is_spam = 0 AND c.deleted_at_unix_s IS NULL ORDER BY bm25(messages_fts), m.ts_ns DESC LIMIT ?",
+            [bsqlite.OwnedVal.text(q), bsqlite.OwnedVal.Int(lim)],
+        )?
+    }
+    let hits: Vec<SearchHit> = []
+    for i in 0..rs.len() {
+        hits.push(SearchHit {
+            guid: cell_str(rs, i, 0),
+            chat_id: cell_str(rs, i, 1),
+            sender: cell_str(rs, i, 2),
+            text: cell_str(rs, i, 3),
+            subject: cell_str(rs, i, 4),
+            audio_transcript: cell_str(rs, i, 5),
+            ts_ns: cell_u64(rs, i, 6),
+            rank_score: cell_f64(rs, i, 7),
+        })
+    }
+    hits
+}
+
+// ============================================================================
+// Attachments (MMCS Transfer State + Live Photo Pairing)
+// ============================================================================
+
+priv fn insert_attachment_in_tx(mut db: bsqlite.Database, att: StoredAttachment) needs { std.sys.Fs } fails { StoreError } {
+    // H-8: Refuse cross-message attachment GUID overwrite.
+    let existing = query_p(
+        mut db,
+        "SELECT msg_guid FROM attachments WHERE guid = ?",
+        [bsqlite.OwnedVal.text(att.guid)],
+    )?
+    if !existing.is_empty() && cell_str(existing, 0, 0) != att.msg_guid {
+        fail .Constraint { message: "attachment guid already belongs to another message" }
+    }
+    let _ = exec_p(
+        mut db,
+        "INSERT INTO attachments (guid, msg_guid, part_index, filename, mime_type, uti, kind, size_bytes, width_px, height_px, mmcs_url, mmcs_owner, mmcs_sig_hex, mmcs_state, live_photo_pair_guid, asset_identifier, auto_download_blocked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO UPDATE SET filename = excluded.filename, mime_type = excluded.mime_type, uti = excluded.uti, kind = excluded.kind, size_bytes = excluded.size_bytes, width_px = excluded.width_px, height_px = excluded.height_px, mmcs_url = excluded.mmcs_url, mmcs_owner = excluded.mmcs_owner, mmcs_sig_hex = excluded.mmcs_sig_hex, mmcs_state = excluded.mmcs_state, live_photo_pair_guid = excluded.live_photo_pair_guid, asset_identifier = excluded.asset_identifier, auto_download_blocked = excluded.auto_download_blocked",
+        [
+            bsqlite.OwnedVal.text(att.guid),
+            bsqlite.OwnedVal.text(att.msg_guid),
+            bsqlite.OwnedVal.Int(checked_i64(att.part_index.to_u64(), "part_index")?),
+            bsqlite.OwnedVal.text(att.filename),
+            bsqlite.OwnedVal.text(att.mime_type),
+            bsqlite.OwnedVal.text(att.uti),
+            bsqlite.OwnedVal.text(attachment_kind_to_tag(att.kind)),
+            bsqlite.OwnedVal.Int(checked_i64(att.size_bytes, "size_bytes")?),
+            bsqlite.OwnedVal.Int(checked_i64(att.width_px.to_u64(), "width_px")?),
+            bsqlite.OwnedVal.Int(checked_i64(att.height_px.to_u64(), "height_px")?),
+            bsqlite.OwnedVal.text(att.mmcs_url),
+            bsqlite.OwnedVal.text(att.mmcs_owner),
+            bsqlite.OwnedVal.text(att.mmcs_sig_hex),
+            bsqlite.OwnedVal.text(enclave_wire.mmcs_state_tag(att.mmcs_state)),
+            bsqlite.OwnedVal.text(att.live_photo_pair_guid),
+            bsqlite.OwnedVal.text(att.asset_identifier),
+            bsqlite.OwnedVal.bool(att.auto_download_blocked),
+        ],
+    )?
+}
+
+/// Insert or update an attachment record (verifying target message exists and filename is safe).
+pub fn MessageStore.upsert_attachment(
+    mut store: MessageStore,
+    att: StoredAttachment,
+) needs { std.sys.Fs } fails { StoreError } {
+    if att.guid.is_empty() || att.msg_guid.is_empty() {
+        fail .InvalidInput { message: "attachment guid and msg_guid are required" }
+    }
+    if !is_safe_attachment_filename(att.filename) {
+        fail .InvalidInput { message: "unsafe attachment filename rejected" }
+    }
+    let mrs = query_p(
+        mut store.db,
+        "SELECT 1 FROM messages WHERE guid = ?",
+        [bsqlite.OwnedVal.text(att.msg_guid)],
+    )?
+    if mrs.is_empty() {
+        fail .NotFound
+    }
+    insert_attachment_in_tx(mut store.db, att)?
+}
+
+/// Update the MMCS upload/download transfer state for an attachment.
+pub fn MessageStore.update_attachment_mmcs(
+    mut store: MessageStore,
+    guid: str,
+    mmcs_state: enclave_wire.MmcsState,
+) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE attachments SET mmcs_state = ? WHERE guid = ?",
+        [bsqlite.OwnedVal.text(enclave_wire.mmcs_state_tag(mmcs_state)), bsqlite.OwnedVal.text(guid)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Link an attachment to its downloaded file. `local_name` is a bare file name, never a path.
+pub fn MessageStore.set_attachment_local_name(
+    mut store: MessageStore,
+    guid: str,
+    msg_guid: str,
+    local_name: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    if !is_safe_attachment_filename(local_name) {
+        fail .InvalidInput { message: "unsafe attachment file name rejected" }
+    }
+    let n = exec_p(
+        mut store.db,
+        "UPDATE attachments SET local_name = ?, mmcs_state = 'available' WHERE guid = ? AND msg_guid = ?",
+        [bsqlite.OwnedVal.text(local_name), bsqlite.OwnedVal.text(guid), bsqlite.OwnedVal.text(msg_guid)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Symmetrically link a still HEIC/JPEG photo attachment with its companion Live Photo MOV video
+/// belonging to the same message (rejecting self-pairing and cross-message pairing).
+pub fn MessageStore.pair_live_photo(
+    mut store: MessageStore,
+    photo_guid: str,
+    video_guid: str,
+    asset_identifier: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    if photo_guid.is_empty() || video_guid.is_empty() || photo_guid == video_guid {
+        fail .InvalidInput { message: "live photo pairing requires two distinct attachment guids" }
+    }
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let prs = query_p(mut store.db, "SELECT msg_guid FROM attachments WHERE guid = ?", [bsqlite.OwnedVal.text(photo_guid)])?
+    let vrs = query_p(mut store.db, "SELECT msg_guid FROM attachments WHERE guid = ?", [bsqlite.OwnedVal.text(video_guid)])?
+    if prs.is_empty() || vrs.is_empty() { fail .NotFound }
+    if cell_str(prs, 0, 0) != cell_str(vrs, 0, 0) {
+        fail .Constraint { message: "live photo pair attachments must belong to the same message" }
+    }
+    let n1 = exec_p(
+        mut store.db,
+        "UPDATE attachments SET live_photo_pair_guid = ?, asset_identifier = ? WHERE guid = ?",
+        [bsqlite.OwnedVal.text(video_guid), bsqlite.OwnedVal.text(asset_identifier), bsqlite.OwnedVal.text(photo_guid)],
+    )?
+    let n2 = exec_p(
+        mut store.db,
+        "UPDATE attachments SET live_photo_pair_guid = ?, asset_identifier = ? WHERE guid = ?",
+        [bsqlite.OwnedVal.text(photo_guid), bsqlite.OwnedVal.text(asset_identifier), bsqlite.OwnedVal.text(video_guid)],
+    )?
+    if n1 == 0 || n2 == 0 { fail .NotFound }
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+}
+
+/// List all stored attachments associated with `msg_guid`, ordered by `part_index`.
+pub fn MessageStore.list_attachments_for_message(
+    mut store: MessageStore,
+    msg_guid: str,
+) -> Vec<StoredAttachment> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT guid, msg_guid, part_index, filename, mime_type, uti, kind, size_bytes, width_px, height_px, mmcs_url, mmcs_owner, mmcs_sig_hex, mmcs_state, live_photo_pair_guid, asset_identifier, auto_download_blocked FROM attachments WHERE msg_guid = ? ORDER BY part_index ASC, guid ASC",
+        [bsqlite.OwnedVal.text(msg_guid)],
+    )?
+    let out: Vec<StoredAttachment> = []
+    for i in 0..rs.len() {
+        let st_tag = cell_str(rs, i, 13)
+        let mmcs_state = match try enclave_wire.parse_mmcs_state(st_tag) {
+            .Ok(s) => s
+            .Err(_) => enclave_wire.MmcsState.Pending
+        }
+        out.push(StoredAttachment {
+            guid: cell_str(rs, i, 0),
+            msg_guid: cell_str(rs, i, 1),
+            part_index: cell_u64(rs, i, 2).to_u32(),
+            filename: cell_str(rs, i, 3),
+            mime_type: cell_str(rs, i, 4),
+            uti: cell_str(rs, i, 5),
+            kind: tag_to_attachment_kind(cell_str(rs, i, 6)),
+            size_bytes: cell_u64(rs, i, 7),
+            width_px: cell_u64(rs, i, 8).to_u32(),
+            height_px: cell_u64(rs, i, 9).to_u32(),
+            mmcs_url: cell_str(rs, i, 10),
+            mmcs_owner: cell_str(rs, i, 11),
+            mmcs_sig_hex: cell_str(rs, i, 12),
+            mmcs_state,
+            live_photo_pair_guid: cell_str(rs, i, 14),
+            asset_identifier: cell_str(rs, i, 15),
+            auto_download_blocked: cell_bool(rs, i, 16),
+        })
+    }
+    out
+}
+
+// ============================================================================
+// Tapbacks (Classic + Custom Emoji 2006/3006 + Sticker 2007/3007)
+// ============================================================================
+
+/// Persist an inbound or outbound Tapback envelope (out-of-order tolerant before target arrives).
+/// Matches `AppStore.set_tapback` semantics: adding a reaction deactivates any prior active reaction
+/// by the same sender on the same `(target_guid, part_index)` inside a transaction.
+pub fn MessageStore.apply_tapback(
+    mut store: MessageStore,
+    env: enclave_wire.TapbackEnvelope,
+    sender: str,
+    ts_ns: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    if env.target_guid.is_empty() || sender.is_empty() {
+        fail .InvalidInput { message: "tapback target_guid and sender are required" }
+    }
+    let part_i64 = checked_i64(env.part_index, "part_index")?
+    let ts_i64 = checked_i64(ts_ns, "tapback_ts_ns")?
+    let amt = enclave_wire.tapback_amt_code(env.kind, env.is_remove)
+    let amt_i64 = checked_i64(amt.to_u64(), "amt")?
+    let (rkey, emoji, sticker_guid) = tapback_reaction_key(env.kind)
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    if !env.is_remove {
+        let _ = exec_p(
+            mut store.db,
+            "UPDATE tapbacks SET removed = 1, ts_ns = ? WHERE target_guid = ? AND part_index = ? AND sender = ? AND reaction_key <> ? AND removed = 0 AND ts_ns <= ?",
+            [
+                bsqlite.OwnedVal.Int(ts_i64),
+                bsqlite.OwnedVal.text(env.target_guid),
+                bsqlite.OwnedVal.Int(part_i64),
+                bsqlite.OwnedVal.text(sender),
+                bsqlite.OwnedVal.text(rkey),
+                bsqlite.OwnedVal.Int(ts_i64),
+            ],
+        )?
+    }
+    let _ = exec_p(
+        mut store.db,
+        "INSERT INTO tapbacks (target_guid, part_index, sender, reaction_key, amt, emoji, sticker_guid, removed, ts_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(target_guid, part_index, sender, reaction_key) DO UPDATE SET amt = excluded.amt, emoji = excluded.emoji, sticker_guid = excluded.sticker_guid, removed = excluded.removed, ts_ns = excluded.ts_ns WHERE excluded.ts_ns >= tapbacks.ts_ns",
+        [
+            bsqlite.OwnedVal.text(env.target_guid),
+            bsqlite.OwnedVal.Int(part_i64),
+            bsqlite.OwnedVal.text(sender),
+            bsqlite.OwnedVal.text(rkey),
+            bsqlite.OwnedVal.Int(amt_i64),
+            bsqlite.OwnedVal.text(emoji),
+            bsqlite.OwnedVal.text(sticker_guid),
+            bsqlite.OwnedVal.bool(env.is_remove),
+            bsqlite.OwnedVal.Int(ts_i64),
+        ],
+    )?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+}
+
+/// List all active (non-removed) UI-representable Tapbacks on `target_guid`.
+pub fn MessageStore.list_active_tapbacks(
+    mut store: MessageStore,
+    target_guid: str,
+    my_uri: str,
+) -> Vec<enclave_blood.ActiveReaction> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT sender, amt, emoji, sticker_guid FROM tapbacks WHERE target_guid = ? AND removed = 0 ORDER BY ts_ns ASC, sender ASC",
+        [bsqlite.OwnedVal.text(target_guid)],
+    )?
+    let out: Vec<enclave_blood.ActiveReaction> = []
+    for i in 0..rs.len() {
+        let sender = cell_str(rs, i, 0)
+        let amt = cell_i64(rs, i, 1)
+        let emoji = cell_str(rs, i, 2)
+        let sticker_guid = cell_str(rs, i, 3)
+        if reaction_from_tapback_row(amt, emoji, sticker_guid) is .Some(reaction) {
+            out.push(enclave_blood.ActiveReaction {
+                is_from_me: !my_uri.is_empty() && sender == my_uri,
+                sender,
+                reaction,
+            })
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Send Later Schedule Queue
+// ============================================================================
+
+/// Enqueue or update a Send Later scheduled message record.
+pub fn MessageStore.enqueue_send_later(
+    mut store: MessageStore,
+    rec: SendLaterRecord,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    if rec.guid.is_empty() || rec.chat_id.is_empty() {
+        fail .InvalidInput { message: "send_later guid and chat_id are required" }
+    }
+    let send_at_i64 = checked_i64(rec.send_at_unix_s, "send_at_unix_s")?
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let _ = exec_p(
+        mut store.db,
+        "INSERT INTO send_later_queue (guid, chat_id, sender, service, text, send_at_unix_s, state, server_held, updated_at_unix_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO UPDATE SET text = excluded.text, send_at_unix_s = excluded.send_at_unix_s, state = excluded.state, server_held = excluded.server_held, updated_at_unix_s = excluded.updated_at_unix_s",
+        [
+            bsqlite.OwnedVal.text(rec.guid),
+            bsqlite.OwnedVal.text(rec.chat_id),
+            bsqlite.OwnedVal.text(rec.sender),
+            bsqlite.OwnedVal.text(service_to_tag(rec.service)),
+            bsqlite.OwnedVal.text(rec.text),
+            bsqlite.OwnedVal.Int(send_at_i64),
+            bsqlite.OwnedVal.text(rec.state),
+            bsqlite.OwnedVal.bool(rec.server_held),
+            bsqlite.OwnedVal.Int(now_i64),
+        ],
+    )?
+}
+
+/// Reschedule a queued Send Later message to `new_send_at_unix_s`.
+pub fn MessageStore.reschedule_send_later(
+    mut store: MessageStore,
+    guid: str,
+    new_send_at_unix_s: u64,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE send_later_queue SET send_at_unix_s = ?, updated_at_unix_s = ? WHERE guid = ? AND state = 'scheduled'",
+        [
+            bsqlite.OwnedVal.Int(checked_i64(new_send_at_unix_s, "new_send_at_unix_s")?),
+            bsqlite.OwnedVal.Int(checked_i64(now_unix_s, "now_unix_s")?),
+            bsqlite.OwnedVal.text(guid),
+        ],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Cancel a scheduled Send Later message before dispatch.
+pub fn MessageStore.cancel_send_later(
+    mut store: MessageStore,
+    guid: str,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE send_later_queue SET state = 'cancelled', updated_at_unix_s = ? WHERE guid = ? AND state = 'scheduled'",
+        [bsqlite.OwnedVal.Int(checked_i64(now_unix_s, "now_unix_s")?), bsqlite.OwnedVal.text(guid)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// List due locally-held Send Later messages (`server_held = 0`) without marking them
+/// `'dispatched'` prematurely (call `mark_send_later_dispatched` after bridge dispatch succeeds).
+pub fn MessageStore.list_due_local_send_later(
+    mut store: MessageStore,
+    now_unix_s: u64,
+) -> Vec<SendLaterRecord> needs { std.sys.Fs } fails { StoreError } {
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let rs = query_p(
+        mut store.db,
+        "SELECT guid, chat_id, sender, service, text, send_at_unix_s, server_held FROM send_later_queue WHERE state = 'scheduled' AND server_held = 0 AND send_at_unix_s <= ? ORDER BY send_at_unix_s ASC, guid ASC",
+        [bsqlite.OwnedVal.Int(now_i64)],
+    )?
+    let out: Vec<SendLaterRecord> = []
+    for i in 0..rs.len() {
+        out.push(SendLaterRecord {
+            guid: cell_str(rs, i, 0),
+            chat_id: cell_str(rs, i, 1),
+            sender: cell_str(rs, i, 2),
+            service: tag_to_service(cell_str(rs, i, 3)),
+            text: cell_str(rs, i, 4),
+            send_at_unix_s: cell_u64(rs, i, 5),
+            state: "scheduled",
+            server_held: cell_bool(rs, i, 6),
+        })
+    }
+    out
+}
+
+/// Mark a scheduled Send Later item `'dispatched'` after bridge acceptance.
+pub fn MessageStore.mark_send_later_dispatched(
+    mut store: MessageStore,
+    guid: str,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE send_later_queue SET state = 'dispatched', updated_at_unix_s = ? WHERE guid = ? AND state = 'scheduled'",
+        [bsqlite.OwnedVal.Int(checked_i64(now_unix_s, "now_unix_s")?), bsqlite.OwnedVal.text(guid)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+// ============================================================================
+// Two-Stage CloudKit RemoteRecord Staging (NEVER Advance Cursor on Decrypt/Import Pending!)
+// ============================================================================
+
+priv fn evaluate_and_update_zone_cursor(
+    mut db: bsqlite.Database,
+    zone_name: str,
+    proposed_token: str,
+    staged_count: u64,
+    now_ns: u64,
+) -> CloudKitStageResult needs { std.sys.Fs } fails { StoreError } {
+    let now_i64 = checked_i64(now_ns, "last_sync_ts_ns")?
+    let cur_rs = query_p(
+        mut db,
+        "SELECT change_token FROM cloud_zone_cursors WHERE zone_name = ?",
+        [bsqlite.OwnedVal.text(zone_name)],
+    )?
+    let prev_token = if !cur_rs.is_empty() { cell_str(cur_rs, 0, 0) } else { "" }
+
+    let failed_count = scalar_u64(
+        mut db,
+        "SELECT count(*) FROM cloud_remote_records WHERE zone_name = ? AND imported = 0 AND decrypt_ok = 0",
+        [bsqlite.OwnedVal.text(zone_name)],
+    )?
+    let unimported_count = scalar_u64(
+        mut db,
+        "SELECT count(*) FROM cloud_remote_records WHERE zone_name = ? AND imported = 0",
+        [bsqlite.OwnedVal.text(zone_name)],
+    )?
+
+    if failed_count > 0 || unimported_count > 0 {
+        // CRITICAL INVARIANT (CRIT-1 & H-1): Hold the previous zone change token whenever ANY
+        // staged record in this zone failed decryption OR has not yet been imported!
+        let held_on_fail = failed_count > 0
+        let _ = exec_p(
+            mut db,
+            "INSERT INTO cloud_zone_cursors (zone_name, change_token, held_on_decrypt_failure, pending_failed_count, last_sync_ts_ns) VALUES (?, ?, ?, ?, ?) ON CONFLICT(zone_name) DO UPDATE SET held_on_decrypt_failure = excluded.held_on_decrypt_failure, pending_failed_count = excluded.pending_failed_count, last_sync_ts_ns = excluded.last_sync_ts_ns",
+            [
+                bsqlite.OwnedVal.text(zone_name),
+                bsqlite.OwnedVal.text(prev_token),
+                bsqlite.OwnedVal.bool(held_on_fail),
+                bsqlite.OwnedVal.Int(checked_i64(failed_count, "pending_failed_count")?),
+                bsqlite.OwnedVal.Int(now_i64),
+            ],
+        )?
+        return CloudKitStageResult {
+            cursor_advanced: false,
+            active_token: prev_token,
+            staged_count,
+            failed_decrypt_count: failed_count,
+        }
+    }
+
+    let next_token = if !proposed_token.is_empty() { proposed_token.clone() } else { prev_token.clone() }
+    let advanced = !proposed_token.is_empty() && proposed_token != prev_token
+    let _ = exec_p(
+        mut db,
+        "INSERT INTO cloud_zone_cursors (zone_name, change_token, held_on_decrypt_failure, pending_failed_count, last_sync_ts_ns) VALUES (?, ?, 0, 0, ?) ON CONFLICT(zone_name) DO UPDATE SET change_token = excluded.change_token, held_on_decrypt_failure = 0, pending_failed_count = 0, last_sync_ts_ns = excluded.last_sync_ts_ns",
+        [
+            bsqlite.OwnedVal.text(zone_name),
+            bsqlite.OwnedVal.text(next_token),
+            bsqlite.OwnedVal.Int(now_i64),
+        ],
+    )?
+    CloudKitStageResult {
+        cursor_advanced: advanced,
+        active_token: next_token,
+        staged_count,
+        failed_decrypt_count: 0,
+    }
+}
+
+/// Stage a batch of CloudKit remote records transactionally.
+/// Strictly refuses cross-zone records and holds `cloud_zone_cursors.change_token`
+/// whenever ANY staged record in `zone_name` is unimported or failed decryption.
+pub fn MessageStore.stage_cloudkit_batch(
+    mut store: MessageStore,
+    zone_name: str,
+    proposed_token: str,
+    records: [CloudKitRemoteRecord],
+    now_ns: u64,
+) -> CloudKitStageResult needs { std.sys.Fs } fails { StoreError } {
+    if zone_name.is_empty() {
+        fail .InvalidInput { message: "cloudkit zone_name must not be empty" }
+    }
+    let now_i64 = checked_i64(now_ns, "staged_at_ns")?
+    for rec in records {
+        if !rec.zone_name.is_empty() && rec.zone_name != zone_name {
+            fail .InvalidInput { message: "cloudkit record zone_name '${rec.zone_name}' does not match batch zone '$zone_name'" }
+        }
+    }
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    for rec in records {
+        let _ = exec_p(
+            mut store.db,
+            "INSERT INTO cloud_remote_records (zone_name, record_name, guid, record_type, parent_id, change_tag, modified_by_device, decrypt_ok, payload_json, imported, staged_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(zone_name, record_name) DO UPDATE SET guid = excluded.guid, record_type = excluded.record_type, parent_id = excluded.parent_id, change_tag = excluded.change_tag, modified_by_device = excluded.modified_by_device, decrypt_ok = excluded.decrypt_ok, payload_json = excluded.payload_json, imported = CASE WHEN cloud_remote_records.change_tag <> excluded.change_tag OR cloud_remote_records.payload_json <> excluded.payload_json OR cloud_remote_records.decrypt_ok <> excluded.decrypt_ok THEN 0 ELSE cloud_remote_records.imported END, staged_at_ns = excluded.staged_at_ns",
+            [
+                bsqlite.OwnedVal.text(zone_name),
+                bsqlite.OwnedVal.text(rec.record_name),
+                bsqlite.OwnedVal.text(rec.guid),
+                bsqlite.OwnedVal.text(rec.record_type),
+                bsqlite.OwnedVal.text(rec.parent_id),
+                bsqlite.OwnedVal.text(rec.change_tag),
+                bsqlite.OwnedVal.text(rec.modified_by_device),
+                bsqlite.OwnedVal.bool(rec.decrypt_ok),
+                bsqlite.OwnedVal.text(rec.payload_json),
+                bsqlite.OwnedVal.Int(now_i64),
+            ],
+        )?
+    }
+    let result = evaluate_and_update_zone_cursor(mut store.db, zone_name, proposed_token, records.len, now_ns)?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+    result
+}
+
+/// Fetch a single staged CloudKit record by `(zone_name, record_name)`.
+pub fn MessageStore.get_cloudkit_record(
+    mut store: MessageStore,
+    zone_name: str,
+    record_name: str,
+) -> Option<CloudKitRemoteRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT zone_name, record_name, guid, record_type, parent_id, change_tag, modified_by_device, decrypt_ok, payload_json FROM cloud_remote_records WHERE zone_name = ? AND record_name = ?",
+        [bsqlite.OwnedVal.text(zone_name), bsqlite.OwnedVal.text(record_name)],
+    )?
+    if rs.is_empty() { return .None }
+    .Some(CloudKitRemoteRecord {
+        zone_name: cell_str(rs, 0, 0),
+        record_name: cell_str(rs, 0, 1),
+        guid: cell_str(rs, 0, 2),
+        record_type: cell_str(rs, 0, 3),
+        parent_id: cell_str(rs, 0, 4),
+        change_tag: cell_str(rs, 0, 5),
+        modified_by_device: cell_str(rs, 0, 6),
+        decrypt_ok: cell_bool(rs, 0, 7),
+        payload_json: cell_str(rs, 0, 8),
+    })
+}
+
+/// After PCS key recovery succeeds, update a previously failed CloudKit record (`decrypt_ok = 0`)
+/// with its decrypted payload and mark `imported = 0`. Holds the zone cursor until all records
+/// in the zone have been quarantined, ingested, and marked `imported = 1` (call
+/// `try_advance_cloudkit_cursor` after import).
+pub fn MessageStore.resolve_cloudkit_decrypt(
+    mut store: MessageStore,
+    res: CloudKitDecryptResolution,
+    now_ns: u64,
+) -> CloudKitStageResult needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let now_i64 = checked_i64(now_ns, "staged_at_ns")?
+    let n = exec_p(
+        mut store.db,
+        "UPDATE cloud_remote_records SET decrypt_ok = 1, payload_json = ?, imported = 0, staged_at_ns = ? WHERE zone_name = ? AND record_name = ? AND decrypt_ok = 0",
+        [
+            bsqlite.OwnedVal.text(res.decrypted_payload_json),
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.text(res.zone_name),
+            bsqlite.OwnedVal.text(res.record_name),
+        ],
+    )?
+    if n == 0 { fail .NotFound }
+    let result = evaluate_and_update_zone_cursor(mut store.db, res.zone_name, "", 1, now_ns)?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+    result
+}
+
+/// Demote a staged CloudKit record that permanently failed BlastDoor or authorization
+/// (`decrypt_ok = 0, imported = 0`) so it does not spin in the `decrypt_ok = 1` import loop
+/// while still holding `cloud_zone_cursors` fail-closed until explicitly resolved.
+pub fn MessageStore.mark_cloudkit_record_failed(
+    mut store: MessageStore,
+    zone_name: str,
+    record_name: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE cloud_remote_records SET decrypt_ok = 0, imported = 0 WHERE zone_name = ? AND record_name = ?",
+        [bsqlite.OwnedVal.text(zone_name), bsqlite.OwnedVal.text(record_name)],
+    )?
+}
+
+/// Advance `cloud_zone_cursors.change_token` to `proposed_token` ONLY if zero staged records
+/// in `zone_name` remain unimported or failed decryption.
+pub fn MessageStore.try_advance_cloudkit_cursor(
+    mut store: MessageStore,
+    zone_name: str,
+    proposed_token: str,
+    now_ns: u64,
+) -> CloudKitStageResult needs { std.sys.Fs } fails { StoreError } {
+    if zone_name.is_empty() {
+        fail .InvalidInput { message: "cloudkit zone_name must not be empty" }
+    }
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let result = evaluate_and_update_zone_cursor(mut store.db, zone_name, proposed_token, 0, now_ns)?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+    result
+}
+
+/// Mark a staged decrypted CloudKit record as imported into the normalized message tables.
+pub fn MessageStore.mark_cloudkit_imported(
+    mut store: MessageStore,
+    zone_name: str,
+    record_name: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let n = exec_p(
+        mut store.db,
+        "UPDATE cloud_remote_records SET imported = 1 WHERE zone_name = ? AND record_name = ? AND decrypt_ok = 1",
+        [bsqlite.OwnedVal.text(zone_name), bsqlite.OwnedVal.text(record_name)],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Read the current cursor state for a CloudKit sync zone.
+pub fn MessageStore.get_cloudkit_cursor(
+    mut store: MessageStore,
+    zone_name: str,
+) -> CloudKitCursor needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT change_token, held_on_decrypt_failure, pending_failed_count, last_sync_ts_ns FROM cloud_zone_cursors WHERE zone_name = ?",
+        [bsqlite.OwnedVal.text(zone_name)],
+    )?
+    if rs.is_empty() {
+        return CloudKitCursor {
+            zone_name: zone_name.clone(),
+            change_token: "",
+            held_on_decrypt_failure: false,
+            pending_failed_count: 0,
+            last_sync_ts_ns: 0,
+        }
+    }
+    CloudKitCursor {
+        zone_name: zone_name.clone(),
+        change_token: cell_str(rs, 0, 0),
+        held_on_decrypt_failure: cell_bool(rs, 0, 1),
+        pending_failed_count: cell_u64(rs, 0, 2),
+        last_sync_ts_ns: cell_u64(rs, 0, 3),
+    }
+}
+
+/// List all staged, unimported CloudKit records in `zone_name` that succeeded decryption.
+pub fn MessageStore.list_unimported_cloudkit_records(
+    mut store: MessageStore,
+    zone_name: str,
+) -> Vec<CloudKitRemoteRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT zone_name, record_name, guid, record_type, parent_id, change_tag, modified_by_device, decrypt_ok, payload_json FROM cloud_remote_records WHERE zone_name = ? AND imported = 0 AND decrypt_ok = 1 ORDER BY staged_at_ns ASC, record_name ASC",
+        [bsqlite.OwnedVal.text(zone_name)],
+    )?
+    let out: Vec<CloudKitRemoteRecord> = []
+    for i in 0..rs.len() {
+        out.push(CloudKitRemoteRecord {
+            zone_name: cell_str(rs, i, 0),
+            record_name: cell_str(rs, i, 1),
+            guid: cell_str(rs, i, 2),
+            record_type: cell_str(rs, i, 3),
+            parent_id: cell_str(rs, i, 4),
+            change_tag: cell_str(rs, i, 5),
+            modified_by_device: cell_str(rs, i, 6),
+            decrypt_ok: cell_bool(rs, i, 7),
+            payload_json: cell_str(rs, i, 8),
+        })
+    }
+    out
+}
+
+// ============================================================================
+// Outbox Escrow (Duplicate-Free Guaranteed Delivery & Retry)
+// ============================================================================
+
+/// Idempotently escrow an outgoing message by `msg_guid`.
+/// Returns `true` if newly escrowed, `false` if already present (prevents duplicate sends!).
+pub fn MessageStore.enqueue_outbox(
+    mut store: MessageStore,
+    msg_guid: str,
+    chat_id: str,
+    service: enclave_blood.ServiceKind,
+    payload_json: str,
+    now_unix_s: u64,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    if msg_guid.is_empty() || chat_id.is_empty() {
+        fail .InvalidInput { message: "outbox msg_guid and chat_id are required" }
+    }
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let inserted = exec_p(
+        mut store.db,
+        "INSERT OR IGNORE INTO outbox_escrow (msg_guid, chat_id, service, payload_json, attempt_count, next_retry_unix_s, state, last_error, created_at_unix_s, updated_at_unix_s) VALUES (?, ?, ?, ?, 0, ?, 'queued', '', ?, ?)",
+        [
+            bsqlite.OwnedVal.text(msg_guid),
+            bsqlite.OwnedVal.text(chat_id),
+            bsqlite.OwnedVal.text(service_to_tag(service)),
+            bsqlite.OwnedVal.text(payload_json),
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.Int(now_i64),
+        ],
+    )?
+    inserted > 0
+}
+
+/// Mark an escrowed outbox item as `'in_flight'` with an active lease right after its initial
+/// transmission so same-tick sweeps do not double-send while lease expiry still recovers drops.
+pub fn MessageStore.mark_outbox_in_flight(
+    mut store: MessageStore,
+    msg_guid: str,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let lease_u64 = checked_add_u64(now_unix_s, OUTBOX_LEASE_SECS, "next_retry_unix_s")?
+    let lease_i64 = checked_i64(lease_u64, "next_retry_unix_s")?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE outbox_escrow SET state = 'in_flight', attempt_count = CASE WHEN attempt_count = 0 THEN 1 ELSE attempt_count END, next_retry_unix_s = ?, updated_at_unix_s = ? WHERE msg_guid = ? AND state = 'queued'",
+        [bsqlite.OwnedVal.Int(lease_i64), bsqlite.OwnedVal.Int(now_i64), bsqlite.OwnedVal.text(msg_guid)],
+    )?
+}
+
+/// Transition an escrowed outbox item from `'queued'`, `'partial_failure'`, or `'failed_permanent'`
+/// back into `'in_flight'` with a fresh lease on explicit user `retry_message` (never touching `'sent'`).
+pub fn MessageStore.requeue_outbox_in_flight(
+    mut store: MessageStore,
+    msg_guid: str,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let lease_u64 = checked_add_u64(now_unix_s, OUTBOX_LEASE_SECS, "next_retry_unix_s")?
+    let lease_i64 = checked_i64(lease_u64, "next_retry_unix_s")?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE outbox_escrow SET state = 'in_flight', attempt_count = attempt_count + 1, next_retry_unix_s = ?, updated_at_unix_s = ?, created_at_unix_s = ? WHERE msg_guid = ? AND state IN ('queued', 'partial_failure', 'failed_permanent')",
+        [
+            bsqlite.OwnedVal.Int(lease_i64),
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.text(msg_guid),
+        ],
+    )?
+}
+
+/// Claim all due escrowed outbox entries (`queued`, `partial_failure`, or lease-expired
+/// `in_flight` older than `OUTBOX_LEASE_SECS`) up to `max_attempts`, transitioning exhausted
+/// rows to `'failed_permanent'` and claimable rows atomically to `'in_flight'` with a fresh lease.
+pub fn MessageStore.claim_due_outbox(
+    mut store: MessageStore,
+    now_unix_s: u64,
+    max_attempts: u64,
+) -> Vec<OutboxEntry> needs { std.sys.Fs } fails { StoreError } {
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let max_att_i64 = checked_i64(max_attempts, "max_attempts")?
+    let lease_cutoff_i64 = checked_i64(if now_unix_s >= OUTBOX_LEASE_SECS { now_unix_s - OUTBOX_LEASE_SECS } else { 0 }, "lease_cutoff")?
+    let next_lease_u64 = checked_add_u64(now_unix_s, OUTBOX_LEASE_SECS, "next_retry_unix_s")?
+    let next_lease_i64 = checked_i64(next_lease_u64, "next_retry_unix_s")?
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    // H-7: Transition exhausted due/lease-expired rows to `failed_permanent` so they never wedge `in_flight`.
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE outbox_escrow SET state = 'failed_permanent', last_error = CASE WHEN last_error = '' THEN 'retry_exhausted' ELSE last_error END, updated_at_unix_s = ? WHERE ((state IN ('queued', 'partial_failure') AND next_retry_unix_s <= ?) OR (state = 'in_flight' AND updated_at_unix_s <= ?)) AND attempt_count >= ?",
+        [
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.Int(lease_cutoff_i64),
+            bsqlite.OwnedVal.Int(max_att_i64),
+        ],
+    )?
+    let rs = query_p(
+        mut store.db,
+        "SELECT msg_guid, chat_id, service, payload_json, attempt_count, next_retry_unix_s, last_error FROM outbox_escrow WHERE ((state IN ('queued', 'partial_failure') AND next_retry_unix_s <= ?) OR (state = 'in_flight' AND updated_at_unix_s <= ?)) AND attempt_count < ? ORDER BY next_retry_unix_s ASC, created_at_unix_s ASC",
+        [bsqlite.OwnedVal.Int(now_i64), bsqlite.OwnedVal.Int(lease_cutoff_i64), bsqlite.OwnedVal.Int(max_att_i64)],
+    )?
+    let out: Vec<OutboxEntry> = []
+    for i in 0..rs.len() {
+        let msg_guid = cell_str(rs, i, 0)
+        let next_attempt = cell_u64(rs, i, 4) + 1
+        let _ = exec_p(
+            mut store.db,
+            "UPDATE outbox_escrow SET state = 'in_flight', attempt_count = ?, next_retry_unix_s = ?, updated_at_unix_s = ? WHERE msg_guid = ?",
+            [
+                bsqlite.OwnedVal.Int(checked_i64(next_attempt, "attempt_count")?),
+                bsqlite.OwnedVal.Int(next_lease_i64),
+                bsqlite.OwnedVal.Int(now_i64),
+                bsqlite.OwnedVal.text(msg_guid),
+            ],
+        )?
+        out.push(OutboxEntry {
+            msg_guid,
+            chat_id: cell_str(rs, i, 1),
+            service: tag_to_service(cell_str(rs, i, 2)),
+            payload_json: cell_str(rs, i, 3),
+            attempt_count: next_attempt,
+            next_retry_unix_s: next_lease_u64,
+            state: "in_flight",
+            last_error: cell_str(rs, i, 6),
+        })
+    }
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+    out
+}
+
+/// Put a failed message back into the queue, due immediately, with a fresh time limit.
+pub fn MessageStore.requeue_outbox(
+    mut store: MessageStore,
+    msg_guid: str,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let n = exec_p(
+        mut store.db,
+        "UPDATE outbox_escrow SET state = 'queued', attempt_count = 0, next_retry_unix_s = ?, updated_at_unix_s = ?, created_at_unix_s = ? WHERE msg_guid = ? AND state <> 'sent'",
+        [
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.text(msg_guid),
+        ],
+    )?
+    if n == 0 { fail .NotFound }
+}
+
+/// Give up on unsent items first queued at or before `cutoff_unix_s` and return their message GUIDs.
+pub fn MessageStore.expire_outbox(
+    mut store: MessageStore,
+    cutoff_unix_s: u64,
+    now_unix_s: u64,
+) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let cutoff = checked_i64(cutoff_unix_s, "cutoff_unix_s")?
+    let rs = query_p(
+        mut store.db,
+        "SELECT msg_guid FROM outbox_escrow WHERE state IN ('queued', 'partial_failure', 'in_flight') AND created_at_unix_s <= ?",
+        [bsqlite.OwnedVal.Int(cutoff)],
+    )?
+    let out: Vec<str> = []
+    for i in 0..rs.len() {
+        let guid = cell_str(rs, i, 0)
+        store.mark_outbox_failed(guid, "expired", now_unix_s)?
+        out.push(guid)
+    }
+    out
+}
+
+/// Mark an escrowed outbox item as durably sent (fenced against regressing finalized states).
+pub fn MessageStore.mark_outbox_sent(
+    mut store: MessageStore,
+    msg_guid: str,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let n = exec_p(
+        mut store.db,
+        "UPDATE outbox_escrow SET state = 'sent', last_error = '', updated_at_unix_s = ? WHERE msg_guid = ? AND state IN ('queued', 'in_flight', 'partial_failure')",
+        [bsqlite.OwnedVal.Int(now_i64), bsqlite.OwnedVal.text(msg_guid)],
+    )?
+    if n == 0 {
+        let rs = query_p(mut store.db, "SELECT state FROM outbox_escrow WHERE msg_guid = ?", [bsqlite.OwnedVal.text(msg_guid)])?
+        if rs.is_empty() { fail .NotFound }
+        if cell_str(rs, 0, 0) == "sent" { return }
+        fail .Constraint { message: "cannot mark finalized outbox entry as sent" }
+    }
+}
+
+/// Schedule a retry on an escrowed outbox item after a transient or partial delivery failure
+/// (strictly fenced: refuses to regress already-`'sent'` or `'failed_permanent'` entries!).
+pub fn MessageStore.mark_outbox_retry(
+    mut store: MessageStore,
+    msg_guid: str,
+    next_retry_unix_s: u64,
+    err_msg: str,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let next_i64 = checked_i64(next_retry_unix_s, "next_retry_unix_s")?
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let n = exec_p(
+        mut store.db,
+        "UPDATE outbox_escrow SET state = 'partial_failure', next_retry_unix_s = ?, last_error = ?, updated_at_unix_s = ? WHERE msg_guid = ? AND state IN ('queued', 'in_flight')",
+        [
+            bsqlite.OwnedVal.Int(next_i64),
+            bsqlite.OwnedVal.text(err_msg),
+            bsqlite.OwnedVal.Int(now_i64),
+            bsqlite.OwnedVal.text(msg_guid),
+        ],
+    )?
+    if n == 0 {
+        let rs = query_p(mut store.db, "SELECT state FROM outbox_escrow WHERE msg_guid = ?", [bsqlite.OwnedVal.text(msg_guid)])?
+        if rs.is_empty() { fail .NotFound }
+        fail .Constraint { message: "outbox entry is not in retryable state (${cell_str(rs, 0, 0)})" }
+    }
+}
+
+/// Mark an escrowed outbox item as permanently failed after retry exhaustion
+/// (strictly fenced: refuses to overwrite `'sent'`!).
+pub fn MessageStore.mark_outbox_failed(
+    mut store: MessageStore,
+    msg_guid: str,
+    err_msg: str,
+    now_unix_s: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let now_i64 = checked_i64(now_unix_s, "now_unix_s")?
+    let n = exec_p(
+        mut store.db,
+        "UPDATE outbox_escrow SET state = 'failed_permanent', last_error = ?, updated_at_unix_s = ? WHERE msg_guid = ? AND state IN ('queued', 'in_flight', 'partial_failure')",
+        [bsqlite.OwnedVal.text(err_msg), bsqlite.OwnedVal.Int(now_i64), bsqlite.OwnedVal.text(msg_guid)],
+    )?
+    if n == 0 {
+        let rs = query_p(mut store.db, "SELECT state FROM outbox_escrow WHERE msg_guid = ?", [bsqlite.OwnedVal.text(msg_guid)])?
+        if rs.is_empty() { fail .NotFound }
+        if cell_str(rs, 0, 0) == "failed_permanent" { return }
+        fail .Constraint { message: "cannot mark already-sent outbox entry as failed" }
+    }
+}
+
+// ============================================================================
+// Polls & Deterministic Vote Aggregation
+// ============================================================================
+
+/// Apply a Poll Create, AddChoice, or Vote wire event to the relational poll tables
+/// enforcing chat scoping, creator ownership on create, option bounds, and authenticated voter URI.
+pub fn MessageStore.apply_poll_payload(
+    mut store: MessageStore,
+    msg_guid: str,
+    chat_id: str,
+    voter_uri: str,
+    poll: enclave_wire.PollWirePayload,
+    ts_ns: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    match poll {
+        .Create { poll_id, question, options, allow_multiple, allow_add_choice } => {
+            let existing = query_p(
+                mut store.db,
+                "SELECT chat_id, creator_uri FROM polls WHERE poll_id = ?",
+                [bsqlite.OwnedVal.text(poll_id)],
+            )?
+            if !existing.is_empty() {
+                if cell_str(existing, 0, 0) != chat_id || cell_str(existing, 0, 1) != voter_uri {
+                    fail .Constraint { message: "poll_id already belongs to another chat or creator" }
+                }
+            }
+            let _ = exec_p(
+                mut store.db,
+                "INSERT INTO polls (poll_id, msg_guid, chat_id, question, options_json, allow_multiple, allow_add_choice, creator_uri) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(poll_id) DO UPDATE SET question = excluded.question, options_json = excluded.options_json, allow_multiple = excluded.allow_multiple, allow_add_choice = excluded.allow_add_choice",
+                [
+                    bsqlite.OwnedVal.text(poll_id),
+                    bsqlite.OwnedVal.text(msg_guid),
+                    bsqlite.OwnedVal.text(chat_id),
+                    bsqlite.OwnedVal.text(question),
+                    bsqlite.OwnedVal.text(encode_poll_options(options.view_of())),
+                    bsqlite.OwnedVal.bool(allow_multiple),
+                    bsqlite.OwnedVal.bool(allow_add_choice),
+                    bsqlite.OwnedVal.text(voter_uri),
+                ],
+            )?
+        }
+        .AddChoice { poll_id, option } => {
+            let rs = query_p(
+                mut store.db,
+                "SELECT chat_id, options_json, allow_add_choice FROM polls WHERE poll_id = ?",
+                [bsqlite.OwnedVal.text(poll_id)],
+            )?
+            if rs.is_empty() { fail .NotFound }
+            if cell_str(rs, 0, 0) != chat_id {
+                fail .Constraint { message: "poll add_choice chat_id mismatch" }
+            }
+            if !cell_bool(rs, 0, 2) {
+                fail .Constraint { message: "poll does not allow adding choices" }
+            }
+            let opts = decode_poll_options(cell_str(rs, 0, 1))
+            let exists = for o in opts {
+                if o.id == option.id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists {
+                if opts.len() >= 32 {
+                    fail .InvalidInput { message: "poll option limit reached" }
+                }
+                opts.push(option.clone())
+                let _ = exec_p(
+                    mut store.db,
+                    "UPDATE polls SET options_json = ? WHERE poll_id = ?",
+                    [bsqlite.OwnedVal.text(encode_poll_options(opts.view_of())), bsqlite.OwnedVal.text(poll_id)],
+                )?
+            }
+        }
+        .Vote(vote) => {
+            if voter_uri.trim().is_empty() {
+                fail .InvalidInput { message: "poll vote requires authenticated outer voter_uri" }
+            }
+            let prs = query_p(
+                mut store.db,
+                "SELECT chat_id, options_json FROM polls WHERE poll_id = ?",
+                [bsqlite.OwnedVal.text(vote.poll_id)],
+            )?
+            if prs.is_empty() { fail .NotFound }
+            if cell_str(prs, 0, 0) != chat_id {
+                fail .Constraint { message: "poll vote chat_id mismatch" }
+            }
+            let valid_opts = decode_poll_options(cell_str(prs, 0, 1))
+            let opt_valid = for o in valid_opts {
+                if o.id == vote.option_id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !opt_valid {
+                fail .InvalidInput { message: "poll vote targets unknown option_id" }
+            }
+            let eff_ts = if vote.timestamp_ns > 0 { vote.timestamp_ns } else { ts_ns }
+            let eff_ts_i64 = checked_i64(eff_ts, "vote_ts_ns")?
+            let _ = exec_p(
+                mut store.db,
+                "INSERT INTO poll_votes (poll_id, option_id, voter_uri, active, ts_ns) VALUES (?, ?, ?, ?, ?) ON CONFLICT(poll_id, option_id, voter_uri) DO UPDATE SET active = excluded.active, ts_ns = excluded.ts_ns WHERE excluded.ts_ns >= poll_votes.ts_ns",
+                [
+                    bsqlite.OwnedVal.text(vote.poll_id),
+                    bsqlite.OwnedVal.text(vote.option_id),
+                    bsqlite.OwnedVal.text(voter_uri),
+                    bsqlite.OwnedVal.bool(vote.add),
+                    bsqlite.OwnedVal.Int(eff_ts_i64),
+                ],
+            )?
+        }
+    }
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+}
+
+/// Compute a deterministic poll tally using `enclave_wire.aggregate_poll_votes`.
+pub fn MessageStore.tally_poll(
+    mut store: MessageStore,
+    poll_id: str,
+    my_uri: str,
+) -> enclave_blood.PollCard needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT question, options_json, allow_multiple FROM polls WHERE poll_id = ?",
+        [bsqlite.OwnedVal.text(poll_id)],
+    )?
+    if rs.is_empty() { fail .NotFound }
+    let question = cell_str(rs, 0, 0)
+    let options = decode_poll_options(cell_str(rs, 0, 1))
+    let allow_multiple = cell_bool(rs, 0, 2)
+
+    let vrs = query_p(
+        mut store.db,
+        "SELECT voter_uri, option_id, active, ts_ns FROM poll_votes WHERE poll_id = ? ORDER BY ts_ns ASC, voter_uri ASC, option_id ASC",
+        [bsqlite.OwnedVal.text(poll_id)],
+    )?
+    let events: Vec<enclave_wire.PollVoteRecord> = []
+    for i in 0..vrs.len() {
+        events.push(enclave_wire.PollVoteRecord {
+            poll_id: poll_id.clone(),
+            voter_uri: cell_str(vrs, i, 0),
+            option_id: cell_str(vrs, i, 1),
+            add: cell_bool(vrs, i, 2),
+            timestamp_ns: cell_u64(vrs, i, 3),
+        })
+    }
+    enclave_wire.aggregate_poll_votes(poll_id, question, options.view_of(), allow_multiple, events.view_of(), my_uri)
+}
+
+// ============================================================================
+// AppStore Hydration (Relational DB -> Deterministic UI State)
+// ============================================================================
+
+/// Hydrate a full `enclave_blood.AppStore` snapshot from durable SQLite state.
+pub fn MessageStore.load_app_store(
+    mut store: MessageStore,
+    my_uri: str,
+    now_unix_s: u64,
+) -> enclave_blood.AppStore needs { std.sys.Fs } fails { StoreError } {
+    let app = enclave_blood.AppStore.new()
+
+    // 1. Conversations + pins + drafts.
+    let crs = query_p(
+        mut store.db,
+        "SELECT chat_id, display_title, service, encryption, key_verification, is_group, participants_json, is_known_sender, is_spam, is_muted, read_receipts_override, background_preset, unread_count, last_message_ns, last_preview, deleted_at_unix_s, auto_translate, is_pinned, pin_order, draft_text, draft_subject FROM conversations ORDER BY last_message_ns DESC, chat_id ASC",
+        [],
+    )?
+    let pin_pairs: Vec<(i64, str)> = []
+    for i in 0..crs.len() {
+        let chat = row_to_chat_summary(crs, i)
+        let cid = chat.id.clone()
+        let is_pinned = cell_bool(crs, i, 17)
+        let pin_order = cell_i64(crs, i, 18)
+        let draft_text = cell_str(crs, i, 19)
+        let draft_subject = cell_str(crs, i, 20)
+        if is_pinned && !chat.is_spam && chat.deleted_at_unix_s is .None {
+            pin_pairs.push((pin_order, cid.clone()))
+        }
+        if !draft_text.trim().is_empty() || !draft_subject.trim().is_empty() {
+            let has_subj = !draft_subject.trim().is_empty()
+            let subj: Option<str> = if has_subj { .Some(draft_subject) } else { .None }
+            app.drafts.insert(cid, enclave_blood.DraftState {
+                text: draft_text,
+                subject: subj,
+                show_subject: has_subj,
+            })
+        }
+        app.chats.push(chat)
+    }
+
+    // Sort pins deterministically by `pin_order` ascending.
+    pin_pairs.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less }
+        else if a.0 > b.0 { Ordering.Greater }
+        else if a.1 < b.1 { Ordering.Less }
+        else if a.1 > b.1 { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    for p in pin_pairs {
+        if app.pinned_chat_ids.len() < enclave_blood.MAX_PINNED_CONVERSATIONS {
+            app.pinned_chat_ids.push(p.1.clone())
+        }
+    }
+
+    // 2. Batch-load attachments, edits, active tapbacks, and poll ids (eliminating N+1 queries).
+    let atts_by_msg: Map<str, Vec<enclave_blood.AttachmentSummary>> = Map.new()
+    let all_atts = query_p(
+        mut store.db,
+        "SELECT guid, msg_guid, filename, kind, size_bytes, width_px, height_px, local_name FROM attachments ORDER BY msg_guid ASC, part_index ASC, guid ASC",
+        [],
+    )?
+    for i in 0..all_atts.len() {
+        let mg = cell_str(all_atts, i, 1)
+        let summary = enclave_blood.AttachmentSummary {
+            guid: cell_str(all_atts, i, 0),
+            filename: cell_str(all_atts, i, 2),
+            kind: tag_to_attachment_kind(cell_str(all_atts, i, 3)),
+            size_bytes: cell_u64(all_atts, i, 4),
+            width_px: cell_u64(all_atts, i, 5).to_u32(),
+            height_px: cell_u64(all_atts, i, 6).to_u32(),
+            local_name: cell_str(all_atts, i, 7),
+        }
+        let cur = atts_by_msg.remove(mg) ?? []
+        cur.push(summary)
+        atts_by_msg.insert(mg, cur)
+    }
+
+    let edits_by_msg: Map<str, Vec<enclave_blood.EditRevision>> = Map.new()
+    let all_edits = query_p(
+        mut store.db,
+        "SELECT msg_guid, text, edited_at_ns FROM message_edits ORDER BY msg_guid ASC, edit_seq ASC",
+        [],
+    )?
+    for i in 0..all_edits.len() {
+        let mg = cell_str(all_edits, i, 0)
+        let rev = enclave_blood.EditRevision {
+            text: cell_str(all_edits, i, 1),
+            edited_at_ns: cell_u64(all_edits, i, 2),
+        }
+        let cur = edits_by_msg.remove(mg) ?? []
+        cur.push(rev)
+        edits_by_msg.insert(mg, cur)
+    }
+
+    let reacts_by_msg: Map<str, Vec<enclave_blood.ActiveReaction>> = Map.new()
+    let all_tbs = query_p(
+        mut store.db,
+        "SELECT target_guid, sender, amt, emoji, sticker_guid FROM tapbacks WHERE removed = 0 ORDER BY target_guid ASC, ts_ns ASC, sender ASC",
+        [],
+    )?
+    for i in 0..all_tbs.len() {
+        let tg = cell_str(all_tbs, i, 0)
+        let tb_sender = cell_str(all_tbs, i, 1)
+        let amt = cell_i64(all_tbs, i, 2)
+        let emoji = cell_str(all_tbs, i, 3)
+        let sguid = cell_str(all_tbs, i, 4)
+        if reaction_from_tapback_row(amt, emoji, sguid) is .Some(reaction) {
+            let cur = reacts_by_msg.remove(tg) ?? []
+            cur.push(enclave_blood.ActiveReaction {
+                is_from_me: !my_uri.is_empty() && tb_sender == my_uri,
+                sender: tb_sender,
+                reaction,
+            })
+            reacts_by_msg.insert(tg, cur)
+        }
+    }
+
+    let poll_id_by_msg: Map<str, str> = Map.new()
+    let all_polls = query_p(mut store.db, "SELECT msg_guid, poll_id FROM polls", [])?
+    for i in 0..all_polls.len() {
+        let mg = cell_str(all_polls, i, 0)
+        if !poll_id_by_msg.contains(mg) {
+            poll_id_by_msg.insert(mg, cell_str(all_polls, i, 1))
+        }
+    }
+
+    // 3. Hydrate messages (scrubbing all content fields for `.Unsent` rows).
+    let mrs = query_p(
+        mut store.db,
+        "SELECT guid, chat_id, sender, is_from_me, service, ts_ns, text, subject, reply_to_guid, audio_json, audio_kept, link_preview_json, unsend_state, delivery_state, delivery_ts_ns, delivery_error, scheduled_send_unix_s FROM messages ORDER BY ts_ns ASC, id ASC",
+        [],
+    )?
+    let _ = now_unix_s
+    for i in 0..mrs.len() {
+        let guid = cell_str(mrs, i, 0)
+        let chat_id = cell_str(mrs, i, 1)
+        let sender = cell_str(mrs, i, 2)
+        let is_from_me = cell_bool(mrs, i, 3)
+        let service = tag_to_service(cell_str(mrs, i, 4))
+        let ts_ns = cell_u64(mrs, i, 5)
+        let text_raw = cell_str(mrs, i, 6)
+        let subj_raw = cell_str(mrs, i, 7)
+        let reply_raw = cell_str(mrs, i, 8)
+        let audio_raw = cell_str(mrs, i, 9)
+        let audio_kept = cell_bool(mrs, i, 10)
+        let link_raw = cell_str(mrs, i, 11)
+        let unsend_tag = cell_str(mrs, i, 12)
+        let deliv_tag = cell_str(mrs, i, 13)
+        let deliv_ts = cell_u64(mrs, i, 14)
+        let deliv_err = cell_str(mrs, i, 15)
+        let sched_s = cell_u64(mrs, i, 16)
+
+        let unsend_state = match unsend_tag {
+            "unsent" => enclave_blood.UnsendState.Unsent
+            "dissolving" => enclave_blood.UnsendState.Dissolving { progress_pct: 50 }
+            _ => enclave_blood.UnsendState.Active
+        }
+        let delivery = fields_to_delivery(deliv_tag, deliv_ts, sched_s)
+        if unsend_state is .Unsent {
+            app.messages.push(enclave_blood.MessageItem {
+                guid,
+                chat_id,
+                sender,
+                is_from_me,
+                service,
+                text: .None,
+                subject: .None,
+                timestamp_ns: ts_ns,
+                reply_to_guid: .None,
+                audio: .None,
+                attachments: [],
+                link_preview: .None,
+                poll: .None,
+                reactions: [],
+                edits: [],
+                unsend_state: .Unsent,
+                delivery,
+                send_later: .None,
+                failed_reason: .None,
+            })
+            continue
+        }
+
+        let send_later: Option<enclave_blood.SendLaterSchedule> = if sched_s > 0 && deliv_tag == "scheduled" {
+            .Some(enclave_blood.SendLaterSchedule { send_at_unix_s: sched_s, editable: true })
+        } else {
+            .None
+        }
+
+        let ui_atts = atts_by_msg.remove(guid) ?? []
+        let edits = edits_by_msg.remove(guid) ?? []
+        let reactions = reacts_by_msg.remove(guid) ?? []
+
+        let audio_meta: Option<enclave_blood.AudioMessageMeta> = if !audio_raw.is_empty() {
+            match try enclave_wire.decode_wire_payload(audio_raw) {
+                .Ok(.TextMessage { audio: .Some(am), .. }) => {
+                    let ui = am.to_ui_meta()
+                    ui.kept = ui.kept || audio_kept
+                    .Some(ui)
+                }
+                _ => .None
+            }
+        } else {
+            .None
+        }
+
+        let link_card: Option<enclave_blood.LinkPreviewCard> = if !link_raw.is_empty() {
+            match try enclave_wire.decode_wire_payload(link_raw) {
+                .Ok(.TextMessage { rich_link: .Some(lp), .. }) => .Some(lp.to_ui_card())
+                _ => .None
+            }
+        } else {
+            .None
+        }
+
+        let poll_card: Option<enclave_blood.PollCard> = if poll_id_by_msg.lookup(guid) is .Some(pid) {
+            match try store.tally_poll(pid, my_uri) {
+                .Ok(card) => .Some(card)
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+
+        app.messages.push(enclave_blood.MessageItem {
+            guid,
+            chat_id,
+            sender,
+            is_from_me,
+            service,
+            text: if text_raw.is_empty() { .None } else { .Some(text_raw) },
+            subject: if subj_raw.is_empty() { .None } else { .Some(subj_raw) },
+            timestamp_ns: ts_ns,
+            reply_to_guid: if reply_raw.is_empty() { .None } else { .Some(reply_raw) },
+            audio: audio_meta,
+            attachments: ui_atts,
+            link_preview: link_card,
+            poll: poll_card,
+            reactions,
+            edits,
+            unsend_state,
+            delivery,
+            send_later,
+            failed_reason: if deliv_err.is_empty() { .None } else { .Some(deliv_err) },
+        })
+    }
+
+    app
+}
