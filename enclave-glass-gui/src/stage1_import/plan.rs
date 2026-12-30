@@ -14,7 +14,7 @@ use super::source::{
 };
 
 /// Bump when the mapping below changes, so that existing imports are refreshed.
-pub const IMPORT_VERSION: u32 = 3;
+pub const IMPORT_VERSION: u32 = 4;
 const MAX_PINNED: usize = 9;
 const MAX_ALIAS_HOPS: usize = 16;
 
@@ -279,10 +279,13 @@ fn message_row(guid: &str, raw: &str, m: StoredMessage, me: &SelfHandles, aliase
 
     let mut attachments: Vec<AttachmentRow> = Vec::new();
     for a in m.attachments {
-        // A voice message is shown as its waveform, not also as a file.
-        if !is_audio || !(is_audio_mime(&a.mime_type) || a.mime_type.is_none()) {
-            attachments.push(attachment_row(a));
+        let mut row = attachment_row(a);
+        // Preserve audio attachment rows so Stage 2 emits AudioSource with `local_name`
+        // (scene_timeline skips drawing the voice message's audio attachment as a generic file card).
+        if is_audio && row.kind == "document" && row.mime_type.is_empty() {
+            row.kind = "audio";
         }
+        attachments.push(row);
     }
 
     if text.trim().is_empty() && !is_audio && !m.unsent && attachments.is_empty() {
@@ -379,7 +382,7 @@ fn attachment_row(a: StoredAttachment) -> AttachmentRow {
         if base.to_ascii_lowercase().starts_with("screenshot") { "screenshot" } else { "photo" }
     } else if is("video/", &["mov", "mp4", "m4v", "webm"]) {
         "video"
-    } else if is("audio/", &["caf", "m4a", "mp3", "amr", "wav"]) {
+    } else if is("audio/", &["caf", "m4a", "mp3", "amr", "wav", "ogg", "opus", "aac", "flac"]) {
         "audio"
     } else {
         "document"

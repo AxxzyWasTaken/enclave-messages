@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use rust_glass::prelude::{Context, ImageId};
 use rust_glass::Waker;
-use rustix::process::{kill_process, Pid, Signal};
 
+use crate::audio_player::CompanionAudio;
 use crate::media_sandbox;
 
 /// Maximum decoded long-edge pixel dimension for inline Retina playback.
@@ -219,7 +219,7 @@ struct ActivePlayback {
     duration_secs: Option<f64>,
     sync: Arc<SharedSync>,
     worker: Option<JoinHandle<()>>,
-    audio: Option<Child>,
+    audio: Option<CompanionAudio>,
     image: Option<(ImageId, u32, u32)>,
     uploaded_seq: u64,
     elapsed_secs: f64,
@@ -263,8 +263,8 @@ impl InlineVideoPlayer {
                     *guard = next_paused;
                 }
                 active.sync.pause_cv.notify_all();
-                if let Some(child) = active.audio.as_ref() {
-                    signal_child(child, if next_paused { Signal::STOP } else { Signal::CONT });
+                if let Some(audio) = active.audio.as_mut() {
+                    audio.set_paused(next_paused, active.elapsed_secs);
                 }
                 if !next_paused {
                     if let Some(w) = &self.waker {
@@ -305,7 +305,7 @@ impl InlineVideoPlayer {
             stop: AtomicBool::new(false),
         });
 
-        let audio = spawn_audio_companion(path);
+        let mut audio = CompanionAudio::spawn(path);
         let path_owned = path.to_path_buf();
         let sync_worker = Arc::clone(&sync);
         let waker = self.waker.clone();
@@ -318,9 +318,8 @@ impl InlineVideoPlayer {
             .ok();
 
         if worker.is_none() {
-            if let Some(mut c) = audio {
-                let _ = c.kill();
-                let _ = c.wait();
+            if let Some(a) = audio.as_mut() {
+                a.terminate();
             }
             return;
         }
@@ -378,6 +377,9 @@ impl InlineVideoPlayer {
                     }
                 }
             }
+            if let Some(audio) = active.audio.as_mut() {
+                audio.poll(active.elapsed_secs);
+            }
             if !finished && !active.paused {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
@@ -407,10 +409,8 @@ impl InlineVideoPlayer {
             *guard = false;
         }
         active.sync.pause_cv.notify_all();
-        if let Some(mut child) = active.audio.take() {
-            signal_child(&child, Signal::CONT);
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut audio) = active.audio.take() {
+            audio.terminate();
         }
         if let Some(handle) = active.worker.take() {
             let _ = handle.join();
@@ -425,24 +425,6 @@ impl Drop for InlineVideoPlayer {
     fn drop(&mut self) {
         self.stop(None);
     }
-}
-
-fn signal_child(child: &Child, sig: Signal) {
-    if let Ok(raw) = i32::try_from(child.id()) {
-        if let Some(pid) = Pid::from_raw(raw) {
-            let _ = kill_process(pid, sig);
-        }
-    }
-}
-
-fn spawn_audio_companion(path: &Path) -> Option<Child> {
-    let cmds = media_sandbox::audio_playback_commands(path, true).ok()?;
-    for mut cmd in cmds {
-        if let Ok(child) = cmd.spawn() {
-            return Some(child);
-        }
-    }
-    None
 }
 
 fn run_ffmpeg_decoder(

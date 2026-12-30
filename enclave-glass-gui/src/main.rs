@@ -12,6 +12,7 @@
 
 mod app;
 mod audio_player;
+mod audio_waveform;
 mod cli;
 mod live;
 mod media;

@@ -21,7 +21,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -551,22 +551,30 @@ pub enum SandboxProfile {
     VideoWindowPlayback,
 }
 
-/// Locate the `bwrap` binary. Returns `None` if unavailable (callers fail closed).
-pub fn find_bwrap() -> Option<PathBuf> {
-    for fixed in ["/usr/bin/bwrap", "/bin/bwrap"] {
-        let p = Path::new(fixed);
+/// Locate a host executable in standard system paths or `PATH`.
+pub fn find_host_binary(name: &str) -> Option<PathBuf> {
+    if !is_plain_socket_name(name) {
+        return None;
+    }
+    for dir in ["/usr/bin", "/bin"] {
+        let p = Path::new(dir).join(name);
         if p.is_file() {
-            return Some(p.to_path_buf());
+            return Some(p);
         }
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join("bwrap");
+        let cand = dir.join(name);
         if cand.is_file() {
             return Some(cand);
         }
     }
     None
+}
+
+/// Locate the `bwrap` binary. Returns `None` if unavailable (callers fail closed).
+pub fn find_bwrap() -> Option<PathBuf> {
+    find_host_binary("bwrap")
 }
 
 /// Sanitize a filename for mounting at `/in/<sanitized>` inside the sandbox.
@@ -654,6 +662,42 @@ fn is_plain_socket_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
+#[derive(Debug, Clone, Default)]
+struct AudioSandboxEnv {
+    xdg_runtime_dir: Option<PathBuf>,
+    pipewire_runtime_dir: Option<PathBuf>,
+    pipewire_remote: Option<String>,
+    pulse_server: Option<String>,
+    wayland_display: Option<String>,
+}
+
+impl AudioSandboxEnv {
+    fn from_env() -> Self {
+        Self {
+            xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            pipewire_runtime_dir: std::env::var_os("PIPEWIRE_RUNTIME_DIR").map(PathBuf::from),
+            pipewire_remote: std::env::var("PIPEWIRE_REMOTE").ok(),
+            pulse_server: std::env::var("PULSE_SERVER").ok(),
+            wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
+        }
+    }
+}
+
+fn resolve_custom_pulse_unix_socket(pulse_server: Option<&str>) -> Option<PathBuf> {
+    let raw = pulse_server?.trim();
+    let rest = raw.strip_prefix("unix:")?;
+    if rest.is_empty() || rest.contains('\0') {
+        return None;
+    }
+    let path = PathBuf::from(rest);
+    if !path.is_absolute() {
+        return None;
+    }
+    // Only bind actual Unix domain sockets (never arbitrary host files via PULSE_SERVER).
+    let meta = fs::metadata(&path).ok()?;
+    meta.file_type().is_socket().then_some(path)
+}
+
 /// Build the `bwrap` command specification for running `tool` on `input`.
 pub fn build_bwrap_spec(
     bwrap_bin: &Path,
@@ -664,11 +708,45 @@ pub fn build_bwrap_spec(
     tool: &str,
     tool_args_builder: impl FnOnce(&str) -> Vec<OsString>,
 ) -> io::Result<SandboxedCommandSpec> {
+    build_bwrap_spec_internal(
+        bwrap_bin,
+        profile,
+        input,
+        fmt,
+        out_dir,
+        None,
+        &[],
+        &AudioSandboxEnv::from_env(),
+        tool,
+        tool_args_builder,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bwrap_spec_internal(
+    bwrap_bin: &Path,
+    profile: SandboxProfile,
+    input: &Path,
+    fmt: MediaFormat,
+    out_dir: Option<&Path>,
+    ipc_dir: Option<&Path>,
+    extra_env: &[(&str, &str)],
+    audio_env: &AudioSandboxEnv,
+    tool: &str,
+    tool_args_builder: impl FnOnce(&str) -> Vec<OsString>,
+) -> io::Result<SandboxedCommandSpec> {
+    if ipc_dir.is_some() && profile != SandboxProfile::AudioPlayback {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ipc_dir is only permitted for AudioPlayback profile",
+        ));
+    }
+
     let canonical_in = fs::canonicalize(input)?;
     let sandbox_name = sanitize_sandbox_filename(&canonical_in, fmt);
     let sandbox_input = format!("/in/{sandbox_name}");
 
-    let mut args: Vec<OsString> = Vec::with_capacity(64);
+    let mut args: Vec<OsString> = Vec::with_capacity(80);
     for flag in [
         "--unshare-net",
         "--unshare-pid",
@@ -697,7 +775,13 @@ pub fn build_bwrap_spec(
         profile,
         SandboxProfile::AudioPlayback | SandboxProfile::VideoWindowPlayback
     ) {
-        for audio_cfg in ["/etc/alsa", "/etc/asound.conf", "/etc/pipewire", "/etc/pulse"] {
+        for audio_cfg in [
+            "/etc/alsa",
+            "/etc/asound.conf",
+            "/etc/pipewire",
+            "/etc/pulse",
+            "/etc/machine-id",
+        ] {
             bind_system_entry(&mut args, audio_cfg);
         }
     }
@@ -733,62 +817,99 @@ pub fn build_bwrap_spec(
         push_triple(&mut args, "--bind", canonical_out.into_os_string(), "/out");
     }
 
+    // Optional private `0700` IPC directory for `mpv --input-ipc-server=/run/mpv/ipc.sock`
+    // (strictly restricted to AudioPlayback profile).
+    if let Some(dir) = ipc_dir {
+        let canonical_ipc = fs::canonicalize(dir)?;
+        if !canonical_ipc.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ipc_dir must be a directory",
+            ));
+        }
+        push_pair(&mut args, "--dir", "/run/mpv");
+        push_triple(&mut args, "--bind", canonical_ipc.into_os_string(), "/run/mpv");
+    }
+
     // Minimal read-only audio / display sockets for playback profiles only.
     if matches!(
         profile,
         SandboxProfile::AudioPlayback | SandboxProfile::VideoWindowPlayback
     ) {
-        if let Some(xdg_rt) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-            if xdg_rt.is_absolute() && xdg_rt.is_dir() {
-                push_pair(&mut args, "--dir", "/run/audio");
-                push_triple(&mut args, "--setenv", "XDG_RUNTIME_DIR", "/run/audio");
+        let xdg_rt = audio_env
+            .xdg_runtime_dir
+            .as_ref()
+            .filter(|p| p.is_absolute() && p.is_dir());
+        let pw_rt = audio_env
+            .pipewire_runtime_dir
+            .as_ref()
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .or(xdg_rt);
 
-                let pw_name = std::env::var("PIPEWIRE_REMOTE")
-                    .ok()
-                    .filter(|n| is_plain_socket_name(n))
-                    .unwrap_or_else(|| "pipewire-0".to_owned());
-                let pw_host = xdg_rt.join(&pw_name);
-                if pw_host.exists() {
-                    let pw_in = format!("/run/audio/{pw_name}");
-                    push_triple(&mut args, "--ro-bind", pw_host.into_os_string(), &pw_in);
-                }
+        let pw_name = audio_env
+            .pipewire_remote
+            .as_deref()
+            .filter(|n| is_plain_socket_name(n))
+            .unwrap_or("pipewire-0");
+        let pw_host = pw_rt
+            .map(|dir| dir.join(pw_name))
+            .filter(|p| p.exists());
 
-                let pulse_host = xdg_rt.join("pulse").join("native");
-                if pulse_host.exists() {
-                    push_pair(&mut args, "--dir", "/run/audio/pulse");
-                    push_triple(
-                        &mut args,
-                        "--ro-bind",
-                        pulse_host.into_os_string(),
-                        "/run/audio/pulse/native",
-                    );
-                    push_triple(
-                        &mut args,
-                        "--setenv",
-                        "PULSE_SERVER",
-                        "unix:/run/audio/pulse/native",
-                    );
-                }
+        let pulse_host = xdg_rt
+            .map(|dir| dir.join("pulse").join("native"))
+            .filter(|p| p.exists())
+            .or_else(|| resolve_custom_pulse_unix_socket(audio_env.pulse_server.as_deref()));
 
-                if profile == SandboxProfile::VideoWindowPlayback {
-                    if let Ok(wl_name) = std::env::var("WAYLAND_DISPLAY") {
-                        if is_plain_socket_name(&wl_name) {
-                            let wl_host = xdg_rt.join(&wl_name);
-                            if wl_host.exists() {
-                                let wl_in = format!("/run/audio/{wl_name}");
-                                push_triple(
-                                    &mut args,
-                                    "--ro-bind",
-                                    wl_host.into_os_string(),
-                                    &wl_in,
-                                );
-                                push_triple(&mut args, "--setenv", "WAYLAND_DISPLAY", &wl_name);
-                            }
-                        }
-                    }
-                }
+        let wl_host = if profile == SandboxProfile::VideoWindowPlayback {
+            audio_env
+                .wayland_display
+                .as_deref()
+                .filter(|n| is_plain_socket_name(n))
+                .and_then(|wl_name| {
+                    let host = xdg_rt?.join(wl_name);
+                    host.exists().then(|| (wl_name.to_owned(), host))
+                })
+        } else {
+            None
+        };
+
+        if xdg_rt.is_some() || pw_host.is_some() || pulse_host.is_some() || wl_host.is_some() {
+            push_pair(&mut args, "--dir", "/run/audio");
+            push_triple(&mut args, "--setenv", "XDG_RUNTIME_DIR", "/run/audio");
+
+            if let Some(pw) = pw_host {
+                let pw_in = format!("/run/audio/{pw_name}");
+                push_triple(&mut args, "--ro-bind", pw.into_os_string(), &pw_in);
+                push_triple(&mut args, "--setenv", "PIPEWIRE_RUNTIME_DIR", "/run/audio");
+                push_triple(&mut args, "--setenv", "PIPEWIRE_REMOTE", pw_name);
+            }
+
+            if let Some(pulse) = pulse_host {
+                push_pair(&mut args, "--dir", "/run/audio/pulse");
+                push_triple(
+                    &mut args,
+                    "--ro-bind",
+                    pulse.into_os_string(),
+                    "/run/audio/pulse/native",
+                );
+                push_triple(
+                    &mut args,
+                    "--setenv",
+                    "PULSE_SERVER",
+                    "unix:/run/audio/pulse/native",
+                );
+            }
+
+            if let Some((wl_name, wl)) = wl_host {
+                let wl_in = format!("/run/audio/{wl_name}");
+                push_triple(&mut args, "--ro-bind", wl.into_os_string(), &wl_in);
+                push_triple(&mut args, "--setenv", "WAYLAND_DISPLAY", &wl_name);
             }
         }
+    }
+
+    for (key, val) in extra_env {
+        push_triple(&mut args, "--setenv", *key, *val);
     }
 
     push_arg(&mut args, "--");
@@ -940,6 +1061,8 @@ pub fn heif_convert_commands(
 }
 
 /// Build a sandboxed `ffprobe` command for probing audio duration.
+/// Queries both `stream=duration` and `format=duration` so VBR CAF/AMR/AAC streams
+/// whose container `format=duration` is `N/A` cleanly fall back to `stream=duration`.
 /// Note: `ffprobe` does not accept `-nostdin` (it never reads stdin); stdin is `Stdio::null()`.
 pub fn ffprobe_audio_duration_spec(
     bwrap_bin: &Path,
@@ -962,8 +1085,10 @@ pub fn ffprobe_audio_duration_spec(
                 demuxer.into(),
                 "-v".into(),
                 "error".into(),
+                "-select_streams".into(),
+                "a:0".into(),
                 "-show_entries".into(),
-                "format=duration".into(),
+                "format=duration:stream=duration".into(),
                 "-of".into(),
                 "default=noprint_wrappers=1:nokey=1".into(),
                 "--".into(),
@@ -977,6 +1102,78 @@ pub fn ffprobe_audio_duration_command(input: &Path) -> io::Result<Command> {
     let bwrap = require_bwrap("audio ffprobe")?;
     let mut cmd = ffprobe_audio_duration_spec(&bwrap, input)?.into_command();
     cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    Ok(cmd)
+}
+
+/// Parse `ffprobe_audio_duration_command` stdout (prefers `format=duration`,
+/// falling back to `stream=duration` when `format=duration` is `N/A`).
+pub fn parse_ffprobe_duration_output(raw: &str) -> Option<f64> {
+    // `ffprobe` prints `stream` entries before `format` entries; scanning in reverse
+    // prefers `format=duration` when present and falls back to `stream=duration`.
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+            continue;
+        }
+        if let Ok(val) = trimmed.parse::<f64>() {
+            if val.is_finite() && val > 0.0 {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Build a sandboxed `ffmpeg` command (`DecoderOnly`, `--unshare-net`, zero audio sockets)
+/// that decodes up to 600 s of an audio attachment into mono 8 kHz `s16le` PCM on stdout
+/// for waveform peak extraction and duration computation.
+pub fn ffmpeg_audio_waveform_spec(
+    bwrap_bin: &Path,
+    input: &Path,
+) -> io::Result<SandboxedCommandSpec> {
+    let fmt = validate_audio_file(input)?;
+    let demuxer = fmt.ffmpeg_demuxer();
+    build_bwrap_spec(
+        bwrap_bin,
+        SandboxProfile::DecoderOnly,
+        input,
+        fmt,
+        None,
+        "ffmpeg",
+        |sandbox_in| {
+            vec![
+                "-nostdin".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-protocol_whitelist".into(),
+                "file".into(),
+                "-f".into(),
+                demuxer.into(),
+                "-i".into(),
+                sandbox_in.into(),
+                "-t".into(),
+                "600".into(),
+                "-vn".into(),
+                "-sn".into(),
+                "-dn".into(),
+                "-f".into(),
+                "s16le".into(),
+                "-ac".into(),
+                "1".into(),
+                "-ar".into(),
+                "8000".into(),
+                "pipe:1".into(),
+            ]
+        },
+    )
+}
+
+pub fn ffmpeg_audio_waveform_command(input: &Path) -> io::Result<Command> {
+    let bwrap = require_bwrap("audio waveform decode")?;
+    let mut cmd = ffmpeg_audio_waveform_spec(&bwrap, input)?.into_command();
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     Ok(cmd)
 }
 
@@ -1074,85 +1271,204 @@ pub fn ffmpeg_video_decode_command(input: &Path, width: u32, height: u32) -> io:
     Ok(cmd)
 }
 
-/// Build hardened, network-isolated `mpv` and `ffplay` commands for headless audio playback.
+/// Which audio playback backend a sandboxed command invokes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioBackendKind {
+    Mpv,
+    Ffplay,
+}
+
+/// Options controlling sandboxed headless audio playback (`mpv` + `ffplay` fallback).
+#[derive(Debug, Clone, Copy)]
+pub struct AudioPlaybackOptions<'a> {
+    pub is_video_container: bool,
+    pub ipc_dir: Option<&'a Path>,
+    pub start_secs: f64,
+    pub speed: f64,
+    /// Optional explicit `mpv --ao=<driver>` override (defaults to `"pipewire,pulse"`).
+    pub mpv_ao_override: Option<&'a str>,
+}
+
+impl Default for AudioPlaybackOptions<'_> {
+    fn default() -> Self {
+        Self {
+            is_video_container: false,
+            ipc_dir: None,
+            start_secs: 0.0,
+            speed: 1.0,
+            mpv_ao_override: None,
+        }
+    }
+}
+
+/// Tagged sandboxed audio playback command spec.
+#[derive(Debug, Clone)]
+pub struct AudioPlaybackSpec {
+    pub backend: AudioBackendKind,
+    pub spec: SandboxedCommandSpec,
+}
+
+/// Build hardened, network-isolated `mpv` and/or `ffplay` commands for headless audio playback.
+/// Checks host binary availability BEFORE emitting `bwrap -- mpv` / `bwrap -- ffplay` so missing
+/// `mpv` cleanly falls back to `ffplay` instead of spawning a doomed `bwrap`.
 /// Explicitly rejects `#EXTM3U`, playlists, scripts, and extension/magic mismatches.
-pub fn audio_playback_specs(
+pub fn audio_playback_specs_with_options(
     bwrap_bin: &Path,
     input: &Path,
-    is_video_container: bool,
-) -> io::Result<Vec<SandboxedCommandSpec>> {
-    let fmt = if is_video_container {
+    opts: AudioPlaybackOptions<'_>,
+) -> io::Result<Vec<AudioPlaybackSpec>> {
+    audio_playback_specs_internal(
+        bwrap_bin,
+        input,
+        opts,
+        &AudioSandboxEnv::from_env(),
+        find_host_binary("mpv").is_some(),
+        find_host_binary("ffplay").is_some(),
+    )
+}
+
+fn audio_playback_specs_internal(
+    bwrap_bin: &Path,
+    input: &Path,
+    opts: AudioPlaybackOptions<'_>,
+    audio_env: &AudioSandboxEnv,
+    has_mpv: bool,
+    has_ffplay: bool,
+) -> io::Result<Vec<AudioPlaybackSpec>> {
+    let fmt = if opts.is_video_container {
         validate_video_file(input)?
     } else {
         validate_audio_file(input)?
     };
     let demuxer = fmt.ffmpeg_demuxer();
     let lavf_fmt_arg = format!("--demuxer-lavf-format={demuxer}");
+    let start_secs = if opts.start_secs.is_finite() && opts.start_secs > 0.01 {
+        Some(opts.start_secs)
+    } else {
+        None
+    };
+    let speed = if opts.speed.is_finite() && opts.speed > 0.0 {
+        opts.speed.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    let mpv_ao = opts.mpv_ao_override.unwrap_or("pipewire,pulse");
 
-    let mpv = build_bwrap_spec(
-        bwrap_bin,
-        SandboxProfile::AudioPlayback,
-        input,
-        fmt,
-        None,
-        "mpv",
-        |sandbox_in| {
-            vec![
-                "--no-config".into(),
-                "--ytdl=no".into(),
-                "--access-references=no".into(),
-                "--load-unsafe-playlists=no".into(),
-                "--demuxer=lavf".into(),
-                lavf_fmt_arg.into(),
-                "--no-video".into(),
-                "--no-terminal".into(),
-                "--really-quiet".into(),
-                "--".into(),
-                sandbox_in.into(),
-            ]
-        },
-    )?;
+    let mut out = Vec::with_capacity(2);
 
-    let ffplay = build_bwrap_spec(
-        bwrap_bin,
-        SandboxProfile::AudioPlayback,
-        input,
-        fmt,
-        None,
-        "ffplay",
-        |sandbox_in| {
-            vec![
-                "-protocol_whitelist".into(),
-                "file".into(),
-                "-f".into(),
-                demuxer.into(),
-                "-nodisp".into(),
-                "-autoexit".into(),
-                "-loglevel".into(),
-                "quiet".into(),
-                "--".into(),
-                sandbox_in.into(),
-            ]
-        },
-    )?;
+    if has_mpv {
+        let mpv = build_bwrap_spec_internal(
+            bwrap_bin,
+            SandboxProfile::AudioPlayback,
+            input,
+            fmt,
+            None,
+            opts.ipc_dir,
+            &[],
+            audio_env,
+            "mpv",
+            |sandbox_in| {
+                let mut tool_args: Vec<OsString> = vec![
+                    "--no-config".into(),
+                    "--ytdl=no".into(),
+                    "--access-references=no".into(),
+                    "--load-unsafe-playlists=no".into(),
+                    "--load-scripts=no".into(),
+                    "--demuxer=lavf".into(),
+                    lavf_fmt_arg.into(),
+                    "--no-video".into(),
+                    "--no-terminal".into(),
+                    "--osd-level=0".into(),
+                    "--no-sub".into(),
+                    format!("--ao={mpv_ao}").into(),
+                    "--audio-pitch-correction=yes".into(),
+                    format!("--speed={speed:.2}").into(),
+                    "--really-quiet".into(),
+                ];
+                if opts.ipc_dir.is_some() {
+                    tool_args.push("--input-ipc-server=/run/mpv/ipc.sock".into());
+                }
+                if let Some(secs) = start_secs {
+                    tool_args.push(format!("--start={secs:.3}").into());
+                }
+                tool_args.push("--".into());
+                tool_args.push(sandbox_in.into());
+                tool_args
+            },
+        )?;
+        out.push(AudioPlaybackSpec {
+            backend: AudioBackendKind::Mpv,
+            spec: mpv,
+        });
+    }
 
-    Ok(vec![mpv, ffplay])
+    if has_ffplay {
+        let ffplay = build_bwrap_spec_internal(
+            bwrap_bin,
+            SandboxProfile::AudioPlayback,
+            input,
+            fmt,
+            None,
+            None,
+            &[("SDL_AUDIODRIVER", "pipewire,pulseaudio")],
+            audio_env,
+            "ffplay",
+            |sandbox_in| {
+                let mut tool_args: Vec<OsString> = vec![
+                    "-protocol_whitelist".into(),
+                    "file".into(),
+                    "-f".into(),
+                    demuxer.into(),
+                    "-nodisp".into(),
+                    "-autoexit".into(),
+                    "-loglevel".into(),
+                    "error".into(),
+                ];
+                if let Some(secs) = start_secs {
+                    tool_args.push("-ss".into());
+                    tool_args.push(format!("{secs:.3}").into());
+                }
+                if (speed - 1.0).abs() > 0.01 {
+                    tool_args.push("-af".into());
+                    tool_args.push(format!("atempo={speed:.2}").into());
+                }
+                tool_args.push("--".into());
+                tool_args.push(sandbox_in.into());
+                tool_args
+            },
+        )?;
+        out.push(AudioPlaybackSpec {
+            backend: AudioBackendKind::Ffplay,
+            spec: ffplay,
+        });
+    }
+
+    if out.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "neither mpv nor ffplay is installed",
+        ));
+    }
+
+    Ok(out)
 }
 
-pub fn audio_playback_commands(
+/// Convenience wrapper for building audio playback commands with piped stderr so early
+/// startup/audio failures can be diagnosed and cleanly surfaced or retried.
+pub fn audio_playback_commands_with_options(
     input: &Path,
-    is_video_container: bool,
-) -> io::Result<Vec<Command>> {
+    opts: AudioPlaybackOptions<'_>,
+) -> io::Result<Vec<(AudioBackendKind, Command)>> {
     let bwrap = require_bwrap("audio playback")?;
-    let specs = audio_playback_specs(&bwrap, input, is_video_container)?;
+    let specs = audio_playback_specs_with_options(&bwrap, input, opts)?;
     Ok(specs
         .into_iter()
         .map(|s| {
-            let mut cmd = s.into_command();
+            let mut cmd = s.spec.into_command();
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            cmd
+                .stderr(Stdio::piped());
+            (s.backend, cmd)
         })
         .collect())
 }
@@ -1419,16 +1735,98 @@ mod tests {
     }
 
     #[test]
-    fn mpv_audio_playback_spec_enforces_anti_ssrf_flags_and_network_isolation() {
+    fn validates_all_voice_audio_formats_caf_amr_m4a_ogg_aac() {
+        let dir = temp_sandbox_dir("voice-formats");
+
+        let cases: &[(&str, &[u8], MediaFormat, &str)] = &[
+            ("voice.caf", b"caff\x00\x01\x00\x00desc", MediaFormat::Caf, "caf"),
+            ("legacy.amr", b"#!AMR\n\x04\x00\x00\x00", MediaFormat::Amr, "amr"),
+            ("wideband.amr", b"#!AMR-WB\n\x04\x00\x00", MediaFormat::Amr, "amr"),
+            (
+                "apple.m4a",
+                b"\x00\x00\x00\x1cftypM4A \x00\x00\x00\x00M4A isom",
+                MediaFormat::M4a,
+                "mov,mp4,m4a,3gp,3g2,mj2",
+            ),
+            (
+                "isom.m4a",
+                b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00isomiso2",
+                MediaFormat::Mp4Mov,
+                "mov,mp4,m4a,3gp,3g2,mj2",
+            ),
+            ("note.ogg", b"OggS\x00\x02\x00\x00\x00\x00", MediaFormat::Ogg, "ogg"),
+            ("note.opus", b"OggS\x00\x02\x00\x00\x00\x00", MediaFormat::Ogg, "ogg"),
+            ("adts.aac", &[0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F], MediaFormat::Aac, "aac"),
+        ];
+        for (name, bytes, expected_fmt, expected_demuxer) in cases {
+            let p = dir.join(name);
+            fs::write(&p, bytes).expect("write audio sample");
+            let fmt = validate_audio_file(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(fmt, *expected_fmt, "{name}");
+            assert_eq!(fmt.ffmpeg_demuxer(), *expected_demuxer, "{name}");
+        }
+
+        // Extension/content mismatch (e.g., ADTS AAC mislabeled .mp3) must fail closed.
+        let wrong_ext = dir.join("mislabeled.mp3");
+        fs::write(&wrong_ext, [0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F]).expect("write");
+        assert!(validate_audio_file(&wrong_ext).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mpv_audio_playback_spec_enforces_anti_ssrf_flags_ipc_and_env_isolation() {
+        use std::os::unix::net::UnixListener;
+
         let dir = temp_sandbox_dir("bwrap-mpv");
         let caf = dir.join("voice.caf");
         fs::write(&caf, b"caff\x00\x01\x00\x00desc").expect("write caf");
 
-        let specs = audio_playback_specs(Path::new("/usr/bin/bwrap"), &caf, false)
-            .expect("audio specs");
-        assert_eq!(specs.len(), 2);
+        let ipc_dir = dir.join("ipc");
+        fs::create_dir_all(&ipc_dir).expect("ipc dir");
+        let pw_dir = dir.join("pw-rt");
+        fs::create_dir_all(&pw_dir).expect("pw dir");
+        let xdg_dir = dir.join("xdg-rt");
+        fs::create_dir_all(&xdg_dir).expect("xdg dir");
+        let custom_pulse_dir = dir.join("custom-pulse");
+        fs::create_dir_all(&custom_pulse_dir).expect("pulse dir");
 
-        let mpv_argv = args_as_strings(&specs[0]);
+        let pw_sock = pw_dir.join("pipewire-custom");
+        let _pw_listener = UnixListener::bind(&pw_sock).expect("bind pw sock");
+        let pulse_sock = custom_pulse_dir.join("native");
+        let _pulse_listener = UnixListener::bind(&pulse_sock).expect("bind pulse sock");
+        let wl_sock = xdg_dir.join("wayland-1");
+        let _wl_listener = UnixListener::bind(&wl_sock).expect("bind wl sock");
+
+        let env = AudioSandboxEnv {
+            xdg_runtime_dir: Some(xdg_dir),
+            pipewire_runtime_dir: Some(pw_dir),
+            pipewire_remote: Some("pipewire-custom".into()),
+            pulse_server: Some(format!("unix:{}", pulse_sock.display())),
+            wayland_display: Some("wayland-1".into()),
+        };
+        let opts = AudioPlaybackOptions {
+            is_video_container: false,
+            ipc_dir: Some(&ipc_dir),
+            start_secs: 4.25,
+            speed: 1.5,
+            mpv_ao_override: None,
+        };
+
+        let specs = audio_playback_specs_internal(
+            Path::new("/usr/bin/bwrap"),
+            &caf,
+            opts,
+            &env,
+            true,
+            true,
+        )
+        .expect("audio specs");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].backend, AudioBackendKind::Mpv);
+        assert_eq!(specs[1].backend, AudioBackendKind::Ffplay);
+
+        let mpv_argv = args_as_strings(&specs[0].spec);
         for flag in [
             "--unshare-net",
             "--unshare-pid",
@@ -1436,14 +1834,24 @@ mod tests {
             "--unshare-uts",
             "--die-with-parent",
             "--new-session",
+            "--clearenv",
             "mpv",
             "--no-config",
             "--ytdl=no",
             "--access-references=no",
             "--load-unsafe-playlists=no",
+            "--load-scripts=no",
             "--demuxer=lavf",
             "--demuxer-lavf-format=caf",
             "--no-video",
+            "--no-terminal",
+            "--osd-level=0",
+            "--no-sub",
+            "--ao=pipewire,pulse",
+            "--audio-pitch-correction=yes",
+            "--input-ipc-server=/run/mpv/ipc.sock",
+            "--start=4.250",
+            "--speed=1.50",
             "--",
             "/in/voice.caf",
         ] {
@@ -1452,6 +1860,40 @@ mod tests {
                 "missing mpv hardening flag {flag:?} in {mpv_argv:?}"
             );
         }
+        // Verify PipeWire, custom PULSE_SERVER, and /run/mpv binds + env vars.
+        assert!(
+            mpv_argv.windows(3).any(|w| w[0] == "--ro-bind" && w[2] == "/run/audio/pipewire-custom"),
+            "missing PipeWire socket bind: {mpv_argv:?}"
+        );
+        assert!(
+            mpv_argv.windows(3).any(|w| w[0] == "--setenv" && w[1] == "PIPEWIRE_RUNTIME_DIR" && w[2] == "/run/audio"),
+            "missing PIPEWIRE_RUNTIME_DIR: {mpv_argv:?}"
+        );
+        assert!(
+            mpv_argv.windows(3).any(|w| w[0] == "--setenv" && w[1] == "PIPEWIRE_REMOTE" && w[2] == "pipewire-custom"),
+            "missing PIPEWIRE_REMOTE: {mpv_argv:?}"
+        );
+        assert!(
+            mpv_argv.windows(3).any(|w| w[0] == "--ro-bind" && w[2] == "/run/audio/pulse/native"),
+            "missing custom PULSE_SERVER bind: {mpv_argv:?}"
+        );
+        assert!(
+            mpv_argv.windows(3).any(|w| w[0] == "--setenv" && w[1] == "PULSE_SERVER" && w[2] == "unix:/run/audio/pulse/native"),
+            "missing PULSE_SERVER env: {mpv_argv:?}"
+        );
+        assert!(
+            mpv_argv.windows(3).any(|w| w[0] == "--bind" && w[2] == "/run/mpv"),
+            "missing private /run/mpv IPC bind: {mpv_argv:?}"
+        );
+        // Zero Wayland, zero $HOME, zero Enclave sockets in AudioPlayback.
+        assert!(
+            !mpv_argv.iter().any(|a| a == "WAYLAND_DISPLAY" || a.contains("wayland-1")),
+            "AudioPlayback must never expose Wayland: {mpv_argv:?}"
+        );
+        assert!(
+            mpv_argv.windows(3).any(|w| w[0] == "--setenv" && w[1] == "HOME" && w[2] == "/tmp"),
+            "HOME must be /tmp: {mpv_argv:?}"
+        );
         assert!(
             !mpv_argv
                 .iter()
@@ -1459,7 +1901,7 @@ mod tests {
             "mpv sandbox must never expose enclave state or sockets: {mpv_argv:?}"
         );
 
-        let ffplay_argv = args_as_strings(&specs[1]);
+        let ffplay_argv = args_as_strings(&specs[1].spec);
         for flag in [
             "--unshare-net",
             "ffplay",
@@ -1467,6 +1909,12 @@ mod tests {
             "file",
             "-f",
             "caf",
+            "-nodisp",
+            "-autoexit",
+            "-ss",
+            "4.250",
+            "-af",
+            "atempo=1.50",
             "--",
             "/in/voice.caf",
         ] {
@@ -1475,13 +1923,72 @@ mod tests {
                 "missing ffplay hardening flag {flag:?} in {ffplay_argv:?}"
             );
         }
+        assert!(
+            ffplay_argv.windows(3).any(|w| w[0] == "--setenv" && w[1] == "SDL_AUDIODRIVER" && w[2] == "pipewire,pulseaudio"),
+            "missing SDL_AUDIODRIVER in ffplay: {ffplay_argv:?}"
+        );
+        assert!(
+            !ffplay_argv.iter().any(|a| a == "/run/mpv"),
+            "ffplay must not bind /run/mpv: {ffplay_argv:?}"
+        );
+
+        // Missing mpv cleanly falls back to ffplay only; missing both fails closed.
+        let ffplay_only = audio_playback_specs_internal(
+            Path::new("/usr/bin/bwrap"),
+            &caf,
+            opts,
+            &env,
+            false,
+            true,
+        )
+        .expect("ffplay fallback");
+        assert_eq!(ffplay_only.len(), 1);
+        assert_eq!(ffplay_only[0].backend, AudioBackendKind::Ffplay);
+        assert!(audio_playback_specs_internal(
+            Path::new("/usr/bin/bwrap"),
+            &caf,
+            opts,
+            &env,
+            false,
+            false,
+        )
+        .is_err());
+
+        // ipc_dir must be refused outside AudioPlayback profile.
+        assert!(build_bwrap_spec_internal(
+            Path::new("/usr/bin/bwrap"),
+            SandboxProfile::DecoderOnly,
+            &caf,
+            MediaFormat::Caf,
+            None,
+            Some(&ipc_dir),
+            &[],
+            &env,
+            "ffmpeg",
+            |_| vec![],
+        )
+        .is_err());
 
         // Playlist disguised as `.caf` is rejected before command construction.
         let spoofed = dir.join("evil.caf");
         fs::write(&spoofed, b"#EXTM3U\nhttps://evil.invalid/track.mp3\n").expect("write");
-        assert!(audio_playback_specs(Path::new("/usr/bin/bwrap"), &spoofed, false).is_err());
+        assert!(audio_playback_specs_with_options(
+            Path::new("/usr/bin/bwrap"),
+            &spoofed,
+            AudioPlaybackOptions::default(),
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_ffprobe_duration_with_stream_fallback() {
+        assert_eq!(parse_ffprobe_duration_output("12.345\n"), Some(12.345));
+        assert_eq!(parse_ffprobe_duration_output("4.200\n4.250\n"), Some(4.25));
+        assert_eq!(parse_ffprobe_duration_output("4.200\nN/A\n"), Some(4.2));
+        assert_eq!(parse_ffprobe_duration_output("N/A\nN/A\n"), None);
+        assert_eq!(parse_ffprobe_duration_output(""), None);
     }
 
     #[test]
@@ -1498,15 +2005,21 @@ mod tests {
     }
 
     #[test]
-    fn live_bwrap_runs_ffmpeg_thumb_and_ffprobe_audio_and_rejects_spoofed_media() {
-        if find_bwrap().is_none() || !Path::new("/usr/bin/ffmpeg").is_file() {
+    fn live_bwrap_runs_ffmpeg_thumb_waveform_ffprobe_and_mpv_ipc() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        if find_bwrap().is_none() || find_host_binary("ffmpeg").is_none() {
             return;
         }
         let dir = temp_sandbox_dir("live-bwrap");
         let mp4 = dir.join("clip.mp4");
         let wav = dir.join("voice.wav");
         let out_dir = dir.join("out");
+        let ipc_dir = dir.join("ipc");
         fs::create_dir_all(&out_dir).expect("out dir");
+        fs::create_dir_all(&ipc_dir).expect("ipc dir");
 
         let gen_mp4 = Command::new("ffmpeg")
             .args([
@@ -1535,7 +2048,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "sine=frequency=440:duration=0.2",
+                "sine=frequency=440:duration=2.0",
             ])
             .arg(&wav)
             .status()
@@ -1557,12 +2070,102 @@ mod tests {
             .output()
             .expect("run sandboxed ffprobe");
         assert!(probe_out.status.success(), "sandboxed ffprobe failed");
-        let dur: f64 = std::str::from_utf8(&probe_out.stdout)
-            .expect("utf8")
-            .trim()
-            .parse()
-            .expect("parse duration");
-        assert!(dur > 0.05 && dur < 1.0, "unexpected duration {dur}");
+        let dur = parse_ffprobe_duration_output(
+            std::str::from_utf8(&probe_out.stdout).expect("utf8"),
+        )
+        .expect("parse duration");
+        assert!(dur > 1.8 && dur < 2.2, "unexpected duration {dur}");
+
+        // Live bwrap waveform decode (DecoderOnly, zero audio sockets, 8 kHz mono s16le).
+        let wf_out = ffmpeg_audio_waveform_command(&wav)
+            .expect("waveform cmd")
+            .output()
+            .expect("run sandboxed ffmpeg waveform");
+        assert!(wf_out.status.success(), "sandboxed ffmpeg waveform failed");
+        let sample_count = wf_out.stdout.len() / 2;
+        assert!(
+            (15_000..=17_000).contains(&sample_count),
+            "expected ~16000 PCM samples for 2s @ 8kHz, got {sample_count}"
+        );
+
+        // Live bwrap mpv JSON-IPC (--ao=null): pause, seek, speed, time-pos, duration, quit.
+        if find_host_binary("mpv").is_some() {
+            let mut cmds = audio_playback_commands_with_options(
+                &wav,
+                AudioPlaybackOptions {
+                    is_video_container: false,
+                    ipc_dir: Some(&ipc_dir),
+                    start_secs: 0.0,
+                    speed: 1.0,
+                    mpv_ao_override: Some("null"),
+                },
+            )
+            .expect("mpv playback cmd");
+            let (_, mut mpv_cmd) = cmds.remove(0);
+            let mut child = mpv_cmd.spawn().expect("spawn sandboxed mpv");
+            let sock_path = ipc_dir.join("ipc.sock");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let stream = loop {
+                match UnixStream::connect(&sock_path) {
+                    Ok(s) => break s,
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => panic!("mpv IPC socket never appeared: {e}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .expect("write timeout");
+            let mut writer = stream.try_clone().expect("clone sock");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            // Wait for file-loaded before seeking.
+            let load_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < load_deadline {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.contains("\"file-loaded\"") || line.contains("\"playback-restart\"") {
+                    break;
+                }
+            }
+            let mut send = |req_id: u64, payload: serde_json::Value| -> serde_json::Value {
+                let msg = serde_json::json!({"command": payload, "request_id": req_id});
+                writeln!(writer, "{msg}").expect("write ipc");
+                writer.flush().expect("flush ipc");
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).expect("read ipc");
+                    assert!(n > 0, "unexpected EOF on mpv IPC");
+                    let v: serde_json::Value = serde_json::from_str(&line).expect("json");
+                    if v.get("request_id").and_then(|r| r.as_u64()) == Some(req_id) {
+                        return v;
+                    }
+                }
+            };
+
+            assert_eq!(send(1, serde_json::json!(["set_property", "pause", true]))["error"], "success");
+            assert_eq!(send(2, serde_json::json!(["seek", 1.25, "absolute+exact"]))["error"], "success");
+            assert_eq!(send(3, serde_json::json!(["set_property", "speed", 1.5]))["error"], "success");
+            let pos = send(4, serde_json::json!(["get_property", "time-pos"]))["data"]
+                .as_f64()
+                .expect("time-pos");
+            assert!((pos - 1.25).abs() < 0.25, "expected seek near 1.25s, got {pos}");
+            let mpv_dur = send(5, serde_json::json!(["get_property", "duration"]))["data"]
+                .as_f64()
+                .expect("duration");
+            assert!((mpv_dur - 2.0).abs() < 0.2, "expected duration ~2.0s, got {mpv_dur}");
+            assert_eq!(send(6, serde_json::json!(["get_property", "speed"]))["data"].as_f64(), Some(1.5));
+            assert_eq!(send(7, serde_json::json!(["get_property", "pause"]))["data"].as_bool(), Some(true));
+            let _ = send(8, serde_json::json!(["quit"]));
+            let status = child.wait().expect("reap mpv");
+            assert!(status.success(), "mpv exited with {status}");
+        }
 
         // Spoofed `#EXTM3U` with `.mp4` extension must fail closed before spawning bwrap.
         let spoof_mp4 = dir.join("spoof.mp4");

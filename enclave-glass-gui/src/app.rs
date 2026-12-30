@@ -135,7 +135,7 @@ impl App for EnclaveGuiApp {
             self.bridge.send_event(&HostEventMsg::Focus { focused: ctx.input.focused });
         }
 
-        // 2. Pointer clicks & scroll wheel
+        // 2. Pointer clicks, waveform drag-scrubbing & scroll wheel
         if ctx.input.pressed {
             if let Some(p) = ctx.input.pointer {
                 if !self.renderer.handle_media_click(p.x, p.y, ctx) {
@@ -147,6 +147,7 @@ impl App for EnclaveGuiApp {
                 }
             }
         }
+        self.renderer.handle_media_pointer(ctx);
         if ctx.input.secondary_clicked {
             if let Some(p) = ctx.input.pointer {
                 self.bridge.send_event(&HostEventMsg::Click {

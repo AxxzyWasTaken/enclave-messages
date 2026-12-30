@@ -1,6 +1,7 @@
 //! Draws validated `ENCL` v1 display lists with `rust-glass`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,10 @@ use rust_glass::prelude::{vec2, Color, Context, Corner, Glass, Id, ImageId, Mate
 use rust_glass::text::TextLayout;
 use rust_glass::{Painter, Waker};
 
-use crate::audio_player::{format_audio_time, ActiveAudioPlayback, InlineAudioPlayer};
+use crate::audio_player::{
+    format_audio_time, format_speed_label, ActiveAudioPlayback, InlineAudioPlayer,
+};
+use crate::audio_waveform::VOICE_WAVEFORM_PEAKS;
 use crate::media::{is_video_name, MediaLibrary, Placement};
 use crate::sprites::{self, CardFace, TAIL_BOTTOM_Y_PT, TAIL_EDGE_X_PT, TAIL_SIZE_PT};
 use crate::video_player::{
@@ -316,7 +320,19 @@ struct AudioHit {
     source: EnclImageSource,
     name: String,
     rect: Rect,
+    play_rect: Rect,
+    wave_rect: Rect,
+    speed_rect: Option<Rect>,
     duration_ms: u32,
+}
+
+struct AudioScrubState {
+    name: String,
+    path: PathBuf,
+    wave_rect: Rect,
+    duration_ms: u32,
+    frac: f32,
+    last_seek_sent: Instant,
 }
 
 #[derive(Clone)]
@@ -343,6 +359,8 @@ pub struct SceneRenderer {
     audio_player: InlineAudioPlayer,
     media_hits: Vec<MediaHit>,
     audio_hits: Vec<AudioHit>,
+    audio_cards: Vec<(Rect, u32)>,
+    scrubbing_audio: Option<AudioScrubState>,
     overlay_rects: Vec<Rect>,
     last_media_click: Option<(String, Instant)>,
     playing_video_rect: Option<Rect>,
@@ -370,12 +388,12 @@ impl SceneRenderer {
     }
 
     pub fn stop_audio(&mut self) {
+        self.scrubbing_audio = None;
         self.audio_player.stop();
     }
 
     /// Handle a primary click on a rendered audio, video, or photo attachment.
-    /// Single-click on an audio card or video toggles inline playback; double-click on
-    /// video/photo opens externally.
+    /// Audio cards support sub-region Play/Pause, waveform click/drag seek, and speed toggle.
     pub fn handle_media_click(&mut self, x: f32, y: f32, ctx: &mut Context) -> bool {
         let pt = vec2(x, y);
         if self.overlay_rects.iter().any(|r| r.contains(pt)) {
@@ -387,8 +405,31 @@ impl SceneRenderer {
                 .as_ref()
                 .and_then(|m| m.attachment_path(ahit.source, &ahit.name))
             {
+                if ahit.speed_rect.is_some_and(|sr| sr.contains(pt)) {
+                    self.audio_player.cycle_speed(&ahit.name);
+                    ctx.request_repaint();
+                    return true;
+                }
+                if ahit.wave_rect.contains(pt) && !ahit.play_rect.contains(pt) {
+                    let frac = ((x - ahit.wave_rect.min.x) / ahit.wave_rect.width().max(1.0))
+                        .clamp(0.0, 1.0);
+                    self.video_player.stop(Some(ctx));
+                    self.audio_player
+                        .seek_fraction(&ahit.name, &path, ahit.duration_ms, frac);
+                    self.scrubbing_audio = Some(AudioScrubState {
+                        name: ahit.name,
+                        path,
+                        wave_rect: ahit.wave_rect,
+                        duration_ms: ahit.duration_ms,
+                        frac,
+                        last_seek_sent: Instant::now(),
+                    });
+                    ctx.request_repaint();
+                    return true;
+                }
                 self.video_player.stop(Some(ctx));
-                self.audio_player.toggle_play_pause(&ahit.name, &path, ahit.duration_ms);
+                self.audio_player
+                    .toggle_play_pause(&ahit.name, &path, ahit.duration_ms);
                 ctx.request_repaint();
                 return true;
             }
@@ -426,6 +467,41 @@ impl SceneRenderer {
             return true;
         }
         false
+    }
+
+    /// Forward ongoing pointer drag / release for waveform scrubbing on an audio bubble.
+    pub fn handle_media_pointer(&mut self, ctx: &mut Context) {
+        let Some(scrub) = self.scrubbing_audio.as_mut() else {
+            return;
+        };
+        if let Some(p) = ctx.input.pointer {
+            let frac = ((p.x - scrub.wave_rect.min.x) / scrub.wave_rect.width().max(1.0))
+                .clamp(0.0, 1.0);
+            if (frac - scrub.frac).abs() > 0.004 {
+                scrub.frac = frac;
+                if scrub.last_seek_sent.elapsed() >= Duration::from_millis(40) {
+                    scrub.last_seek_sent = Instant::now();
+                    self.audio_player.seek_fraction(
+                        &scrub.name,
+                        &scrub.path,
+                        scrub.duration_ms,
+                        frac,
+                    );
+                }
+                ctx.request_repaint();
+            }
+        }
+        if ctx.input.released || !ctx.input.down {
+            if let Some(done) = self.scrubbing_audio.take() {
+                self.audio_player.seek_fraction(
+                    &done.name,
+                    &done.path,
+                    done.duration_ms,
+                    done.frac,
+                );
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn icon(&mut self, ctx: &mut Context, icon: EnclIcon, px: u32) -> ImageId {
@@ -501,6 +577,7 @@ impl SceneRenderer {
         self.frame += 1;
         self.media_hits.clear();
         self.audio_hits.clear();
+        self.audio_cards.clear();
         self.overlay_rects.clear();
         self.playing_video_rect = None;
         if let Some(media) = self.media.as_mut() {
@@ -561,11 +638,9 @@ impl SceneRenderer {
                 self.video_player.stop(Some(ctx));
             }
         }
-        if let Some(active_name) = self.audio_player.active_name().map(str::to_owned) {
-            if !self.audio_hits.iter().any(|h| h.name == active_name) {
-                self.audio_player.stop();
-            }
-        }
+        // Keep playing voice messages alive while scrolling the timeline off-screen;
+        // playback only stops on explicit stop/EOF, starting another media item,
+        // starting voice recording, or closing the window.
         self.drop_idle_cards(ctx);
         if let Some(media) = self.media.as_mut() {
             media.end_frame(ctx);
@@ -769,6 +844,101 @@ impl SceneRenderer {
                 if !r.is_positive() || !r.intersects(&clip.rect) {
                     return;
                 }
+                let bar_h = r.height().min(48.0);
+                let card_top = Rect::from_min_size(r.min, vec2(r.width(), bar_h));
+
+                // Match the AudioCard fill drawn just before AudioSource so we cleanly
+                // cover the static placeholder and adapt ink colors to outgoing vs incoming.
+                let fill_rgba8 = self
+                    .audio_cards
+                    .iter()
+                    .rev()
+                    .find(|(cr, _)| {
+                        (cr.min.x - r.min.x).abs() < 1.5
+                            && (cr.min.y - r.min.y).abs() < 1.5
+                            && (cr.width() - r.width()).abs() < 1.5
+                    })
+                    .map(|(_, rgba)| *rgba)
+                    .unwrap_or(if dark { 0x262629FF } else { 0xE5E5EAFF });
+                let fill_color = rgba8_to_color(fill_rgba8);
+                let is_outgoing_colored =
+                    (fill_color.b - fill_color.r) > 0.15 || (fill_color.g - fill_color.r) > 0.15;
+                let is_light_card =
+                    (fill_color.r * 0.299 + fill_color.g * 0.587 + fill_color.b * 0.114) > 0.55;
+
+                // Non-blocking background waveform + exact duration lookup.
+                let attachment_path = matches!(source, EnclImageSource::Attachments)
+                    .then(|| self.media.as_ref().and_then(|m| m.attachment_path(*source, name)))
+                    .flatten();
+                let meta_snapshot = attachment_path
+                    .as_deref()
+                    .and_then(|p| self.audio_player.meta_for(p).cloned());
+
+                let active = active_audio.filter(|a| a.name == name.as_str());
+                let scrub_frac = self
+                    .scrubbing_audio
+                    .as_ref()
+                    .filter(|s| s.name == name.as_str())
+                    .map(|s| s.frac);
+                let error_msg = self.audio_player.error_for(name).map(str::to_owned);
+
+                let dur_secs = active
+                    .and_then(|a| a.duration_secs)
+                    .or_else(|| meta_snapshot.as_ref().and_then(|m| m.duration_secs))
+                    .filter(|d| d.is_finite() && *d > 0.01)
+                    .or_else(|| (*duration_ms > 0).then(|| f64::from(*duration_ms) / 1000.0));
+
+                let play_rect = Rect::from_min_size(
+                    vec2(r.min.x + 9.0, r.min.y + (bar_h - 30.0) * 0.5),
+                    vec2(30.0, 30.0),
+                );
+
+                let (time_layout, speed_layout, speed_rect, trail_w, progress, is_playing) =
+                    if let Some(act) = active {
+                        let elapsed_secs = scrub_frac
+                            .and_then(|f| dur_secs.map(|d| f64::from(f) * d))
+                            .unwrap_or(act.elapsed_secs);
+                        let frac = scrub_frac.unwrap_or_else(|| {
+                            dur_secs
+                                .map(|d| (elapsed_secs / d).clamp(0.0, 1.0) as f32)
+                                .unwrap_or(0.0)
+                        });
+                        let time_str = match dur_secs {
+                            Some(d) => {
+                                format!("{} / {}", format_audio_time(elapsed_secs), format_audio_time(d))
+                            }
+                            None => format_audio_time(elapsed_secs),
+                        };
+                        let t_layout = ctx
+                            .text
+                            .layout(&time_str, &TextStyle::new(10.0).weight(Weight::Semibold));
+                        let sp_label = format_speed_label(act.speed);
+                        let sp_layout = ctx
+                            .text
+                            .layout(sp_label, &TextStyle::new(10.0).weight(Weight::Semibold));
+                        let pill_w = (sp_layout.size.x + 12.0).max(28.0);
+                        let sp_rect = Rect::from_min_size(
+                            vec2(r.max.x - 10.0 - pill_w, r.min.y + 24.0),
+                            vec2(pill_w, 18.0),
+                        );
+                        let tw = t_layout.size.x.max(pill_w).max(46.0);
+                        (t_layout, Some(sp_layout), Some(sp_rect), tw, frac, !act.paused)
+                    } else {
+                        let time_str = format_audio_time(dur_secs.unwrap_or(0.0));
+                        let t_layout = ctx
+                            .text
+                            .layout(&time_str, &TextStyle::new(11.5).weight(Weight::Medium));
+                        let tw = t_layout.size.x.max(30.0);
+                        (t_layout, None, None, tw, scrub_frac.unwrap_or(0.0), false)
+                    };
+
+                let wave_x = play_rect.max.x + 8.0;
+                let wave_w = (r.max.x - 10.0 - trail_w - 8.0 - wave_x).max(16.0);
+                let wave_rect = Rect::from_min_size(
+                    vec2(wave_x, r.min.y + 6.0),
+                    vec2(wave_w, (bar_h - 12.0).max(12.0)),
+                );
+
                 if matches!(source, EnclImageSource::Attachments) {
                     let vis = r.intersect(clip.rect);
                     if vis.is_positive() {
@@ -776,53 +946,156 @@ impl SceneRenderer {
                             source: *source,
                             name: name.clone(),
                             rect: vis,
+                            play_rect: play_rect.intersect(clip.rect),
+                            wave_rect: wave_rect.intersect(clip.rect),
+                            speed_rect: speed_rect.map(|sr| sr.intersect(clip.rect)),
                             duration_ms: *duration_ms,
                         });
                     }
                 }
-                let Some(active) = active_audio.filter(|a| a.name == name.as_str()) else {
-                    return;
+
+                let icon = if is_playing {
+                    EnclIcon::Pause
+                } else {
+                    EnclIcon::Play
                 };
-                let btn_rect = Rect::from_min_size(vec2(r.min.x + 9.0, r.min.y + 9.0), vec2(30.0, 30.0));
-                let icon = if active.paused { EnclIcon::Play } else { EnclIcon::Pause };
                 let ppp = ctx.pixels_per_point.max(0.5);
                 let icon_px = icon_sprite_px(15.0 * ppp);
                 let icon_img = self.icon(ctx, icon, icon_px);
-                let dur_secs = active
-                    .duration_secs
-                    .filter(|d| d.is_finite() && *d > 0.01)
-                    .or_else(|| (*duration_ms > 0).then(|| f64::from(*duration_ms) / 1000.0));
-                let frac = dur_secs
-                    .map(|d| (active.elapsed_secs / d).clamp(0.0, 1.0) as f32)
-                    .unwrap_or(0.0);
-                let time_str = match dur_secs {
-                    Some(d) => format!("{} / {}", format_audio_time(active.elapsed_secs), format_audio_time(d)),
-                    None => format_audio_time(active.elapsed_secs),
-                };
-                let time_layout = ctx.text.layout(&time_str, &TextStyle::new(10.5).weight(Weight::Semibold));
+
+                let accent_blue = Color::rgba(0.04, 0.52, 1.0, 1.0);
+                let (play_bg, bar_lit, bar_unlit, playhead_col, time_col, pill_bg, pill_fg) =
+                    if is_outgoing_colored {
+                        (
+                            Color::rgba(1.0, 1.0, 1.0, if active.is_some() { 0.30 } else { 0.22 }),
+                            Color::rgba(1.0, 1.0, 1.0, 0.96),
+                            Color::rgba(1.0, 1.0, 1.0, 0.40),
+                            Color::WHITE,
+                            Color::rgba(1.0, 1.0, 1.0, 0.92),
+                            Color::rgba(1.0, 1.0, 1.0, 0.22),
+                            Color::WHITE,
+                        )
+                    } else if is_light_card {
+                        (
+                            accent_blue,
+                            accent_blue,
+                            Color::rgba(0.10, 0.12, 0.18, 0.26),
+                            accent_blue,
+                            Color::rgba(0.10, 0.12, 0.18, 0.82),
+                            Color::rgba(0.04, 0.52, 1.0, 0.15),
+                            accent_blue,
+                        )
+                    } else {
+                        (
+                            accent_blue,
+                            accent_blue,
+                            Color::rgba(1.0, 1.0, 1.0, 0.34),
+                            Color::rgba(0.32, 0.72, 1.0, 1.0),
+                            Color::rgba(1.0, 1.0, 1.0, 0.86),
+                            Color::rgba(1.0, 1.0, 1.0, 0.16),
+                            Color::WHITE,
+                        )
+                    };
+
+                let err_layout = error_msg
+                    .as_deref()
+                    .map(|msg| ctx.text.layout(msg, &TextStyle::new(9.5).weight(Weight::Semibold)));
+
                 ctx.painter(layer, clip.rect).with_mask(clip.mask, |p| {
-                    p.fill(btn_rect, Corner::Capsule, Color::rgba(0.04, 0.52, 1.0, 1.0));
+                    // Cleanly cover the static placeholder inside the top 48 pt voice bar
+                    // while leaving any expanded transcript below `card_top` untouched.
+                    if r.height() <= bar_h + 1.0 {
+                        p.fill(card_top, Corner::Radius(card_radius), fill_color);
+                    } else {
+                        let cover = Rect::from_min_size(
+                            vec2(r.min.x + 1.0, r.min.y + 1.0),
+                            vec2((r.width() - 2.0).max(0.0), (bar_h - 2.0).max(0.0)),
+                        );
+                        p.fill(cover, Corner::Radius((card_radius - 1.0).max(0.0)), fill_color);
+                    }
+
+                    // Leading circular Play/Pause button.
+                    p.fill(play_rect, Corner::Capsule, play_bg);
                     let ic_at = Rect::from_center_size(
-                        vec2(btn_rect.center().x + if active.paused { 1.0 } else { 0.0 }, btn_rect.center().y),
+                        vec2(
+                            play_rect.center().x + if is_playing { 0.0 } else { 1.0 },
+                            play_rect.center().y,
+                        ),
                         vec2(15.0, 15.0),
                     );
                     p.image(ic_at, Corner::Radius(0.0), icon_img, FULL_UV, Color::WHITE);
 
-                    let bar_w = (r.width() - 24.0).max(8.0);
-                    let track = Rect::from_min_size(vec2(r.min.x + 12.0, r.max.y - 5.0), vec2(bar_w, 2.5));
-                    p.fill(track, Corner::Capsule, Color::rgba(1.0, 1.0, 1.0, 0.25));
-                    if frac > 0.0 {
+                    // 36-bar real waveform (or clean placeholder rhythm while decoding).
+                    let bar_count = VOICE_WAVEFORM_PEAKS;
+                    let stride = wave_rect.width() / bar_count as f32;
+                    let bar_w = (stride * 0.58).clamp(1.5, 2.6);
+                    let center_y = wave_rect.center().y;
+                    let max_bar_h = (wave_rect.height() - 4.0).clamp(10.0, 28.0);
+                    let peaks = meta_snapshot
+                        .as_ref()
+                        .map(|m| m.peaks.as_slice())
+                        .filter(|p| !p.is_empty());
+
+                    for i in 0..bar_count {
+                        let level = if let Some(pk) = peaks {
+                            let idx = (i * pk.len()) / bar_count;
+                            (f32::from(pk[idx]) / 100.0).clamp(0.12, 1.0)
+                        } else {
+                            // Subtle neutral loading wave until background analysis arrives.
+                            let phase = (i as f32 * 0.45).sin().abs();
+                            0.20 + phase * 0.16
+                        };
+                        let bh = (max_bar_h * level).max(3.0);
+                        let bx = wave_rect.min.x + i as f32 * stride + (stride - bar_w) * 0.5;
+                        let bar_frac = (i as f32 + 0.5) / bar_count as f32;
+                        let lit = (active.is_some() || scrub_frac.is_some()) && bar_frac <= progress;
                         p.fill(
-                            Rect::from_min_size(track.min, vec2((bar_w * frac).max(3.0), 2.5)),
+                            Rect::from_min_size(vec2(bx, center_y - bh * 0.5), vec2(bar_w, bh)),
                             Corner::Capsule,
-                            Color::rgba(0.28, 0.72, 1.0, 0.96),
+                            if lit { bar_lit } else { bar_unlit },
                         );
                     }
 
-                    let pill_w = time_layout.size.x + 10.0;
-                    let pill = Rect::from_min_size(vec2(r.max.x - pill_w - 8.0, r.min.y + 4.0), vec2(pill_w, 16.0));
-                    p.fill(pill, Corner::Capsule, Color::rgba(0.04, 0.38, 0.85, 0.90));
-                    p.text(vec2(pill.min.x + 5.0, pill.min.y + 1.5), &time_layout, Color::WHITE);
+                    // Subtle vertical playhead accent while active or scrubbing.
+                    if active.is_some() || scrub_frac.is_some() {
+                        let px = (wave_rect.min.x + wave_rect.width() * progress)
+                            .clamp(wave_rect.min.x, wave_rect.max.x - 1.8);
+                        let ph_h = (max_bar_h + 2.0).min(wave_rect.height());
+                        p.fill(
+                            Rect::from_min_size(vec2(px, center_y - ph_h * 0.5), vec2(1.8, ph_h)),
+                            Corner::Capsule,
+                            playhead_col,
+                        );
+                    }
+
+                    // Trailing time label + tappable speed pill (zero overlap with waveform).
+                    if let (Some(sp_layout), Some(sp_rect)) = (&speed_layout, speed_rect) {
+                        let tx = r.max.x - 10.0 - time_layout.size.x;
+                        p.text(vec2(tx, r.min.y + 7.0), &time_layout, time_col);
+                        p.fill(sp_rect, Corner::Capsule, pill_bg);
+                        let sx = sp_rect.center().x - sp_layout.size.x * 0.5;
+                        let sy = sp_rect.center().y - sp_layout.size.y * 0.5;
+                        p.text(vec2(sx, sy), sp_layout, pill_fg);
+                    } else {
+                        let tx = r.max.x - 10.0 - time_layout.size.x;
+                        let ty = r.min.y + (bar_h - time_layout.size.y) * 0.5;
+                        p.text(vec2(tx, ty), &time_layout, time_col);
+                    }
+
+                    // Inline error caption pill if playback failed.
+                    if let Some(el) = &err_layout {
+                        let ep_w = (el.size.x + 12.0).min(r.width() - 20.0);
+                        let ep_rect = Rect::from_min_size(
+                            vec2(wave_rect.min.x, r.min.y + bar_h - 17.0),
+                            vec2(ep_w, 15.0),
+                        );
+                        p.fill(ep_rect, Corner::Capsule, Color::rgba(0.84, 0.20, 0.22, 0.94));
+                        p.text(
+                            vec2(ep_rect.min.x + 6.0, ep_rect.center().y - el.size.y * 0.5),
+                            el,
+                            Color::WHITE,
+                        );
+                    }
                 });
             }
             EnclDrawCmd::Icon { cx, cy, size, icon, color_rgba8 } => {
@@ -929,6 +1202,8 @@ impl SceneRenderer {
                     if *layer_z >= POPOVER_LAYER_Z {
                         self.overlay_rects.push(to_rect(*rect));
                     }
+                } else if let EnclDrawCmd::AudioCard { rect, fill_rgba8, .. } = simple {
+                    self.audio_cards.push((to_rect(*rect), *fill_rgba8));
                 }
                 ctx.painter(layer, clip.rect)
                     .with_mask(clip.mask, |p| draw_shape(p, simple, dark, card_radius));
@@ -1035,5 +1310,129 @@ fn draw_shape(p: &mut Painter<'_>, cmd: &EnclDrawCmd, dark: bool, card_radius: f
             p.line(vec2(*x0, *y0), vec2(*x1, *y1), thickness.max(0.5), rgba8_to_color(*color_rgba8));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::MediaDirs;
+    use enclave_glass_host::{EnclHeader, ENCL_SCHEMA_VERSION, FLAG_DARK, FLAG_TAHOE_GLASS};
+    use rust_glass::headless::Headless;
+    use rust_glass::prelude::{App, FrameInfo};
+
+    struct AudioScrollTestApp {
+        scene: DecodedEnclScene,
+        renderer: SceneRenderer,
+    }
+
+    impl App for AudioScrollTestApp {
+        fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+            self.renderer.render(ctx, &self.scene);
+        }
+    }
+
+    #[test]
+    fn voice_bubble_registers_subregion_hits_and_persists_when_scrolled_offscreen() {
+        let state = std::env::temp_dir().join(format!("encl-voice-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(state.join("attachments")).expect("dir");
+        let wav = state.join("attachments/note.wav");
+        let gen = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2.0",
+            ])
+            .arg(&wav)
+            .status()
+            .expect("gen wav");
+        assert!(gen.success());
+
+        let header = EnclHeader {
+            version: ENCL_SCHEMA_VERSION,
+            flags: FLAG_DARK | FLAG_TAHOE_GLASS,
+            dark: true,
+            tahoe_glass: true,
+            viewport_w_tenths: 4000,
+            viewport_h_tenths: 2000,
+            glass_pass_count: 0,
+            command_count: 2,
+        };
+        let card_rect = RectF32 { x: 40.0, y: 40.0, w: 268.0, h: 48.0 };
+        let with_audio = DecodedEnclScene {
+            header,
+            commands: vec![
+                EnclDrawCmd::AudioCard {
+                    rect: card_rect,
+                    bar_count: 36,
+                    kept: true,
+                    transcript_expanded: false,
+                    fill_rgba8: 0x0A84FFFF,
+                },
+                EnclDrawCmd::AudioSource {
+                    source: EnclImageSource::Attachments,
+                    name: "note.wav".into(),
+                    rect: card_rect,
+                    duration_ms: 2000,
+                },
+            ],
+        };
+        let scrolled_away = DecodedEnclScene {
+            header,
+            commands: vec![],
+        };
+
+        let media = MediaLibrary::new(MediaDirs::in_state_dir(&state)).expect("media");
+        let mut headless = Headless::new(400, 200, 1.0).expect("headless");
+        let mut app = AudioScrollTestApp {
+            scene: with_audio,
+            renderer: SceneRenderer::with_media(Some(media)),
+        };
+
+        headless.step(&mut app, 1.0 / 60.0, &[]);
+        assert_eq!(app.renderer.audio_hits.len(), 1);
+        let hit = &app.renderer.audio_hits[0];
+        assert!(hit.play_rect.is_positive());
+        assert!(hit.wave_rect.is_positive());
+        assert!(
+            hit.play_rect.max.x < hit.wave_rect.min.x,
+            "play button and waveform must not overlap"
+        );
+
+        // Simulate an active audio clip, then scroll the AudioSource completely off-screen.
+        let child = std::process::Command::new("sleep")
+            .arg("5")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        app.renderer.audio_player.inject_test_active("note.wav", wav, child);
+        assert!(app.renderer.audio_player.has_active());
+
+        // Render active frame (speed pill rect registered) then off-screen frame (playback persists).
+        headless.step(&mut app, 1.0 / 60.0, &[]);
+        assert!(app.renderer.audio_hits[0].speed_rect.is_some());
+        let speed_rect = app.renderer.audio_hits[0].speed_rect.expect("speed pill");
+        assert!(
+            app.renderer.audio_hits[0].wave_rect.max.x < speed_rect.min.x,
+            "waveform and speed pill must not overlap"
+        );
+
+        app.scene = scrolled_away;
+        headless.step(&mut app, 1.0 / 60.0, &[]);
+        assert!(
+            app.renderer.audio_player.has_active(),
+            "scrolling voice message off-screen must NOT stop playback"
+        );
+
+        app.renderer.stop_audio();
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

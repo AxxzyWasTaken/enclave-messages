@@ -208,6 +208,10 @@ fn imports_every_mapped_field_and_leaves_the_sources_untouched() {
     assert_eq!(s.sql::<String>("SELECT group_concat(reaction_key || removed) FROM (SELECT * FROM tapbacks ORDER BY reaction_key)"), "classic:heart0,classic:like1,emoji:🔥0");
     assert_eq!(s.sql::<String>("SELECT m.text || '<' || e.text FROM messages m JOIN message_edits e ON e.msg_guid = m.guid"), "Final text<First text");
     assert_eq!(s.sql::<i64>("SELECT count(*) FROM attachments WHERE msg_guid='M-0004' AND kind='photo' AND size_bytes=4096"), 2);
+    assert_eq!(
+        s.sql::<i64>("SELECT count(*) FROM attachments WHERE msg_guid='M-0007' AND kind='audio' AND filename='Audio Message.caf'"),
+        1
+    );
     assert_eq!(s.sql::<String>("SELECT unsend_state || text FROM messages WHERE guid='M-0005'"), "unsent");
 
     // Full-text search and general health.
@@ -447,4 +451,64 @@ fn downloaded_files_and_contact_pictures_are_linked_by_bare_name() {
         "lake.png=M-0001_0_lake.png:64x48:available gone.png=:0x0:pending outside.png=:0x0:pending never.png=:0x0:pending"
     );
     assert_eq!(s.sql::<String>("SELECT group_concat(handle || '=' || file_name) FROM contact_avatars"), format!("{ANA}=avatar_00ff.png"));
+}
+
+#[test]
+fn voice_message_audio_attachment_is_preserved_and_backfilled_on_version_bump() {
+    let s = sample();
+    let folder = s.0.join("attachments");
+    fs::create_dir_all(&folder).expect("dir");
+    let caf_file = folder.join("M-0007_0_Audio_Message.caf");
+    fs::write(&caf_file, b"caff\x00\x01\x00\x00desc").expect("write caf");
+
+    let mut store = sample_store();
+    store["messages"]["M-0007"]["attachments"] = json!([{
+        "guid": "a",
+        "filename": "Audio Message.caf",
+        "mime_type": "audio/x-caf",
+        "uti": "com.apple.coreaudio-format",
+        "size": 12,
+        "local_path": caf_file.display().to_string()
+    }]);
+    s.write(STORE, &store);
+
+    let report = s.import();
+    assert!(report.warnings.is_empty(), "{report:?}");
+    assert_eq!(
+        s.sql::<String>(
+            "SELECT filename || '=' || kind || ':' || local_name || ':' || mmcs_state
+             FROM attachments WHERE msg_guid='M-0007'"
+        ),
+        "Audio Message.caf=audio:M-0007_0_Audio_Message.caf:available"
+    );
+
+    // Verify enclave-imagent exposes both `has_audio` and the playable attachment row.
+    let (daemon, sock) = start_daemon(&s, report.self_handle.as_deref().expect("self"));
+    let bo = rpc(&sock, &json!({"op": "get_snapshot", "chat_id": BO, "limit": 50}));
+    let voice = find(&bo["messages"], "guid", "M-0007");
+    assert_eq!(voice["has_audio"], true);
+    assert_eq!(voice["attachments"][0]["kind"], "audio");
+    assert_eq!(voice["attachments"][0]["local_name"], "M-0007_0_Audio_Message.caf");
+    drop(daemon);
+
+    // Simulate an older IMPORT_VERSION=3 database that lacked the audio attachment row:
+    // re-importing must cleanly backfill the row without duplicating M-0007.
+    s.exec(
+        "DELETE FROM attachments WHERE msg_guid = 'M-0007';
+         UPDATE stage1_import_messages SET fingerprint = fingerprint - 1 WHERE guid = 'M-0007';
+         UPDATE stage1_import_meta SET value = '3|old' WHERE key = 'watermark';",
+    );
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM attachments WHERE msg_guid='M-0007'"), 0);
+    let backfill = s.import();
+    assert!(!backfill.up_to_date);
+    assert_eq!(backfill.changes.messages_added, 0);
+    assert_eq!(backfill.changes.messages_updated, 1);
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM messages WHERE guid='M-0007'"), 1);
+    assert_eq!(
+        s.sql::<String>(
+            "SELECT kind || ':' || local_name || ':' || mmcs_state
+             FROM attachments WHERE msg_guid='M-0007'"
+        ),
+        "audio:M-0007_0_Audio_Message.caf:available"
+    );
 }

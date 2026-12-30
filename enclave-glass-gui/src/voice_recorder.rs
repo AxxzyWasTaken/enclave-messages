@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{kill_process, Pid, Signal};
 
-pub const VOICE_WAVEFORM_PEAKS: usize = 36;
+pub use crate::audio_waveform::{compute_waveform_peaks_i16, VOICE_WAVEFORM_PEAKS};
+#[cfg(test)]
+use crate::audio_waveform::MIN_PEAK_LEVEL;
+
 const STOP_CHILD_TIMEOUT: Duration = Duration::from_millis(1800);
-const MIN_PEAK_LEVEL: u8 = 8;
 
 static SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -233,40 +235,6 @@ impl Drop for VoiceRecorder {
     fn drop(&mut self) {
         self.cancel();
     }
-}
-
-/// Compute `bar_count` normalized RMS waveform bars (`0..=100`) from mono `i16` PCM.
-pub fn compute_waveform_peaks_i16(samples: &[i16], bar_count: usize) -> Vec<u8> {
-    if bar_count == 0 {
-        return Vec::new();
-    }
-    if samples.is_empty() {
-        return vec![24; bar_count];
-    }
-    let n = samples.len();
-    let mut peaks = Vec::with_capacity(bar_count);
-    for bar in 0..bar_count {
-        let start = (bar * n) / bar_count;
-        let end = (((bar + 1) * n) / bar_count).max(start + 1).min(n);
-        let slice = &samples[start..end];
-        let mut sq_sum: u128 = 0;
-        for &s in slice {
-            let v = i64::from(s);
-            sq_sum += u128::from((v * v) as u64);
-        }
-        let scale_sq = 32768.0_f64 * 32768.0_f64;
-        let rms = ((sq_sum as f64) / (slice.len() as f64 * scale_sq)).sqrt();
-        // Perceptual dBFS curve (-54 dB .. -6 dB) -> 8..=100.
-        let level = if !rms.is_finite() || rms <= 1e-6 {
-            MIN_PEAK_LEVEL
-        } else {
-            let db = 20.0 * rms.min(1.0).log10();
-            let norm = ((db + 54.0) / 48.0).clamp(0.0, 1.0);
-            ((norm * 100.0).round() as u8).clamp(MIN_PEAK_LEVEL, 100)
-        };
-        peaks.push(level);
-    }
-    peaks
 }
 
 fn extract_waveform_peaks(path: &Path, bar_count: usize) -> Vec<u8> {
