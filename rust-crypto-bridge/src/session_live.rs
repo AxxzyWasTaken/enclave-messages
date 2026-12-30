@@ -2232,7 +2232,12 @@ impl BridgeSession {
                 | ReceivedEvent::Participants { .. }
                 | ReceivedEvent::GroupPhoto { .. }
                 | ReceivedEvent::SmsRelay(_)) => rest.push(other),
-                ReceivedEvent::FaceTime(_) | ReceivedEvent::Unknown { .. } => {}
+                ReceivedEvent::FaceTime(ft) => {
+                    self.push_facetime_event(
+                        crate::facetime_bridge::FaceTimeBridgeEvent::from_imsg(ft),
+                    );
+                }
+                ReceivedEvent::Unknown { .. } => {}
             }
         }
         if !rest.is_empty() {
@@ -2524,14 +2529,7 @@ impl BridgeSession {
         if !self.courier_usable() {
             return None;
         }
-        if self
-            .live
-            .as_ref()
-            .and_then(|l| l.context.as_ref())
-            .is_none()
-        {
-            return None;
-        }
+        self.live.as_ref().and_then(|l| l.context.as_ref())?;
         let (key, guid) = self.live_side.fetches.pop_front()?;
         let entry = self.live_side.vault.remove(&key)?;
         self.live_side.vault_order.retain(|k| k != &key);
@@ -2659,6 +2657,52 @@ fn load_stage1_attachment_from_store(
             failed_attempts: 0,
         },
     ))
+}
+
+/// Pure helper backing [`BridgeSession::targets_for`]: deduplicates by `push_token`,
+/// preferring highest E2E capability (`tetra > ngm > pair`) and `participant == self_handle`
+/// (`tP == sP`) over secondary `self_aliases`, and only including own sibling devices via
+/// `with_self` when `participant` matches `self_handle`.
+fn select_targets_for(
+    cached_targets: &[DeviceTarget],
+    own_token: &[u8],
+    self_handle: &str,
+    handles: &[String],
+    with_self: bool,
+) -> Vec<DeviceTarget> {
+    let rank = |t: &DeviceTarget| -> (u8, bool) {
+        let cap = if t.tetra.is_some() {
+            3
+        } else if t.ngm.is_some() {
+            2
+        } else {
+            1
+        };
+        (cap, handles_match(&t.participant, self_handle))
+    };
+    let mut out: Vec<DeviceTarget> = Vec::new();
+    let mut idx_by_token: HashMap<&[u8], usize> = HashMap::new();
+    for t in cached_targets {
+        if t.push_token.is_empty() || t.push_token.as_slice() == own_token {
+            continue;
+        }
+        let uris = || std::iter::once(&t.participant).chain(&t.linked_uris);
+        let matches_requested = uris().any(|u| handles.iter().any(|h| handles_match(u, h)));
+        let matches_self_primary = with_self && handles_match(&t.participant, self_handle);
+        if !matches_requested && !matches_self_primary {
+            continue;
+        }
+        if let Some(&idx) = idx_by_token.get(t.push_token.as_slice()) {
+            if rank(t) > rank(&out[idx]) {
+                out[idx] = t.clone();
+            }
+        } else {
+            let idx = out.len();
+            idx_by_token.insert(t.push_token.as_slice(), idx);
+            out.push(t.clone());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3323,50 +3367,4 @@ mod tests {
         let (_ev_exp, retry_exp) = fetch_expired.run();
         assert!(retry_exp.is_none(), "expired vault entry must not be re-inserted");
     }
-}
-
-/// Pure helper backing [`BridgeSession::targets_for`]: deduplicates by `push_token`,
-/// preferring highest E2E capability (`tetra > ngm > pair`) and `participant == self_handle`
-/// (`tP == sP`) over secondary `self_aliases`, and only including own sibling devices via
-/// `with_self` when `participant` matches `self_handle`.
-fn select_targets_for(
-    cached_targets: &[DeviceTarget],
-    own_token: &[u8],
-    self_handle: &str,
-    handles: &[String],
-    with_self: bool,
-) -> Vec<DeviceTarget> {
-    let rank = |t: &DeviceTarget| -> (u8, bool) {
-        let cap = if t.tetra.is_some() {
-            3
-        } else if t.ngm.is_some() {
-            2
-        } else {
-            1
-        };
-        (cap, handles_match(&t.participant, self_handle))
-    };
-    let mut out: Vec<DeviceTarget> = Vec::new();
-    let mut idx_by_token: HashMap<&[u8], usize> = HashMap::new();
-    for t in cached_targets {
-        if t.push_token.is_empty() || t.push_token.as_slice() == own_token {
-            continue;
-        }
-        let uris = || std::iter::once(&t.participant).chain(&t.linked_uris);
-        let matches_requested = uris().any(|u| handles.iter().any(|h| handles_match(u, h)));
-        let matches_self_primary = with_self && handles_match(&t.participant, self_handle);
-        if !matches_requested && !matches_self_primary {
-            continue;
-        }
-        if let Some(&idx) = idx_by_token.get(t.push_token.as_slice()) {
-            if rank(t) > rank(&out[idx]) {
-                out[idx] = t.clone();
-            }
-        } else {
-            let idx = out.len();
-            idx_by_token.insert(t.push_token.as_slice(), idx);
-            out.push(t.clone());
-        }
-    }
-    out
 }

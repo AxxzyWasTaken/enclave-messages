@@ -205,6 +205,16 @@ pub fn read_frame_capped_with_deadlines<R: BufRead>(
 /// Write a single `\n`-terminated NDJSON frame enforcing `BRIDGE_MAX_FRAME_BYTES`
 /// inclusive of the terminating `\n` and rejecting embedded CR/LF frame injection.
 pub fn write_frame_capped<W: Write>(writer: &mut W, frame: &str) -> BridgeResult<()> {
+    write_frame_capped_with_limit(writer, frame, BRIDGE_MAX_FRAME_BYTES)
+}
+
+/// Write a single `\n`-terminated NDJSON frame enforcing an explicit `max_bytes`
+/// ceiling inclusive of the terminating `\n` and rejecting embedded CR/LF injection.
+pub fn write_frame_capped_with_limit<W: Write>(
+    writer: &mut W,
+    frame: &str,
+    max_bytes: usize,
+) -> BridgeResult<()> {
     let body = frame.strip_suffix('\n').unwrap_or(frame);
     if body.contains('\n') || body.contains('\r') {
         return Err(BridgeError::InvalidJson(
@@ -213,10 +223,10 @@ pub fn write_frame_capped<W: Write>(writer: &mut W, frame: &str) -> BridgeResult
     }
     let needs_newline = !frame.ends_with('\n');
     let wire_len = frame.len().saturating_add(usize::from(needs_newline));
-    if wire_len > BRIDGE_MAX_FRAME_BYTES {
+    if wire_len > max_bytes {
         return Err(BridgeError::FrameTooLarge {
             len: wire_len,
-            max: BRIDGE_MAX_FRAME_BYTES,
+            max: max_bytes,
         });
     }
     writer.write_all(frame.as_bytes())?;

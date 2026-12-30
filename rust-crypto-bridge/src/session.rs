@@ -424,6 +424,7 @@ pub struct BridgeSession {
     group_members: HashMap<String, HashSet<String>>,
     group_members_order: VecDeque<String>,
     queued_events: VecDeque<BridgeEvent>,
+    facetime_events: VecDeque<crate::facetime_bridge::FaceTimeBridgeEvent>,
 }
 
 impl BridgeSession {
@@ -507,6 +508,7 @@ impl BridgeSession {
             group_members: HashMap::new(),
             group_members_order: VecDeque::new(),
             queued_events: VecDeque::new(),
+            facetime_events: VecDeque::new(),
         })
     }
 
@@ -562,6 +564,24 @@ impl BridgeSession {
 
     pub fn self_handle(&self) -> &str {
         &self.self_handle
+    }
+
+    pub(crate) fn live_mut(&mut self) -> Option<&mut LiveCourierState> {
+        self.live.as_mut()
+    }
+
+    /// Queue a FaceTime signaling event strictly for the dedicated FaceTime bridge
+    /// socket (never delivered to messaging clients on `--socket`).
+    pub fn push_facetime_event(&mut self, event: crate::facetime_bridge::FaceTimeBridgeEvent) {
+        while self.facetime_events.len() >= crate::facetime_bridge::MAX_QUEUED_FACETIME_EVENTS {
+            self.facetime_events.pop_front();
+        }
+        self.facetime_events.push_back(event);
+    }
+
+    /// Drain all queued FaceTime signaling events for broadcast on `--facetime-socket`.
+    pub fn take_facetime_events(&mut self) -> Vec<crate::facetime_bridge::FaceTimeBridgeEvent> {
+        self.facetime_events.drain(..).collect()
     }
 
     /// Return the secret-free Apple ID account & APNs connection status snapshot.
@@ -5031,13 +5051,10 @@ impl BridgeSession {
                         ),
                     });
                 }
-                ReceivedEvent::FaceTime(_) => {
-                    self.push_event(BridgeEvent::SessionLifecycle {
-                        state: "facetime_event_ignored".into(),
-                        token_rotated: false,
-                        re_registration_required: false,
-                        detail: "facetime signaling outside messaging scope".into(),
-                    });
+                ReceivedEvent::FaceTime(ft) => {
+                    self.push_facetime_event(
+                        crate::facetime_bridge::FaceTimeBridgeEvent::from_imsg(ft),
+                    );
                 }
                 ReceivedEvent::SmsRelay(SmsRelayEvent::EnableResponse(resp)) => {
                     match self.apply_verified_sms_relay_confirm(&resp, None) {

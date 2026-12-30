@@ -1,0 +1,43 @@
+[package]
+name = "enclave-facetime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Clean-room QuickRelay GlobalLink (QUIC TLS 1.3 External PSK + HTTP/3 + QPod), AVConference crypto, Apple SRTP/SFrame, and audio/video RTP media engine for FaceTime"
+
+[dependencies]
+# Async QUIC / TLS 1.3 External PSK / QPod / HTTP/3
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
+quinn = { version = "0.11.7", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { git = "https://github.com/OpenBubbles/rustls.git", rev = "cdb821cfb642143526cda6ba73f7f64762a7fea7", default-features = false, features = ["ring", "logging", "std"] }
+rustls-pki-types = "1"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+bytes = "1"
+
+# Protobuf wire schemas
+prost = "0.13"
+
+# Cryptography (AVConference, QuickRelay KDFs, SRTP, SFrame, STUN)
+aes = "0.8"
+aes-gcm = "0.10"
+aes-kw = { version = "0.2", features = ["alloc"] }
+ctr = "0.9"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+rand = "0.8"
+subtle = "2"
+zeroize = { version = "1", features = ["derive"] }
+
+# Sync bridge & diagnostics
+crossbeam-channel = "0.5"
+thiserror = "2"
+log = "0.4"
+
+[build-dependencies]
+prost-build = "0.13"

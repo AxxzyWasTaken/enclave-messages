@@ -14,6 +14,7 @@ pub mod auth;
 pub mod cloudkit_bridge;
 pub mod ecosystem;
 pub mod error;
+pub mod facetime_bridge;
 pub mod live_courier;
 pub mod mmcs_bridge;
 pub mod protocol;
@@ -34,6 +35,10 @@ pub use ecosystem::{
     SmsRelayStatusSnapshot, WiredKeyTransparency, WiredSmsRelay, WiredStatusKit,
 };
 pub use error::{scrub_secrets, BridgeError, BridgeResult};
+pub use facetime_bridge::{
+    FaceTimeBridgeEvent, FaceTimeBridgeRequest, FtDeviceTarget, FtEventMetaWire, FtNgmDevicePublic,
+    FtQrParticipant, FACETIME_BRIDGE_MAX_FRAME_BYTES, MAX_CONCURRENT_FACETIME_CLIENTS,
+};
 pub use mmcs_bridge::{
     MmcsDownloadAttempt, MmcsRefreshProvider, MmcsRefreshTokenSummary, PreparedMmcsUploadSummary,
     WiredMmcsVault, MAX_MMCS_REFRESH_ATTEMPTS,

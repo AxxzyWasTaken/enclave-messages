@@ -1,0 +1,184 @@
+syntax = "proto3";
+
+package enclave.facetime.qr;
+
+// Material types distributed via QuickRelay PutMaterial and AllocBind.
+enum MaterialType {
+  MATERIAL_TYPE_UNSPECIFIED = 0;
+  MATERIAL_TYPE_PREKEY = 11;
+  MATERIAL_TYPE_AVCBLOB = 12;
+  MATERIAL_TYPE_MKM = 13;
+  MATERIAL_TYPE_SKM = 14;
+}
+
+// Nested QUIC datagram pod types established by AllocBind.
+enum QPodType {
+  Q_POD_TYPE_AVC = 0;
+  Q_POD_TYPE_IDS = 1;
+}
+
+message IdsqrProtoQPodConnectionId {
+  QPodType pod_type = 1;
+  bytes connection_id = 2;
+}
+
+message IdsqrProtoMaterialInfo {
+  bytes material_id = 1;
+  MaterialType material_type = 2;
+  bytes material_content = 3;
+}
+
+message IdsqrProtoMaterial {
+  uint64 receiver_participant_id = 1;
+  uint64 sender_participant_id = 2;
+  repeated IdsqrProtoMaterialInfo material_infos = 3;
+}
+
+message IdsqrProtoSubscribedStream {
+  bool wildcard_subscription = 1;
+  uint64 peer_participant_id = 2;
+  repeated uint32 peer_stream_ids = 3;
+  bool is_blacklisted = 4;
+}
+
+message IdsqrProtoPeerPublishedStream {
+  uint64 peer_participant_id = 1;
+  repeated uint32 peer_stream_ids = 2;
+}
+
+message IdsqrProtoAllocBindRequest {
+  uint32 service_id = 1;
+  string client_os_version = 2;
+  string client_hw_version = 3;
+  uint64 capabilities = 4;
+  repeated IdsqrProtoSubscribedStream subscribed_streams = 5;
+  bool all_wildcard_subscription = 6;
+  uint32 max_concurrent_streams = 7;
+  uint32 channel_binding_info = 8;
+  uint32 max_embedded_stats_response_delay = 9;
+  repeated IdsqrProtoMaterial materials = 10;
+  repeated IdsqrProtoQPodConnectionId client_qpod_cids = 11;
+  bytes session_id = 12;
+  uint64 participant_id = 13;
+}
+
+message IdsqrProtoAllocBindResponse {
+  string client_address = 1;
+  uint32 channel_id = 2;
+  repeated uint32 channel_settings = 3;
+  repeated IdsqrProtoPeerPublishedStream peer_published_streams = 4;
+  uint32 link_id = 5;
+  repeated IdsqrProtoMaterial materials = 6;
+  repeated IdsqrProtoQPodConnectionId server_qpod_cids = 7;
+  repeated uint64 active_participants = 8;
+  uint32 generation_counter = 9;
+}
+
+message IdsqrProtoPutMaterialRequest {
+  repeated IdsqrProtoMaterial materials = 1;
+}
+
+message IdsqrProtoPutMaterialResponse {
+  uint32 status = 1;
+}
+
+message IdsqrProtoPutMaterialIndication {
+  repeated IdsqrProtoMaterial materials = 1;
+  uint64 txn_id = 2;
+}
+
+message IdsqrProtoSessionInfoRequest {
+  repeated uint32 published_stream_ids = 1;
+  repeated IdsqrProtoSubscribedStream subscribed_streams = 2;
+  bool all_wildcard_subscription = 3;
+  uint32 max_concurrent_streams = 4;
+  uint32 link_id = 5;
+  uint32 request_id = 6;
+  uint32 command_flag = 7;
+  uint32 generation_counter = 8;
+}
+
+message IdsqrProtoSessionInfoResponse {
+  repeated IdsqrProtoPeerPublishedStream peer_published_streams = 1;
+  repeated uint64 lightweight_participant_id_list = 2;
+  uint32 command_flag = 3;
+  uint32 generation_counter = 4;
+}
+
+message IdsqrProtoSessionInfoIndication {
+  repeated IdsqrProtoPeerPublishedStream peer_published_streams = 1;
+  repeated uint64 lightweight_participant_id_list = 2;
+  uint32 generation_counter = 3;
+  uint64 txn_id = 4;
+}
+
+message IdsqrProtoStatsRequest {
+  uint32 client_timestamp_ms = 1;
+  uint32 client_latency_ms = 2;
+  uint32 sent_packets = 3;
+  uint32 received_packets = 4;
+  uint64 ntp_timestamp = 5;
+}
+
+message IdsqrProtoStatsResponse {
+  uint32 client_timestamp_ms = 1;
+  uint64 server_timestamp_ms = 2;
+  uint32 sent_packets = 3;
+  uint32 received_packets = 4;
+  uint32 uplink_bandwidth_bps = 5;
+}
+
+message IdsqrProtoUnAllocBindRequest {
+  uint32 reason = 1;
+  bytes client_context_blob = 2;
+}
+
+message IdsqrProtoUnAllocBindResponse {
+  uint32 status = 1;
+}
+
+message IdsqrProtoGoAwayIndication {
+  uint32 reason = 1;
+  uint64 txn_id = 2;
+  bytes server_blob = 3;
+}
+
+message IdsqrProtoErrorIndication {
+  uint32 error_code = 1;
+  string error_reason = 2;
+  uint64 txn_id = 3;
+}
+
+// Top-level HTTP/3 QuickRelay message envelope for PUT /QR/* and GET /QR/Indications.
+message IdsqrProtoH3Message {
+  oneof inner {
+    IdsqrProtoAllocBindRequest allocbind_request = 1;
+    IdsqrProtoAllocBindResponse allocbind_response = 2;
+    IdsqrProtoPutMaterialRequest putmaterial_request = 3;
+    IdsqrProtoPutMaterialResponse putmaterial_response = 4;
+    IdsqrProtoPutMaterialIndication putmaterial_indication = 5;
+    IdsqrProtoSessionInfoRequest sessioninfo_request = 6;
+    IdsqrProtoSessionInfoResponse sessioninfo_response = 7;
+    IdsqrProtoSessionInfoIndication sessioninfo_indication = 8;
+    IdsqrProtoStatsRequest stats_request = 9;
+    IdsqrProtoStatsResponse stats_response = 10;
+    IdsqrProtoUnAllocBindRequest unallocbind_request = 11;
+    IdsqrProtoUnAllocBindResponse unallocbind_response = 12;
+    IdsqrProtoGoAwayIndication goaway_indication = 13;
+    IdsqrProtoErrorIndication error_indication = 14;
+  }
+}
+
+// Signed QuickRelay keying material envelope (P-256 ECDSA over QRKeying domain).
+message QuickRelaySignedData {
+  bytes payload = 1;
+  bytes session_id = 2;
+  bytes signature = 3;
+}
+
+// Hop-by-hop encrypted payload carried inside QPod datagrams (AES-256-GCM via QR-HBH-KDF).
+message PsidsLinkHbhEncryptedPayload {
+  bytes iv = 1;
+  bytes ciphertext = 2;
+  bytes auth_tag = 3;
+}

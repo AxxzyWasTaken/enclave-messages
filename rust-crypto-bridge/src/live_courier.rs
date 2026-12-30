@@ -1591,7 +1591,7 @@ fn sniff_isobmff_ext(data: &[u8]) -> Option<&'static str> {
     let mut has_heif = false;
     let mut has_m4a = false;
     let mut has_video = is_isobmff_video_brand(major);
-    for chunk in compat.chunks_exact(4) {
+    for chunk in compat.as_chunks::<4>().0 {
         if is_isobmff_avif_brand(chunk) {
             has_avif = true;
         }
@@ -1640,8 +1640,10 @@ fn is_generic_isobmff_m4a_candidate(data: &[u8]) -> bool {
         return true;
     }
     isobmff_compat_slice(data)
-        .chunks_exact(4)
-        .any(is_generic)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|chunk| is_generic(chunk))
 }
 
 /// Normalize an inbound downloaded attachment's extension to match its content-sniffed

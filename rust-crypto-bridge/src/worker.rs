@@ -16,6 +16,11 @@ use crate::cloudkit_bridge::{
     MiCZone, RecoverableDeleteRecord, RemoteRecordStagingRow, ScheduledMessageCloudRecord,
 };
 use crate::error::{BridgeError, BridgeResult};
+use crate::facetime_bridge::{
+    encode_facetime_response_err, encode_facetime_response_ok, parse_facetime_bridge_request,
+    FaceTimeBridgeEvent, FACETIME_BRIDGE_MAX_FRAME_BYTES, MAX_CONCURRENT_FACETIME_CLIENTS,
+    MAX_QUEUED_FACETIME_EVENTS,
+};
 use crate::protocol::{
     parse_bridge_request_with_id, BridgeEvent, BridgeOutbound, BridgeRequest, BridgeResponse,
     KeyVerificationState, KtTreeHeadInput, BRIDGE_MAX_FRAME_BYTES, MAX_SMS_MEDIA_PARTS,
@@ -25,7 +30,7 @@ use crate::session::{BridgeSession, TransportMode, MAX_QUEUED_EVENTS};
 use crate::sync_commands::{
     DeleteSyncPayload, MarkUnreadSyncPayload, PeerSyncPayload, ReadSyncPayload,
 };
-use crate::transport::{read_frame_capped, write_frame_capped};
+use crate::transport::{read_frame_capped, write_frame_capped, write_frame_capped_with_limit};
 use base64::Engine as _;
 use imsg::kt::SignedTreeHead;
 use imsg::sms_reg::SmsRelayContentPart;
@@ -353,11 +358,13 @@ impl BridgeWorker {
             persistent,
             proactive_push,
             shutdown,
+            facetime_socket,
         } = options;
         let shutdown = match shutdown {
             Some(s) => s,
             None => ShutdownSignal::manual()?,
         };
+        let ft_stop = ShutdownSignal::manual()?;
 
         struct ClientInboxState {
             queue: VecDeque<(BridgeEvent, usize)>,
@@ -576,37 +583,491 @@ impl BridgeWorker {
             }
         }
 
+        struct FaceTimeInboxState {
+            queue: VecDeque<FaceTimeBridgeEvent>,
+            closed: bool,
+        }
+
+        type FaceTimeInbox = Arc<(Mutex<FaceTimeInboxState>, Condvar)>;
+
+        struct FaceTimeClientEntry {
+            inbox: FaceTimeInbox,
+            stream: std::os::unix::net::UnixStream,
+        }
+
+        /// Dedicated event hub for FaceTime signaling clients on `--facetime-socket`.
+        /// Completely isolated from `ClientEventHub` (messaging clients never see FaceTime).
+        struct FaceTimeEventHub {
+            clients: Mutex<HashMap<u64, FaceTimeClientEntry>>,
+            backlog: Mutex<VecDeque<FaceTimeBridgeEvent>>,
+            enabled: bool,
+        }
+
+        impl FaceTimeEventHub {
+            fn new(enabled: bool) -> Self {
+                Self {
+                    clients: Mutex::new(HashMap::new()),
+                    backlog: Mutex::new(VecDeque::new()),
+                    enabled,
+                }
+            }
+
+            fn has_clients(&self) -> bool {
+                self.clients.lock().is_ok_and(|m| !m.is_empty())
+            }
+
+            fn close_all(&self) {
+                if let Ok(map) = self.clients.lock() {
+                    for c in map.values() {
+                        let _ = c.stream.shutdown(std::net::Shutdown::Both);
+                        c.inbox.1.notify_all();
+                    }
+                }
+            }
+
+            fn register(
+                &self,
+                client_id: u64,
+                stream: std::os::unix::net::UnixStream,
+            ) -> Option<FaceTimeInbox> {
+                let inbox: FaceTimeInbox = Arc::new((
+                    Mutex::new(FaceTimeInboxState {
+                        queue: VecDeque::new(),
+                        closed: false,
+                    }),
+                    Condvar::new(),
+                ));
+                let mut map = self.clients.lock().ok()?;
+                if let (Ok(mut st), Ok(mut backlog)) = (inbox.0.lock(), self.backlog.lock()) {
+                    for ev in backlog.drain(..) {
+                        st.queue.push_back(ev);
+                    }
+                }
+                map.insert(
+                    client_id,
+                    FaceTimeClientEntry {
+                        inbox: Arc::clone(&inbox),
+                        stream,
+                    },
+                );
+                Some(inbox)
+            }
+
+            fn unregister(&self, client_id: u64) {
+                let Ok(mut map) = self.clients.lock() else {
+                    return;
+                };
+                if let Some(entry) = map.remove(&client_id) {
+                    if let Ok(mut st) = entry.inbox.0.lock() {
+                        st.closed = true;
+                        if map.is_empty() && self.enabled {
+                            if let Ok(mut backlog) = self.backlog.lock() {
+                                backlog.extend(st.queue.drain(..));
+                                let excess = backlog.len().saturating_sub(MAX_QUEUED_FACETIME_EVENTS);
+                                backlog.drain(..excess);
+                            }
+                        }
+                    }
+                    entry.inbox.1.notify_all();
+                }
+            }
+
+            fn broadcast(&self, events: &[FaceTimeBridgeEvent]) {
+                if !self.enabled || events.is_empty() {
+                    return;
+                }
+                let targets: Vec<FaceTimeInbox> = {
+                    let Ok(map) = self.clients.lock() else {
+                        return;
+                    };
+                    if map.is_empty() {
+                        if let Ok(mut backlog) = self.backlog.lock() {
+                            backlog.extend(events.iter().cloned());
+                            let excess = backlog.len().saturating_sub(MAX_QUEUED_FACETIME_EVENTS);
+                            backlog.drain(..excess);
+                        }
+                        return;
+                    }
+                    map.values().map(|c| Arc::clone(&c.inbox)).collect()
+                };
+                for inbox in targets {
+                    if let Ok(mut st) = inbox.0.lock() {
+                        for ev in events {
+                            while st.queue.len() >= MAX_QUEUED_FACETIME_EVENTS {
+                                st.queue.pop_front();
+                            }
+                            st.queue.push_back(ev.clone());
+                        }
+                        inbox.1.notify_all();
+                    }
+                }
+            }
+        }
+
+        struct ActiveFaceTimeClientGuard<'a> {
+            counter: &'a AtomicUsize,
+            hub: &'a FaceTimeEventHub,
+            client_id: u64,
+        }
+        impl Drop for ActiveFaceTimeClientGuard<'_> {
+            fn drop(&mut self) {
+                self.hub.unregister(self.client_id);
+                self.counter.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
         let listener = SecureUnixListener::bind(socket_path)?;
+        let ft_listener = match facetime_socket.as_deref() {
+            Some(ft_path) => Some(SecureUnixListener::bind(ft_path)?),
+            None => None,
+        };
         let initial_ready = self.session.engine_ready_event();
+        let initial_ft_ready = self.session.facetime_ready_event();
         let ready_cache = RwLock::new(initial_ready);
+        let ft_ready_cache = RwLock::new(initial_ft_ready);
         let session_mutex = Mutex::new(&mut self.session);
         let event_hub = ClientEventHub::new(proactive_push);
+        let ft_hub = FaceTimeEventHub::new(ft_listener.is_some());
         let waker = PumpWaker::new()?;
         let accepting = std::sync::atomic::AtomicBool::new(true);
         let fatal_fault = std::sync::atomic::AtomicBool::new(false);
         let active_clients = AtomicUsize::new(0);
+        let active_ft_clients = AtomicUsize::new(0);
         let next_client_id = AtomicU64::new(1);
         let mode = self.mode;
 
         let served = std::thread::scope(|scope| -> BridgeResult<()> {
             // Whatever ends the accept loop must also end the helper threads.
-            struct StopAccepting<'a>(&'a std::sync::atomic::AtomicBool, &'a PumpWaker);
+            struct StopAccepting<'a>(
+                &'a std::sync::atomic::AtomicBool,
+                &'a PumpWaker,
+                &'a ShutdownSignal,
+                &'a FaceTimeEventHub,
+            );
             impl Drop for StopAccepting<'_> {
                 fn drop(&mut self) {
                     self.0.store(false, Ordering::Release);
+                    self.2.trigger();
+                    self.3.close_all();
                     self.1.wake();
                 }
             }
-            let _stop_accepting = StopAccepting(&accepting, &waker);
+            let _stop_accepting = StopAccepting(&accepting, &waker, &ft_stop, &ft_hub);
+
+            if let Some(ref ft_listener_ref) = ft_listener {
+                let session_ref = &session_mutex;
+                let ft_hub_ref = &ft_hub;
+                let ft_ready_ref = &ft_ready_cache;
+                let ft_active_ref = &active_ft_clients;
+                let next_id_ref = &next_client_id;
+                let waker_ref = &waker;
+                let shutdown_ref = &shutdown;
+                let ft_stop_ref = &ft_stop;
+                let fault_ref = &fatal_fault;
+                scope.spawn(move || {
+                    // Forward external shutdown signal into `ft_stop` so `accept_verified_until`
+                    // wakes up on either SIGINT/SIGTERM or main accept-loop exit.
+                    std::thread::scope(|ft_scope| {
+                        let stop_fwd_shutdown = shutdown_ref;
+                        let stop_fwd_ft = ft_stop_ref;
+                        ft_scope.spawn(move || {
+                            use rustix::event::{poll, PollFd, PollFlags};
+                            loop {
+                                if stop_fwd_ft.is_set() {
+                                    return;
+                                }
+                                if stop_fwd_shutdown.is_set() {
+                                    stop_fwd_ft.trigger();
+                                    return;
+                                }
+                                let mut fds = [
+                                    PollFd::new(stop_fwd_shutdown.poll_handle(), PollFlags::IN),
+                                    PollFd::new(stop_fwd_ft.poll_handle(), PollFlags::IN),
+                                ];
+                                match poll(&mut fds, None) {
+                                    Ok(_) => {
+                                        if !fds[0].revents().is_empty() {
+                                            stop_fwd_ft.trigger();
+                                        }
+                                        return;
+                                    }
+                                    Err(rustix::io::Errno::INTR) => continue,
+                                    Err(_) => return,
+                                }
+                            }
+                        });
+
+                        loop {
+                            let stream = match ft_listener_ref
+                                .accept_verified_until(ft_stop_ref.poll_handle())
+                            {
+                                Ok(Some(s)) => s,
+                                Ok(None) => {
+                                    ft_hub_ref.close_all();
+                                    return;
+                                }
+                                Err(BridgeError::SecurityViolation(_)) => continue,
+                                Err(_) => {
+                                    ft_hub_ref.close_all();
+                                    return;
+                                }
+                            };
+
+                            let mut reserved = false;
+                            let mut cur = ft_active_ref.load(Ordering::Acquire);
+                            while cur < MAX_CONCURRENT_FACETIME_CLIENTS {
+                                match ft_active_ref.compare_exchange_weak(
+                                    cur,
+                                    cur + 1,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) {
+                                    Ok(_) => {
+                                        reserved = true;
+                                        break;
+                                    }
+                                    Err(actual) => cur = actual,
+                                }
+                            }
+                            if !reserved {
+                                let mut writer = stream;
+                                let _ = writer.set_nonblocking(true);
+                                if let Ok(err_frame) = encode_facetime_response_err(
+                                    None,
+                                    &BridgeError::Protocol(
+                                        "maximum concurrent FaceTime bridge clients reached".into(),
+                                    ),
+                                ) {
+                                    let _ = write_frame_capped_with_limit(
+                                        &mut writer,
+                                        &err_frame,
+                                        FACETIME_BRIDGE_MAX_FRAME_BYTES,
+                                    );
+                                }
+                                continue;
+                            }
+
+                            let client_id = next_id_ref.fetch_add(1, Ordering::Relaxed);
+                            ft_scope.spawn(move || {
+                                let _slot_guard = ActiveFaceTimeClientGuard {
+                                    counter: ft_active_ref,
+                                    hub: ft_hub_ref,
+                                    client_id,
+                                };
+                                let (Ok(writer), Ok(closer)) =
+                                    (stream.try_clone(), stream.try_clone())
+                                else {
+                                    return;
+                                };
+                                let writer = Mutex::new(writer);
+                                let mut reader = BufReader::new(stream);
+
+                                let ready_line = {
+                                    let Ok(rguard) = ft_ready_ref.read() else {
+                                        return;
+                                    };
+                                    match rguard.encode_ndjson() {
+                                        Ok(line) => line,
+                                        Err(_) => return,
+                                    }
+                                };
+                                {
+                                    let Ok(mut w) = writer.lock() else { return };
+                                    if write_frame_capped_with_limit(
+                                        &mut *w,
+                                        &ready_line,
+                                        FACETIME_BRIDGE_MAX_FRAME_BYTES,
+                                    )
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                let Some(inbox) = ft_hub_ref.register(client_id, closer) else {
+                                    return;
+                                };
+                                // Drain any pre-queued FaceTime events (e.g. when proactive_push is off).
+                                if !proactive_push {
+                                    if let Ok(mut guard) = session_ref.lock() {
+                                        let pending = guard.take_facetime_events();
+                                        drop(guard);
+                                        if !pending.is_empty() {
+                                            ft_hub_ref.broadcast(&pending);
+                                        }
+                                    }
+                                }
+                                waker_ref.wake();
+
+                                let push_loop = || {
+                                    let _wake_on_exit = WakeOnDrop(waker_ref);
+                                    loop {
+                                        let batch: Vec<FaceTimeBridgeEvent> = {
+                                            let Ok(mut st) = inbox.0.lock() else { return };
+                                            while st.queue.is_empty() && !st.closed {
+                                                let Ok(next) = inbox.1.wait(st) else { return };
+                                                st = next;
+                                            }
+                                            if st.closed {
+                                                return;
+                                            }
+                                            st.queue.drain(..).collect()
+                                        };
+                                        let Ok(mut w) = writer.lock() else { return };
+                                        for ev in &batch {
+                                            match ev.encode_ndjson() {
+                                                Ok(line) => {
+                                                    if write_frame_capped_with_limit(
+                                                        &mut *w,
+                                                        &line,
+                                                        FACETIME_BRIDGE_MAX_FRAME_BYTES,
+                                                    )
+                                                    .is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    log::warn!(
+                                                        "dropping unencodable FaceTime event: {}",
+                                                        err.code()
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+
+                                std::thread::scope(|client_scope| {
+                                    client_scope.spawn(push_loop);
+                                    let _close_inbox =
+                                        CallOnDrop(|| ft_hub_ref.unregister(client_id));
+                                    loop {
+                                        if shutdown_ref.is_set() || ft_stop_ref.is_set() {
+                                            return;
+                                        }
+                                        match read_frame_capped_with_deadlines(
+                                            &mut reader,
+                                            FACETIME_BRIDGE_MAX_FRAME_BYTES,
+                                            Some(DEFAULT_SOCKET_FRAME_TIMEOUT),
+                                            Some(if persistent {
+                                                PERSISTENT_IDLE_LIMIT
+                                            } else {
+                                                DEFAULT_SOCKET_IDLE_TIMEOUT
+                                            }),
+                                        ) {
+                                            Ok(None) => return,
+                                            Ok(Some(line)) => {
+                                                let line = Zeroizing::new(line);
+                                                let (maybe_id, parsed) =
+                                                    parse_facetime_bridge_request(&line);
+                                                let resp_line = match (maybe_id, parsed) {
+                                                    (Some(req_id), Ok(req)) => {
+                                                        let res = match session_ref.lock() {
+                                                            Ok(mut guard) => {
+                                                                let r = guard
+                                                                    .handle_facetime_bridge_request(
+                                                                        req,
+                                                                    );
+                                                                if let Err(e) =
+                                                                    guard.flush_live_state()
+                                                                {
+                                                                    log::error!(
+                                                                        "ratchet state not saved: {}",
+                                                                        e.code()
+                                                                    );
+                                                                }
+                                                                if let Ok(mut w) =
+                                                                    ft_ready_ref.write()
+                                                                {
+                                                                    *w = guard
+                                                                        .facetime_ready_event();
+                                                                }
+                                                                r
+                                                            }
+                                                            Err(_) => {
+                                                                fault_ref
+                                                                    .store(true, Ordering::SeqCst);
+                                                                shutdown_ref.trigger();
+                                                                ft_stop_ref.trigger();
+                                                                Err(BridgeError::Io(
+                                                                    "session lock poisoned".into(),
+                                                                ))
+                                                            }
+                                                        };
+                                                        waker_ref.wake();
+                                                        match res {
+                                                            Ok(val) => {
+                                                                encode_facetime_response_ok(
+                                                                    req_id, val,
+                                                                )
+                                                            }
+                                                            Err(err) => {
+                                                                encode_facetime_response_err(
+                                                                    Some(req_id),
+                                                                    &err,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    (None, Ok(_)) => encode_facetime_response_err(
+                                                        None,
+                                                        &BridgeError::MissingField("id".into()),
+                                                    ),
+                                                    (id, Err(err)) => {
+                                                        encode_facetime_response_err(id, &err)
+                                                    }
+                                                };
+                                                if let Ok(out) = resp_line {
+                                                    let Ok(mut w) = writer.lock() else { return };
+                                                    if write_frame_capped_with_limit(
+                                                        &mut *w,
+                                                        &out,
+                                                        FACETIME_BRIDGE_MAX_FRAME_BYTES,
+                                                    )
+                                                    .is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            Err(BridgeError::Disconnected(_))
+                                            | Err(BridgeError::Io(_)) => return,
+                                            Err(err) => {
+                                                let Ok(out) =
+                                                    encode_facetime_response_err(None, &err)
+                                                else {
+                                                    return;
+                                                };
+                                                let Ok(mut w) = writer.lock() else { return };
+                                                if write_frame_capped_with_limit(
+                                                    &mut *w,
+                                                    &out,
+                                                    FACETIME_BRIDGE_MAX_FRAME_BYTES,
+                                                )
+                                                .is_err()
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+            }
 
             if proactive_push {
                 let finished = || {
                     shutdown.is_set()
                         || fatal_fault.load(Ordering::Acquire)
                         || (!accepting.load(Ordering::Acquire)
-                            && active_clients.load(Ordering::Acquire) == 0)
+                            && active_clients.load(Ordering::Acquire) == 0
+                            && active_ft_clients.load(Ordering::Acquire) == 0)
                 };
                 let (session_ref, hub_ref, ready_ref) = (&session_mutex, &event_hub, &ready_cache);
+                let (ft_hub_ref, ft_ready_ref) = (&ft_hub, &ft_ready_cache);
                 let (waker_ref, stop_ref, fault_ref) = (&waker, &shutdown, &fatal_fault);
                 scope.spawn(move || {
                     // M-3: If the pump thread unwinds on a panic, immediately flag a
@@ -616,6 +1077,7 @@ impl BridgeWorker {
                         &'a std::sync::atomic::AtomicBool,
                         &'a ShutdownSignal,
                         &'a ClientEventHub,
+                        &'a FaceTimeEventHub,
                     );
                     impl Drop for PumpPanicGuard<'_> {
                         fn drop(&mut self) {
@@ -626,10 +1088,11 @@ impl BridgeWorker {
                                 self.0.store(true, Ordering::SeqCst);
                                 self.1.trigger();
                                 self.2.close_all();
+                                self.3.close_all();
                             }
                         }
                     }
-                    let _panic_guard = PumpPanicGuard(fault_ref, stop_ref, hub_ref);
+                    let _panic_guard = PumpPanicGuard(fault_ref, stop_ref, hub_ref, ft_hub_ref);
                     run_event_pump(PumpContext {
                         lock: &|| match session_ref.lock() {
                             Ok(g) => Some(g),
@@ -640,14 +1103,23 @@ impl BridgeWorker {
                                 fault_ref.store(true, Ordering::SeqCst);
                                 stop_ref.trigger();
                                 hub_ref.close_all();
+                                ft_hub_ref.close_all();
                                 None
                             }
                         },
                         finished: &finished,
-                        has_clients: &|| hub_ref.has_clients(),
+                        has_clients: &|| hub_ref.has_clients() || ft_hub_ref.has_clients(),
                         broadcast: &|events: &[BridgeEvent]| hub_ref.broadcast(events),
+                        broadcast_facetime: &|events: &[FaceTimeBridgeEvent]| {
+                            ft_hub_ref.broadcast(events)
+                        },
                         set_ready: &|ready: BridgeEvent| {
                             if let Ok(mut w) = ready_ref.write() {
+                                *w = ready;
+                            }
+                        },
+                        set_facetime_ready: &|ready: FaceTimeBridgeEvent| {
+                            if let Ok(mut w) = ft_ready_ref.write() {
                                 *w = ready;
                             }
                         },
@@ -1193,6 +1665,7 @@ impl BridgeWorker {
             }
         });
         if fatal_fault.load(Ordering::Acquire) {
+            drop(ft_listener);
             drop(listener);
             if self.session.is_live_configured() {
                 let _ = self.session.shutdown_live();
@@ -1203,6 +1676,7 @@ impl BridgeWorker {
             ));
         }
         let saved = self.session.flush_live_state();
+        drop(ft_listener);
         drop(listener);
         if self.session.is_live_configured() {
             self.session.shutdown_live()?;
@@ -1223,6 +1697,9 @@ pub struct ServerOptions {
     /// and run the live connection pump.
     pub proactive_push: bool,
     pub shutdown: Option<ShutdownSignal>,
+    /// Optional dedicated mode-`0600` `SO_PEERCRED`-verified Unix socket path for
+    /// isolated FaceTime signaling (kept completely separate from messaging clients).
+    pub facetime_socket: Option<std::path::PathBuf>,
 }
 
 /// A one-way "please stop" flag that can also be waited on with `poll(2)`.
@@ -1351,7 +1828,9 @@ struct PumpContext<'a, 's> {
     finished: &'a dyn Fn() -> bool,
     has_clients: &'a dyn Fn() -> bool,
     broadcast: &'a (dyn Fn(&[BridgeEvent]) + Sync),
+    broadcast_facetime: &'a (dyn Fn(&[FaceTimeBridgeEvent]) + Sync),
     set_ready: &'a dyn Fn(BridgeEvent),
+    set_facetime_ready: &'a dyn Fn(FaceTimeBridgeEvent),
     waker: &'a PumpWaker,
     shutdown: &'a ShutdownSignal,
 }
@@ -1393,10 +1872,12 @@ fn run_event_pump(ctx: PumpContext<'_, '_>) {
     let mut next_attempt = Instant::now();
     let publish = |guard: &mut BridgeSession| {
         let events = guard.take_queued_events();
-        if !events.is_empty() {
+        let ft_events = guard.take_facetime_events();
+        if !events.is_empty() || !ft_events.is_empty() {
             (ctx.set_ready)(guard.engine_ready_event());
+            (ctx.set_facetime_ready)(guard.facetime_ready_event());
         }
-        events
+        (events, ft_events)
     };
 
     while !(ctx.finished)() {
@@ -1410,9 +1891,10 @@ fn run_event_pump(ctx: PumpContext<'_, '_>) {
             return;
         };
         if !guard.is_live_configured() {
-            let events = publish(&mut guard);
+            let (events, ft_events) = publish(&mut guard);
             drop(guard);
             (ctx.broadcast)(&events);
+            (ctx.broadcast_facetime)(&ft_events);
             ctx.waker.wait(None, ctx.shutdown, PUMP_IDLE_WAIT);
             continue;
         }
@@ -1423,9 +1905,10 @@ fn run_event_pump(ctx: PumpContext<'_, '_>) {
             next_attempt = Instant::now();
         }
         if let Some(plan) = guard.live_connect_plan() {
-            let events = publish(&mut guard);
+            let (events, ft_events) = publish(&mut guard);
             drop(guard);
             (ctx.broadcast)(&events);
+            (ctx.broadcast_facetime)(&ft_events);
             socket = None;
             let now = Instant::now();
             if now < next_attempt {
@@ -1449,9 +1932,10 @@ fn run_event_pump(ctx: PumpContext<'_, '_>) {
                     attempt = attempt.saturating_add(1);
                 }
             }
-            let events = publish(&mut guard);
+            let (events, ft_events) = publish(&mut guard);
             drop(guard);
             (ctx.broadcast)(&events);
+            (ctx.broadcast_facetime)(&ft_events);
             continue;
         }
 
@@ -1492,12 +1976,13 @@ fn run_event_pump(ctx: PumpContext<'_, '_>) {
                 e.safe_message()
             );
         }
-        let events = publish(&mut guard);
+        let (events, ft_events) = publish(&mut guard);
         let followups = guard.has_live_followups();
         let registration = guard.take_registration_plan();
         let fetch = guard.has_queued_fetches();
         drop(guard);
         (ctx.broadcast)(&events);
+        (ctx.broadcast_facetime)(&ft_events);
 
         // 3. Receipts, resends, registration, and downloads come after delivery.
         if followups {

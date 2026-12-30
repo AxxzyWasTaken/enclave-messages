@@ -31,6 +31,7 @@ use std::process::ExitCode;
 
 struct CliConfig {
     socket_path: Option<PathBuf>,
+    facetime_socket_path: Option<PathBuf>,
     max_connections: Option<usize>,
     core_ui: bool,
     local_loopback: bool,
@@ -47,6 +48,9 @@ struct CliConfig {
 fn parse_args() -> Result<CliConfig, String> {
     let mut cfg = CliConfig {
         socket_path: None,
+        facetime_socket_path: std::env::var_os("ENCLAVE_FACETIME_BRIDGE_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
         max_connections: None,
         core_ui: false,
         local_loopback: false,
@@ -75,6 +79,12 @@ fn parse_args() -> Result<CliConfig, String> {
                     .next()
                     .ok_or_else(|| "--socket requires a path argument".to_owned())?;
                 cfg.socket_path = Some(PathBuf::from(p));
+            }
+            "--facetime-socket" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "--facetime-socket requires a path argument".to_owned())?;
+                cfg.facetime_socket_path = Some(PathBuf::from(p));
             }
             "--max-connections" => {
                 let raw = args
@@ -153,7 +163,7 @@ fn run() -> Result<(), String> {
     let cfg = parse_args()?;
     if cfg.show_help {
         eprintln!(
-            "Usage: enclave-crypto-bridge [--stdio | --socket <path>] [--max-connections <n>] [--core-ui] [--local-loopback] [--self-handle <uri>] [--state-dir <dir>] [--live-connect | --view-only] [--persistent] [--kt-vrf-key-hex <64-hex> --kt-log-key-b64 <b64>]"
+            "Usage: enclave-crypto-bridge [--stdio | --socket <path>] [--facetime-socket <path>] [--max-connections <n>] [--core-ui] [--local-loopback] [--self-handle <uri>] [--state-dir <dir>] [--live-connect | --view-only] [--persistent] [--kt-vrf-key-hex <64-hex> --kt-log-key-b64 <b64>]"
         );
         return Ok(());
     }
@@ -221,6 +231,7 @@ fn run() -> Result<(), String> {
                         persistent: live || manage_live_account || cfg.persistent,
                         proactive_push: live || manage_live_account || cfg.persistent,
                         shutdown: Some(shutdown),
+                        facetime_socket: cfg.facetime_socket_path,
                     },
                 )
                 .map_err(|e| e.safe_message())?;
