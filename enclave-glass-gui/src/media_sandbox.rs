@@ -2152,9 +2152,15 @@ mod tests {
             assert_eq!(send(1, serde_json::json!(["set_property", "pause", true]))["error"], "success");
             assert_eq!(send(2, serde_json::json!(["seek", 1.25, "absolute+exact"]))["error"], "success");
             assert_eq!(send(3, serde_json::json!(["set_property", "speed", 1.5]))["error"], "success");
-            let pos = send(4, serde_json::json!(["get_property", "time-pos"]))["data"]
-                .as_f64()
-                .expect("time-pos");
+            // mpv accepts the seek before it has moved.
+            let seek_deadline = Instant::now() + Duration::from_secs(3);
+            let pos = loop {
+                let pos = send(4, serde_json::json!(["get_property", "time-pos"]))["data"].as_f64().unwrap_or(-1.0);
+                if (pos - 1.25).abs() < 0.25 || Instant::now() >= seek_deadline {
+                    break pos;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
             assert!((pos - 1.25).abs() < 0.25, "expected seek near 1.25s, got {pos}");
             let mpv_dur = send(5, serde_json::json!(["get_property", "duration"]))["data"]
                 .as_f64()

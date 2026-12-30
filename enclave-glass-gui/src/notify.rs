@@ -692,6 +692,11 @@ mod tests {
         assert!(window_focused(&dir));
         assert!(window_focused(&dir));
         lock.set(false);
+        // A process that another test is just starting holds a copy of the lock until it runs.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while window_focused(&dir) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!window_focused(&dir));
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }

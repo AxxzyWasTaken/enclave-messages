@@ -29,12 +29,17 @@ use rust_glass::Waker;
 use crate::audio_waveform::{
     peaks_and_duration_from_s16le, VOICE_WAVEFORM_PEAKS, WAVEFORM_PCM_SAMPLE_RATE,
 };
+use crate::power::{redraw_wait, WindowActivity};
 use crate::media_sandbox::{
     self, AudioBackendKind, AudioPlaybackOptions,
 };
 
 const AUDIO_PROGRESS_REFRESH: Duration = Duration::from_millis(66);
 const ERROR_DISPLAY_DURATION: Duration = Duration::from_secs(6);
+/// mpv accepts a seek before it has moved. Until it has, for at most this long, a position further
+/// than the tolerance from the target is the old one.
+const SEEK_SETTLE: Duration = Duration::from_millis(600);
+const SEEK_TOLERANCE_SECS: f64 = 0.3;
 const MPV_EARLY_FALLBACK_WINDOW: Duration = Duration::from_secs(3);
 const MAX_STDERR_BYTES: usize = 2048;
 
@@ -590,6 +595,8 @@ struct ActiveAudio {
     ipc_pause_synced: bool,
     ipc_speed_synced: bool,
     pending_seek: Option<f64>,
+    /// When mpv accepted a seek that its position does not show yet.
+    seek_accepted: Option<Instant>,
     mpv_ao_override: Option<&'static str>,
 }
 
@@ -616,11 +623,24 @@ impl ActiveAudio {
         self.anchor_at = now;
     }
 
+    /// Takes over a position reported by mpv, unless it is from before the last seek.
+    fn follow_position(&mut self, pos: f64, now: Instant) {
+        if let Some(at) = self.seek_accepted {
+            let old = (pos - self.estimated_elapsed(now)).abs() > SEEK_TOLERANCE_SECS;
+            if old && now.saturating_duration_since(at) < SEEK_SETTLE {
+                return;
+            }
+            self.seek_accepted = None;
+        }
+        self.set_anchor(pos, now);
+    }
+
     fn sync_ipc(&mut self, now: Instant) {
         if self.backend != AudioBackendKind::Mpv {
             return;
         }
-        let mut new_anchor: Option<f64> = None;
+        let mut sought: Option<f64> = None;
+        let mut position: Option<f64> = None;
         {
             let Some(ipc) = self.ipc.as_mut() else {
                 return;
@@ -637,7 +657,7 @@ impl ActiveAudio {
             if let Some(target) = self.pending_seek {
                 if ipc.seek_absolute(target) {
                     self.pending_seek = None;
-                    new_anchor = Some(target);
+                    sought = Some(target);
                 }
             }
             if self.duration_secs.is_none() {
@@ -646,13 +666,15 @@ impl ActiveAudio {
                 }
             }
             if self.pending_seek.is_none() {
-                if let Some(pos) = ipc.get_f64_property("time-pos") {
-                    new_anchor = Some(pos);
-                }
+                position = ipc.get_f64_property("time-pos");
             }
         }
-        if let Some(pos) = new_anchor {
-            self.set_anchor(pos, now);
+        if let Some(target) = sought {
+            self.set_anchor(target, now);
+            self.seek_accepted = Some(now);
+        }
+        if let Some(pos) = position {
+            self.follow_position(pos, now);
         }
     }
 
@@ -682,6 +704,7 @@ pub struct InlineAudioPlayer {
     waker: Option<Waker>,
     last_error: Option<AudioPlaybackError>,
     pending_played: Option<String>,
+    activity: WindowActivity,
     #[cfg(test)]
     test_mpv_ao_override: Option<&'static str>,
 }
@@ -694,6 +717,7 @@ impl Default for InlineAudioPlayer {
             waker: None,
             last_error: None,
             pending_played: None,
+            activity: WindowActivity::default(),
             #[cfg(test)]
             test_mpv_ao_override: None,
         }
@@ -701,6 +725,17 @@ impl Default for InlineAudioPlayer {
 }
 
 impl InlineAudioPlayer {
+    pub fn set_activity(&mut self, activity: WindowActivity) {
+        self.activity = activity;
+    }
+
+    /// Schedule the next step of the progress display.
+    fn refresh_progress(&self, ctx: &mut Context) {
+        if let Some(wait) = redraw_wait(self.activity, AUDIO_PROGRESS_REFRESH) {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
     pub fn set_waker(&mut self, waker: Option<Waker>) {
         self.analysis.set_waker(waker.clone());
         self.waker = waker;
@@ -737,6 +772,7 @@ impl InlineAudioPlayer {
             ipc_pause_synced: true,
             ipc_speed_synced: true,
             pending_seek: None,
+            seek_accepted: None,
             mpv_ao_override: None,
         });
     }
@@ -881,6 +917,7 @@ impl InlineAudioPlayer {
                     .is_some_and(|ipc| ipc.seek_absolute(target_secs))
                 {
                     active.pending_seek = None;
+                    active.seek_accepted = Some(now);
                 } else {
                     active.pending_seek = Some(target_secs);
                 }
@@ -982,6 +1019,7 @@ impl InlineAudioPlayer {
                         ipc_pause_synced: true,
                         ipc_speed_synced: true,
                         pending_seek: None,
+            seek_accepted: None,
                         mpv_ao_override,
                     });
                     if !ffplay_only {
@@ -1029,6 +1067,13 @@ impl InlineAudioPlayer {
             .is_some_and(|e| e.at.elapsed() > ERROR_DISPLAY_DURATION)
         {
             self.last_error = None;
+        }
+        // Nothing else redraws an idle window, so the message must end itself.
+        if let Some(e) = &self.last_error {
+            let left = ERROR_DISPLAY_DURATION.saturating_sub(e.at.elapsed()) + Duration::from_millis(20);
+            if let Some(wait) = redraw_wait(self.activity, left) {
+                ctx.request_repaint_after(wait);
+            }
         }
 
         let now = Instant::now();
@@ -1140,7 +1185,7 @@ impl InlineAudioPlayer {
             PollOutcome::None => None,
             PollOutcome::Running(snap, needs_tick) => {
                 if needs_tick {
-                    ctx.request_repaint_after(AUDIO_PROGRESS_REFRESH);
+                    self.refresh_progress(ctx);
                 }
                 Some(snap)
             }
@@ -1158,7 +1203,7 @@ impl InlineAudioPlayer {
                 self.stop();
                 self.start(&name, &path, dur_ms, pos, speed, true);
                 if let Some(active) = self.active.as_ref() {
-                    ctx.request_repaint_after(AUDIO_PROGRESS_REFRESH);
+                    self.refresh_progress(ctx);
                     Some(ActiveAudioPlayback {
                         name: active.name.clone(),
                         paused: active.paused,
@@ -1455,6 +1500,32 @@ mod tests {
     }
 
     #[test]
+    fn a_position_from_before_a_seek_does_not_move_the_bar_back() {
+        let mut player = InlineAudioPlayer::default();
+        let child = std::process::Command::new("sleep").arg("5").spawn().expect("sleep");
+        player.inject_test_active("clip.wav", PathBuf::from("/nonexistent/clip.wav"), child);
+        let active = player.active.as_mut().expect("active");
+        active.duration_secs = Some(10.0);
+        active.paused = true;
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        active.set_anchor(4.0, t0);
+        active.seek_accepted = Some(t0);
+        active.follow_position(0.2, ms(5));
+        assert_eq!(active.estimated_elapsed(ms(5)), 4.0, "mpv has not moved yet");
+        active.follow_position(4.01, ms(20));
+        assert_eq!(active.estimated_elapsed(ms(20)), 4.01);
+        active.follow_position(0.2, ms(40));
+        assert_eq!(active.estimated_elapsed(ms(40)), 0.2, "arrived, so mpv is right again");
+        // A seek that never happens is given up.
+        active.set_anchor(4.0, t0);
+        active.seek_accepted = Some(t0);
+        active.follow_position(0.2, ms(700));
+        assert_eq!(active.estimated_elapsed(ms(700)), 0.2);
+        player.stop();
+    }
+
+    #[test]
     fn live_mpv_ipc_pause_seek_speed_and_clean_stop() {
         if media_sandbox::find_bwrap().is_none()
             || media_sandbox::find_host_binary("ffmpeg").is_none()
@@ -1587,6 +1658,7 @@ mod tests {
             ipc_pause_synced: true,
             ipc_speed_synced: true,
             pending_seek: None,
+            seek_accepted: None,
             mpv_ao_override: None,
         });
         // Pausing ffplay reaps the child and preserves elapsed position.

@@ -26,9 +26,12 @@ use rust_glass::Waker;
 
 use crate::audio_player::CompanionAudio;
 use crate::media_sandbox;
+use crate::power::{redraw_wait, WindowActivity};
 
 /// Maximum decoded long-edge pixel dimension for inline Retina playback.
 const MAX_VIDEO_DECODE_EDGE: u32 = 760;
+/// Longest time without a frame while a video plays.
+const SYNC_FALLBACK: Duration = Duration::from_millis(250);
 const DEFAULT_VIDEO_FPS: f64 = 30.0;
 const MIN_VIDEO_FPS: f64 = 15.0;
 const MAX_VIDEO_FPS: f64 = 60.0;
@@ -226,6 +229,19 @@ struct ActivePlayback {
     paused: bool,
 }
 
+impl ActivePlayback {
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if let Ok(mut guard) = self.sync.paused.lock() {
+            *guard = paused;
+        }
+        self.sync.pause_cv.notify_all();
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_paused(paused, self.elapsed_secs);
+        }
+    }
+}
+
 /// Snapshot of the currently active inline video for rendering.
 pub struct ActiveVideoFrame<'a> {
     pub name: &'a str,
@@ -241,9 +257,21 @@ pub struct InlineVideoPlayer {
     active: Option<ActivePlayback>,
     meta_cache: HashMap<PathBuf, VideoMeta>,
     waker: Option<Waker>,
+    activity: WindowActivity,
 }
 
 impl InlineVideoPlayer {
+    pub fn set_activity(&mut self, activity: WindowActivity) {
+        self.activity = activity;
+    }
+
+    /// Pause the active video, if it plays.
+    pub fn pause(&mut self) {
+        if let Some(active) = self.active.as_mut().filter(|a| !a.paused) {
+            active.set_paused(true);
+        }
+    }
+
     pub fn set_waker(&mut self, waker: Option<Waker>) {
         self.waker = waker;
     }
@@ -258,14 +286,7 @@ impl InlineVideoPlayer {
         if let Some(active) = self.active.as_mut() {
             if active.name == name {
                 let next_paused = !active.paused;
-                active.paused = next_paused;
-                if let Ok(mut guard) = active.sync.paused.lock() {
-                    *guard = next_paused;
-                }
-                active.sync.pause_cv.notify_all();
-                if let Some(audio) = active.audio.as_mut() {
-                    audio.set_paused(next_paused, active.elapsed_secs);
-                }
+                active.set_paused(next_paused);
                 if !next_paused {
                     if let Some(w) = &self.waker {
                         w.wake();
@@ -381,7 +402,10 @@ impl InlineVideoPlayer {
                 audio.poll(active.elapsed_secs);
             }
             if !finished && !active.paused {
-                ctx.request_repaint_after(Duration::from_millis(16));
+                // The decoder wakes the window for every picture. This only keeps the sound in step.
+                if let Some(wait) = redraw_wait(self.activity, SYNC_FALLBACK) {
+                    ctx.request_repaint_after(wait);
+                }
             }
         }
         if finished {

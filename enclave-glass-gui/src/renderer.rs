@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use enclave_glass_host::{
-    DecodedEnclScene, EnclAlign, EnclDrawCmd, EnclIcon, EnclImageSource, EnclWeight, GlassPanelCmd, RectF32,
+    DecodedEnclScene, EnclAlign, EnclDrawCmd, EnclIcon, EnclImageSource, EnclWeight, GlassPanelCmd,
     RustGlassCorner,
 };
 use rust_glass::prelude::{vec2, Color, Context, Corner, Glass, Id, ImageId, Material, Order, Rect, TextStyle, Vec2, Weight};
@@ -17,7 +17,9 @@ use crate::audio_player::{
     format_audio_time, format_speed_label, ActiveAudioPlayback, InlineAudioPlayer,
 };
 use crate::audio_waveform::VOICE_WAVEFORM_PEAKS;
+use crate::compositor_glass::{to_rect, GlassLayout};
 use crate::media::{is_video_name, MediaLibrary, Placement};
+use crate::power::WindowActivity;
 use crate::sprites::{self, CardFace, TAIL_BOTTOM_Y_PT, TAIL_EDGE_X_PT, TAIL_SIZE_PT};
 use crate::video_player::{
     format_video_time, open_file_externally, open_video_externally, show_in_folder,
@@ -43,11 +45,6 @@ const FULL_UV: Rect = Rect {
 pub fn rgba8_to_color(packed: u32) -> Color {
     let ch = |shift: u32| ((packed >> shift) & 0xFF) as f32 / 255.0;
     Color::rgba(ch(24), ch(16), ch(8), ch(0))
-}
-
-#[inline]
-fn to_rect(r: RectF32) -> Rect {
-    Rect::from_min_size(vec2(r.x, r.y), vec2(r.w.max(0.0), r.h.max(0.0)))
 }
 
 /// `radius` is the panel's own corner radius: a bar that has grown taller than its pill (search
@@ -364,6 +361,9 @@ pub struct SceneRenderer {
     overlay_rects: Vec<Rect>,
     last_media_click: Option<(String, Instant)>,
     playing_video_rect: Option<Rect>,
+    /// Glass of the scene the compositor draws. The window is see-through there.
+    compositor: GlassLayout,
+    caret_rect: Option<Rect>,
 }
 
 impl SceneRenderer {
@@ -385,6 +385,26 @@ impl SceneRenderer {
 
     pub fn stop_video(&mut self, ctx: Option<&mut Context>) {
         self.video_player.stop(ctx);
+    }
+
+    /// Slow down or stop the timers of playing media.
+    pub fn set_activity(&mut self, activity: WindowActivity) {
+        self.video_player.set_activity(activity);
+        self.audio_player.set_activity(activity);
+    }
+
+    pub fn pause_video(&mut self) {
+        self.video_player.pause();
+    }
+
+    /// Glass that the compositor draws from the next frame on.
+    pub fn set_compositor_glass(&mut self, drawn: GlassLayout) {
+        self.compositor = drawn;
+    }
+
+    /// Where the text caret was drawn in the last frame.
+    pub fn caret_rect(&self) -> Option<Rect> {
+        self.caret_rect
     }
 
     pub fn stop_audio(&mut self) {
@@ -584,6 +604,7 @@ impl SceneRenderer {
         self.audio_cards.clear();
         self.overlay_rects.clear();
         self.playing_video_rect = None;
+        self.caret_rect = None;
         if let Some(media) = self.media.as_mut() {
             media.begin_frame(ctx);
         }
@@ -598,6 +619,15 @@ impl SceneRenderer {
         let dark = scene.header.dark;
         ctx.theme.dark = dark;
         let layer = ctx.layer(Id::new("encl_scene_root"), Order::Content);
+        if !self.compositor.base && !has_opaque_backdrop(scene, ctx.screen) {
+            // Nothing blurs the desktop there, so it must not show. This is also the part a scene
+            // does not reach yet while the window is made larger.
+            let screen = ctx.screen;
+            let base = if dark { Color::gray(0.07) } else { Color::gray(0.95) };
+            let mut p = ctx.painter(layer, screen);
+            let holes = self.outside_panes(&mut p, scene, 0);
+            p.with_mask(holes, |p| p.fill(screen.expand(1.0), Corner::Radius(0.0), base));
+        }
         let mut clips = vec![Clip { rect: ctx.screen, mask: 0 }];
         for (idx, cmd) in scene.commands.iter().enumerate() {
             let clip = clips.last().copied().unwrap_or(Clip { rect: ctx.screen, mask: 0 });
@@ -651,6 +681,16 @@ impl SceneRenderer {
         }
     }
 
+    /// A mask that keeps everything out of the panes the compositor draws.
+    fn outside_panes(&self, p: &mut Painter<'_>, scene: &DecodedEnclScene, mut mask: u32) -> u32 {
+        for pane in &self.compositor.panes {
+            let Some(EnclDrawCmd::GlassPanel(panel)) = scene.commands.get(pane.index) else { continue };
+            let corner = map_corner(panel.to_rust_glass_submission(scene.header.dark).corner, panel.corner_radius, panel.rect.h);
+            mask = outside(p, to_rect(panel.rect), corner, mask);
+        }
+        mask
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
@@ -673,6 +713,12 @@ impl SceneRenderer {
                     self.overlay_rects.push(r);
                 }
                 let corner = map_corner(sub.corner, panel.corner_radius, panel.rect.h);
+                if self.compositor.panes.iter().any(|pane| pane.index == idx) {
+                    let material = glass_material(panel, dark);
+                    let mut p = ctx.painter(layer, clip.rect);
+                    p.with_mask(clip.mask, |p| compositor_pane(p, r, corner, &material, dark));
+                    return;
+                }
                 let mut glass = Glass::new(r, corner, glass_material(panel, dark))
                     .darkness(sub.darkness);
                 ctx.prepare_glass(Id::new(("encl_glass", idx as u64)), &mut glass, false);
@@ -1168,16 +1214,21 @@ impl SceneRenderer {
                     EnclAlign::Center => x + (box_w - w) * 0.5,
                     EnclAlign::End => x + box_w - w,
                 };
+                let caret_at = caret.then(|| {
+                    let cx = if text.is_empty() { left } else { left + w + 1.0 };
+                    let h = font_pt * 1.24;
+                    Rect::from_min_size(vec2(cx, y + (font_pt * 1.28 - h) * 0.5), vec2(2.0, h))
+                });
+                if caret_at.is_some() {
+                    self.caret_rect = caret_at;
+                }
                 ctx.painter(layer, clip.rect).with_mask(clip.mask, |p| {
                     if !text.is_empty() {
                         let pos = vec2(left, *y);
                         p.text_scaled(pos, &layout, color, scale, vec2(left, y + layout.size.y * 0.5));
                     }
-                    if *caret {
-                        let cx = if text.is_empty() { left } else { left + w + 1.0 };
-                        let h = font_pt * 1.24;
-                        let min = vec2(cx, y + (font_pt * 1.28 - h) * 0.5);
-                        p.fill(Rect::from_min_size(min, vec2(2.0, h)), Corner::Capsule, Color::rgba(0.04, 0.52, 1.0, 1.0));
+                    if let Some(at) = caret_at {
+                        p.fill(at, Corner::Capsule, Color::rgba(0.04, 0.52, 1.0, 1.0));
                     }
                 });
             }
@@ -1189,6 +1240,20 @@ impl SceneRenderer {
                 let layout = fit_line(ctx, text, &TextStyle::new(*font_pt).weight(weight), *max_w);
                 ctx.painter(layer, clip.rect)
                     .with_mask(clip.mask, |p| p.text(vec2(*x, *y), &layout, rgba8_to_color(*color_rgba8)));
+            }
+            EnclDrawCmd::BackdropGradient { rect, top_rgba8, bottom_rgba8 } if ctx.transparent => {
+                let mut p = ctx.painter(layer, clip.rect);
+                let holes = self.outside_panes(&mut p, scene, clip.mask);
+                p.with_mask(holes, |p| {
+                    // A little larger, or the desktop would shine through its soft edge.
+                    p.gradient(
+                        to_rect(*rect).expand(1.0),
+                        Corner::Radius(0.0),
+                        rgba8_to_color(*top_rgba8),
+                        rgba8_to_color(*bottom_rgba8),
+                        vec2(0.0, 1.0),
+                    );
+                });
             }
             simple => {
                 if let EnclDrawCmd::FlatPanel { rect, corner_radius, layer_z, .. } = simple {
@@ -1214,6 +1279,44 @@ impl SceneRenderer {
             }
         }
     }
+}
+
+/// Adds a mask that paints only outside of `rect`, on top of `parent`.
+fn outside(p: &mut Painter<'_>, rect: Rect, corner: Corner, parent: u32) -> u32 {
+    let mut mask = parent;
+    p.with_mask(parent, |p| mask = p.add_mask(rect, corner, true, rust_glass::paint::Feather::default()));
+    mask
+}
+
+/// Whether the scene starts with a backdrop that hides everything behind the window.
+fn has_opaque_backdrop(scene: &DecodedEnclScene, screen: Rect) -> bool {
+    let Some(EnclDrawCmd::BackdropGradient { rect, top_rgba8, bottom_rgba8 }) = scene.commands.first() else {
+        return false;
+    };
+    let r = to_rect(*rect).expand(0.5);
+    top_rgba8 & 0xFF == 0xFF
+        && bottom_rgba8 & 0xFF == 0xFF
+        && r.contains(screen.min)
+        && r.max.x >= screen.max.x
+        && r.max.y >= screen.max.y
+}
+
+/// What the window adds to a pane of compositor glass: the shadow around it, its tint and its rim.
+fn compositor_pane(p: &mut Painter<'_>, r: Rect, corner: Corner, material: &Material, dark: bool) {
+    // The current mask becomes its parent, so a clip of the scene still holds.
+    let around = p.add_mask(r, corner, true, rust_glass::paint::Feather::default());
+    p.with_mask(around, |p| {
+        p.shadow(
+            r.translate(vec2(0.0, material.shadow_y)),
+            corner,
+            material.shadow_radius,
+            Color::black(material.shadow),
+        );
+    });
+    if let Some(tint) = material.tint {
+        p.fill(r, corner, tint);
+    }
+    p.stroke(r.shrink(0.5), corner, 1.0, Color::white(if dark { 0.16 } else { 0.45 }));
 }
 
 /// Commands that need nothing but plain shapes.
@@ -1320,9 +1423,9 @@ fn draw_shape(p: &mut Painter<'_>, cmd: &EnclDrawCmd, dark: bool, card_radius: f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_test::GpuTest;
     use crate::media::MediaDirs;
-    use enclave_glass_host::{EnclHeader, ENCL_SCHEMA_VERSION, FLAG_DARK, FLAG_TAHOE_GLASS};
-    use rust_glass::headless::Headless;
+    use enclave_glass_host::{EnclHeader, RectF32, ENCL_SCHEMA_VERSION, FLAG_DARK, FLAG_TAHOE_GLASS};
     use rust_glass::prelude::{App, FrameInfo};
 
     struct AudioScrollTestApp {
@@ -1393,7 +1496,7 @@ mod tests {
         };
 
         let media = MediaLibrary::new(MediaDirs::in_state_dir(&state)).expect("media");
-        let mut headless = Headless::new(400, 200, 1.0).expect("headless");
+        let mut headless = GpuTest::new(400, 200, 1.0);
         let mut app = AudioScrollTestApp {
             scene: with_audio,
             renderer: SceneRenderer::with_media(Some(media)),
@@ -1438,5 +1541,118 @@ mod tests {
 
         app.renderer.stop_audio();
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    fn plain_text(caret: bool) -> EnclDrawCmd {
+        EnclDrawCmd::StyledText {
+            x: 340.0,
+            y: 300.0,
+            box_w: 200.0,
+            font_pt: 14.0,
+            weight: EnclWeight::Regular,
+            align: EnclAlign::Start,
+            ellipsis: false,
+            caret,
+            color_rgba8: 0xFFFF_FFFF,
+            text: "Message".into(),
+        }
+    }
+
+    fn transparent_scene(with_backdrop: bool) -> DecodedEnclScene {
+        use crate::compositor_glass::tests::{backdrop, panel, scene};
+        let mut commands = vec![
+            EnclDrawCmd::GlassPanel(panel(8.0, 8.0, 240.0, 384.0, 1)),
+            EnclDrawCmd::GlassPanel(panel(320.0, 40.0, 200.0, 60.0, 3)),
+            plain_text(true),
+        ];
+        if with_backdrop {
+            commands.insert(0, backdrop(640.0, 400.0));
+        }
+        let mut s = scene(commands);
+        s.header.viewport_w_tenths = 6400;
+        s.header.viewport_h_tenths = 4000;
+        s
+    }
+
+    #[test]
+    fn the_window_is_see_through_only_where_the_compositor_draws_glass() {
+        for with_backdrop in [true, false] {
+            let scene = transparent_scene(with_backdrop);
+            let layout = GlassLayout::of(&scene);
+            assert_eq!((layout.base, layout.panes.len()), (false, 1), "only the sidebar");
+            let mut headless = GpuTest::new(640, 400, 1.0);
+            headless.set_transparent(true);
+            headless.ctx.clear_color = Color::TRANSPARENT;
+            let mut app = AudioScrollTestApp { scene, renderer: SceneRenderer::default() };
+            app.renderer.set_compositor_glass(layout);
+            headless.settle(&mut app, 0.2);
+            let px = headless.pixels();
+            let alpha = |x: usize, y: usize| px[(y * 640 + x) * 4 + 3];
+            // The tint of the panel is 25 % opaque.
+            for (x, y) in [(120, 200), (30, 30), (230, 370)] {
+                assert!((54..=76).contains(&alpha(x, y)), "pane at {x},{y}: {}", alpha(x, y));
+            }
+            // Outside, in its corner, under the glass of the window, and behind text.
+            for (x, y) in [(300, 200), (4, 200), (9, 9), (420, 70), (639, 399), (0, 0), (639, 200), (350, 310)] {
+                assert!(alpha(x, y) >= 250, "window at {x},{y}: {}", alpha(x, y));
+            }
+
+            // The plugin is gone: the glass of the window takes over, and nothing is see-through.
+            app.renderer.set_compositor_glass(GlassLayout::default());
+            headless.set_transparent(false);
+            headless.ctx.clear_color = Color::gray(0.85);
+            headless.settle(&mut app, 0.2);
+            assert!(headless.pixels().iter().skip(3).step_by(4).all(|a| *a == 255));
+        }
+    }
+
+    #[test]
+    fn a_see_through_backdrop_needs_the_glass_of_the_compositor() {
+        let mut scene = transparent_scene(false);
+        scene.commands.insert(
+            0,
+            EnclDrawCmd::BackdropGradient {
+                rect: RectF32 { x: 256.0, y: 0.0, w: 384.0, h: 400.0 },
+                top_rgba8: 0x0E1B_3894,
+                bottom_rgba8: 0x0910_2094,
+            },
+        );
+        let mut headless = GpuTest::new(640, 400, 1.0);
+        headless.set_transparent(true);
+        headless.ctx.clear_color = Color::TRANSPARENT;
+        let layout = GlassLayout::of(&scene);
+        let mut app = AudioScrollTestApp { scene, renderer: SceneRenderer::default() };
+        app.renderer.set_compositor_glass(layout);
+        headless.settle(&mut app, 0.2);
+        let px = headless.pixels();
+        let alpha = |x: usize, y: usize| px[(y * 640 + x) * 4 + 3];
+        assert!((144..=152).contains(&alpha(600, 200)), "conversation: {}", alpha(600, 200));
+        assert!((54..=76).contains(&alpha(120, 200)), "sidebar: {}", alpha(120, 200));
+        assert!(alpha(2, 398) < 60, "around the sidebar: {}", alpha(2, 398));
+
+        // The plugin went away before a new scene came.
+        app.renderer.set_compositor_glass(GlassLayout::default());
+        headless.settle(&mut app, 0.2);
+        assert!(headless.pixels().iter().skip(3).step_by(4).all(|a| *a >= 254));
+    }
+
+    #[test]
+    fn an_idle_window_asks_for_no_frame_and_would_not_present_one() {
+        let mut headless = GpuTest::new(640, 400, 1.0);
+        let mut app = AudioScrollTestApp { scene: transparent_scene(true), renderer: SceneRenderer::default() };
+        headless.settle(&mut app, 1.0);
+        assert!(!headless.ctx.wants_repaint(), "no animation is left");
+        assert_eq!(headless.ctx.repaint_deadline(), None, "no timer is left");
+        assert!(headless.unchanged(), "the same scene is the same picture");
+        // The pointer over plain content changes nothing.
+        let moved = rust_glass::input::Event::PointerMoved(vec2(400.0, 200.0));
+        headless.step(&mut app, 1.0 / 60.0, &[moved]);
+        assert!(headless.unchanged());
+
+        assert!(app.renderer.caret_rect().is_some_and(|c| c.min.x > 340.0 && c.contains(vec2(c.min.x, 310.0))));
+        app.scene.commands.pop();
+        app.scene.commands.push(plain_text(false));
+        headless.step(&mut app, 1.0 / 60.0, &[]);
+        assert_eq!(app.renderer.caret_rect(), None);
     }
 }

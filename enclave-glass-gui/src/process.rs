@@ -93,6 +93,18 @@ pub enum HostEventMsg {
     AudioPlayed {
         attachment_name: String,
     },
+    /// Text size and appearance of the desktop, and whether the compositor draws the glass.
+    DisplayMetrics {
+        text_scale: f64,
+        dark: bool,
+        compositor_glass: bool,
+    },
+    /// Text an input method is composing, with its cursor in bytes. Empty text ends it.
+    ImePreedit {
+        text: String,
+        cursor_begin: usize,
+        cursor_end: usize,
+    },
     Tick,
     Quit,
 }
@@ -239,6 +251,14 @@ struct AtomicFlagReset(Arc<AtomicBool>);
 impl Drop for AtomicFlagReset {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+fn wake_window(waker: &Mutex<Option<Waker>>) {
+    if let Ok(guard) = waker.lock() {
+        if let Some(w) = guard.as_ref() {
+            w.wake();
+        }
     }
 }
 
@@ -838,11 +858,7 @@ fn read_scene_loop<R: Read>(
                                     queue.push_back(cmd);
                                 }
                             }
-                            if let Ok(guard) = waker.lock() {
-                                if let Some(w) = guard.as_ref() {
-                                    w.wake();
-                                }
-                            }
+                            wake_window(&waker);
                         }
                         Err(err) => {
                             log::warn!("dropping invalid HOST control frame from ui-client: {err}");
@@ -876,11 +892,7 @@ fn read_scene_loop<R: Read>(
                             guard.last_error = None;
                         }
                         slot.1.notify_all();
-                        if let Ok(guard) = waker.lock() {
-                            if let Some(w) = guard.as_ref() {
-                                w.wake();
-                            }
-                        }
+                        wake_window(&waker);
                     }
                     Err(err) => {
                         log::warn!("dropping invalid ENCL frame from ui-client: {err}");
@@ -888,6 +900,7 @@ fn read_scene_loop<R: Read>(
                             guard.last_error = Some(err.to_string());
                         }
                         slot.1.notify_all();
+                        wake_window(&waker);
                     }
                 }
             }
@@ -896,6 +909,7 @@ fn read_scene_loop<R: Read>(
                     guard.eof = true;
                 }
                 slot.1.notify_all();
+                wake_window(&waker);
                 break;
             }
             Err(err) => {
@@ -904,6 +918,7 @@ fn read_scene_loop<R: Read>(
                     guard.eof = true;
                 }
                 slot.1.notify_all();
+                wake_window(&waker);
                 break;
             }
         }

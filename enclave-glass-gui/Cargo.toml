@@ -7,7 +7,10 @@ description = "Safe Wayland + Vulkan Liquid Glass GUI host for Enclave Stage 3 E
 
 [dependencies]
 enclave-glass-host = { path = "../enclave-glass-host" }
-rust-glass = { git = "https://github.com/AxxzyWasTaken/rust-glass.git", rev = "e4fe04a57cd4d4d744bc42f44138f8eafe9e9054" }
+# See vendor/rust-glass/PATCHES.md.
+rust-glass = { path = "vendor/rust-glass" }
+libglass = { git = "https://github.com/DjDeveloperr/libglass", rev = "c49c88e386bf18f75c24607e2f91d33a50829908" }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

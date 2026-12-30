@@ -4,14 +4,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use enclave_glass_host::DecodedEnclScene;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use rust_glass::headless::Headless;
 use rust_glass::input::Key;
-use rust_glass::prelude::{App, Color, Context, Corner, FrameInfo, Id, Order, TextStyle};
+use rust_glass::prelude::{App, Color, Context, Corner, FrameInfo, Id, Order, Rect, TextStyle, Vec2};
 
+use crate::chrome::{is_control, ChromeCommand, ChromeInput, WindowChrome};
+use crate::compositor_glass::{CompositorGlass, GlassLayout};
+use crate::desktop_settings::DisplayMetrics;
+use crate::ime::ImeTracker;
 use crate::media::MediaLibrary;
 use crate::notify::FocusLock;
+use crate::power::{redraw_wait, ActivityTracker, Heartbeat, WindowActivity, HIDDEN_TICK, TICK};
 use crate::process::{HostControlCmd, HostEventMsg, UiClientBridge};
 use crate::renderer::SceneRenderer;
 use crate::voice_recorder::VoiceRecorder;
@@ -20,16 +26,23 @@ use crate::voice_recorder::VoiceRecorder;
 pub struct EnclaveGuiApp {
     bridge: Arc<UiClientBridge>,
     last_size: (u32, u32),
-    poll_interval: Option<Duration>,
-    last_tick: Instant,
+    /// Connected to the daemon, not a demo or a screenshot.
+    live: bool,
     last_record_tick: Instant,
     renderer: SceneRenderer,
     voice_recorder: VoiceRecorder,
     focus: Option<bool>,
     focus_lock: Option<FocusLock>,
-    prev_mods: (bool, bool, bool, bool),
-    last_scene_count: u64,
-    last_paste_probe: Option<Instant>,
+    chrome: WindowChrome,
+    ime: ImeTracker,
+    ime_area: Option<Rect>,
+    glass: CompositorGlass,
+    /// Compositor glass as last reported.
+    glass_reported: Option<bool>,
+    /// Missing in a screenshot, which does not follow the desktop.
+    metrics: Option<Arc<DisplayMetrics>>,
+    tracker: ActivityTracker,
+    heartbeat: Option<Heartbeat>,
 }
 
 impl EnclaveGuiApp {
@@ -38,26 +51,126 @@ impl EnclaveGuiApp {
             MediaLibrary::new(dirs).map_err(|e| eprintln!("enclave-glass-gui: no pictures: {e}")).ok()
         });
         let focus_lock = bridge.runtime_dir().map(FocusLock::new);
-        let last_scene_count = bridge.scene_count();
         let recordings_dir = bridge.state_dir().map(|d| d.join("recordings"));
         Self {
             bridge,
             last_size: initial_size,
-            poll_interval: poll_live.then(|| Duration::from_secs(1)),
-            last_tick: Instant::now(),
+            live: poll_live,
             last_record_tick: Instant::now(),
             renderer: SceneRenderer::with_media(media),
             voice_recorder: VoiceRecorder::new(recordings_dir),
             focus: None,
             focus_lock,
-            prev_mods: (false, false, false, false),
-            last_scene_count,
-            last_paste_probe: None,
+            chrome: WindowChrome::default(),
+            ime: ImeTracker::default(),
+            ime_area: None,
+            glass: CompositorGlass::off(),
+            glass_reported: None,
+            metrics: None,
+            tracker: ActivityTracker::default(),
+            heartbeat: None,
         }
+    }
+
+    /// Follow the desktop: glass drawn by the compositor, text size and appearance.
+    pub fn with_desktop(mut self, glass: CompositorGlass, metrics: Arc<DisplayMetrics>) -> Self {
+        self.glass = glass;
+        self.metrics = Some(metrics);
+        self
     }
 
     fn pictures_loading(&self) -> bool {
         self.renderer.media().is_some_and(MediaLibrary::is_loading)
+    }
+
+    /// Polls the daemon through `enclave-ui-client`, and notices a glass plugin that comes or goes.
+    /// Runs beside the window, which is only woken when there is something to draw.
+    fn start_heartbeat(&mut self, ctx: &Context) {
+        if !self.live || self.heartbeat.is_some() {
+            return;
+        }
+        let ui = Arc::downgrade(&self.bridge);
+        let waker = ctx.waker();
+        let sink = self.glass.sink();
+        let mut glass_was = self.glass.alive();
+        let started = Heartbeat::start(TICK, move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.send_event(&HostEventMsg::Tick);
+            }
+            let glass_is = sink.as_ref().is_some_and(|s| s.is_plugin_alive());
+            if glass_is != glass_was {
+                glass_was = glass_is;
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+            }
+        });
+        match started {
+            Ok(h) => self.heartbeat = Some(h),
+            Err(e) => eprintln!("enclave-glass-gui: no updates from the daemon: {e}"),
+        }
+    }
+
+    /// Everything that must end before the window does.
+    fn prepare_close(&mut self, ctx: &mut Context) {
+        self.heartbeat = None;
+        self.renderer.stop_video(Some(ctx));
+        self.renderer.stop_audio();
+        self.voice_recorder.cancel();
+        self.glass.clear();
+        self.bridge.send_event(&HostEventMsg::Quit);
+    }
+
+    /// Runs the window controls. Returns `true` if they took the press of this frame.
+    fn update_chrome(&mut self, ctx: &mut Context, scene: Option<&DecodedEnclScene>, lost_focus: bool) -> bool {
+        let input = ChromeInput {
+            pointer: ctx.input.pointer,
+            pressed: ctx.input.pressed,
+            // The toolkit reports a release when the focus goes. That is not a click.
+            released: ctx.input.released && !lost_focus,
+            down: ctx.input.down,
+            double_clicked: ctx.input.double_clicked,
+            size: ctx.screen.size(),
+            resizable: !ctx.window.maximized && !ctx.window.fullscreen,
+        };
+        let out = self.chrome.update(input, |p| scene.is_some_and(|s| is_control(s, p)));
+        if let Some(cursor) = out.cursor {
+            ctx.cursor = cursor;
+        }
+        match out.command {
+            Some(ChromeCommand::Close) => {
+                self.prepare_close(ctx);
+                ctx.close_window();
+            }
+            Some(ChromeCommand::Minimize) => {
+                self.tracker.minimized(Instant::now());
+                self.renderer.pause_video();
+                ctx.minimize_window();
+            }
+            Some(ChromeCommand::ToggleMaximize) => ctx.toggle_maximized(),
+            Some(ChromeCommand::Move) => ctx.move_window(),
+            Some(ChromeCommand::Resize(edge)) => ctx.resize_window(edge),
+            None => {}
+        }
+        out.captured
+    }
+
+    /// Hands the docked panes of `scene` to the compositor if it can draw them.
+    fn update_glass(&mut self, ctx: &mut Context, scene: Option<&DecodedEnclScene>) {
+        let available = self.glass.alive() && ctx.window.transparency;
+        if self.glass_reported != Some(available) {
+            self.glass_reported = Some(available);
+            if let Some(metrics) = &self.metrics {
+                metrics.set_compositor_glass(available);
+            }
+        }
+        let scene = scene.filter(|s| available && s.header.tahoe_glass);
+        let wanted = scene.map(GlassLayout::of).unwrap_or_default();
+        let light = scene.is_some_and(|s| !s.header.dark);
+        let size = ctx.screen.size();
+        self.renderer.set_compositor_glass(self.glass.sync([size.x, size.y], &wanted, light));
+        ctx.transparent = scene.is_some();
+        ctx.clear_color = if scene.is_some() { Color::TRANSPARENT } else { Color::gray(0.85) };
     }
 }
 
@@ -108,6 +221,7 @@ impl App for EnclaveGuiApp {
     fn setup(&mut self, ctx: &mut Context) {
         self.bridge.set_waker(ctx.waker());
         self.renderer.set_waker(ctx.waker());
+        self.start_heartbeat(ctx);
     }
 
     fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
@@ -115,8 +229,7 @@ impl App for EnclaveGuiApp {
         let sz = ctx.screen.size();
         let w = sz.x.round().max(1.0) as u32;
         let h = sz.y.round().max(1.0) as u32;
-        let resized = (w, h) != self.last_size;
-        if resized {
+        if (w, h) != self.last_size {
             self.last_size = (w, h);
             self.bridge.send_event(&HostEventMsg::Resize {
                 w: f64::from(w),
@@ -126,17 +239,24 @@ impl App for EnclaveGuiApp {
 
         // Messages are marked read, and notifications held back, only while the window is in use.
         // A screenshot does neither.
+        let lost_focus = self.focus == Some(true) && !ctx.input.focused;
         let focus_changed = self.focus != Some(ctx.input.focused);
-        if self.poll_interval.is_some() && focus_changed {
-            self.focus = Some(ctx.input.focused);
+        self.focus = Some(ctx.input.focused);
+        if self.live && focus_changed {
             if let Some(lock) = self.focus_lock.as_mut() {
                 lock.set(ctx.input.focused);
             }
             self.bridge.send_event(&HostEventMsg::Focus { focused: ctx.input.focused });
         }
 
-        // 2. Pointer clicks, waveform drag-scrubbing & scroll wheel
-        if ctx.input.pressed {
+        let used = ctx.input.delta != Vec2::ZERO || ctx.input.pressed || ctx.input.secondary_clicked;
+        let activity = self.tracker.frame(Instant::now(), ctx.input.focused, used);
+        self.renderer.set_activity(activity);
+
+        // 2. Window controls, pointer clicks, waveform drag-scrubbing & scroll wheel
+        let scene = self.bridge.latest_scene();
+        let captured = self.update_chrome(ctx, scene.as_deref(), lost_focus);
+        if ctx.input.pressed && !captured {
             if let Some(p) = ctx.input.pointer {
                 if !self.renderer.handle_media_click(p.x, p.y, ctx) {
                     self.bridge.send_event(&HostEventMsg::Click {
@@ -195,8 +315,12 @@ impl App for EnclaveGuiApp {
             }
         }
 
-        // 4. Typed and pasted text. The toolkit sends no text for Ctrl chords, but a paste arrives
-        // while Ctrl is still held.
+        // 4. Typed and pasted text, and text an input method is composing. The toolkit sends no text
+        // for Ctrl chords, but a paste arrives while Ctrl is still held.
+        let (preedit, focused) = (ctx.input.preedit.clone(), ctx.input.focused);
+        if let Some(ended) = self.ime.before_text(preedit.as_ref(), !ctx.input.text.is_empty(), focused) {
+            self.bridge.send_event(&ended);
+        }
         if !ctx.input.text.is_empty() && !ctx.input.modifiers.alt {
             let s = sanitize_input_text(&ctx.input.text);
             if !s.is_empty() {
@@ -204,58 +328,14 @@ impl App for EnclaveGuiApp {
             }
         }
 
-        // 5. Periodic tick in --connect / --live mode (0 Hz when idle in --demo)
-        let mut tick_fired = false;
-        if let Some(interval) = self.poll_interval {
-            if self.last_tick.elapsed() >= interval {
-                self.last_tick = Instant::now();
-                tick_fired = true;
-                self.bridge.send_event(&HostEventMsg::Tick);
-            }
-            ctx.request_repaint_after(interval);
+        if let Some(changed) = self.ime.after_text(preedit.as_ref(), focused) {
+            self.bridge.send_event(&changed);
         }
-
-        let scene_count = self.bridge.scene_count();
-        let scene_changed = scene_count != self.last_scene_count;
-        self.last_scene_count = scene_count;
-
-        // Wayland Ctrl+V with an image on the clipboard: rust-glass swallows Ctrl+V when
-        // arboard::Clipboard::get_text() fails and still schedules a redraw with Ctrl held.
-        let cur_mods = (
-            ctx.input.modifiers.ctrl,
-            ctx.input.modifiers.command,
-            ctx.input.modifiers.alt,
-            ctx.input.modifiers.shift,
-        );
-        let swallowed_ctrl_v = ctx.input.focused
-            && (cur_mods.0 || cur_mods.1)
-            && !cur_mods.2
-            && !cur_mods.3
-            && self.prev_mods == cur_mods
-            && keys.is_empty()
-            && ctx.input.text.is_empty()
-            && !ctx.input.pressed
-            && !ctx.input.released
-            && !ctx.input.secondary_clicked
-            && ctx.input.delta == rust_glass::prelude::Vec2::ZERO
-            && ctx.input.scroll == rust_glass::prelude::Vec2::ZERO
-            && !resized
-            && !focus_changed
-            && !tick_fired
-            && !scene_changed;
-        self.prev_mods = cur_mods;
-
-        if paste_image_triggered
-            || (swallowed_ctrl_v
-                && self
-                    .last_paste_probe
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(350)))
-        {
-            self.last_paste_probe = Some(Instant::now());
+        if paste_image_triggered {
             self.bridge.try_paste_clipboard_image();
         }
 
-        // 5b. Voice recorder control commands & periodic recording elapsed ticks
+        // 5. Voice recorder control commands & periodic recording elapsed ticks
         for cmd in self.bridge.drain_control_cmds() {
             match cmd {
                 HostControlCmd::StartVoiceRecord => {
@@ -296,13 +376,22 @@ impl App for EnclaveGuiApp {
                     self.last_record_tick = Instant::now();
                     self.bridge.send_event(&HostEventMsg::VoiceRecordTick { elapsed_ms });
                 }
-                ctx.request_repaint_after(Duration::from_millis(120));
+                if let Some(wait) = redraw_wait(activity, Duration::from_millis(120)) {
+                    ctx.request_repaint_after(wait);
+                }
             }
         }
 
         // 6. Render latest ENCL v1 scene
-        if let Some(scene) = self.bridge.latest_scene() {
+        self.update_glass(ctx, scene.as_deref());
+        if let Some(scene) = scene {
             self.renderer.render(ctx, &scene);
+            // A frame without a caret must not end a composition.
+            let caret = self.renderer.caret_rect();
+            if caret.is_some() || !self.ime.composing() {
+                self.ime_area = caret;
+            }
+            ctx.ime_area = self.ime_area;
         } else {
             let screen = ctx.screen;
             let msg = self
@@ -314,10 +403,19 @@ impl App for EnclaveGuiApp {
             let mut p = ctx.painter(layer, screen);
             p.fill(screen, Corner::Radius(0.0), Color::rgba(0.06, 0.08, 0.13, 1.0));
             p.text(
-                rust_glass::prelude::vec2(24.0, 24.0),
+                rust_glass::prelude::vec2(24.0, 60.0),
                 &layout,
                 Color::rgba(0.85, 0.88, 0.94, 1.0),
             );
+            ctx.theme.dark = true;
+        }
+        let (dark, focused, maximized) = (ctx.theme.dark, ctx.input.focused, ctx.window.maximized);
+        self.chrome.draw(ctx, dark, focused, maximized);
+
+        // A press on the minimize button counts from this frame on.
+        if let Some(heartbeat) = &self.heartbeat {
+            let hidden = activity == WindowActivity::Hidden || self.tracker.is_minimized();
+            heartbeat.set_interval(if hidden { HIDDEN_TICK } else { TICK });
         }
     }
 
@@ -326,10 +424,7 @@ impl App for EnclaveGuiApp {
     }
 
     fn close_requested(&mut self, ctx: &mut Context) -> bool {
-        self.renderer.stop_video(Some(ctx));
-        self.renderer.stop_audio();
-        self.voice_recorder.cancel();
-        self.bridge.send_event(&HostEventMsg::Quit);
+        self.prepare_close(ctx);
         true
     }
 }
@@ -390,9 +485,10 @@ pub fn run_headless_screenshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_test::GpuTest;
     use crate::media::MediaDirs;
     use enclave_glass_host::{
-        DecodedEnclScene, EnclAlign, EnclDrawCmd, EnclHeader, EnclIcon, EnclImageSource, EnclWeight, GlassPanelCmd, RectF32,
+        EnclAlign, EnclDrawCmd, EnclHeader, EnclIcon, EnclImageSource, EnclWeight, GlassPanelCmd, RectF32,
         ENCL_SCHEMA_VERSION, FLAG_DARK, FLAG_TAHOE_GLASS,
     };
 
@@ -579,7 +675,7 @@ mod tests {
             .expect("photo");
         let media = MediaLibrary::new(MediaDirs::in_state_dir(&state)).expect("media");
 
-        let mut headless = Headless::new(640, 400, 1.0).expect("headless vulkan");
+        let mut headless = GpuTest::new(640, 400, 1.0);
         let mut app = StaticSceneApp(scene, SceneRenderer::with_media(Some(media)));
         headless.step(&mut app, 1.0 / 60.0, &[]);
         let deadline = Instant::now() + Duration::from_secs(5);

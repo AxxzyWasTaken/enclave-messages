@@ -13,11 +13,18 @@
 mod app;
 mod audio_player;
 mod audio_waveform;
+mod chrome;
 mod cli;
+mod compositor_glass;
+mod desktop_settings;
+#[cfg(test)]
+mod gpu_test;
+mod ime;
 mod live;
 mod media;
 mod media_sandbox;
 mod notify;
+mod power;
 mod process;
 mod renderer;
 mod sprites;
@@ -32,6 +39,8 @@ use rust_glass::prelude::{run, Options};
 
 use crate::app::{run_headless_screenshot, EnclaveGuiApp};
 use crate::cli::{parse_args, CliParseResult, RunMode, USAGE_TEXT};
+use crate::compositor_glass::CompositorGlass;
+use crate::desktop_settings::DisplayMetrics;
 use crate::process::UiClientBridge;
 
 fn main() -> ExitCode {
@@ -108,6 +117,7 @@ fn main() -> ExitCode {
     }
 
     let poll_live = !matches!(cfg.mode, RunMode::Demo);
+    let glass = CompositorGlass::open();
     let opts = Options {
         title: "Enclave Messages".into(),
         size: (cfg.width as f32, cfg.height as f32),
@@ -115,10 +125,22 @@ fn main() -> ExitCode {
         vsync: true,
         low_power: true,
         title_bar_follows_theme: true,
+        // The header has its own window controls.
+        decorations: false,
+        transparent: glass.possible(),
         ..Options::default()
     };
 
-    let gui_app = EnclaveGuiApp::new(Arc::clone(&bridge), (cfg.width, cfg.height), poll_live);
+    let ui = Arc::downgrade(&bridge);
+    let metrics = Arc::new(DisplayMetrics::new(cfg.light, move |event| {
+        if let Some(ui) = ui.upgrade() {
+            ui.send_event(event);
+        }
+    }));
+    desktop_settings::watch(Arc::clone(&metrics));
+
+    let gui_app = EnclaveGuiApp::new(Arc::clone(&bridge), (cfg.width, cfg.height), poll_live)
+        .with_desktop(glass, metrics);
     let run_res = run(opts, gui_app);
     bridge.shutdown();
 
