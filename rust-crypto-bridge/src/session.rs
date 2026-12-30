@@ -1441,10 +1441,21 @@ impl BridgeSession {
             }
         }
 
-        let mut seen = HashSet::new();
+        let target_rank = |d: &DeviceTarget| -> (u8, bool) {
+            let cap = if d.tetra.is_some() {
+                3
+            } else if d.ngm.is_some() {
+                2
+            } else {
+                1
+            };
+            (cap, d.participant.trim().eq_ignore_ascii_case(self.self_handle.trim()))
+        };
+        let mut self_idx_by_tok: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut remote_idx_by_tok: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut resolved_remote_uris: HashSet<&str> = HashSet::new();
-        let mut remote_devs = Vec::new();
-        let mut self_devs = Vec::new();
+        let mut remote_devs: Vec<DeviceTarget> = Vec::new();
+        let mut self_devs: Vec<DeviceTarget> = Vec::new();
 
         for dev in &live.cached_targets {
             if dev.push_token.is_empty() || dev.push_token.as_slice() == own_tok {
@@ -1460,7 +1471,13 @@ impl BridgeSession {
             let matches_self = self.is_self_uri(&dev.participant)
                 || dev.linked_uris.iter().any(|lu| self.is_self_uri(lu));
             if matches_self {
-                if seen.insert(dev.push_token.clone()) {
+                if let Some(&idx) = self_idx_by_tok.get(&dev.push_token) {
+                    if target_rank(dev) > target_rank(&self_devs[idx]) {
+                        self_devs[idx] = dev.clone();
+                    }
+                } else {
+                    let idx = self_devs.len();
+                    self_idx_by_tok.insert(dev.push_token.clone(), idx);
                     self_devs.push(dev.clone());
                 }
                 continue;
@@ -1477,8 +1494,16 @@ impl BridgeSession {
                     matched_remote = true;
                 }
             }
-            if matched_remote && seen.insert(dev.push_token.clone()) {
-                remote_devs.push(dev.clone());
+            if matched_remote {
+                if let Some(&idx) = remote_idx_by_tok.get(&dev.push_token) {
+                    if target_rank(dev) > target_rank(&remote_devs[idx]) {
+                        remote_devs[idx] = dev.clone();
+                    }
+                } else {
+                    let idx = remote_devs.len();
+                    remote_idx_by_tok.insert(dev.push_token.clone(), idx);
+                    remote_devs.push(dev.clone());
+                }
             }
         }
 
@@ -1487,6 +1512,13 @@ impl BridgeSession {
         {
             return Vec::new();
         }
+        // Keep only self-sync targets matching `self_handle` (tP == sP) or explicitly
+        // requested in `wanted`, preventing mismatched `sP != tP` self-chat alerts on iOS.
+        self_devs.retain(|d| {
+            let tp = d.participant.trim();
+            tp.eq_ignore_ascii_case(self.self_handle.trim())
+                || wanted.iter().any(|w| tp.eq_ignore_ascii_case(w))
+        });
         remote_devs.extend(self_devs);
         remote_devs
     }

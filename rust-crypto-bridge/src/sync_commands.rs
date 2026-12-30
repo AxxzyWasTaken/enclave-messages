@@ -130,22 +130,44 @@ pub fn filter_self_sync_targets<'a>(
     self_aliases: &[String],
     own_push_token: &[u8],
 ) -> Vec<&'a DeviceTarget> {
+    let primary = self_handle.trim();
     let is_self = |uri: &str| -> bool {
         let u = uri.trim();
         !u.is_empty()
-            && (u.eq_ignore_ascii_case(self_handle.trim())
+            && (u.eq_ignore_ascii_case(primary)
                 || self_aliases
                     .iter()
                     .any(|a| u.eq_ignore_ascii_case(a.trim())))
     };
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let rank = |t: &DeviceTarget| -> (u8, bool) {
+        let cap = if t.tetra.is_some() {
+            3
+        } else if t.ngm.is_some() {
+            2
+        } else {
+            1
+        };
+        let matches_primary = !primary.is_empty() && t.participant.trim().eq_ignore_ascii_case(primary);
+        (cap, matches_primary)
+    };
+    let mut idx_by_token: std::collections::HashMap<&'a [u8], usize> =
+        std::collections::HashMap::new();
+    let mut out: Vec<&'a DeviceTarget> = Vec::new();
     for t in targets {
         if t.push_token.is_empty() || t.push_token.as_slice() == own_push_token {
             continue;
         }
         let owned = is_self(&t.participant) || t.linked_uris.iter().any(|u| is_self(u));
-        if owned && seen.insert(t.push_token.as_slice()) {
+        if !owned {
+            continue;
+        }
+        if let Some(&idx) = idx_by_token.get(t.push_token.as_slice()) {
+            if rank(t) > rank(out[idx]) {
+                out[idx] = t;
+            }
+        } else {
+            let idx = out.len();
+            idx_by_token.insert(t.push_token.as_slice(), idx);
             out.push(t);
         }
     }
@@ -1370,5 +1392,54 @@ pub fn dispatch_sync_command(cmd: u64, payload: &[u8]) -> BridgeResult<DecodedSy
         other => Err(BridgeError::Protocol(format!(
             "unsupported macOS 27.2 sync command c={other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod self_sync_dedup_tests {
+    use super::*;
+    use imsg::messages::{IdsMessageIdentity, PeerCapabilities};
+    use imsg::ngm::NgmIdentity;
+
+    #[test]
+    fn filter_self_sync_targets_prefers_primary_self_handle_over_alias() {
+        let own_tok = vec![0x01; 32];
+        let iphone_tok = vec![0x11; 32];
+        let iphone_id = IdsMessageIdentity::generate().unwrap();
+        let iphone_ngm = NgmIdentity::generate().unwrap();
+        let iphone_pub = iphone_ngm.device_public_compact();
+        let iphone_bundle = imsg::tetra::bundle_for(&iphone_ngm, &iphone_pub).unwrap();
+
+        let alias_entry = DeviceTarget {
+            participant: "mailto:self-alias@example.com".into(),
+            push_token: iphone_tok.clone(),
+            session_token: vec![0xA0; 16],
+            identity: iphone_id.public_identity(),
+            ngm: None,
+            tetra: Some(iphone_bundle.clone()),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let primary_entry = DeviceTarget {
+            participant: "tel:+15550100001".into(),
+            push_token: iphone_tok.clone(),
+            session_token: vec![0xA1; 16],
+            identity: iphone_id.public_identity(),
+            ngm: None,
+            tetra: Some(iphone_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+
+        let targets = vec![alias_entry, primary_entry];
+        let filtered = filter_self_sync_targets(
+            &targets,
+            "tel:+15550100001",
+            &["mailto:self-alias@example.com".into()],
+            &own_tok,
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].participant, "tel:+15550100001");
+        assert_eq!(filtered[0].session_token, vec![0xA1; 16]);
     }
 }

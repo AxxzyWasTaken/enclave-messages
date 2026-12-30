@@ -32,7 +32,7 @@ use imsg::IMessageError;
 use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1364,19 +1364,13 @@ impl BridgeSession {
         let Some(live) = &self.live else {
             return Vec::new();
         };
-        let own_token = live.messenger.courier.token();
-        let mut seen: HashSet<&[u8]> = HashSet::new();
-        live.cached_targets
-            .iter()
-            .filter(|t| t.push_token.as_slice() != own_token)
-            .filter(|t| {
-                let uris = || std::iter::once(&t.participant).chain(&t.linked_uris);
-                uris().any(|u| handles.iter().any(|h| handles_match(u, h)))
-                    || (with_self && uris().any(|u| self.is_own_handle(u)))
-            })
-            .filter(|t| seen.insert(t.push_token.as_slice()))
-            .cloned()
-            .collect()
+        select_targets_for(
+            &live.cached_targets,
+            live.messenger.courier.token(),
+            &self.self_handle,
+            handles,
+            with_self,
+        )
     }
 
     // -- inbound -----------------------------------------------------------
@@ -2495,4 +2489,120 @@ mod tests {
             server.join().expect("join").expect("clean shutdown");
         });
     }
+
+    #[test]
+    fn targets_for_prefers_self_handle_over_alias_and_skips_alias_only_self() {
+        use imsg::messages::{IdsMessageIdentity, PeerCapabilities};
+        use imsg::ngm::NgmIdentity;
+
+        let s = session();
+        let recips = s.live_recipients("tel:+15550200002", &[]);
+        assert_eq!(recips, vec!["tel:+15550200002".to_owned()]);
+        let parts = s.live_participants(&recips);
+        assert_eq!(
+            parts,
+            vec!["tel:+15550200002".to_owned(), "tel:+15550000001".to_owned()],
+            "inner bplist p must contain both recipient and primary self_handle"
+        );
+
+        let own_tok = vec![0x01; 32];
+        let iphone_tok = vec![0x11; 32];
+        let ipad_alias_only_tok = vec![0x22; 32];
+        let peer_tok = vec![0x33; 32];
+
+        let mk = |uri: &str, tok: Vec<u8>, st: u8| {
+            let id = IdsMessageIdentity::generate().unwrap();
+            let ngm = NgmIdentity::generate().unwrap();
+            let pub_k = ngm.device_public_compact();
+            let bundle = imsg::tetra::bundle_for(&ngm, &pub_k).unwrap();
+            DeviceTarget {
+                participant: uri.into(),
+                push_token: tok,
+                session_token: vec![st; 16],
+                identity: id.public_identity(),
+                ngm: None,
+                tetra: Some(bundle),
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            }
+        };
+
+        // Alphabetical plist order: mailto: alias appears BEFORE tel: primary self_handle.
+        let cached = vec![
+            mk("mailto:me@example.com", iphone_tok.clone(), 0xA0),
+            mk("mailto:me@example.com", ipad_alias_only_tok.clone(), 0xA2),
+            mk("tel:+15550000001", own_tok.clone(), 0x01),
+            mk("tel:+15550000001", iphone_tok.clone(), 0xA1),
+            mk("tel:+15550200002", peer_tok.clone(), 0xB1),
+        ];
+
+        let selected = select_targets_for(
+            &cached,
+            &own_tok,
+            "tel:+15550000001",
+            &["tel:+15550200002".into()],
+            true,
+        );
+        assert_eq!(
+            selected.len(),
+            2,
+            "must select peer + primary self_handle iPhone, excluding own_tok and alias-only iPad"
+        );
+        let iphone = selected
+            .iter()
+            .find(|t| t.push_token == iphone_tok)
+            .expect("iPhone self-sync target");
+        assert_eq!(iphone.participant, "tel:+15550000001");
+        assert_eq!(iphone.session_token, vec![0xA1; 16]);
+        assert!(
+            selected.iter().all(|t| t.push_token != ipad_alias_only_tok),
+            "alias-only sibling must not receive mismatched sP != tP self-sync"
+        );
+    }
+}
+
+/// Pure helper backing [`BridgeSession::targets_for`]: deduplicates by `push_token`,
+/// preferring highest E2E capability (`tetra > ngm > pair`) and `participant == self_handle`
+/// (`tP == sP`) over secondary `self_aliases`, and only including own sibling devices via
+/// `with_self` when `participant` matches `self_handle`.
+fn select_targets_for(
+    cached_targets: &[DeviceTarget],
+    own_token: &[u8],
+    self_handle: &str,
+    handles: &[String],
+    with_self: bool,
+) -> Vec<DeviceTarget> {
+    let rank = |t: &DeviceTarget| -> (u8, bool) {
+        let cap = if t.tetra.is_some() {
+            3
+        } else if t.ngm.is_some() {
+            2
+        } else {
+            1
+        };
+        (cap, handles_match(&t.participant, self_handle))
+    };
+    let mut out: Vec<DeviceTarget> = Vec::new();
+    let mut idx_by_token: HashMap<&[u8], usize> = HashMap::new();
+    for t in cached_targets {
+        if t.push_token.is_empty() || t.push_token.as_slice() == own_token {
+            continue;
+        }
+        let uris = || std::iter::once(&t.participant).chain(&t.linked_uris);
+        let matches_requested = uris().any(|u| handles.iter().any(|h| handles_match(u, h)));
+        let matches_self_primary = with_self && handles_match(&t.participant, self_handle);
+        if !matches_requested && !matches_self_primary {
+            continue;
+        }
+        if let Some(&idx) = idx_by_token.get(t.push_token.as_slice()) {
+            if rank(t) > rank(&out[idx]) {
+                out[idx] = t.clone();
+            }
+        } else {
+            let idx = out.len();
+            idx_by_token.insert(t.push_token.as_slice(), idx);
+            out.push(t.clone());
+        }
+    }
+    out
 }
