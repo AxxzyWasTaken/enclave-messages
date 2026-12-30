@@ -16,9 +16,9 @@ UMask=0077
 RuntimeDirectory=enclave-stage2
 RuntimeDirectoryMode=0700
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ReadWritePaths=%h/.local/share/imsg %t/enclave-stage2
+# Note: Do not set ProtectSystem=/PrivateTmp= in a systemd --user unit; the
+# unprivileged user namespace maps host root uid 0 to overflowuid 65534, which
+# trips enclave-crypto-bridge's strict Unix socket ancestor uid check on '/'.
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
