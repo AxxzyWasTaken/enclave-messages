@@ -6,7 +6,7 @@
 [![Renderer](https://img.shields.io/badge/UI-rust--glass%20Vulkan%20Liquid%20Glass-2ea043)](https://github.com/AxxzyWasTaken/rust-glass)
 [![Protocol](https://img.shields.io/badge/Backend-enclave--imsg%20SEP%20BAA%20%2B%20PQ3-007aff)](https://github.com/AxxzyWasTaken/enclave-imsg)
 
-**Native Linux iMessage desktop client and background daemon**, combining a privilege-separated **Blood** daemon & UI engine with an audited **Rust** cryptographic worker (`enclave-imsg`) and a **Wayland + Vulkan Liquid Glass** GUI host (`rust-glass`).
+**Native Linux iMessage desktop client and background daemon**, combining a multi-process **Blood** daemon & UI engine with a safe **Rust** cryptographic worker (`enclave-imsg`), a **Wayland + Vulkan Liquid Glass** GUI host (`rust-glass`), and `bubblewrap`-sandboxed media helpers.
 
 Works natively on Apple Silicon Linux (**M1–M6**) with hardware **Secure Enclave (SEP) BAA** attestation and **PQ3** post-quantum end-to-end encryption — **zero macOS VM, zero relay server, direct APNs + IDS**.
 
@@ -34,7 +34,8 @@ Enclave separates untrusted wire parsing, cryptographic state, local storage, UI
 - **Direct Native iMessage & Security:**
   - Direct APNs push connection, IDS handle reachability, **PQ3 / ML-KEM-768** post-quantum encryption, and hardware **Secure Enclave BAA** attestation via `aurora-baa-signer`.
   - Built-in **Apple ID sign-in, 2FA re-authentication, and Account Settings** panel.
-  - Strict privilege separation: BlastDoor sanitization before storage/UI, zeroized secret buffers in `enclave-crypto-bridge`, fail-closed NDJSON & binary display list decoders, and owner-only (`0700`/`0600`) runtime/state directories.
+  - Multi-process isolation boundaries: mode-`0600` `SO_PEERCRED` Unix sockets between `enclave-crypto-bridge`, `enclave-imagent`, and `enclave-ui-client`; zeroized secret buffers in `enclave-crypto-bridge`; fail-closed NDJSON & `"ENCL"` v1 binary display list decoders; owner-only (`0700`/`0600`) runtime/state directories; `bubblewrap` (`bwrap`) sandboxing with magic-byte verification for external media decoders/players; and direct session D-Bus desktop notifications (no message text in child `argv`).
+  - *Current Stage 2 boundary note:* All four Enclave processes run under the same Linux user account, and `enclave-imagent`'s BlastDoor sanitizer currently executes in-process; out-of-process kernel-enforced BlastDoor isolation is planned for a future release.
 - **Messaging & Media:**
   - 1-on-1 and group conversations, inline replies with reply-thread dedup/clustering, tapback reactions, message editing, unsending, delivery/read receipts, live typing indicators, and context menus.
   - End-to-end **attachment sending & receiving** via MMCS (file picker, drag-and-drop, clipboard paste), inline **video playback**, and **voice/audio message** auto/tap download, waveform cards, inline playback, and microphone recording (`.caf`/Opus or `.m4a`).
@@ -50,7 +51,8 @@ Enclave separates untrusted wire parsing, cryptographic state, local storage, UI
 ## Security & Privacy
 
 - **Direct to Apple — Zero Relay Servers & Zero Telemetry:** Connects directly from your machine to Apple's APNs, IDS, MMCS, and CloudKit endpoints. No third-party relay, proxy, or analytics.
-- **Audited Rust Crypto Boundary:** All production TLS 1.3, Apple protocol crypto, PQ3 ratchets, and secret zeroization live strictly inside the Rust `enclave-crypto-bridge` process.
+- **Rust Crypto & Media Sandbox Boundaries:** All production TLS 1.3, Apple protocol crypto, PQ3 ratchets, and secret zeroization live strictly inside the `#![forbid(unsafe_code)]` Rust `enclave-crypto-bridge` process. Untrusted media decoding and playback helpers (`ffmpeg`, `ffprobe`, `heif-dec`, `mpv`, `ffplay`) run inside `bwrap` (`--unshare-net`, isolated PID/IPC/UTS namespaces, no `$HOME` or Enclave socket mounts) after magic-byte and extension verification, failing closed if `bwrap` is unavailable.
+- **Current Process Isolation Scope:** Stage 2 separates the network/crypto bridge, daemon store, UI engine, and Vulkan host into distinct processes over `0600` `SO_PEERCRED` sockets under the same user UID. BlastDoor input/URL validation runs in-process inside `enclave-imagent` today (kernel-enforced out-of-process BlastDoor sandboxing is not yet enabled). See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability reporting instructions.
 - **Local-Only State:** Keys, IDS certificates, contacts, attachments, and SQLite databases are stored locally under `~/.local/share/imsg` (or `--state-dir`) with `0700`/`0600` permissions. Standard Linux full-disk encryption (LUKS) is recommended for at-rest protection.
 - **Independent Project:** Open-source under MIT / Apache-2.0. This project has not undergone a formal third-party cryptographic audit; review the source before relying on it for high-stakes threat models.
 
@@ -64,7 +66,8 @@ Enclave separates untrusted wire parsing, cryptographic state, local storage, UI
 - **Rust `1.88+`** (`cargo`, `rustc`)
 - **Protocol Buffers compiler (`protoc`)** (for `enclave-imsg` build)
 - **Vulkan 1.2+ driver** (Mesa Honeykrisp/Borealis on Apple Silicon Linux, or standard Linux Vulkan)
-- Optional runtime media tools: `ffmpeg` / `ffprobe`, `mpv` (or `ffplay`), `pw-record` (PipeWire voice recording), `notify-send`
+- **Bubblewrap (`bwrap`)** (required for sandboxed media thumbnails, HEIF conversion, and inline audio/video playback; decoders fail closed without `bwrap`)
+- Optional runtime media tools: `ffmpeg` / `ffprobe`, `heif-dec`, `mpv` (or `ffplay`), `pw-record` (PipeWire voice recording)
 
 ### Build All Components
 
@@ -73,10 +76,10 @@ Enclave separates untrusted wire parsing, cryptographic state, local storage, UI
 blood build
 (cd ui-client && blood build)
 
-# 2. Rust crypto bridge, display-list host, and Vulkan GUI
-(cd rust-crypto-bridge && cargo build --release)
-(cd enclave-glass-host && cargo build --release)
-(cd enclave-glass-gui && cargo build --release)
+# 2. Rust crypto bridge, display-list host, and Vulkan GUI (reproducible --locked builds)
+(cd rust-crypto-bridge && cargo build --release --locked)
+(cd enclave-glass-host && cargo build --release --locked)
+(cd enclave-glass-gui && cargo build --release --locked)
 ```
 
 Place the four binaries (`enclave-glass-gui`, `enclave-ui-client`, `enclave-imagent`, `enclave-crypto-bridge`) in the same directory (or pass `--bin-dir <DIR>`).
@@ -88,7 +91,7 @@ On Apple Silicon Linux, Enclave signs BAA attestation locally using `/dev/sep-ke
 ```bash
 git clone https://github.com/AxxzyWasTaken/enclave-imsg.git
 cd enclave-imsg
-cargo build --release --features full --bin aurora-baa-signer
+cargo build --release --locked --features full --bin aurora-baa-signer
 sudo install -m 0755 target/release/aurora-baa-signer /usr/local/bin/aurora-baa-signer
 sudo install -m 0644 systemd/aurora-baa-signer.service /etc/systemd/system/aurora-baa-signer.service
 sudo systemctl daemon-reload
@@ -122,6 +125,7 @@ enclave-glass-gui --demo --screenshot ./preview.png --width 1280 --height 800
 ### Systemd User Service
 
 ```bash
+install -dm 0700 ~/.local/share/imsg
 install -Dm 0644 systemd/enclave-stage2.service ~/.config/systemd/user/enclave-stage2.service
 systemctl --user daemon-reload
 systemctl --user enable --now enclave-stage2.service
@@ -137,9 +141,9 @@ blood test
 (cd ui-client && blood test)
 
 # Rust unit & integration tests
-(cd rust-crypto-bridge && cargo test)
-(cd enclave-glass-host && cargo test)
-(cd enclave-glass-gui && cargo test)
+(cd rust-crypto-bridge && cargo test --locked)
+(cd enclave-glass-host && cargo test --locked)
+(cd enclave-glass-gui && cargo test --locked)
 
 # Multi-process live socket E2E integration tests
 ./scripts/e2e-integration-test.sh

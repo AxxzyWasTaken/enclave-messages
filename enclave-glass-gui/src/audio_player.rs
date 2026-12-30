@@ -8,12 +8,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 use rust_glass::prelude::Context;
 use rust_glass::Waker;
 use rustix::process::{kill_process, Pid, Signal};
+
+use crate::media_sandbox;
 
 const AUDIO_PROGRESS_REFRESH: Duration = Duration::from_millis(66);
 
@@ -206,21 +208,8 @@ fn parse_ffprobe_duration(raw: &str) -> Option<f64> {
 }
 
 fn probe_audio_duration(path: &Path) -> Option<f64> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            "--",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = media_sandbox::ffprobe_audio_duration_command(path).ok()?;
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -229,24 +218,13 @@ fn probe_audio_duration(path: &Path) -> Option<f64> {
 }
 
 fn spawn_audio_process(path: &Path) -> Option<Child> {
-    if let Ok(child) = Command::new("mpv")
-        .args(["--no-video", "--no-terminal", "--really-quiet", "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        return Some(child);
+    let cmds = media_sandbox::audio_playback_commands(path, false).ok()?;
+    for mut cmd in cmds {
+        if let Ok(child) = cmd.spawn() {
+            return Some(child);
+        }
     }
-    Command::new("ffplay")
-        .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()
+    None
 }
 
 fn signal_child(child: &Child, sig: Signal) {
@@ -260,6 +238,7 @@ fn signal_child(child: &Child, sig: Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn parses_ffprobe_duration_safely() {

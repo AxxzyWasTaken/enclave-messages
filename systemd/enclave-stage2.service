@@ -13,7 +13,18 @@ RestartSec=5
 KillMode=mixed
 TimeoutStopSec=45
 UMask=0077
-NoNewPrivileges=true
+RuntimeDirectory=enclave-stage2
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.local/share/imsg %t/enclave-stage2
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Kept off so Blood/runtime or allocator mappings that need RWX do not fail.
+MemoryDenyWriteExecute=no
 
 [Install]
 WantedBy=default.target

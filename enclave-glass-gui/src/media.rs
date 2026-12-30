@@ -6,12 +6,13 @@
 //! stays visible.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufRead, BufReader, Seek};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -24,7 +25,10 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage};
 use rust_glass::prelude::{Context, ImageId};
 use rust_glass::Waker;
 
+use crate::media_sandbox::{self, MediaFormat};
 use crate::sprites;
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Files above this size are not decoded as still images.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -91,7 +95,7 @@ fn open_inside(folder: &Path, name: &str) -> io::Result<File> {
 
 fn is_heif_name(name: &str) -> bool {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    ext == "heic" || ext == "heif"
+    matches!(ext.as_str(), "heic" | "heif" | "avif")
 }
 
 /// Returns `true` when `name` has a common video file extension.
@@ -105,7 +109,7 @@ pub fn is_audio_name(name: &str) -> bool {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     matches!(
         ext.as_str(),
-        "caf" | "m4a" | "mp3" | "ogg" | "opus" | "wav" | "amr" | "aac"
+        "caf" | "m4a" | "mp3" | "ogg" | "opus" | "wav" | "amr" | "aac" | "flac"
     )
 }
 
@@ -116,76 +120,102 @@ pub fn video_thumb_name(name: &str) -> String {
 
 /// Open a picture (or a video's poster frame) for decoding. HEIC photos are read from a PNG
 /// next to them, and video attachments are read from `<name>.thumb.png`, both generated on
-/// first use and shared with Stage 1.
+/// first use inside a `bwrap` sandbox and shared with Stage 1.
 fn open_picture(folder: &Path, name: &str) -> io::Result<File> {
     if is_video_name(name) {
         let thumb = video_thumb_name(name);
-        if let Ok(f) = open_inside(folder, &thumb) {
+        if let Ok(mut f) = open_inside(folder, &thumb) {
+            media_sandbox::validate_inprocess_image_file(&mut f, &thumb)?;
             return Ok(f);
         }
-        // Validate the source video inside `folder` before invoking ffmpeg.
+        // Validate the source video inside `folder` before invoking sandboxed ffmpeg.
         drop(open_inside_with_limit(folder, name, MAX_VIDEO_FILE_BYTES)?);
         generate_video_thumb(folder, name, &thumb)?;
-        return open_inside(folder, &thumb);
+        let mut f = open_inside(folder, &thumb)?;
+        media_sandbox::validate_inprocess_image_file(&mut f, &thumb)?;
+        return Ok(f);
     }
     if !is_heif_name(name) {
-        return open_inside(folder, name);
+        let mut f = open_inside(folder, name)?;
+        media_sandbox::validate_inprocess_image_file(&mut f, name)?;
+        return Ok(f);
     }
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
     let png = format!("{stem}.png");
-    if let Ok(f) = open_inside(folder, &png) {
+    if let Ok(mut f) = open_inside(folder, &png) {
+        media_sandbox::validate_inprocess_image_file(&mut f, &png)?;
         return Ok(f);
     }
-    // Checks the source as well before its path goes to a converter.
+    // Checks the source as well before its path goes to a sandboxed converter.
     drop(open_inside(folder, name)?);
     convert_heif(folder, name, &png)?;
-    open_inside(folder, &png)
+    let mut f = open_inside(folder, &png)?;
+    media_sandbox::validate_inprocess_image_file(&mut f, &png)?;
+    Ok(f)
+}
+
+struct TempSandboxOutDir {
+    path: PathBuf,
+}
+
+impl TempSandboxOutDir {
+    fn create_in(folder: &Path, tag: &str) -> io::Result<Self> {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = folder.join(format!(".enclave-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempSandboxOutDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn finish_sandboxed_png(out_file: &Path, dest: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(out_file)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(io::Error::other("sandboxed converter produced no PNG output"));
+    }
+    if media_sandbox::sniff_file(out_file)? != MediaFormat::Png {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sandboxed converter output is not a valid PNG",
+        ));
+    }
+    fs::set_permissions(out_file, fs::Permissions::from_mode(0o600))?;
+    fs::rename(out_file, dest)
 }
 
 fn generate_video_thumb(folder: &Path, name: &str, thumb: &str) -> io::Result<()> {
     let folder = fs::canonicalize(folder)?;
     let source = folder.join(name);
-    let tmp = folder.join(format!(".vthumb-{}-{}.png", std::process::id(), thumb.len()));
-    let _ = fs::remove_file(&tmp);
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-loglevel", "error", "-i"])
-        .arg(&source)
-        .args(["-frames:v", "1", "-vf", "scale='min(960,iw):-2':flags=lanczos"])
-        .arg(&tmp)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if run_with_timeout(&mut cmd, CONVERT_TIMEOUT)
-        && fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_file() && m.len() > 0)
-    {
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        return fs::rename(&tmp, folder.join(thumb));
+    let tmp_dir = TempSandboxOutDir::create_in(&folder, "vthumb")?;
+    let out_name = "thumb.png";
+    let out_file = tmp_dir.path.join(out_name);
+    let mut cmd = media_sandbox::ffmpeg_video_thumb_command(&source, &tmp_dir.path, out_name)?;
+    if run_with_timeout(&mut cmd, CONVERT_TIMEOUT) && finish_sandboxed_png(&out_file, &folder.join(thumb)).is_ok() {
+        return Ok(());
     }
-    let _ = fs::remove_file(&tmp);
-    Err(io::Error::other("ffmpeg could not extract a video poster frame"))
+    Err(io::Error::other("sandboxed ffmpeg could not extract a video poster frame"))
 }
 
 fn convert_heif(folder: &Path, name: &str, png: &str) -> io::Result<()> {
     let folder = fs::canonicalize(folder)?;
     let source = folder.join(name);
-    let tmp = folder.join(format!(".heif-{}.png", std::process::id()));
-    let attempts: [(&str, Vec<&str>); 2] =
-        [("heif-dec", vec![]), ("ffmpeg", vec!["-y", "-loglevel", "error", "-i"])];
-    for (tool, args) in attempts {
-        let _ = fs::remove_file(&tmp);
-        let mut cmd = Command::new(tool);
-        cmd.args(args).arg(&source);
-        if tool == "ffmpeg" {
-            cmd.args(["-frames:v", "1"]);
-        }
-        cmd.arg(&tmp).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        if run_with_timeout(&mut cmd, CONVERT_TIMEOUT) && fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_file() && m.len() > 0) {
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-            return fs::rename(&tmp, folder.join(png));
+    let tmp_dir = TempSandboxOutDir::create_in(&folder, "heif")?;
+    let out_name = "converted.png";
+    let out_file = tmp_dir.path.join(out_name);
+    let cmds = media_sandbox::heif_convert_commands(&source, &tmp_dir.path, out_name)?;
+    for mut cmd in cmds {
+        let _ = fs::remove_file(&out_file);
+        if run_with_timeout(&mut cmd, CONVERT_TIMEOUT) && finish_sandboxed_png(&out_file, &folder.join(png)).is_ok() {
+            return Ok(());
         }
     }
-    let _ = fs::remove_file(&tmp);
-    Err(io::Error::other("no HEIC converter could read the file"))
+    Err(io::Error::other("no sandboxed HEIC converter could read the file"))
 }
 
 fn run_with_timeout(cmd: &mut Command, limit: Duration) -> bool {
@@ -217,14 +247,17 @@ fn decoder(input: impl BufRead + Seek + 'static) -> Result<Box<dyn ImageDecoder>
 /// Upright size of a picture (or a video's cached poster thumbnail), from its header only.
 pub fn picture_size(folder: &Path, name: &str) -> Option<(u32, u32)> {
     // HEIC / video files without an existing sidecar PNG have no size yet; do not spawn converters here.
-    let file = if is_video_name(name) {
-        open_inside(folder, &video_thumb_name(name)).ok()?
+    let (mut file, check_name) = if is_video_name(name) {
+        let thumb = video_thumb_name(name);
+        (open_inside(folder, &thumb).ok()?, thumb)
     } else if is_heif_name(name) {
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
-        open_inside(folder, &format!("{stem}.png")).ok()?
+        let png = format!("{stem}.png");
+        (open_inside(folder, &png).ok()?, png)
     } else {
-        open_inside(folder, name).ok()?
+        (open_inside(folder, name).ok()?, name.to_owned())
     };
+    media_sandbox::validate_inprocess_image_file(&mut file, &check_name).ok()?;
     catch_unwind(AssertUnwindSafe(|| {
         let mut d = decoder(BufReader::new(file)).ok()?;
         let (w, h) = d.dimensions();
@@ -464,6 +497,13 @@ impl MediaLibrary {
         }
     }
 
+    /// Whether a previously requested picture failed to decode (e.g. non-image or spoofed file).
+    pub fn has_failed(&self, source: EnclImageSource, name: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|(k, e)| k.source == source && k.name == name && matches!(e.state, State::Failed))
+    }
+
     /// Whether pictures asked for so far are still being loaded.
     pub fn is_loading(&self) -> bool {
         self.entries.values().any(|e| matches!(e.state, State::Loading))
@@ -588,6 +628,25 @@ mod tests {
         assert!(!is_available(&folder, "link.caf"));
         assert!(safe_attachment_path(&folder, "../secret.caf").is_none());
         assert!(safe_attachment_path(&folder, "link.caf").is_none());
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn extension_magic_mismatches_are_refused_by_picture_loader() {
+        let dir = temp_dir("ext-mismatch");
+        let folder = dir.join("attachments");
+        sample(40, 40)
+            .save_with_format(folder.join("spoof.html"), ImageFormat::Jpeg)
+            .expect("write spoof");
+        sample(40, 40)
+            .save_with_format(folder.join("wrong.png"), ImageFormat::Jpeg)
+            .expect("write wrong ext");
+        fs::write(folder.join("playlist.mp4"), b"#EXTM3U\nhttps://evil.invalid/\n")
+            .expect("write playlist");
+        for name in ["spoof.html", "wrong.png", "playlist.mp4"] {
+            assert!(open_picture(&folder, name).is_err(), "{name} must be rejected");
+            assert_eq!(picture_size(&folder, name), None, "{name} must have no size");
+        }
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

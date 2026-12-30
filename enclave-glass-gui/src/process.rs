@@ -359,13 +359,17 @@ pub struct UiClientBridge {
 }
 
 impl UiClientBridge {
-    /// Locate a sibling Enclave binary using `--bin-dir`, current exe dir, or fallback build dirs.
-    pub fn resolve_binary(bin_dir: Option<&Path>, name: &str) -> Result<PathBuf, String> {
+    fn binary_candidates(
+        bin_dir: Option<&Path>,
+        current_exe: Option<&Path>,
+        name: &str,
+        include_relative_dev_fallbacks: bool,
+    ) -> Vec<PathBuf> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(dir) = bin_dir {
             candidates.push(dir.join(name));
         }
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = current_exe {
             if let Some(parent) = exe.parent() {
                 candidates.push(parent.join(name));
                 if let Some(gp) = parent.parent() {
@@ -376,8 +380,23 @@ impl UiClientBridge {
                 }
             }
         }
-        candidates.push(PathBuf::from("build").join(name));
-        candidates.push(PathBuf::from("../build").join(name));
+        if include_relative_dev_fallbacks {
+            candidates.push(PathBuf::from("build").join(name));
+            candidates.push(PathBuf::from("../build").join(name));
+        }
+        candidates
+    }
+
+    /// Locate a sibling Enclave binary using `--bin-dir`, current exe dir, or
+    /// (in debug builds only) relative `./build` / `../build` fallbacks.
+    pub fn resolve_binary(bin_dir: Option<&Path>, name: &str) -> Result<PathBuf, String> {
+        let exe = std::env::current_exe().ok();
+        let candidates = Self::binary_candidates(
+            bin_dir,
+            exe.as_deref(),
+            name,
+            cfg!(debug_assertions),
+        );
 
         for cand in &candidates {
             if cand.is_file() {
@@ -1038,5 +1057,30 @@ mod tests {
         let mut oversized = b"CLIP".to_vec();
         oversized.resize(4 + MAX_CLIPBOARD_BYTES + 1, b'a');
         assert_eq!(decode_clipboard_frame(&oversized), None);
+    }
+
+    #[test]
+    fn relative_build_fallbacks_are_restricted_to_debug_builds() {
+        let release_cands = UiClientBridge::binary_candidates(
+            None,
+            Some(Path::new("/usr/local/bin/enclave-glass-gui")),
+            "enclave-imagent",
+            false,
+        );
+        assert!(
+            release_cands.iter().all(|p| p.is_absolute()),
+            "release lookup must never include relative paths: {release_cands:?}"
+        );
+        assert!(!release_cands.contains(&PathBuf::from("build/enclave-imagent")));
+        assert!(!release_cands.contains(&PathBuf::from("../build/enclave-imagent")));
+
+        let debug_cands = UiClientBridge::binary_candidates(
+            None,
+            Some(Path::new("/usr/local/bin/enclave-glass-gui")),
+            "enclave-imagent",
+            true,
+        );
+        assert!(debug_cands.contains(&PathBuf::from("build/enclave-imagent")));
+        assert!(debug_cands.contains(&PathBuf::from("../build/enclave-imagent")));
     }
 }

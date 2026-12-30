@@ -15,7 +15,10 @@ use rust_glass::{Painter, Waker};
 use crate::audio_player::{format_audio_time, ActiveAudioPlayback, InlineAudioPlayer};
 use crate::media::{is_video_name, MediaLibrary, Placement};
 use crate::sprites::{self, CardFace, TAIL_BOTTOM_Y_PT, TAIL_EDGE_X_PT, TAIL_SIZE_PT};
-use crate::video_player::{format_video_time, open_file_externally, open_video_externally, InlineVideoPlayer};
+use crate::video_player::{
+    format_video_time, open_file_externally, open_video_externally, show_in_folder,
+    InlineVideoPlayer,
+};
 
 /// Corner patches reach this far, enough to cover the curve of the larger radius.
 const CORNER_PATCH_PT: f32 = 25.0;
@@ -305,6 +308,7 @@ struct MediaHit {
     name: String,
     rect: Rect,
     is_video: bool,
+    decoded: bool,
 }
 
 #[derive(Clone)]
@@ -403,7 +407,9 @@ impl SceneRenderer {
             .is_some_and(|(prev, at)| prev == &hit.name && now.saturating_duration_since(*at) <= DOUBLE_CLICK_WINDOW);
         if is_double {
             self.last_media_click = None;
-            if hit.is_video {
+            if !hit.decoded {
+                show_in_folder(&path);
+            } else if hit.is_video {
                 self.audio_player.stop();
                 self.video_player.stop(Some(ctx));
                 open_video_externally(&path);
@@ -413,7 +419,7 @@ impl SceneRenderer {
             return true;
         }
         self.last_media_click = Some((hit.name.clone(), now));
-        if hit.is_video {
+        if hit.decoded && hit.is_video {
             self.audio_player.stop();
             self.video_player.toggle_play_pause(&hit.name, &path, Some(ctx));
             ctx.request_repaint();
@@ -668,18 +674,17 @@ impl SceneRenderer {
                 if !r.is_positive() || !r.expand(r.width().max(r.height()) * 0.5).intersects(&clip.rect) {
                     return;
                 }
-                if matches!(source, EnclImageSource::Attachments) {
-                    let vis = r.intersect(clip.rect);
-                    if vis.is_positive() {
+                let vis = r.intersect(clip.rect);
+                if let Some(active) = active_video.filter(|a| a.name == name.as_str()) {
+                    if matches!(source, EnclImageSource::Attachments) && vis.is_positive() {
                         self.media_hits.push(MediaHit {
                             source: *source,
                             name: name.clone(),
                             rect: vis,
-                            is_video: is_video_name(name),
+                            is_video: true,
+                            decoded: true,
                         });
                     }
-                }
-                if let Some(active) = active_video.filter(|a| a.name == name.as_str()) {
                     let corner = Corner::Circular(corner_radius.min(r.width() * 0.5).min(r.height() * 0.5));
                     if !active.paused {
                         self.playing_video_rect = Some(r);
@@ -724,8 +729,31 @@ impl SceneRenderer {
                 let ppp = ctx.pixels_per_point.max(0.5);
                 let place = Placement { w: r.width(), h: r.height(), rotation_deg: *rotation_deg, radius: *corner_radius };
                 let Some(pic) = self.media.as_mut().and_then(|m| m.picture(*source, name, place, ppp)) else {
+                    // Only register a non-decoded hit once decoding has failed so double-click
+                    // safely opens the containing folder instead of launching a desktop handler.
+                    if matches!(source, EnclImageSource::Attachments)
+                        && vis.is_positive()
+                        && self.media.as_ref().is_some_and(|m| m.has_failed(*source, name))
+                    {
+                        self.media_hits.push(MediaHit {
+                            source: *source,
+                            name: name.clone(),
+                            rect: vis,
+                            is_video: false,
+                            decoded: false,
+                        });
+                    }
                     return;
                 };
+                if matches!(source, EnclImageSource::Attachments) && vis.is_positive() {
+                    self.media_hits.push(MediaHit {
+                        source: *source,
+                        name: name.clone(),
+                        rect: vis,
+                        is_video: is_video_name(name),
+                        decoded: true,
+                    });
+                }
                 // A turned picture already has its corners.
                 let (at, corner) = if *rotation_deg == 0.0 {
                     (r, Corner::Circular(corner_radius.min(r.width() * 0.5).min(r.height() * 0.5)))

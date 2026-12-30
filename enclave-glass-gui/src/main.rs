@@ -15,6 +15,7 @@ mod audio_player;
 mod cli;
 mod live;
 mod media;
+mod media_sandbox;
 mod notify;
 mod process;
 mod renderer;

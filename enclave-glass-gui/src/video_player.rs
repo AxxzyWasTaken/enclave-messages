@@ -12,6 +12,7 @@
 //! - `stop()` and `Drop` cleanly kill & reap `ffmpeg` and audio child processes.
 
 use std::collections::HashMap;
+use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -23,6 +24,8 @@ use std::time::{Duration, Instant};
 use rust_glass::prelude::{Context, ImageId};
 use rust_glass::Waker;
 use rustix::process::{kill_process, Pid, Signal};
+
+use crate::media_sandbox;
 
 /// Maximum decoded long-edge pixel dimension for inline Retina playback.
 const MAX_VIDEO_DECODE_EDGE: u32 = 760;
@@ -129,22 +132,10 @@ fn extract_rotation_deg(stream: &serde_json::Value) -> i32 {
 }
 
 fn probe_video_meta(path: &Path) -> VideoMeta {
-    let Ok(out) = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let Ok(mut cmd) = media_sandbox::ffprobe_video_meta_command(path) else {
+        return VideoMeta::default();
+    };
+    let Ok(out) = cmd.output() else {
         return VideoMeta::default();
     };
     if !out.status.success() {
@@ -445,24 +436,13 @@ fn signal_child(child: &Child, sig: Signal) {
 }
 
 fn spawn_audio_companion(path: &Path) -> Option<Child> {
-    if let Ok(child) = Command::new("mpv")
-        .args(["--no-video", "--no-terminal", "--really-quiet", "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        return Some(child);
+    let cmds = media_sandbox::audio_playback_commands(path, true).ok()?;
+    for mut cmd in cmds {
+        if let Ok(child) = cmd.spawn() {
+            return Some(child);
+        }
     }
-    Command::new("ffplay")
-        .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()
+    None
 }
 
 fn run_ffmpeg_decoder(
@@ -473,27 +453,11 @@ fn run_ffmpeg_decoder(
     sync: &SharedSync,
     waker: Option<Waker>,
 ) {
-    let scale_filter = format!("scale={width}:{height}:flags=bilinear");
-    let Ok(mut child) = Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-i"])
-        .arg(path)
-        .args([
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-            &scale_filter,
-            "-pix_fmt",
-            "rgba",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    let Ok(mut cmd) = media_sandbox::ffmpeg_video_decode_command(path, width, height) else {
+        mark_finished(sync, waker.as_ref());
+        return;
+    };
+    let Ok(mut child) = cmd.spawn() else {
         mark_finished(sync, waker.as_ref());
         return;
     };
@@ -575,30 +539,96 @@ fn mark_finished(sync: &SharedSync, waker: Option<&Waker>) {
     }
 }
 
-/// Launch a video file in `mpv` (or fall back to `xdg-open`).
-pub fn open_video_externally(path: &Path) {
-    if Command::new("mpv")
-        .args(["--really-quiet", "--"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-    {
-        return;
-    }
-    open_file_externally(path);
+/// Safe disposition for double-clicking an attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalOpenAction {
+    /// Content-sniffed magic bytes match an allowlisted image/audio/video format
+    /// AND the file extension agrees with the sniffed format.
+    OpenMediaFile(PathBuf),
+    /// Non-allowlisted, mismatched, or failed-decode file: reveal the containing
+    /// folder instead of invoking arbitrary desktop handlers on the file.
+    ShowInFolder(PathBuf),
+    /// Path cannot be resolved safely at all.
+    Refused,
 }
 
-/// Launch an attachment (photo/document/video fallback) in the desktop's default viewer.
-pub fn open_file_externally(path: &Path) {
+/// Decide whether `path` may be opened directly with `xdg-open` or must fall back
+/// to revealing its containing folder.
+pub fn classify_external_open(path: &Path) -> ExternalOpenAction {
+    if media_sandbox::is_safe_for_xdg_open(path) {
+        if let Ok(canon) = fs::canonicalize(path) {
+            return ExternalOpenAction::OpenMediaFile(canon);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if let Ok(canon_dir) = fs::canonicalize(parent) {
+            if canon_dir.is_dir() {
+                return ExternalOpenAction::ShowInFolder(canon_dir);
+            }
+        }
+    }
+    ExternalOpenAction::Refused
+}
+
+/// Open the containing folder of an untrusted or failed-decode attachment via `xdg-open`
+/// instead of executing an arbitrary desktop handler on the file itself.
+pub fn show_in_folder(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Ok(canon_dir) = fs::canonicalize(parent) else {
+        return;
+    };
+    if !canon_dir.is_dir() {
+        return;
+    }
     let _ = Command::new("xdg-open")
-        .arg(path)
+        .arg(&canon_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+/// Launch a validated video file in sandboxed `mpv` (falling back to safe `open_file_externally`).
+pub fn open_video_externally(path: &Path) {
+    if let Ok(mut cmd) = media_sandbox::external_mpv_video_command(path) {
+        if cmd.spawn().is_ok() {
+            return;
+        }
+    }
+    open_file_externally(path);
+}
+
+/// Open an attachment via `xdg-open` ONLY when its content-sniffed magic bytes match
+/// an allowlisted safe image/audio/video format AND its extension matches; otherwise
+/// open its containing folder ("Show in folder") so untrusted files never trigger
+/// arbitrary desktop handlers (`.html`, `.desktop`, `.pdf`, `.sh`, etc.).
+pub fn open_file_externally(path: &Path) {
+    match classify_external_open(path) {
+        ExternalOpenAction::OpenMediaFile(safe_path) => {
+            let _ = Command::new("xdg-open")
+                .arg(&safe_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        ExternalOpenAction::ShowInFolder(dir) => {
+            log::warn!(
+                "refusing direct xdg-open on non-allowlisted or mismatched attachment; revealing folder instead"
+            );
+            let _ = Command::new("xdg-open")
+                .arg(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        ExternalOpenAction::Refused => {
+            log::warn!("refusing xdg-open on unresolvable attachment path");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -617,5 +647,61 @@ mod tests {
         assert_eq!(format_video_time(0.0), "0:00");
         assert_eq!(format_video_time(65.4), "1:05");
         assert_eq!(format_video_time(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn xdg_open_refuses_html_desktop_pdf_sh_and_mismatches_and_falls_back_to_folder() {
+        let dir = std::env::temp_dir().join(format!("enclave-xdg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let canon_dir = fs::canonicalize(&dir).expect("canon dir");
+
+        let html = dir.join("spoof.html");
+        fs::write(&html, b"<!DOCTYPE html><script>alert(1)</script>").expect("write");
+        assert_eq!(
+            classify_external_open(&html),
+            ExternalOpenAction::ShowInFolder(canon_dir.clone())
+        );
+
+        let html_with_jpg_magic = dir.join("polyglot.html");
+        fs::write(&html_with_jpg_magic, &[0xFF, 0xD8, 0xFF, 0xE0]).expect("write");
+        assert_eq!(
+            classify_external_open(&html_with_jpg_magic),
+            ExternalOpenAction::ShowInFolder(canon_dir.clone())
+        );
+
+        let desktop = dir.join("launcher.desktop");
+        fs::write(&desktop, b"[Desktop Entry]\nType=Application\nExec=sh\n").expect("write");
+        assert_eq!(
+            classify_external_open(&desktop),
+            ExternalOpenAction::ShowInFolder(canon_dir.clone())
+        );
+
+        let pdf = dir.join("report.pdf");
+        fs::write(&pdf, b"%PDF-1.7\n").expect("write");
+        assert_eq!(
+            classify_external_open(&pdf),
+            ExternalOpenAction::ShowInFolder(canon_dir.clone())
+        );
+
+        let script = dir.join("exploit.sh");
+        fs::write(&script, b"#!/bin/sh\nid\n").expect("write");
+        assert_eq!(
+            classify_external_open(&script),
+            ExternalOpenAction::ShowInFolder(canon_dir.clone())
+        );
+
+        let valid_png = dir.join("photo.png");
+        fs::write(
+            &valid_png,
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
+        )
+        .expect("write");
+        assert_eq!(
+            classify_external_open(&valid_png),
+            ExternalOpenAction::OpenMediaFile(fs::canonicalize(&valid_png).expect("canon"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
