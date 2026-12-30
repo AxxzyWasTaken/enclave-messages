@@ -681,6 +681,7 @@ pub struct InlineAudioPlayer {
     analysis: AudioAnalysisWorker,
     waker: Option<Waker>,
     last_error: Option<AudioPlaybackError>,
+    pending_played: Option<String>,
     #[cfg(test)]
     test_mpv_ao_override: Option<&'static str>,
 }
@@ -692,6 +693,7 @@ impl Default for InlineAudioPlayer {
             analysis: AudioAnalysisWorker::new(),
             waker: None,
             last_error: None,
+            pending_played: None,
             #[cfg(test)]
             test_mpv_ao_override: None,
         }
@@ -702,6 +704,12 @@ impl InlineAudioPlayer {
     pub fn set_waker(&mut self, waker: Option<Waker>) {
         self.analysis.set_waker(waker.clone());
         self.waker = waker;
+    }
+
+    /// Take the attachment name of a newly started audio clip, if any, so the host
+    /// can emit `audio_played` to `enclave-ui-client` for `c=103` Played receipts.
+    pub fn take_started_attachment(&mut self) -> Option<String> {
+        self.pending_played.take()
     }
 
     #[cfg(test)]
@@ -976,6 +984,9 @@ impl InlineAudioPlayer {
                         pending_seek: None,
                         mpv_ao_override,
                     });
+                    if !ffplay_only {
+                        self.pending_played = Some(name.to_owned());
+                    }
                     self.wake();
                     return;
                 }
@@ -1481,6 +1492,8 @@ mod tests {
         player.test_mpv_ao_override = Some("null");
         player.toggle_play_pause("clip.wav", &wav, 4000);
         assert!(player.active.is_some());
+        assert_eq!(player.take_started_attachment().as_deref(), Some("clip.wav"));
+        assert!(player.take_started_attachment().is_none());
 
         // Wait until IPC connects and file loads.
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1545,6 +1558,7 @@ mod tests {
         let mut player = InlineAudioPlayer::default();
         player.toggle_play_pause("spoof.caf", &bad, 1000);
         assert!(player.active.is_none());
+        assert!(player.take_started_attachment().is_none());
         assert_eq!(player.error_for("spoof.caf"), Some("Unsupported audio file"));
 
         // Verify ffplay pause/resume/seek/speed accounting cleanly without touching host audio.

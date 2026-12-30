@@ -90,6 +90,9 @@ pub enum HostEventMsg {
     VoiceRecordError {
         reason: String,
     },
+    AudioPlayed {
+        attachment_name: String,
+    },
     Tick,
     Quit,
 }
@@ -1047,6 +1050,18 @@ mod tests {
         let json = serde_json::to_string(&ev).expect("serialize click");
         assert!(json.contains("\"type\":\"click\""));
         assert!(json.contains("\"button\":2"));
+    }
+
+    #[test]
+    fn audio_played_event_serializes_for_ui_client_schema() {
+        let ev = HostEventMsg::AudioPlayed {
+            attachment_name: "aud-in_0_voice.caf".into(),
+        };
+        let json = serde_json::to_string(&ev).expect("serialize audio_played");
+        assert_eq!(
+            json,
+            r#"{"type":"audio_played","attachment_name":"aud-in_0_voice.caf"}"#
+        );
     }
 
     #[test]

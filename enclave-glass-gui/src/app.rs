@@ -148,6 +148,9 @@ impl App for EnclaveGuiApp {
             }
         }
         self.renderer.handle_media_pointer(ctx);
+        if let Some(attachment_name) = self.renderer.take_audio_played() {
+            self.bridge.send_event(&HostEventMsg::AudioPlayed { attachment_name });
+        }
         if ctx.input.secondary_clicked {
             if let Some(p) = ctx.input.pointer {
                 self.bridge.send_event(&HostEventMsg::Click {

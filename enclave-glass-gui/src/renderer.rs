@@ -392,6 +392,10 @@ impl SceneRenderer {
         self.audio_player.stop();
     }
 
+    pub fn take_audio_played(&mut self) -> Option<String> {
+        self.audio_player.take_started_attachment()
+    }
+
     /// Handle a primary click on a rendered audio, video, or photo attachment.
     /// Audio cards support sub-region Play/Pause, waveform click/drag seek, and speed toggle.
     pub fn handle_media_click(&mut self, x: f32, y: f32, ctx: &mut Context) -> bool {
