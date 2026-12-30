@@ -568,6 +568,30 @@ pub fn needs_date_divider(prev_ns: u64, curr_ns: u64) -> bool {
     day_a != day_b
 }
 
+priv fn handle_bare_key(raw: str) -> str {
+    let h = raw.trim().lower()
+    let cut: u64 = 0
+    for i in 0..h.len() {
+        if h.byte(i) == ';' {
+            cut = i + 1
+        }
+    }
+    let bare = h[cut..h.len()]
+    if bare.starts_with("tel:") {
+        bare[4..bare.len()].clone()
+    } else if bare.starts_with("mailto:") {
+        bare[7..bare.len()].clone()
+    } else {
+        bare.clone()
+    }
+}
+
+priv fn sender_matches_1to1_peer(sender: str, peer: str) -> bool {
+    let ks = handle_bare_key(sender)
+    let kp = handle_bare_key(peer)
+    !ks.is_empty() && !kp.is_empty() && ks == kp
+}
+
 /// Build flattened timeline rows for `chat_id`, emitting DateDividers, ServiceTransitions
 /// (`iMessage` / `SMS` / `RCS`), clustered bubbles, Send Later dashed bubbles, and typing indicator.
 pub fn build_timeline_rows_for_chat(
@@ -576,10 +600,14 @@ pub fn build_timeline_rows_for_chat(
     now_unix_s: u64,
 ) -> Vec<TimelineRow> {
     let is_group = false
+    let chat_peer = chat_id.clone()
     let typers: Vec<str> = []
     for c in app.chats {
         if c.id == chat_id {
             is_group = c.is_group
+            if !c.is_group && !c.participants.is_empty() {
+                chat_peer = c.participants[0].clone()
+            }
             for t in c.active_typers {
                 typers.push(t.clone())
             }
@@ -661,7 +689,9 @@ pub fn build_timeline_rows_for_chat(
         }
 
         let is_unsent = !(msg.unsend_state is .Active)
-        let show_sender_label = is_group && !msg.is_from_me && !is_unsent && (cluster is .Solo | .First)
+        // H-3: Always show the sender label in 1:1 chats too if `msg.sender` differs from the chat peer.
+        let sender_differs_from_peer = !is_group && !msg.is_from_me && !sender_matches_1to1_peer(msg.sender, chat_peer)
+        let show_sender_label = (is_group || sender_differs_from_peer) && !msg.is_from_me && !is_unsent && (cluster is .Solo | .First)
         let show_avatar = is_group && !msg.is_from_me && !is_unsent && (cluster is .Solo | .Last)
         let photo_group = classify_photo_group(msg.attachments)
         let reply_count = reply_counts.get_cloned(msg.guid) ?? 0

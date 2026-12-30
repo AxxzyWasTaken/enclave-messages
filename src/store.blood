@@ -205,6 +205,7 @@ pub struct OutboxEntry {
     pub next_retry_unix_s: u64
     pub state: str
     pub last_error: str
+    pub wire_guid: str = ""
 }
 
 /// Staged CloudKit remote record prior to transactional import into the local store.
@@ -630,7 +631,7 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Store
 
     exec_sql(
         mut db,
-        "CREATE TABLE IF NOT EXISTS conversations (chat_id TEXT PRIMARY KEY, display_title TEXT NOT NULL, service TEXT NOT NULL DEFAULT 'imessage', encryption TEXT NOT NULL DEFAULT 'pq3', key_verification TEXT NOT NULL DEFAULT 'not_verified', is_group INTEGER NOT NULL DEFAULT 0, participants_json TEXT NOT NULL DEFAULT '[]', is_known_sender INTEGER NOT NULL DEFAULT 1, is_spam INTEGER NOT NULL DEFAULT 0, is_muted INTEGER NOT NULL DEFAULT 0, is_pinned INTEGER NOT NULL DEFAULT 0, pin_order INTEGER NOT NULL DEFAULT -1, read_receipts_override INTEGER, background_preset TEXT NOT NULL DEFAULT 'none', background_json TEXT NOT NULL DEFAULT '', draft_text TEXT NOT NULL DEFAULT '', draft_subject TEXT NOT NULL DEFAULT '', unread_count INTEGER NOT NULL DEFAULT 0, last_message_ns INTEGER NOT NULL DEFAULT 0, last_preview TEXT NOT NULL DEFAULT '', deleted_at_unix_s INTEGER, auto_translate INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS conversations (chat_id TEXT PRIMARY KEY, display_title TEXT NOT NULL, service TEXT NOT NULL DEFAULT 'imessage', encryption TEXT NOT NULL DEFAULT 'pq3', key_verification TEXT NOT NULL DEFAULT 'not_verified', is_group INTEGER NOT NULL DEFAULT 0, participants_json TEXT NOT NULL DEFAULT '[]', is_known_sender INTEGER NOT NULL DEFAULT 0, is_spam INTEGER NOT NULL DEFAULT 0, is_muted INTEGER NOT NULL DEFAULT 0, is_pinned INTEGER NOT NULL DEFAULT 0, pin_order INTEGER NOT NULL DEFAULT -1, read_receipts_override INTEGER, background_preset TEXT NOT NULL DEFAULT 'none', background_json TEXT NOT NULL DEFAULT '', draft_text TEXT NOT NULL DEFAULT '', draft_subject TEXT NOT NULL DEFAULT '', unread_count INTEGER NOT NULL DEFAULT 0, last_message_ns INTEGER NOT NULL DEFAULT 0, last_preview TEXT NOT NULL DEFAULT '', deleted_at_unix_s INTEGER, auto_translate INTEGER NOT NULL DEFAULT 0)",
     )?
 
     exec_sql(
@@ -728,8 +729,20 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Store
 
     exec_sql(
         mut db,
-        "CREATE TABLE IF NOT EXISTS outbox_escrow (msg_guid TEXT PRIMARY KEY, chat_id TEXT NOT NULL, service TEXT NOT NULL, payload_json TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, next_retry_unix_s INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued', last_error TEXT NOT NULL DEFAULT '', created_at_unix_s INTEGER NOT NULL DEFAULT 0, updated_at_unix_s INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS outbox_escrow (msg_guid TEXT PRIMARY KEY, chat_id TEXT NOT NULL, service TEXT NOT NULL, payload_json TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, next_retry_unix_s INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued', last_error TEXT NOT NULL DEFAULT '', created_at_unix_s INTEGER NOT NULL DEFAULT 0, updated_at_unix_s INTEGER NOT NULL DEFAULT 0, wire_guid TEXT NOT NULL DEFAULT '')",
     )?
+    // Transparent migration for pre-existing v1 DBs created before `wire_guid` existed on `outbox_escrow`.
+    let outbox_cols = query_p(mut db, "PRAGMA table_info(outbox_escrow)", [])?
+    let has_outbox_wire_guid = for i in 0..outbox_cols.len() {
+        if cell_str(outbox_cols, i, 1) == "wire_guid" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_outbox_wire_guid {
+        exec_sql(mut db, "ALTER TABLE outbox_escrow ADD COLUMN wire_guid TEXT NOT NULL DEFAULT ''")?
+    }
 
     exec_sql(
         mut db,
@@ -1069,6 +1082,124 @@ pub fn MessageStore.is_known_sender(mut store: MessageStore, chat_id: str) -> bo
     )?
     if rs.is_empty() { return false }
     cell_bool(rs, 0, 0) && !cell_bool(rs, 0, 1)
+}
+
+/// Strict canonical key for handle comparison inside relational store queries (M-1 / M-6).
+priv fn store_handle_key(raw: str) -> str {
+    let h = raw.trim().lower()
+    let cut: u64 = 0
+    for i in 0..h.len() {
+        if h.byte(i) == ';' {
+            cut = i + 1
+        }
+    }
+    let bare = h[cut..h.len()]
+    let addr = if bare.starts_with("tel:") {
+        bare[4..bare.len()]
+    } else if bare.starts_with("mailto:") {
+        bare[7..bare.len()]
+    } else {
+        bare
+    }
+    if addr.contains("@") {
+        return addr.clone()
+    }
+    let digits = std.bytes.Bytes.with_capacity(addr.len())
+    for i in 0..addr.len() {
+        let b = addr.byte(i)
+        if (b >= '0' && b <= '9') || (b == '+' && digits.len() == 0) {
+            digits.push_byte(b)
+        } else if !(b == ' ' || b == '-' || b == '(' || b == ')' || b == '.' || b == '/') {
+            return addr.clone()
+        }
+    }
+    (try digits.to_str()).ok() ?? addr.clone()
+}
+
+/// Return true if we have previously sent an outbound message (`is_from_me = 1`) in a non-spam
+/// 1:1 conversation with `sender` (M-1 per-sender known-sender check).
+pub fn MessageStore.has_prior_outbound_to_sender(
+    mut store: MessageStore,
+    sender: str,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let want = store_handle_key(sender)
+    if want.is_empty() {
+        return false
+    }
+    let rs = query_p(
+        mut store.db,
+        "SELECT c.chat_id, c.participants_json FROM conversations c WHERE c.is_group = 0 AND c.is_spam = 0 AND EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = c.chat_id AND m.is_from_me = 1)",
+        [],
+    )?
+    for i in 0..rs.len() {
+        let cid = cell_str(rs, i, 0)
+        if store_handle_key(cid) == want {
+            return true
+        }
+        let parts = decode_str_vec(cell_str(rs, i, 1))
+        for p in parts {
+            if store_handle_key(p) == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Fetch one conversation by exact `chat_id` (used to reload RAM cache misses cleanly, L-3).
+pub fn MessageStore.get_conversation(
+    mut store: MessageStore,
+    chat_id: str,
+) -> Option<enclave_blood.ChatSummary> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT chat_id, display_title, service, encryption, key_verification, is_group, participants_json, is_known_sender, is_spam, is_muted, read_receipts_override, background_preset, unread_count, last_message_ns, last_preview, deleted_at_unix_s, auto_translate FROM conversations WHERE chat_id = ?",
+        [bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if rs.is_empty() { return .None }
+    .Some(row_to_chat_summary(rs, 0))
+}
+
+/// Fetch one conversation by ASCII case-insensitive `chat_id` (L-3 cache-miss reload).
+pub fn MessageStore.get_conversation_ci(
+    mut store: MessageStore,
+    chat_id: str,
+) -> Option<enclave_blood.ChatSummary> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT chat_id, display_title, service, encryption, key_verification, is_group, participants_json, is_known_sender, is_spam, is_muted, read_receipts_override, background_preset, unread_count, last_message_ns, last_preview, deleted_at_unix_s, auto_translate FROM conversations WHERE lower(chat_id) = lower(?) LIMIT 1",
+        [bsqlite.OwnedVal.text(chat_id)],
+    )?
+    if rs.is_empty() { return .None }
+    .Some(row_to_chat_summary(rs, 0))
+}
+
+/// List stored conversations matching `is_group` (newest first) for cache-miss live resolution (L-3).
+pub fn MessageStore.list_conversations_by_group(
+    mut store: MessageStore,
+    is_group: bool,
+) -> Vec<enclave_blood.ChatSummary> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_p(
+        mut store.db,
+        "SELECT chat_id, display_title, service, encryption, key_verification, is_group, participants_json, is_known_sender, is_spam, is_muted, read_receipts_override, background_preset, unread_count, last_message_ns, last_preview, deleted_at_unix_s, auto_translate FROM conversations WHERE is_group = ? ORDER BY last_message_ns DESC, chat_id ASC",
+        [bsqlite.OwnedVal.bool(is_group)],
+    )?
+    let out: Vec<enclave_blood.ChatSummary> = []
+    for i in 0..rs.len() {
+        out.push(row_to_chat_summary(rs, i))
+    }
+    out
+}
+
+/// Count active non-spam unknown-sender conversations in SQLite (L-3 unknown-chat flood cap).
+pub fn MessageStore.count_unknown_sender_chats(
+    mut store: MessageStore,
+) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    scalar_u64(
+        mut store.db,
+        "SELECT count(*) FROM conversations WHERE is_known_sender = 0 AND is_spam = 0 AND deleted_at_unix_s IS NULL",
+        [],
+    )?
 }
 
 /// Promote a conversation to Known Senders and clear any spam flag.
@@ -1643,6 +1774,52 @@ pub fn MessageStore.record_unsend(mut store: MessageStore, guid: str) needs { st
     )?
     exec_sql(mut store.db, "COMMIT")?
     committed = true
+}
+
+/// Read-only Layer 1-3 deduplication and replay check run BEFORE any conversation row is created
+/// (H-2/H-3: ensures duplicate or replayed messages can NEVER silently create or mutate SQLite chats).
+pub fn MessageStore.preflight_wire_ingest(
+    mut store: MessageStore,
+    guid: str,
+    endpoint_dedup_key: str,
+    replay_sender_key: str,
+    replay_counter: u64,
+) -> IngestOutcome needs { std.sys.Fs } fails { StoreError } {
+    if !guid.is_empty() {
+        let existing_guid = scalar_u64(
+            mut store.db,
+            "SELECT count(*) FROM messages WHERE guid = ?",
+            [bsqlite.OwnedVal.text(guid)],
+        )?
+        if existing_guid > 0 {
+            return .DuplicateGuid
+        }
+    }
+    if !endpoint_dedup_key.is_empty() {
+        let existing_ep = scalar_u64(
+            mut store.db,
+            "SELECT count(*) FROM dedup_endpoints WHERE endpoint_key = ?",
+            [bsqlite.OwnedVal.text(endpoint_dedup_key)],
+        )?
+        if existing_ep > 0 {
+            return .DuplicateEndpoint
+        }
+    }
+    let norm_replay_key = normalize_replay_key(replay_sender_key)
+    if !norm_replay_key.is_empty() {
+        if replay_counter == 0 {
+            return .ReplayRejected
+        }
+        let rs = query_p(
+            mut store.db,
+            "SELECT max_counter FROM replay_windows WHERE sender_key = ?",
+            [bsqlite.OwnedVal.text(norm_replay_key)],
+        )?
+        if !rs.is_empty() && replay_counter <= cell_u64(rs, 0, 0) {
+            return .ReplayRejected
+        }
+    }
+    .Inserted
 }
 
 /// Standalone Layer 3 monotonic replay-window guard for non-`.TextMessage` wire payloads
@@ -2796,7 +2973,7 @@ pub fn MessageStore.claim_due_outbox(
     )?
     let rs = query_p(
         mut store.db,
-        "SELECT msg_guid, chat_id, service, payload_json, attempt_count, next_retry_unix_s, last_error FROM outbox_escrow WHERE ((state IN ('queued', 'partial_failure') AND next_retry_unix_s <= ?) OR (state = 'in_flight' AND updated_at_unix_s <= ?)) AND attempt_count < ? ORDER BY next_retry_unix_s ASC, created_at_unix_s ASC",
+        "SELECT msg_guid, chat_id, service, payload_json, attempt_count, next_retry_unix_s, last_error, wire_guid FROM outbox_escrow WHERE ((state IN ('queued', 'partial_failure') AND next_retry_unix_s <= ?) OR (state = 'in_flight' AND updated_at_unix_s <= ?)) AND attempt_count < ? ORDER BY next_retry_unix_s ASC, created_at_unix_s ASC",
         [bsqlite.OwnedVal.Int(now_i64), bsqlite.OwnedVal.Int(lease_cutoff_i64), bsqlite.OwnedVal.Int(max_att_i64)],
     )?
     let out: Vec<OutboxEntry> = []
@@ -2822,11 +2999,29 @@ pub fn MessageStore.claim_due_outbox(
             next_retry_unix_s: next_lease_u64,
             state: "in_flight",
             last_error: cell_str(rs, i, 6),
+            wire_guid: cell_str(rs, i, 7),
         })
     }
     exec_sql(mut store.db, "COMMIT")?
     committed = true
     out
+}
+
+/// Persist the random UUIDv4 wire GUID for an escrowed outbox item so retries across restarts
+/// reuse the exact same random wire GUID (H-1).
+pub fn MessageStore.set_outbox_wire_guid(
+    mut store: MessageStore,
+    msg_guid: str,
+    wire_guid: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    if msg_guid.is_empty() || wire_guid.is_empty() {
+        return
+    }
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE outbox_escrow SET wire_guid = ? WHERE msg_guid = ? AND wire_guid = ''",
+        [bsqlite.OwnedVal.text(wire_guid), bsqlite.OwnedVal.text(msg_guid)],
+    )?
 }
 
 /// Put a failed message back into the queue, due immediately, with a fresh time limit.

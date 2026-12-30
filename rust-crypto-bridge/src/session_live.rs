@@ -10,10 +10,10 @@ use super::{
 };
 use crate::error::{scrub_secrets, BridgeError, BridgeResult};
 use crate::live_courier::{
-    handles_match, ids_certificate_due, is_handle_uri, is_peer_key_verification_error,
-    is_placeholder_handle, normalize_handle, open_live_courier, persist_push_token,
-    reregister_allowed, reregister_ids, sanitize_filename, save_attachment, DeviceRetryPlan,
-    LiveIdentity, OpenedCourier, SessionLock,
+    handle_key, handles_match, ids_certificate_due, is_handle_uri, is_peer_key_verification_error,
+    is_placeholder_handle, normalize_handle, normalize_inbound_attachment_name, open_live_courier,
+    persist_push_token, reregister_allowed, reregister_ids, sanitize_filename, save_attachment,
+    DeviceRetryPlan, LiveIdentity, OpenedCourier, SessionLock,
 };
 use crate::protocol::{
     BridgeEvent, DeliveryStatusTag, EncryptionTier, PeerReachability, ServiceKind,
@@ -48,6 +48,11 @@ const MAX_VAULTED_ATTACHMENTS: usize = 512;
 const MAX_FETCH_BYTES: u64 = 100 * 1024 * 1024;
 /// Largest outbound voice/audio message allowed (25 MiB).
 pub(crate) const MAX_AUDIO_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+/// Maximum participants accepted in a single conversation route (M-4).
+pub(crate) const MAX_PARTICIPANTS: usize = 64;
+/// Minimum interval between `c=120`/`c=130` peer cache evictions for the same peer (L-5).
+pub(crate) const PEER_EVICT_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_TRACKED_EVICT_COOLDOWNS: usize = 512;
 const MAX_PENDING_RECEIPTS: usize = 256;
 const URL_BALLOON_BUNDLE_ID: &str = "com.apple.messages.URLBalloonProvider";
 
@@ -73,6 +78,14 @@ impl LiveStatus {
     }
 }
 
+/// Vault key binding each attachment descriptor to `(authenticated_sender, msg_guid, index)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct VaultKey {
+    pub sender: String,
+    pub msg_guid: String,
+    pub index: usize,
+}
+
 struct VaultedAttachment {
     att: ZeroizeAttachmentGuard,
     msg_guid: String,
@@ -90,14 +103,20 @@ struct LiveBootstrap {
 pub(crate) struct LiveSide {
     bootstrap: Option<LiveBootstrap>,
     pub(crate) status: LiveStatus,
+    /// Delivered receipts (`c=101`) authorized by the daemon after BlastDoor acceptance.
     receipts: Vec<(String, String)>,
+    /// Delivered receipts awaiting daemon BlastDoor confirmation (`guid_upper -> sender`).
+    pending_delivered: HashMap<String, String>,
+    pending_delivered_order: VecDeque<String>,
     retries: Vec<DeviceRetryPlan>,
     needs_registration: bool,
     /// Bumped whenever the courier socket is replaced.
     generation: u64,
-    vault: HashMap<String, VaultedAttachment>,
-    vault_order: VecDeque<String>,
-    fetches: VecDeque<String>,
+    vault: HashMap<VaultKey, VaultedAttachment>,
+    vault_order: VecDeque<VaultKey>,
+    fetches: VecDeque<(VaultKey, String)>,
+    /// Per-peer cooldown for `c=120`/`c=130` peer-cache evictions (L-5).
+    peer_evict_cooldowns: HashMap<String, Instant>,
     /// Ratchet snapshot to save in place of a messenger's (tests have no courier).
     #[cfg(test)]
     unsaved_test_state: Option<crate::live_courier::PersistedMessengerState>,
@@ -181,7 +200,13 @@ impl AttachmentFetch {
         } = self;
         let saved: BridgeResult<String> = auth.and_then(|auth| {
             let data = Zeroizing::new(finish_attachment_download(&att.0, &cfg, &auth)?);
-            save_attachment(&state_dir, &msg_guid, index, &name, &data)
+            if data.len() as u64 > MAX_FETCH_BYTES {
+                return Err(BridgeError::Mmcs(
+                    "downloaded attachment exceeds maximum allowed size".into(),
+                ));
+            }
+            let safe_name = normalize_inbound_attachment_name(&name, &data);
+            save_attachment(&state_dir, &msg_guid, index, &safe_name, &data)
         });
         if let Err(e) = &saved {
             log::warn!("attachment download failed: {}", e.code());
@@ -209,7 +234,63 @@ fn is_transport_error(err: &IMessageError) -> bool {
     )
 }
 
-/// UUID that depends only on `parts`.
+/// Cryptographically random RFC 4122 UUIDv4 (`OsRng`).
+pub(crate) fn random_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex::encode_upper(b);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// Strict canonical UUID check (`8-4-4-4-12` ASCII hex). Rejects URI-shaped strings
+/// such as `tel:+...` or `mailto:...`.
+pub(crate) fn is_valid_uuid(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    parse_uuid_bytes(raw).is_ok()
+}
+
+/// Strip an optional `group:` prefix (case-insensitive) to recover the bare wire UUID.
+pub(crate) fn strip_group_prefix(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 6 && t[..6].eq_ignore_ascii_case("group:") {
+        &t[6..]
+    } else {
+        t
+    }
+}
+
+/// Validate a sender-supplied group ID as a UUID and namespace it under `group:<UUID>`.
+pub(crate) fn format_group_chat_id(raw_gid: &str) -> Option<String> {
+    let inner = strip_group_prefix(raw_gid).trim();
+    if !is_valid_uuid(inner) {
+        return None;
+    }
+    Some(format!("group:{}", inner.to_ascii_uppercase()))
+}
+
+/// UUID that depends only on `parts` (used only as a fallback group identifier when
+/// an inbound group frame omits or supplies a non-UUID `gid`).
 fn stable_uuid(parts: &[&str]) -> String {
     let digest = Sha256::digest(format!("enclave-{}", parts.join("\n")));
     let mut b = [0u8; 16];
@@ -392,9 +473,14 @@ impl BridgeSession {
         self.live.as_ref().is_some_and(|l| l.context.is_some())
     }
 
+    /// Exact normalized URI equality against registered account aliases (M-6).
     pub(super) fn is_own_handle(&self, uri: &str) -> bool {
-        handles_match(uri, &self.self_handle)
-            || self.self_aliases.iter().any(|a| handles_match(uri, a))
+        let n = normalize_handle(uri);
+        if n.is_empty() {
+            return false;
+        }
+        n == normalize_handle(&self.self_handle)
+            || self.self_aliases.iter().any(|a| n == normalize_handle(a))
     }
 
     fn courier_usable(&self) -> bool {
@@ -569,6 +655,7 @@ impl BridgeSession {
     /// conversation is with oneself.
     pub(super) fn live_recipients(&self, chat_id: &str, recipients: &[String]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
         let mut own = Vec::new();
         let chat = [chat_id.to_owned()];
         let source = if recipients.is_empty() {
@@ -577,13 +664,16 @@ impl BridgeSession {
             recipients
         };
         for r in source {
+            if out.len() >= MAX_PARTICIPANTS {
+                break;
+            }
             let n = normalize_handle(r);
             if !is_handle_uri(&n) || is_placeholder_handle(&n) {
                 continue;
             }
             if self.is_own_handle(&n) {
                 own.push(n);
-            } else if !out.iter().any(|x| handles_match(x, &n)) {
+            } else if seen_keys.insert(handle_key(&n)) {
                 out.push(n);
             }
         }
@@ -659,23 +749,24 @@ impl BridgeSession {
         }
         let participants = self.live_participants(&recips);
         let mut msg = IMMessage::new_text(text, participants.clone(), self.self_handle.clone());
-        // Reuse the id of an earlier attempt so a retry can never show up twice.
+        // Reuse the id of an earlier attempt so a retry can never show up twice;
+        // otherwise mint a cryptographically random UUIDv4 (H-1).
         if let Some(prev) = self
             .outbound_messages
             .get(client_temp_guid)
             .and_then(|r| r.wire_guid.clone())
         {
             msg.id = prev;
-        } else if client_temp_guid.len() == 36 && parse_uuid_bytes(client_temp_guid).is_ok() {
+        } else if is_valid_uuid(client_temp_guid) {
             msg.id = client_temp_guid.to_ascii_uppercase();
         } else {
-            // Derived, so a retry after a restart still reuses the same id.
-            msg.id = stable_uuid(&["message", &self.self_handle, client_temp_guid]);
+            msg.id = random_uuid_v4();
         }
         msg.group_id = group_id
+            .map(strip_group_prefix)
             .map(str::trim)
-            .filter(|g| recips.len() > 1 && !g.is_empty())
-            .map(str::to_owned)
+            .filter(|g| recips.len() > 1 && is_valid_uuid(g))
+            .map(str::to_ascii_uppercase)
             .unwrap_or_else(|| derived_group_id(&participants));
         msg.reply_to_guid = reply_to_guid
             .map(str::trim)
@@ -763,8 +854,16 @@ impl BridgeSession {
             EncryptionTier::Pq3Tetra
         };
         remember(self, &record);
+        let _ = self.ensure_live_targets(&recips, report.retried_stale_tokens);
+        let allowed_handles = self.allowed_retry_handles(&recips);
+        let allowed_tokens: Vec<Vec<u8>> = self
+            .targets_for(&recips, true)
+            .into_iter()
+            .map(|t| t.push_token)
+            .collect();
         if let Some(ctx) = self.live.as_mut().and_then(|l| l.context.as_mut()) {
-            ctx.retry_cache.record(&msg);
+            ctx.retry_cache
+                .record(&msg, &allowed_handles, &allowed_tokens);
         }
         (
             BridgeEvent::SendConfirmed {
@@ -832,10 +931,10 @@ impl BridgeSession {
             .and_then(|r| r.wire_guid.clone())
         {
             prev
-        } else if client_temp_guid.len() == 36 && parse_uuid_bytes(client_temp_guid).is_ok() {
+        } else if is_valid_uuid(client_temp_guid) {
             client_temp_guid.to_ascii_uppercase()
         } else {
-            stable_uuid(&["message", &self.self_handle, client_temp_guid])
+            random_uuid_v4()
         };
 
         let mut key = Zeroizing::new([0u8; 32]);
@@ -913,9 +1012,10 @@ impl BridgeSession {
         ));
         msg_guard.0.id = wire_guid.clone();
         msg_guard.0.group_id = group_id
+            .map(strip_group_prefix)
             .map(str::trim)
-            .filter(|g| recips.len() > 1 && !g.is_empty())
-            .map(str::to_owned)
+            .filter(|g| recips.len() > 1 && is_valid_uuid(g))
+            .map(str::to_ascii_uppercase)
             .unwrap_or_else(|| derived_group_id(&participants));
         msg_guard.0.reply_to_guid = reply_to_guid
             .map(str::trim)
@@ -1086,10 +1186,10 @@ impl BridgeSession {
             .and_then(|r| r.wire_guid.clone())
         {
             prev
-        } else if client_temp_guid.len() == 36 && parse_uuid_bytes(client_temp_guid).is_ok() {
+        } else if is_valid_uuid(client_temp_guid) {
             client_temp_guid.to_ascii_uppercase()
         } else {
-            stable_uuid(&["message", &self.self_handle, client_temp_guid])
+            random_uuid_v4()
         };
 
         let mut mmcs_key = Zeroizing::new([0u8; 32]);
@@ -1154,9 +1254,10 @@ impl BridgeSession {
             IMMessage::new_audio_message(att, participants.clone(), self.self_handle.clone());
         msg.id = wire_guid.clone();
         msg.group_id = group_id
+            .map(strip_group_prefix)
             .map(str::trim)
-            .filter(|g| recips.len() > 1 && !g.is_empty())
-            .map(str::to_owned)
+            .filter(|g| recips.len() > 1 && is_valid_uuid(g))
+            .map(str::to_ascii_uppercase)
             .unwrap_or_else(|| derived_group_id(&participants));
         msg.reply_to_guid = reply_to_guid
             .map(str::trim)
@@ -1244,8 +1345,16 @@ impl BridgeSession {
             EncryptionTier::Pq3Tetra
         };
         remember(self, &record);
+        let _ = self.ensure_live_targets(&recips, report.retried_stale_tokens);
+        let allowed_handles = self.allowed_retry_handles(&recips);
+        let allowed_tokens: Vec<Vec<u8>> = self
+            .targets_for(&recips, true)
+            .into_iter()
+            .map(|t| t.push_token)
+            .collect();
         if let Some(ctx) = self.live.as_mut().and_then(|l| l.context.as_mut()) {
-            ctx.retry_cache.record(&msg);
+            ctx.retry_cache
+                .record(&msg, &allowed_handles, &allowed_tokens);
             if let Ok(saved_name) =
                 save_attachment(&ctx.state_dir, &msg.id, 0, &att_name, &audio_bytes)
             {
@@ -1319,7 +1428,11 @@ impl BridgeSession {
         let payload = TypingPayload {
             is_typing,
             participants: self.live_participants(&recips),
-            group_id: group_id.filter(|_| recips.len() > 1).map(str::to_owned),
+            group_id: group_id
+                .map(strip_group_prefix)
+                .map(str::trim)
+                .filter(|g| recips.len() > 1 && is_valid_uuid(g))
+                .map(str::to_ascii_uppercase),
             guid: None,
         };
         if let Some(live) = self.live.as_mut().filter(|_| !targets.is_empty()) {
@@ -1410,6 +1523,48 @@ impl BridgeSession {
         }
     }
 
+    /// Normalized handles authorized to request `c=120` resend for a send to `recips`:
+    /// original recipients plus this account's own handle and aliases.
+    fn allowed_retry_handles(&self, recips: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(recips.len() + 1 + self.self_aliases.len());
+        for r in recips {
+            let n = normalize_handle(r);
+            if !n.is_empty() {
+                out.push(n);
+            }
+        }
+        let own = normalize_handle(&self.self_handle);
+        if !own.is_empty() {
+            out.push(own);
+        }
+        for a in &self.self_aliases {
+            let n = normalize_handle(a);
+            if !n.is_empty() {
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    /// Authorize the queued `c=101` Delivered receipt for `guid` after BlastDoor
+    /// has accepted and committed the message (L-2).
+    pub fn confirm_delivered_receipt(&mut self, guid: &str) -> bool {
+        let key = guid.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return false;
+        }
+        let Some(sender) = self.live_side.pending_delivered.remove(&key) else {
+            return false;
+        };
+        self.live_side.pending_delivered_order.retain(|g| g != &key);
+        if self.live_side.receipts.len() < MAX_PENDING_RECEIPTS {
+            self.live_side.receipts.push((sender, key));
+            true
+        } else {
+            false
+        }
+    }
+
     fn route(
         &self,
         participants: &[String],
@@ -1418,13 +1573,16 @@ impl BridgeSession {
         target_uri: Option<&str>,
     ) -> Route {
         let mut others: Vec<String> = Vec::new();
-        let candidates = participants.iter().map(String::as_str).chain([sender]);
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        // Always process the authenticated sender FIRST so a large participant list
+        // can never evict the real sender past `MAX_PARTICIPANTS` (M-4).
+        let candidates = std::iter::once(sender).chain(participants.iter().map(String::as_str));
         for raw in candidates {
+            if others.len() >= MAX_PARTICIPANTS {
+                break;
+            }
             let n = normalize_handle(raw);
-            if is_handle_uri(&n)
-                && !self.is_own_handle(&n)
-                && !others.iter().any(|o| handles_match(o, &n))
-            {
+            if is_handle_uri(&n) && !self.is_own_handle(&n) && seen_keys.insert(handle_key(&n)) {
                 others.push(n);
             }
         }
@@ -1435,12 +1593,15 @@ impl BridgeSession {
                 .unwrap_or_else(|| self.self_handle.clone());
             others.push(peer);
         }
+        // Strict namespace separation (H-2 / H-3): group chats ALWAYS use `group:<UUID>`,
+        // rejecting any non-UUID or URI-shaped `gid` (`tel:+...`, `mailto:...`).
         let chat_id = if others.len() > 1 {
-            if group_id.trim().is_empty() {
-                derived_group_id(&self.live_participants(&others))
-            } else {
-                group_id.trim().to_owned()
-            }
+            format_group_chat_id(group_id).unwrap_or_else(|| {
+                format!(
+                    "group:{}",
+                    derived_group_id(&self.live_participants(&others))
+                )
+            })
         } else {
             others[0].clone()
         };
@@ -1455,6 +1616,7 @@ impl BridgeSession {
         meta: &EventMeta,
         group_name: Option<String>,
         payload: &Value,
+        wants_delivered: bool,
     ) -> bool {
         let raw_sender = meta.sender.as_deref().unwrap_or_default();
         if meta.verified != Some(true) || raw_sender.trim().is_empty() {
@@ -1484,30 +1646,56 @@ impl BridgeSession {
             payload_json: payload.to_string(),
             participants: route.others,
             group_name,
+            wants_delivered: wants_delivered && !is_from_me,
         })
         .is_ok()
     }
 
-    fn vault_attachment(&mut self, guid: &str, msg_guid: &str, index: usize, att: AttachmentXml) {
+    fn vault_attachment(
+        &mut self,
+        sender: &str,
+        msg_guid: &str,
+        index: usize,
+        att: AttachmentXml,
+    ) {
+        let norm_sender = if self.is_own_handle(sender) {
+            normalize_handle(&self.self_handle)
+        } else {
+            normalize_handle(sender)
+        };
+        let key = VaultKey {
+            sender: norm_sender,
+            msg_guid: msg_guid.trim().to_ascii_uppercase(),
+            index,
+        };
         let side = &mut self.live_side;
+        // M-9: Attachment vault entries are immutable — NEVER overwrite an existing entry!
+        if side.vault.contains_key(&key) {
+            return;
+        }
         while side.vault.len() >= MAX_VAULTED_ATTACHMENTS {
             match side.vault_order.pop_front() {
                 Some(old) => side.vault.remove(&old),
                 None => break,
             };
         }
-        side.vault_order.push_back(guid.to_owned());
+        side.vault_order.push_back(key.clone());
         side.vault.insert(
-            guid.to_owned(),
+            key,
             VaultedAttachment {
                 att: ZeroizeAttachmentGuard(att),
-                msg_guid: msg_guid.to_owned(),
+                msg_guid: msg_guid.trim().to_ascii_uppercase(),
                 index,
             },
         );
     }
 
-    fn message_payload(&mut self, msg: &mut IMMessage, guid: &str) -> Option<Value> {
+    fn message_payload(
+        &mut self,
+        msg: &mut IMMessage,
+        guid: &str,
+        authenticated_sender: &str,
+    ) -> Option<Value> {
         let text = visible_text(&msg.text);
         let mut atts = Vec::new();
         let mut has_audio_att = false;
@@ -1539,7 +1727,7 @@ impl BridgeSession {
                 "height_px": att.height.unwrap_or(0).min(100_000),
                 "mmcs_state": "pending",
             }));
-            self.vault_attachment(&att_guid, guid, i, att);
+            self.vault_attachment(authenticated_sender, guid, i, att);
         }
         let is_audio = msg.is_audio_message || has_audio_att;
         if text.is_empty() && atts.is_empty() && !is_audio {
@@ -1600,6 +1788,90 @@ impl BridgeSession {
         }
     }
 
+    /// Gate `c=120`/`c=130` peer-cache eviction behind recent-sent GUID/recipient
+    /// correlation and a per-peer cooldown (L-5). Returns `true` if eviction ran.
+    pub(crate) fn try_evict_live_peer_gated(
+        &mut self,
+        sender: Option<&str>,
+        token: Option<&[u8]>,
+        for_uuid: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        let Some(raw_sender) = sender.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let norm_sender = normalize_handle(raw_sender);
+        if norm_sender.is_empty() {
+            return false;
+        }
+        let is_own = self.is_own_handle(&norm_sender);
+        let correlated = match for_uuid.map(str::trim).filter(|g| !g.is_empty()) {
+            Some(guid) => {
+                let g_up = guid.to_ascii_uppercase();
+                let in_retry = self
+                    .live
+                    .as_mut()
+                    .and_then(|l| l.context.as_mut())
+                    .is_some_and(|ctx| {
+                        ctx.retry_cache
+                            .has_recent_guid_for_sender(&g_up, &norm_sender, now)
+                    });
+                let in_outbound = self.outbound_messages.get(&g_up).is_some_and(|rec| {
+                    is_own
+                        || rec
+                            .recipients
+                            .iter()
+                            .any(|r| normalize_handle(r) == norm_sender)
+                });
+                in_retry || in_outbound
+            }
+            None => {
+                let in_retry = self
+                    .live
+                    .as_mut()
+                    .and_then(|l| l.context.as_mut())
+                    .is_some_and(|ctx| ctx.retry_cache.has_recent_recipient(&norm_sender, now));
+                let in_outbound = self.outbound_messages.values().any(|rec| {
+                    is_own
+                        || rec
+                            .recipients
+                            .iter()
+                            .any(|r| normalize_handle(r) == norm_sender)
+                });
+                in_retry || in_outbound
+            }
+        };
+        if !correlated {
+            return false;
+        }
+        if let Some(&last) = self.live_side.peer_evict_cooldowns.get(&norm_sender) {
+            if now.saturating_duration_since(last) < PEER_EVICT_COOLDOWN {
+                return false;
+            }
+        }
+        if self.live_side.peer_evict_cooldowns.len() >= MAX_TRACKED_EVICT_COOLDOWNS
+            && !self
+                .live_side
+                .peer_evict_cooldowns
+                .contains_key(&norm_sender)
+        {
+            if let Some(oldest) = self
+                .live_side
+                .peer_evict_cooldowns
+                .iter()
+                .min_by_key(|(_, t)| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.live_side.peer_evict_cooldowns.remove(&oldest);
+            }
+        }
+        self.live_side
+            .peer_evict_cooldowns
+            .insert(norm_sender, now);
+        self.evict_live_peer(sender, token);
+        true
+    }
+
     /// Report a message Apple or a peer rejected after it was already confirmed.
     fn fail_outbound(&mut self, guid: &str, reason: &str) {
         if let Some(rec) = self.outbound_messages.get(guid) {
@@ -1656,6 +1928,9 @@ impl BridgeSession {
                     target_uri,
                 } => {
                     let guid = msg.id.trim().to_ascii_uppercase();
+                    if guid.is_empty() || verified != Some(true) || sender.trim().is_empty() {
+                        continue;
+                    }
                     let meta = EventMeta {
                         sender: Some(sender.clone()),
                         uuid: Some(guid.clone()),
@@ -1668,23 +1943,38 @@ impl BridgeSession {
                         &msg.group_id,
                         target_uri.as_deref(),
                     );
-                    if guid.is_empty() {
-                        continue;
-                    }
-                    if let Some(payload) = self.message_payload(&mut msg, &guid) {
+                    let need_delivered = wants_delivered && !self.is_own_handle(&sender);
+                    if let Some(payload) = self.message_payload(&mut msg, &guid, &sender) {
                         let name = msg.group_name.take().filter(|n| !n.trim().is_empty());
-                        if self.queue_live_wire(guid.clone(), route, &meta, name, &payload) {
+                        if self.queue_live_wire(
+                            guid.clone(),
+                            route,
+                            &meta,
+                            name,
+                            &payload,
+                            need_delivered,
+                        ) {
                             queued += 1;
+                            // L-2: Park the Delivered receipt until the daemon confirms
+                            // BlastDoor accepted and committed this message.
+                            if need_delivered {
+                                let side = &mut self.live_side;
+                                while side.pending_delivered.len() >= MAX_PENDING_RECEIPTS {
+                                    match side.pending_delivered_order.pop_front() {
+                                        Some(old) => side.pending_delivered.remove(&old),
+                                        None => break,
+                                    };
+                                }
+                                if !side.pending_delivered.contains_key(&guid) {
+                                    side.pending_delivered_order.push_back(guid.clone());
+                                    side.pending_delivered
+                                        .insert(guid, normalize_handle(&sender));
+                                }
+                            }
                         } else {
                             log::warn!("inbound message could not be queued");
                             continue;
                         }
-                    }
-                    if wants_delivered
-                        && !self.is_own_handle(&sender)
-                        && self.live_side.receipts.len() < MAX_PENDING_RECEIPTS
-                    {
-                        self.live_side.receipts.push((sender, guid));
                     }
                 }
                 ReceivedEvent::Reaction { payload, meta } => {
@@ -1716,7 +2006,7 @@ impl BridgeSession {
                         }
                         _ => {}
                     }
-                    queued += u64::from(self.queue_live_wire(guid, route, &meta, None, &body));
+                    queued += u64::from(self.queue_live_wire(guid, route, &meta, None, &body, false));
                 }
                 ReceivedEvent::Edit { payload, meta } => {
                     let guid = event_guid(&meta, None);
@@ -1730,7 +2020,7 @@ impl BridgeSession {
                         "new_body": { "text": visible_text(&payload.new_text) },
                         "edited_at_ns": meta.timestamp_ns.unwrap_or_else(now_unix_ns),
                     });
-                    queued += u64::from(self.queue_live_wire(guid, route, &meta, None, &body));
+                    queued += u64::from(self.queue_live_wire(guid, route, &meta, None, &body, false));
                 }
                 ReceivedEvent::Unsend { payload, meta } => {
                     let guid = event_guid(&meta, None);
@@ -1743,7 +2033,7 @@ impl BridgeSession {
                         "part_index": payload.part_index,
                         "retracted_at_ns": meta.timestamp_ns.unwrap_or_else(now_unix_ns),
                     });
-                    queued += u64::from(self.queue_live_wire(guid, route, &meta, None, &body));
+                    queued += u64::from(self.queue_live_wire(guid, route, &meta, None, &body, false));
                 }
                 ReceivedEvent::Balloon { payload, meta } => {
                     let guid = event_guid(&meta, payload.sender_guid.as_deref());
@@ -1762,7 +2052,7 @@ impl BridgeSession {
                         body["plugin_bundle_id"] = json!(payload.app.bundle_id);
                     }
                     let name = payload.group_name.filter(|n| !n.trim().is_empty());
-                    queued += u64::from(self.queue_live_wire(guid, route, &meta, name, &body));
+                    queued += u64::from(self.queue_live_wire(guid, route, &meta, name, &body, false));
                 }
                 ReceivedEvent::Delivered {
                     uuid,
@@ -1819,7 +2109,13 @@ impl BridgeSession {
                     sender,
                     sender_token,
                 } => {
-                    self.evict_live_peer(sender.as_deref(), sender_token.as_deref());
+                    let now = Instant::now();
+                    self.try_evict_live_peer_gated(
+                        sender.as_deref(),
+                        sender_token.as_deref(),
+                        for_uuid.as_deref(),
+                        now,
+                    );
                     if let Some(ctx) = self.live.as_mut().and_then(|l| l.context.as_mut()) {
                         let plan = ctx.retry_cache.plan(
                             for_uuid.as_deref(),
@@ -1832,7 +2128,13 @@ impl BridgeSession {
                     }
                 }
                 ReceivedEvent::KeyMismatch { sender, token } => {
-                    self.evict_live_peer(sender.as_deref(), token.as_deref());
+                    let now = Instant::now();
+                    self.try_evict_live_peer_gated(
+                        sender.as_deref(),
+                        token.as_deref(),
+                        None,
+                        now,
+                    );
                 }
                 ReceivedEvent::RegistrationRefreshRequired { .. } => {
                     self.live_side.needs_registration = true;
@@ -1940,16 +2242,18 @@ impl BridgeSession {
         !self.live_side.receipts.is_empty() || !self.live_side.retries.is_empty()
     }
 
-    /// A due IDS registration refresh, at most once per cooldown.
+    /// A due IDS registration refresh, at most once per persisted exponential backoff cooldown.
     pub(crate) fn take_registration_plan(&mut self) -> Option<RegistrationPlan> {
         if !self.live_side.needs_registration || !self.courier_usable() {
             return None;
         }
+        let now_s = now_unix_s();
         let ctx = self.live.as_mut()?.context.as_mut()?;
-        if !reregister_allowed(ctx.last_reregister_at) {
+        if !reregister_allowed(&ctx.reregister_backoff, now_s) {
             return None;
         }
-        ctx.last_reregister_at = Some(Instant::now());
+        ctx.reregister_backoff.note_attempt(now_s);
+        let _ = ctx.reregister_backoff.save(&ctx.state_dir);
         Some(RegistrationPlan {
             state_dir: ctx.state_dir.clone(),
             handle: self.self_handle.clone(),
@@ -1957,6 +2261,7 @@ impl BridgeSession {
     }
 
     pub(crate) fn finish_registration(&mut self, res: BridgeResult<MultiHandleRegistration>) {
+        let now_s = now_unix_s();
         match res {
             Ok(reg) => {
                 self.live_side.needs_registration = false;
@@ -1966,6 +2271,8 @@ impl BridgeSession {
                     .map(|u| normalize_handle(u))
                     .collect();
                 if let Some(ctx) = self.live.as_mut().and_then(|l| l.context.as_mut()) {
+                    ctx.reregister_backoff.note_success(now_s);
+                    let _ = ctx.reregister_backoff.save(&ctx.state_dir);
                     ctx.ids_cert = reg.cert_der;
                     let key = std::fs::read(ctx.state_dir.join("ids_key.der"))
                         .map(Zeroizing::new)
@@ -1979,6 +2286,10 @@ impl BridgeSession {
                 log::info!("IDS registration refreshed");
             }
             Err(e) => {
+                if let Some(ctx) = self.live.as_mut().and_then(|l| l.context.as_mut()) {
+                    ctx.reregister_backoff.note_failure(now_s);
+                    let _ = ctx.reregister_backoff.save(&ctx.state_dir);
+                }
                 log::warn!("IDS registration refresh failed: {}", e.code());
                 self.push_event(BridgeEvent::SessionLifecycle {
                     state: "re_registration_required".into(),
@@ -1994,41 +2305,103 @@ impl BridgeSession {
 
     /// Queue an attachment announced by an earlier message (or imported from Stage 1
     /// `store.json`) for download. Decryption keys stay strictly inside this process.
+    ///
+    /// M-9: Vault entries are bound to `(authenticated_sender, msg_guid, index)`.
     pub fn queue_attachment_fetch(
         &mut self,
         msg_guid: &str,
         attachment_guid: &str,
+        expected_sender: Option<&str>,
     ) -> BridgeResult<()> {
-        if !self.live_side.vault.contains_key(attachment_guid) {
-            let state_dir = self
-                .live
-                .as_ref()
-                .and_then(|l| l.context.as_ref().map(|c| c.state_dir.clone()))
-                .or_else(|| self.live_side.bootstrap.as_ref().map(|b| b.state_dir.clone()));
-            if let Some(dir) = state_dir {
-                if let Some(vaulted) =
-                    load_stage1_attachment_from_store(&dir, msg_guid, attachment_guid)
-                {
-                    if self.live_side.vault.len() >= MAX_VAULTED_ATTACHMENTS {
-                        if let Some(oldest) = self.live_side.vault_order.pop_front() {
-                            self.live_side.vault.remove(&oldest);
+        let msg_guid_up = msg_guid.trim().to_ascii_uppercase();
+        let part_index = attachment_guid
+            .rsplit_once(':')
+            .and_then(|(_, idx)| idx.parse::<usize>().ok())
+            .unwrap_or(0);
+        let norm_expected = expected_sender
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if self.is_own_handle(s) {
+                    normalize_handle(&self.self_handle)
+                } else {
+                    normalize_handle(s)
+                }
+            });
+
+        let found_key = if let Some(ref s) = norm_expected {
+            let k = VaultKey {
+                sender: s.clone(),
+                msg_guid: msg_guid_up.clone(),
+                index: part_index,
+            };
+            self.live_side.vault.contains_key(&k).then_some(k)
+        } else {
+            let mut matches = self
+                .live_side
+                .vault
+                .keys()
+                .filter(|k| k.msg_guid == msg_guid_up && k.index == part_index);
+            let first = matches.next().cloned();
+            if matches.next().is_some() {
+                return Err(BridgeError::SecurityViolation(
+                    "ambiguous attachment vault entry requires explicit sender".into(),
+                ));
+            }
+            first
+        };
+
+        let key = match found_key {
+            Some(k) => k,
+            None => {
+                let state_dir = self
+                    .live
+                    .as_ref()
+                    .and_then(|l| l.context.as_ref().map(|c| c.state_dir.clone()))
+                    .or_else(|| self.live_side.bootstrap.as_ref().map(|b| b.state_dir.clone()));
+                if let Some(dir) = state_dir {
+                    if let Some((stage1_sender, vaulted)) =
+                        load_stage1_attachment_from_store(&dir, msg_guid, attachment_guid)
+                    {
+                        let effective_sender = norm_expected.unwrap_or(stage1_sender);
+                        let k = VaultKey {
+                            sender: effective_sender,
+                            msg_guid: msg_guid_up,
+                            index: vaulted.index,
+                        };
+                        if !self.live_side.vault.contains_key(&k) {
+                            if self.live_side.vault.len() >= MAX_VAULTED_ATTACHMENTS {
+                                if let Some(oldest) = self.live_side.vault_order.pop_front() {
+                                    self.live_side.vault.remove(&oldest);
+                                }
+                            }
+                            self.live_side.vault.insert(k.clone(), vaulted);
+                            self.live_side.vault_order.push_back(k.clone());
                         }
+                        k
+                    } else {
+                        return Err(BridgeError::Mmcs(
+                            "attachment is no longer available for download".into(),
+                        ));
                     }
-                    self.live_side.vault.insert(attachment_guid.to_owned(), vaulted);
-                    self.live_side
-                        .vault_order
-                        .push_back(attachment_guid.to_owned());
+                } else {
+                    return Err(BridgeError::Mmcs(
+                        "attachment is no longer available for download".into(),
+                    ));
                 }
             }
-        }
-        let entry = self.live_side.vault.get(attachment_guid).ok_or_else(|| {
+        };
+
+        let entry = self.live_side.vault.get(&key).ok_or_else(|| {
             BridgeError::Mmcs("attachment is no longer available for download".into())
         })?;
         if entry.att.0.file_size > MAX_FETCH_BYTES {
             return Err(BridgeError::Mmcs("attachment is too large".into()));
         }
-        if !self.live_side.fetches.iter().any(|g| g == attachment_guid) {
-            self.live_side.fetches.push_back(attachment_guid.to_owned());
+        if !self.live_side.fetches.iter().any(|(k, _)| k == &key) {
+            self.live_side
+                .fetches
+                .push_back((key, attachment_guid.to_owned()));
         }
         Ok(())
     }
@@ -2038,9 +2411,9 @@ impl BridgeSession {
         if !self.courier_usable() {
             return None;
         }
-        let guid = self.live_side.fetches.pop_front()?;
-        let entry = self.live_side.vault.remove(&guid)?;
-        self.live_side.vault_order.retain(|g| g != &guid);
+        let (key, guid) = self.live_side.fetches.pop_front()?;
+        let entry = self.live_side.vault.remove(&key)?;
+        self.live_side.vault_order.retain(|k| k != &key);
         let live = self.live.as_mut()?;
         let ctx = live.context.as_ref()?;
         let cfg = self.mmcs.config().clone();
@@ -2081,7 +2454,7 @@ fn load_stage1_attachment_from_store(
     state_dir: &Path,
     msg_guid: &str,
     attachment_guid: &str,
-) -> Option<VaultedAttachment> {
+) -> Option<(String, VaultedAttachment)> {
     let raw = std::fs::read(state_dir.join("store.json")).ok()?;
     let root: Value = serde_json::from_slice(&raw).ok()?;
     let msgs = root.get("messages")?.as_object()?;
@@ -2091,6 +2464,11 @@ fn load_stage1_attachment_from_store(
             .find(|(k, _)| k.eq_ignore_ascii_case(want_msg))
             .map(|(_, v)| v)
     })?;
+    let stage1_sender = msg
+        .get("sender")
+        .and_then(Value::as_str)
+        .map(normalize_handle)
+        .unwrap_or_default();
     let atts = msg.get("attachments")?.as_array()?;
     let part_hint = attachment_guid
         .rsplit_once(':')
@@ -2147,11 +2525,14 @@ fn load_stage1_attachment_from_store(
         genmoji: None,
         sticker: None,
     };
-    Some(VaultedAttachment {
-        att: ZeroizeAttachmentGuard(xml),
-        msg_guid: want_msg.to_owned(),
-        index,
-    })
+    Some((
+        stage1_sender,
+        VaultedAttachment {
+            att: ZeroizeAttachmentGuard(xml),
+            msg_guid: want_msg.to_owned(),
+            index,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -2190,7 +2571,7 @@ mod tests {
             sender.into(),
         );
         msg.id = "aaaa-1".into();
-        msg.group_id = "GROUP-1".into();
+        msg.group_id = "11111111-2222-4333-8444-555555555555".into();
         ReceivedEvent::Message {
             msg,
             sender: sender.into(),
@@ -2209,6 +2590,10 @@ mod tests {
             &["tel:+15551230001", "mailto:me@example.com"],
             "hi",
         )]);
+        // L-2: Delivered receipt must stay parked until BlastDoor approves via confirm_delivered_receipt.
+        assert!(s.live_side.receipts.is_empty());
+        assert_eq!(s.live_side.pending_delivered.len(), 1);
+        assert!(s.confirm_delivered_receipt("AAAA-1"));
         assert_eq!(s.live_side.receipts.len(), 1);
         match &incoming(&mut s)[..] {
             [BridgeEvent::IncomingWire {
@@ -2216,12 +2601,14 @@ mod tests {
                 chat_id,
                 is_from_me,
                 participants,
+                wants_delivered,
                 ..
             }] => {
                 assert_eq!(guid, "AAAA-1");
                 assert_eq!(chat_id, "tel:+15551230001");
                 assert!(!is_from_me);
                 assert_eq!(participants, &["tel:+15551230001".to_owned()]);
+                assert!(*wants_delivered);
             }
             other => panic!("unexpected events: {other:?}"),
         }
@@ -2265,8 +2652,30 @@ mod tests {
                 participants,
                 ..
             }] => {
-                assert_eq!(chat_id, "GROUP-1");
+                assert_eq!(chat_id, "group:11111111-2222-4333-8444-555555555555");
                 assert_eq!(participants.len(), 2);
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn uri_shaped_group_ids_are_rejected_and_namespaced() {
+        let mut s = session();
+        let mut ev = message(
+            "tel:+15551230001",
+            &["tel:+15551230001", "tel:+15551230002", "tel:+15550000001"],
+            "spoofed gid",
+        );
+        if let ReceivedEvent::Message { msg, .. } = &mut ev {
+            msg.group_id = "tel:+15559990000".into();
+        }
+        s.ingest_live_events(vec![ev]);
+        match &incoming(&mut s)[..] {
+            [BridgeEvent::IncomingWire { chat_id, .. }] => {
+                assert!(chat_id.starts_with("group:"));
+                assert!(!chat_id.contains("tel:"));
+                assert!(is_valid_uuid(strip_group_prefix(chat_id)));
             }
             other => panic!("unexpected events: {other:?}"),
         }
@@ -2278,7 +2687,7 @@ mod tests {
         let mut m = meta("tel:+15551230001");
         m.verified = None;
         let route = s.route(&[], "tel:+15551230001", "", None);
-        assert!(!s.queue_live_wire("G".into(), route, &m, None, &json!({"v": 1})));
+        assert!(!s.queue_live_wire("G".into(), route, &m, None, &json!({"v": 1}), false));
         assert!(incoming(&mut s).is_empty());
     }
 
@@ -2318,8 +2727,103 @@ mod tests {
             }
             other => panic!("unexpected events: {other:?}"),
         }
-        s.queue_attachment_fetch("AAAA-1", "AAAA-1:0").expect("queued");
-        assert!(s.queue_attachment_fetch("AAAA-1", "AAAA-1:9").is_err());
+        // M-9: wrong sender cannot fetch another sender's vaulted attachment.
+        assert!(s
+            .queue_attachment_fetch("AAAA-1", "AAAA-1:0", Some("tel:+15559999999"))
+            .is_err());
+        s.queue_attachment_fetch("AAAA-1", "AAAA-1:0", Some("tel:+15551230001"))
+            .expect("queued");
+        assert!(s
+            .queue_attachment_fetch("AAAA-1", "AAAA-1:9", Some("tel:+15551230001"))
+            .is_err());
+    }
+
+    #[test]
+    fn attachment_vault_is_immutable_and_bound_to_sender() {
+        let mut s = session();
+        let make_att = |url: &str, name: &str| AttachmentXml {
+            name: name.into(),
+            mmcs_url: url.into(),
+            mmcs_owner: "owner".into(),
+            signature: vec![1; 21],
+            decryption_key: [7; 32],
+            file_size: 42,
+            uti_type: Some("public.jpeg".into()),
+            mime_type: None,
+            width: None,
+            height: None,
+            is_inline: false,
+            audio_transcription: None,
+            iris: None,
+            genmoji: None,
+            sticker: None,
+        };
+        let mut ev1 = message("tel:+15551230001", &["tel:+15551230001"], "\u{fffc}");
+        if let ReceivedEvent::Message { msg, .. } = &mut ev1 {
+            msg.attachments.push(make_att("https://good.example/1", "good.jpg"));
+        }
+        let mut ev2 = message("tel:+15551230001", &["tel:+15551230001"], "\u{fffc}");
+        if let ReceivedEvent::Message { msg, .. } = &mut ev2 {
+            msg.attachments.push(make_att("https://evil.example/2", "evil.jpg"));
+        }
+        let mut ev3 = message("tel:+15559998888", &["tel:+15559998888"], "\u{fffc}");
+        if let ReceivedEvent::Message { msg, .. } = &mut ev3 {
+            msg.attachments.push(make_att("https://attacker.example/3", "atk.jpg"));
+        }
+        s.ingest_live_events(vec![ev1, ev2, ev3]);
+
+        // Original sender's vault entry must remain immutable (not overwritten by ev2).
+        let k1 = VaultKey {
+            sender: "tel:+15551230001".into(),
+            msg_guid: "AAAA-1".into(),
+            index: 0,
+        };
+        assert_eq!(s.live_side.vault.get(&k1).unwrap().att.0.mmcs_url, "https://good.example/1");
+        // Ambiguous fetch without sender fails closed when two senders share a msg_guid.
+        assert!(s.queue_attachment_fetch("AAAA-1", "AAAA-1:0", None).is_err());
+        // Explicit sender succeeds and targets only that sender's entry.
+        s.queue_attachment_fetch("AAAA-1", "AAAA-1:0", Some("tel:+15551230001"))
+            .expect("explicit sender allowed");
+    }
+
+    #[test]
+    fn route_caps_participants_at_64_and_preserves_sender() {
+        let s = session();
+        let mut many: Vec<String> = (0..150)
+            .map(|i| format!("tel:+1555000{:04}", i + 10))
+            .collect();
+        // Put the authenticated sender at the very end so capping would drop it if naive.
+        many.push("tel:+15559991111".into());
+        let route = s.route(&many, "tel:+15559991111", "11111111-2222-4333-8444-555555555555", None);
+        assert_eq!(route.others.len(), MAX_PARTICIPANTS);
+        assert_eq!(route.others[0], "tel:+15559991111");
+    }
+
+    #[test]
+    fn own_handle_rejects_cross_country_suffix_spoof() {
+        let s = session();
+        assert!(s.is_own_handle("tel:+15550000001"));
+        assert!(s.is_own_handle("mailto:ME@example.com"));
+        // Same 10-digit suffix with a different country code must NOT be treated as own handle.
+        assert!(!s.is_own_handle("tel:+445550000001"));
+    }
+
+    #[test]
+    fn random_uuid_v4_is_valid_and_unpredictable() {
+        let a = random_uuid_v4();
+        let b = random_uuid_v4();
+        assert!(is_valid_uuid(&a));
+        assert!(is_valid_uuid(&b));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn unsolicited_error_does_not_evict_peer_cache() {
+        let mut s = session();
+        let now = Instant::now();
+        // Without a matching recent outbound send, try_evict_live_peer_gated must be a no-op.
+        s.try_evict_live_peer_gated(Some("tel:+15551230001"), Some(&[1; 32]), Some("UNRELATED"), now);
+        assert!(s.live_side.peer_evict_cooldowns.is_empty());
     }
 
     #[test]

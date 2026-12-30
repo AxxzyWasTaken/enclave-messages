@@ -675,7 +675,64 @@ priv fn open_new_chat_match(mut app: UiAppState, chat_id: str) -> bool {
 }
 
 /// Submit the active chat's composer draft (either committing an inline edit, sending an attachment, or sending a new message).
-priv fn submit_composer_draft(mut app: UiAppState, now_unix_s: u64) -> HostAction {
+priv fn hex_nibble_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+priv fn read_os_entropy_16() -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open("/dev/urandom", .Read) else { return .None }
+    let buf = std.bytes.Bytes.with_capacity(16)
+    let ok = loop {
+        if buf.len() >= 16 {
+            break true
+        }
+        let need = 16 - buf.len()
+        let .Ok(n) = try std.sys.Fs.read_some_max(fd, mut buf, need) else { break false }
+        if n == 0 {
+            break false
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if ok && buf.len() == 16 {
+        .Some(std.bytes.Bytes.into_vec(move buf))
+    } else {
+        .None
+    }
+}
+
+/// Cryptographically random RFC 4122 UUIDv4 from OS `/dev/urandom` (H-1).
+priv fn generate_random_uuid_v4(mut app: UiAppState, now_unix_s: u64) -> str needs { std.sys.Fs } {
+    let raw = match read_os_entropy_16() {
+        .Some(b) => b
+        .None => {
+            // Unreachable on healthy POSIX kernels; preserve uniqueness if /dev/urandom is unavailable.
+            let seq = app.local_msg_seq
+            app.local_msg_seq += 1
+            let fb: Vec<u8> = Vec.with_capacity<u8>(16)
+            for i in 0..8 {
+                fb.push(((now_unix_s >> (i * 8)) & 255).to_u8())
+            }
+            for i in 0..8 {
+                fb.push(((seq >> (i * 8)) & 255).to_u8())
+            }
+            fb
+        }
+    }
+    raw[6] = (raw[6] & 0x0Fu8) | 0x40u8
+    raw[8] = (raw[8] & 0x3Fu8) | 0x80u8
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let b = raw[i]
+        out.push_byte(hex_nibble_upper((b >> 4) & 0x0Fu8))
+        out.push_byte(hex_nibble_upper(b & 0x0Fu8))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn submit_composer_draft(mut app: UiAppState, now_unix_s: u64) -> HostAction needs { std.sys.Fs } {
     let .Some(cid) = app.selected_chat_id.clone() else { return .None }
     let draft = app.drafts.get_cloned(cid) ?? DraftState {}
     let trimmed = sanitize_draft_text(draft.text).trim()
@@ -713,9 +770,7 @@ priv fn submit_composer_draft(mut app: UiAppState, now_unix_s: u64) -> HostActio
         }
     }
 
-    let seq = app.local_msg_seq
-    app.local_msg_seq += 1
-    let guid = "local-$now_unix_s-$seq"
+    let guid = generate_random_uuid_v4(mut app, now_unix_s)
     let ts_ns = now_unix_s * 1_000_000_000
     let reply_to = draft.reply_to_guid.clone()
 
@@ -976,7 +1031,7 @@ pub fn apply_host_event(
     mut app: UiAppState,
     ev: HostEvent,
     now_unix_s: u64,
-) -> HostAction {
+) -> HostAction needs { std.sys.Fs } {
     if app.auth_modal_open && (ev is .Click { .. } || ev is .Text { .. } || ev is .Key { .. }) {
         return apply_auth_modal_event(mut app, ev)
     }
@@ -1025,9 +1080,7 @@ pub fn apply_host_event(
             draft.voice_recorder = .Idle
             app.drafts.insert(target_cid.clone(), move draft)
 
-            let seq = app.local_msg_seq
-            app.local_msg_seq += 1
-            let guid = "local-$now_unix_s-$seq"
+            let guid = generate_random_uuid_v4(mut app, now_unix_s)
             let ts_ns = now_unix_s * 1_000_000_000
             let fname = basename_from_path(path)
             app.messages.push(MessageItem {

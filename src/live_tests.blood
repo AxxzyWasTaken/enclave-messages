@@ -245,8 +245,11 @@ test "live: incoming messages find their conversation, pictures download, reads 
             let pic = wire_text("", "M-2:0")?
             let e1 = incoming("M-1", "tel:+15551230001", "tel:+15551230001", ann, .None, 1, hi)?
             let e2 = incoming("M-2", "tel:+15551230001", "tel:+15551230001", ann, .None, 2, pic)?
-            let e3 = incoming("M-3", "GID-7", "mailto:bob@example.com", trio, .None, 3, hi)?
-            let e4 = incoming("M-4", "gid-7", "tel:+15551230001", trio, .Some("Climbing"), 4, hi)?
+            let gid_upper = "11111111-2222-4333-8444-AAAAAAAAAAAA"
+            let gid_lower = "11111111-2222-4333-8444-aaaaaaaaaaaa"
+            let group_chat_id = "group:$gid_upper"
+            let e3 = incoming("M-3", gid_upper, "mailto:bob@example.com", trio, .Some("Hike"), 3, hi)?
+            let e4 = incoming("M-4", gid_lower, "tel:+15551230001", trio, .Some("Climbing"), 4, hi)?
             let e5 = incoming("M-5", "tel:+15559990000", "tel:+15559990000", ["tel:+15559990000"], .None, 5, wire_text("", "M-5:0")?)?
             bus.with_mutex { mut b =>
                 b.push_incoming("{\"v\":1,\"kind\":\"engine_ready\",\"self_handle\":\"tel:+15550100000\",\"pq3_active\":true,\"sep_baa_active\":false,\"sms_relay_available\":false,\"connection\":\"connected\"}\n")
@@ -261,10 +264,11 @@ test "live: incoming messages find their conversation, pictures download, reads 
                 b.push_incoming(e2)
             }
             let _ = daemon.pump_bridge_events(NOW + 2)?
-            // Same conversation, no second one, and the picture is asked for.
+            // Same conversation, no second one, and the picture is asked for with authenticated sender (M-9).
             assert daemon.app.chats.len() == 1 && daemon.app.chats[0].unread_count == 2
             assert daemon.app.chats[0].last_preview == "[Attachment]"
-            assert last_frame(bus, "fetch_attachment").contains("\"attachment_guid\":\"M-2:0\"")
+            let f_att = last_frame(bus, "fetch_attachment")
+            assert f_att.contains("\"attachment_guid\":\"M-2:0\"") && f_att.contains("\"sender\":\"tel:+15551230001\"")
 
             bus.with_mutex { mut b =>
                 b.push_incoming(e3)
@@ -274,8 +278,9 @@ test "live: incoming messages find their conversation, pictures download, reads 
             let _ = daemon.pump_bridge_events(NOW + 5)?
             assert daemon.app.chats.len() == 3
             let group = daemon.app.chats[1].clone()
-            assert group.id == "GID-7" && group.is_group && group.participants.len() == 2
-            assert group.display_title == "Climbing" && group.is_known_sender
+            // H-2/H-3: Group uses `group:<UUID>` namespace, and ordinary `c=100` (e4) MUST NOT overwrite display_title!
+            assert group.id == group_chat_id && group.is_group && group.participants.len() == 2
+            assert group.display_title == "Hike" && group.is_known_sender
             // Nothing is downloaded for a stranger.
             let stranger = daemon.app.chats[2].clone()
             assert !stranger.is_known_sender && !stranger.is_group
@@ -300,8 +305,8 @@ test "live: incoming messages find their conversation, pictures download, reads 
             assert r1.contains("\"last_read_guid\":\"M-2\"") && r1.contains("\"send_read_receipt\":true")
             assert r1.contains("\"participants\":[\"tel:+15551230001\"]")
             assert daemon.app.chats[0].unread_count == 0
-            daemon.app.set_read_receipts_override("GID-7", .Some(false))?
-            assert daemon.handle_client_rpc("{\"op\":\"mark_read\",\"chat_id\":\"GID-7\"}", 1000, 1, NOW + 8).contains("\"ok\":true")
+            daemon.app.set_read_receipts_override(group_chat_id, .Some(false))?
+            assert daemon.handle_client_rpc("{\"op\":\"mark_read\",\"chat_id\":\"$group_chat_id\"}", 1000, 1, NOW + 8).contains("\"ok\":true")
             assert last_frame(bus, "sync_read_state").contains("\"send_read_receipt\":false")
 
             // Read on the phone: the badge goes here too.
@@ -323,10 +328,10 @@ test "live: incoming messages find their conversation, pictures download, reads 
             let sent = last_frame(bus, "retry_message")
             assert sent.contains("\"recipients\":[\"mailto:bob@example.com\"]") && !sent.contains("group_id")
 
-            // Typing goes to people the user knows, not to strangers.
+            // Typing goes to people the user knows, not to strangers; wire group_id strips `group:` prefix.
             assert daemon.handle_client_rpc("{\"op\":\"set_typing\",\"chat_id\":\"tel:+15559990000\",\"is_typing\":true}", 1000, 1, NOW + 12).contains("ignored")
-            assert daemon.handle_client_rpc("{\"op\":\"set_typing\",\"chat_id\":\"GID-7\",\"is_typing\":true}", 1000, 1, NOW + 12).contains("sent")
-            assert last_frame(bus, "send_typing").contains("\"group_id\":\"GID-7\"")
+            assert daemon.handle_client_rpc("{\"op\":\"set_typing\",\"chat_id\":\"$group_chat_id\",\"is_typing\":true}", 1000, 1, NOW + 12).contains("sent")
+            assert last_frame(bus, "send_typing").contains("\"group_id\":\"$gid_upper\"")
 
             // Somebody else cannot unsend Ann's message, she can.
             let uns = enclave_wire.encode_wire_payload(.Unsend { target_guid: "M-1", part_index: 0, retracted_at_ns: 0 })?
@@ -339,5 +344,313 @@ test "live: incoming messages find their conversation, pictures download, reads 
             let _ = daemon.pump_bridge_events(NOW + 14)?
             assert daemon.app.messages[0].unsend_state is .Unsent
         }
+    }
+}
+
+priv fn count_frames(bus: Shared<Mutex<enclave_blood.MemoryBridgeBus>>, kind: str) -> u64 {
+    bus.with_mutex { b =>
+        let n: u64 = 0
+        for f in b.outgoing_frames {
+            if f.contains("\"kind\":\"$kind\"") {
+                n += 1
+            }
+        }
+        n
+    }
+}
+
+test "stage-2 security: H-2/H-3 namespace separation, strict membership, no c=100 mutation, pre-upsert BlastDoor" {
+    let bus = Shared.new_mutex(enclave_blood.MemoryBridgeBus.new())
+    defer Shared.release_mutex(move bus)
+    let layer_bus = bus.share()
+    provide {
+        std.sys.MemFs,
+        enclave_blood.BridgeTransport.Memory(move layer_bus),
+        enclave_blastdoor.BlastDoor.InProcess,
+    } {
+        let daemon = ImAgentDaemon.open_memory("tel:+15550100000", NOW)?
+        defer ImAgentDaemon.close(move daemon)
+        daemon.connect_worker(.None)?
+        bus.with_mutex { mut b =>
+            b.push_incoming("{\"v\":1,\"kind\":\"engine_ready\",\"self_handle\":\"tel:+15550100000\",\"pq3_active\":true,\"sep_baa_active\":false,\"sms_relay_available\":false,\"connection\":\"connected\"}\n")
+        }
+        let _ = daemon.pump_bridge_events(NOW)?
+
+        // Existing 1:1 chat with Ann + existing group chat with Ann & Bob.
+        let gid = "22222222-3333-4444-8555-666666666666"
+        let group_id = "group:$gid"
+        daemon.upsert_conversation(enclave_blood.ChatSummary {
+            id: "tel:+15551230001",
+            display_title: "Ann",
+            participants: ["tel:+15551230001"],
+            is_group: false,
+            is_known_sender: true,
+        }, 0)?
+        daemon.upsert_conversation(enclave_blood.ChatSummary {
+            id: group_id.clone(),
+            display_title: "Team",
+            participants: ["tel:+15551230001", "mailto:bob@example.com"],
+            is_group: true,
+            is_known_sender: true,
+        }, -1)?
+        let hi = wire_text("hello", "")?
+
+        // 1. H-2/H-3: Stranger sends a spoofed group message with URI-shaped `gid = tel:+15551230001`.
+        // MUST NOT collide with Ann's 1:1 chat — derives a separate `group:<UUID>` unknown chat!
+        let uri_spoof = incoming(
+            "SEC-URI-1",
+            "tel:+15551230001",
+            "tel:+15559990000",
+            ["tel:+15559990000", "tel:+15551230001"],
+            .Some("Fake Ann"),
+            1,
+            hi,
+        )?
+        // 2. H-2: Non-member stranger tries to inject into existing group UUID. MUST be rejected!
+        let group_inject = incoming(
+            "SEC-GRP-1",
+            gid,
+            "tel:+15559990000",
+            ["tel:+15559990000", "tel:+15551230001", "mailto:bob@example.com"],
+            .Some("Hijacked"),
+            2,
+            hi,
+        )?
+        // 3. H-3: Foreign sender tries to deliver into existing 1:1 chat (`tel:+15551230001`). MUST be rejected!
+        let dm_spoof = incoming(
+            "SEC-DM-1",
+            "tel:+15551230001",
+            "tel:+15558880000",
+            ["tel:+15551230001"],
+            .None,
+            1,
+            hi,
+        )?
+        // 4. H-2: Legitimate group member sends ordinary c=100 with new title & extra participant.
+        // MUST deliver message WITHOUT mutating stored participants or display_title!
+        let legit_c100 = incoming(
+            "SEC-C100-1",
+            gid,
+            "tel:+15551230001",
+            ["tel:+15551230001", "mailto:bob@example.com", "tel:+15557770000"],
+            .Some("Renamed By C100"),
+            1,
+            hi,
+        )?
+        // 5. H-2/H-3 ordering: BlastDoor-rejected wire for a brand-new sender MUST NOT create a chat in SQLite!
+        let bad_json = enclave_blood.encode_bridge_event(.IncomingWire {
+            guid: "SEC-BAD-BD",
+            chat_id: "tel:+15556660000",
+            sender: "tel:+15556660000",
+            is_from_me: false,
+            service: .IMessage,
+            timestamp_ns: (NOW + 10) * 1_000_000_000,
+            encryption: .NgmEc,
+            signature_verified: true,
+            replay_sender_key: "imessage:tel:+15556660000",
+            replay_counter: 1,
+            payload_json: "{not valid wire json",
+            participants: ["tel:+15556660000"],
+            wants_delivered: true,
+        })?
+
+        bus.with_mutex { mut b =>
+            b.push_incoming(uri_spoof)
+            b.push_incoming(group_inject)
+            b.push_incoming(dm_spoof)
+            b.push_incoming(legit_c100)
+            b.push_incoming(bad_json)
+        }
+        let _ = daemon.pump_bridge_events(NOW + 10)?
+
+        // Ann's 1:1 chat is completely untouched (0 messages, still known, still 1 participant).
+        assert daemon.app.chats[0].id == "tel:+15551230001" && !daemon.app.chats[0].is_group
+        assert daemon.app.chats[0].participants.len() == 1 && daemon.app.chats[0].unread_count == 0
+        // Existing group was NOT hijacked, NOT renamed, and still has exactly 2 participants!
+        assert daemon.app.chats[1].id == group_id && daemon.app.chats[1].display_title == "Team"
+        assert daemon.app.chats[1].participants.len() == 2 && daemon.app.chats[1].unread_count == 1
+        // URI-spoofed group & DM-spoofed sender were quarantined into separate derived `group:...`
+        // unknown chats (M-1/H-2/H-3) — NEVER delivered into Ann's 1:1 chat or the existing Team group!
+        assert daemon.app.chats.len() == 4
+        assert daemon.app.chats[2].id.starts_with("group:") && daemon.app.chats[2].is_group && !daemon.app.chats[2].is_known_sender
+        assert daemon.app.chats[3].id.starts_with("group:") && daemon.app.chats[3].is_group && !daemon.app.chats[3].is_known_sender
+        // Non-member injection into existing Team group was explicitly rejected (`unauthorized_chat_sender`).
+        let rejected_grp = for ev in daemon.event_ring {
+            if ev.kind == "blastdoor_rejected" && ev.guid == "SEC-GRP-1" && ev.detail == "unauthorized_chat_sender" {
+                break true
+            }
+        } else { false }
+        assert rejected_grp
+        // BlastDoor-rejected brand-new sender NEVER created a conversation row in SQLite or RAM!
+        assert daemon.store.get_conversation("tel:+15556660000")?.is_none()
+        // L-2: BlastDoor-rejected wire with `wants_delivered: true` NEVER emitted `send_delivered_receipt`!
+        assert count_frames(bus, "send_delivered_receipt") == 0
+    }
+}
+
+test "stage-2 security: M-1 unknown-sender gating, M-4 participant cap, M-6 no suffix collision, M-9 dedup fetch, L-2/L-3/L-4/L-6, H-1 outbox wire_guid" {
+    let bus = Shared.new_mutex(enclave_blood.MemoryBridgeBus.new())
+    defer Shared.release_mutex(move bus)
+    let layer_bus = bus.share()
+    provide {
+        std.sys.MemFs,
+        enclave_blood.BridgeTransport.Memory(move layer_bus),
+        enclave_blastdoor.BlastDoor.InProcess,
+    } {
+        let daemon = ImAgentDaemon.open_memory("tel:+15550100000", NOW)?
+        defer ImAgentDaemon.close(move daemon)
+        daemon.connect_worker(.None)?
+        bus.with_mutex { mut b =>
+            b.push_incoming("{\"v\":1,\"kind\":\"engine_ready\",\"self_handle\":\"tel:+15550100000\",\"pq3_active\":true,\"sep_baa_active\":false,\"sms_relay_available\":false,\"connection\":\"connected\"}\n")
+        }
+        let _ = daemon.pump_bridge_events(NOW)?
+        daemon.contact_names.insert("mailto:bob@example.com", "Bob")
+        daemon.upsert_conversation(enclave_blood.ChatSummary {
+            id: "tel:+15551230001",
+            display_title: "Ann",
+            participants: ["tel:+15551230001"],
+            is_group: false,
+            is_known_sender: true,
+        }, 0)?
+
+        // M-1: Stranger naming a known contact (Bob) in a brand-new group MUST stay unknown & NOT auto-fetch attachment!
+        let m1_gid = "33333333-4444-4555-8666-777777777777"
+        let pic = wire_text("", "M1-ATT:0")?
+        let m1_ev = incoming(
+            "M1-ATT",
+            m1_gid,
+            "tel:+15559991111",
+            ["mailto:bob@example.com", "tel:+15559991111"],
+            .Some("Fake Known Group"),
+            1,
+            pic,
+        )?
+        // M-4: >64 participants capped at 64 with authenticated sender first.
+        let big_people: Vec<str> = []
+        for i in 0..85 {
+            big_people.push("tel:+1555000${1000 + i}")
+        }
+        let m4_gid = "44444444-5555-4666-8777-888888888888"
+        let m4_ev = incoming(
+            "M4-BIG",
+            m4_gid,
+            "tel:+15559992222",
+            big_people,
+            .None,
+            1,
+            wire_text("crowd", "")?,
+        )?
+        // M-6: Cross-country 10-digit suffix (`+445551230001` vs `+15551230001`) MUST NOT collide with Ann!
+        assert !handles_match("tel:+445551230001", "tel:+15551230001")
+        assert !handles_match("tel:5551230001", "tel:+445551230001")
+        let m6_ev = incoming(
+            "M6-UK",
+            "tel:+445551230001",
+            "tel:+445551230001",
+            ["tel:+445551230001"],
+            .None,
+            1,
+            wire_text("from uk", "")?,
+        )?
+        // M-9 + L-2: Known sender message with attachment + `wants_delivered: true`, followed by duplicate GUID.
+        let m9_att_payload = wire_text("", "M9-DUP:0")?
+        let m9_ev1 = enclave_blood.encode_bridge_event(.IncomingWire {
+            guid: "M9-DUP",
+            chat_id: "tel:+15551230001",
+            sender: "tel:+15551230001",
+            is_from_me: false,
+            service: .IMessage,
+            timestamp_ns: (NOW + 20) * 1_000_000_000,
+            encryption: .NgmEc,
+            signature_verified: true,
+            replay_sender_key: "imessage:tel:+15551230001",
+            replay_counter: 1,
+            payload_json: m9_att_payload.clone(),
+            participants: ["tel:+15551230001"],
+            wants_delivered: true,
+        })?
+        let m9_ev2 = enclave_blood.encode_bridge_event(.IncomingWire {
+            guid: "M9-DUP",
+            chat_id: "tel:+15551230001",
+            sender: "tel:+15551230001",
+            is_from_me: false,
+            service: .IMessage,
+            timestamp_ns: (NOW + 21) * 1_000_000_000,
+            encryption: .NgmEc,
+            signature_verified: true,
+            replay_sender_key: "imessage:tel:+15551230001",
+            replay_counter: 2,
+            payload_json: m9_att_payload,
+            participants: ["tel:+15551230001"],
+            wants_delivered: false,
+        })?
+        // L-6: Unknown bridge event kinds MUST be skipped cleanly without stalling subsequent events!
+        bus.with_mutex { mut b =>
+            b.push_incoming("{\"v\":1,\"kind\":\"sync_command_received\",\"payload\":{}}\n")
+            b.push_incoming("{\"v\":1,\"kind\":\"sms_relay_event\",\"payload\":{}}\n")
+            b.push_incoming(m1_ev)
+            b.push_incoming(m4_ev)
+            b.push_incoming(m6_ev)
+            b.push_incoming(m9_ev1)
+            b.push_incoming(m9_ev2)
+        }
+        let _ = daemon.pump_bridge_events(NOW + 25)?
+
+        // Verify M-1: group created as unknown, zero attachment fetches for M1-ATT.
+        let m1_chat = daemon.store.get_conversation("group:$m1_gid")?.unwrap_or(enclave_blood.ChatSummary { id: "", display_title: "", participants: [], is_known_sender: true })
+        assert m1_chat.id == "group:$m1_gid" && !m1_chat.is_known_sender
+        // Verify M-4: capped at 64, sender first.
+        let m4_chat = daemon.store.get_conversation("group:$m4_gid")?.unwrap_or(enclave_blood.ChatSummary { id: "", display_title: "", participants: [] })
+        assert m4_chat.participants.len() == 64 && m4_chat.participants[0] == "tel:+15559992222"
+        // Verify M-6: UK number did NOT deliver into Ann's chat.
+        assert daemon.store.get_conversation("tel:+445551230001")?.is_some()
+        // Verify M-9: `fetch_attachment` fired ONCE for M9-DUP (not twice on duplicate GUID, and NOT for M1-ATT).
+        assert count_frames(bus, "fetch_attachment") == 1
+        assert last_frame(bus, "fetch_attachment").contains("\"msg_guid\":\"M9-DUP\"")
+        assert last_frame(bus, "fetch_attachment").contains("\"sender\":\"tel:+15551230001\"")
+        // Verify L-2: Accepted message with `wants_delivered: true` DID emit `send_delivered_receipt`!
+        assert count_frames(bus, "send_delivered_receipt") == 1
+        assert last_frame(bus, "send_delivered_receipt").contains("\"guid\":\"M9-DUP\"")
+
+        // H-1 + L-4: Send an outgoing message to Ann -> outbox persists a valid UUIDv4 wire_guid,
+        // and forged receipt from a stranger is rejected while Ann's receipt is accepted!
+        assert daemon.handle_client_rpc(
+            "{\"op\":\"send_message\",\"guid\":\"out-non-uuid-1\",\"chat_id\":\"tel:+15551230001\",\"text\":\"hi ann\"}",
+            1000,
+            1,
+            NOW + 30,
+        ).contains("\"ok\":true")
+        let due = daemon.store.claim_due_outbox(NOW + 1000, 10)?
+        assert due.len() == 1 && is_valid_uuid_str(due[0].wire_guid)
+        bus.with_mutex { mut b =>
+            // Forged receipt from stranger (non-member of Ann's chat) -> MUST be rejected (L-4)!
+            b.push_incoming("{\"v\":1,\"kind\":\"delivery_updated\",\"chat_id\":\"tel:+15559991111\",\"guid\":\"out-non-uuid-1\",\"status\":\"read\",\"timestamp_ns\":1760500040000000000}\n")
+        }
+        let _ = daemon.pump_bridge_events(NOW + 40)?
+        let out_delivery_after_forged = for m in daemon.app.messages {
+            if m.guid == "out-non-uuid-1" { break m.delivery }
+        } else { enclave_blood.DeliveryStatus.Failed }
+        assert !(out_delivery_after_forged is .Read)
+        bus.with_mutex { mut b =>
+            // Legitimate receipt from Ann -> accepted!
+            b.push_incoming("{\"v\":1,\"kind\":\"delivery_updated\",\"chat_id\":\"tel:+15551230001\",\"guid\":\"out-non-uuid-1\",\"status\":\"read\",\"timestamp_ns\":1760500041000000000}\n")
+        }
+        let _ = daemon.pump_bridge_events(NOW + 41)?
+        let out_delivery_after_legit = for m in daemon.app.messages {
+            if m.guid == "out-non-uuid-1" { break m.delivery }
+        } else { enclave_blood.DeliveryStatus.Failed }
+        assert out_delivery_after_legit is .Read
+
+        // L-3: Unknown-sender chat creation rate limit caps stranger floods per 60s window!
+        let flood_txt = wire_text("spam", "")?
+        for i in 0..25 {
+            let h = "tel:+1555777${2000 + i}"
+            let ev = incoming("FLOOD-$i", h, h, [h.clone()], .None, 1, flood_txt)?
+            bus.with_mutex { mut b => b.push_incoming(ev) }
+        }
+        let _ = daemon.pump_bridge_events(NOW + 50)?
+        // Already had 3 unknown chats (m1, m4, m6) in this window, so max 16 total created in window.
+        assert daemon.unknown_chat_created_times.len() == UNKNOWN_CHAT_MAX_PER_WINDOW
+        assert daemon.store.get_conversation("tel:+15557772024")?.is_none()
     }
 }

@@ -783,6 +783,7 @@ priv fn is_rejected_socket_conn(move r: Result<UnixIpcConn, IpcError>) -> bool n
 }
 
 test "stage-3 host-stdio: event parsing, click hit-testing, typing/send, scroll, resize, framing" {
+    provide { std.sys.SystemFs } {
     // 1. Parse all 7 event kinds + reject malformed / unknown / oversize inputs
     let ev_resize = parse_host_event("{\"type\":\"resize\",\"w\":1024,\"h\":768}")?
     let resize_ok = if ev_resize is .Resize { w, h } { w == 1024.0 && h == 768.0 } else { false }
@@ -911,10 +912,11 @@ test "stage-3 host-stdio: event parsing, click hit-testing, typing/send, scroll,
     assert (try parse_utc_offsets("200:3600,100:7200")) is .Err(.InvalidFieldValue)
     assert (try parse_utc_offsets("100:999999")) is .Err(.InvalidFieldValue)
     assert (try parse_utc_offsets("")) is .Err(.InvalidFieldValue)
+    }
 }
 
 /// Primary click in the middle of a control.
-priv fn click_center(mut app: UiAppState, r: Rect) -> HostAction {
+priv fn click_center(mut app: UiAppState, r: Rect) -> HostAction needs { std.sys.Fs } {
     apply_host_event(mut app, .Click { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5, button: 0 }, DEMO_NOW_UNIX_S)
 }
 
@@ -968,6 +970,7 @@ test "timeline is clipped behind header and composer in glass mode and between t
 }
 
 test "timeline opens at the newest message, wraps drafts, and finds text in the conversation" {
+    provide { std.sys.SystemFs } {
     let now = DEMO_NOW_UNIX_S
     let app = build_showcase_app_state(now)
     let layout = app.current_layout()
@@ -1001,6 +1004,7 @@ test "timeline opens at the newest message, wraps drafts, and finds text in the 
     assert app.jumped_to_guid == .Some("s-02") && app.timeline_scroll_y > 0.0
     assert apply_host_event(mut app, .Key { key: "Escape", ctrl: false, alt: false, shift: false }, now) is .Redraw
     assert !app.in_chat_search_open && app.composer_focused
+    }
 }
 
 test "names, handles, list times and local time offsets read naturally" {
@@ -1110,6 +1114,7 @@ test "pictures on disk are drawn in their own shape over the named card" {
 }
 
 test "a typed address starts a conversation, and only with a live link" {
+    provide { std.sys.SystemFs } {
     let now = DEMO_NOW_UNIX_S
     let app = hydrate_app_from_snapshot(LIVE_SNAP, .None)?
     let enter = HostEvent.Key { key: "Enter", ctrl: false, alt: false, shift: false }
@@ -1135,6 +1140,7 @@ test "a typed address starts a conversation, and only with a live link" {
     assert apply_host_event(mut app, enter, now) == .StartLiveConversation { handle: "kim@example.com" }
     app.live_link = ""
     assert apply_host_event(mut app, enter, now) is .None
+    }
 }
 
 test "typing is signalled while it goes on and withdrawn when it stops" {
@@ -1183,6 +1189,7 @@ test "typing is signalled while it goes on and withdrawn when it stops" {
 }
 
 test "focus, retry and conversation shortcuts reach the live session" {
+    provide { std.sys.SystemFs } {
     let now = DEMO_NOW_UNIX_S
     let app = hydrate_app_from_snapshot(LIVE_SNAP, .None)?
     app.details_open = false
@@ -1213,9 +1220,11 @@ test "focus, retry and conversation shortcuts reach the live session" {
     restore_unsent_draft(mut app, "tel:+15550101234", "older", .None)
     assert (if app.drafts.get_view("tel:+15550101234") is .Some(d) { d.text == "lost" } else { false })
     assert live_reply_ok(.Ok("{\"v\":1,\"ok\":true}")) && !live_reply_ok(.Ok("{}")) && !live_reply_ok(.Err(.EmptyFrame))
+    }
 }
 
 test "composer attachment picker, pending chip, removal, and SendLiveAttachment roundtrip" {
+    provide { std.sys.SystemFs } {
     let now = DEMO_NOW_UNIX_S
     let app = hydrate_app_from_snapshot(LIVE_SNAP, .None)?
     app.details_open = false
@@ -1303,9 +1312,11 @@ test "composer attachment picker, pending chip, removal, and SendLiveAttachment 
     assert apply_host_event(mut app, .AttachFile { path: "/tmp/notes.pdf" }, now) == .Redraw
     let send_only = apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, now)
     assert send_only is .SendLiveAttachment { file_path: "/tmp/notes.pdf", caption: "", .. }
+    }
 }
 
 test "stage-2 parity: audio cards, AudioSource commands, pending download hit-test, and voice recording flow" {
+    provide { std.sys.SystemFs } {
     let now = DEMO_NOW_UNIX_S
     let snap = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"connection\":\"connected\",\"chats\":[{\"id\":\"chat-aud\",\"service\":\"imessage\",\"last_message_ns\":100,\"participants\":[\"tel:+15550101234\"]}],\"loaded_chat_id\":\"chat-aud\",\"messages\":[{\"guid\":\"m-dl\",\"chat_id\":\"chat-aud\",\"sender\":\"tel:+15550101234\",\"service\":\"imessage\",\"delivery\":\"delivered\",\"timestamp_ns\":90,\"has_audio\":true,\"audio_duration_ms\":4200,\"audio_transcript\":\"Meet at 5\",\"audio_peaks\":[15,45,90],\"attachments\":[{\"guid\":\"m-dl:0\",\"filename\":\"Audio Message.caf\",\"kind\":\"audio\",\"size_bytes\":8192,\"local_name\":\"m_dl_0_voice.caf\"}]},{\"guid\":\"m-pend\",\"chat_id\":\"chat-aud\",\"sender\":\"tel:+15550101234\",\"service\":\"imessage\",\"delivery\":\"delivered\",\"timestamp_ns\":100,\"has_audio\":true,\"audio_duration_ms\":3000,\"attachments\":[{\"guid\":\"m-pend:0\",\"filename\":\"Audio Message.caf\",\"kind\":\"audio\",\"size_bytes\":12300}]}]}"
     let app = hydrate_app_from_snapshot(snap, .None)?
@@ -1396,6 +1407,7 @@ test "stage-2 parity: audio cards, AudioSource commands, pending download hit-te
 
     let host_ctl = encode_framed_host_control("start_voice_record")
     assert host_ctl.len() > 8 && host_ctl[4] == 'H' && host_ctl[5] == 'O' && host_ctl[6] == 'S' && host_ctl[7] == 'T'
+    }
 }
 
 test "unsend state transitions, error banners, and own vs peer unsent timeline labels" {
@@ -1445,6 +1457,7 @@ test "unsend state transitions, error banners, and own vs peer unsent timeline l
 }
 
 test "message context menu items, right-click open, actions, and dismiss without click-through" {
+    provide { std.sys.SystemFs } {
     let now = DEMO_NOW_UNIX_S
     let app = build_demo_app_state(now)
     app.details_open = false
@@ -1540,9 +1553,11 @@ test "message context menu items, right-click open, actions, and dismiss without
         chat_id: "chat-aurora-team"
         guid: "msg-03"
     }
+    }
 }
 
 test "read receipts details toggle, inbound typing bubble, and Delivered / Read <time> / Played labels" {
+    provide { std.sys.SystemFs } {
     let now = DEMO_NOW_UNIX_S
     let read_ts_s = now - 600
     let read_ts_ns = read_ts_s * 1_000_000_000
@@ -1581,9 +1596,11 @@ test "read receipts details toggle, inbound typing bubble, and Delivered / Read 
         if cmd is .StyledText { text, .. } && text == "Played" { break true }
     } else { false }
     assert saw_played
+    }
 }
 
 test "track-4 auth settings: snapshot hydration, account panel, two-click sign out, masked password, 2FA modal, and secret clearing" {
+    provide { std.sys.SystemFs } {
     let now = DEMO_NOW_UNIX_S
 
     // 1. Snapshot hydration & auto-prompt guard (view-only suppressed, signed_out prompts once)
@@ -1687,4 +1704,65 @@ test "track-4 auth settings: snapshot hydration, account panel, two-click sign o
     // Second click triggers AuthSignOut!
     assert click_center(mut app, so_btn) == .AuthSignOut
     assert !app.auth_confirm_sign_out && !app.settings_open
+    }
+}
+
+test "stage-2 security: 1:1 foreign sender shows label and outbound guids are random UUIDv4" {
+    provide { std.sys.SystemFs } {
+    let now = DEMO_NOW_UNIX_S
+    let app = UiAppState.new()
+    app.chats.push(ChatSummary {
+        id: "tel:+15551230001"
+        display_title: "Alice"
+        participants: ["tel:+15551230001"]
+        is_group: false
+        service: .IMessage
+        is_known_sender: true
+    })
+    app.selected_chat_id = .Some("tel:+15551230001")
+    let base_ns = now * 1_000_000_000
+    app.messages.push(MessageItem {
+        guid: "M-LEGIT"
+        chat_id: "tel:+15551230001"
+        sender: "tel:+15551230001"
+        is_from_me: false
+        service: .IMessage
+        text: .Some("Real Alice")
+        timestamp_ns: base_ns
+        delivery: .Delivered
+    })
+    app.messages.push(MessageItem {
+        guid: "M-SPOOF"
+        chat_id: "tel:+15551230001"
+        sender: "tel:+15559998888"
+        is_from_me: false
+        service: .IMessage
+        text: .Some("Spoofed sender in 1:1")
+        timestamp_ns: base_ns + 1_000_000_000
+        delivery: .Delivered
+    })
+    let rows = build_timeline_rows_for_chat(app, "tel:+15551230001", now)
+    let legit_label = false
+    let spoof_label = false
+    for r in rows {
+        if r is .Message { guid, show_sender_label, .. } {
+            if guid == "M-LEGIT" { legit_label = show_sender_label }
+            if guid == "M-SPOOF" { spoof_label = show_sender_label }
+        }
+    }
+    assert !legit_label
+    assert spoof_label
+
+    // H-1: Outbound GUIDs minted by host_stdio must be random UUIDv4 (36 chars, version 4), not local-<ts>-<seq>.
+    assert apply_host_event(mut app, .Text { s: "First" }, now) is .Redraw
+    let act1 = apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, now)
+    assert apply_host_event(mut app, .Text { s: "Second" }, now) is .Redraw
+    let act2 = apply_host_event(mut app, .Key { key: "Enter", ctrl: false, alt: false, shift: false }, now)
+    let g1 = match act1 { .SendLiveMessage { guid, .. } => guid, _ => "" }
+    let g2 = match act2 { .SendLiveMessage { guid, .. } => guid, _ => "" }
+    assert g1.len() == 36 && g2.len() == 36
+    assert g1 != g2
+    assert !g1.starts_with("local-") && !g2.starts_with("local-")
+    assert g1.byte(8) == '-' && g1.byte(13) == '-' && g1.byte(14) == '4' && g1.byte(18) == '-' && g1.byte(23) == '-'
+    }
 }

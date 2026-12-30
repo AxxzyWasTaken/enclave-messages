@@ -626,6 +626,13 @@ pub enum BridgeRequest {
         request_id: u64,
         msg_guid: String,
         attachment_guid: String,
+        sender: Option<String>,
+    },
+    /// Confirm that a live `IncomingWire` message passed BlastDoor and was
+    /// committed, authorizing the bridge to emit its `c=101` Delivered receipt.
+    SendDeliveredReceipt {
+        request_id: u64,
+        guid: String,
     },
     SyncDelete {
         request_id: u64,
@@ -854,6 +861,7 @@ impl BridgeRequest {
             | Self::SyncReadState { request_id, .. }
             | Self::SendTyping { request_id, .. }
             | Self::FetchAttachment { request_id, .. }
+            | Self::SendDeliveredReceipt { request_id, .. }
             | Self::SyncDelete { request_id, .. }
             | Self::SyncMarkUnread { request_id, .. }
             | Self::SyncNickname { request_id, .. }
@@ -1048,6 +1056,9 @@ pub enum BridgeEvent {
         /// Every participant except this account (empty when unknown).
         participants: Vec<String>,
         group_name: Option<String>,
+        /// Whether the sender requested a `c=101` Delivered receipt (only sent
+        /// after BlastDoor accepts and the daemon replies with `send_delivered_receipt`).
+        wants_delivered: bool,
     },
     /// Result of a `fetch_attachment` request. `file_name` is a bare name inside
     /// `<state_dir>/attachments/`; empty when `ok` is false.
@@ -1312,6 +1323,7 @@ impl BridgeEvent {
                 payload_json,
                 participants,
                 group_name,
+                wants_delivered,
             } => {
                 m.insert("kind".into(), Value::from("incoming_wire"));
                 m.insert("guid".into(), Value::from(guid.as_str()));
@@ -1336,6 +1348,9 @@ impl BridgeEvent {
                 }
                 if let Some(name) = group_name {
                     m.insert("group_name".into(), Value::from(name.as_str()));
+                }
+                if *wants_delivered {
+                    m.insert("wants_delivered".into(), Value::from(true));
                 }
             }
             Self::AttachmentDownloaded {
@@ -1963,6 +1978,11 @@ fn parse_bridge_request_obj(obj: &mut Map<String, Value>) -> BridgeResult<Bridge
             request_id: req_u64(obj, "id")?,
             msg_guid: req_str(obj, "msg_guid")?,
             attachment_guid: req_str(obj, "attachment_guid")?,
+            sender: opt_str(obj, "sender")?,
+        }),
+        "send_delivered_receipt" => Ok(BridgeRequest::SendDeliveredReceipt {
+            request_id: req_u64(obj, "id")?,
+            guid: req_str(obj, "guid")?,
         }),
         "sync_delete" => Ok(BridgeRequest::SyncDelete {
             request_id: req_u64(obj, "id")?,
@@ -2385,6 +2405,7 @@ pub fn decode_core_bridge_event(raw_frame: &str) -> BridgeResult<BridgeEvent> {
                 payload_json: req_str(obj, "payload_json")?,
                 participants: opt_str_vec(obj, "participants")?,
                 group_name: opt_str(obj, "group_name")?,
+                wants_delivered: opt_bool(obj, "wants_delivered")?.unwrap_or(false),
             })
         }
         "attachment_downloaded" => Ok(BridgeEvent::AttachmentDownloaded {

@@ -2063,6 +2063,7 @@ fn send_message_auto_activates_sender_key_for_group_and_core_ui_filters_extended
         payload_json: r#"{"v":1,"kind":"text","body":{"text":"Hi"}}"#.into(),
         participants: Vec::new(),
         group_name: None,
+        wants_delivered: false,
     };
     assert_eq!(
         decode_core_bridge_event(&incoming.encode_ndjson().unwrap()).unwrap(),
@@ -3404,6 +3405,7 @@ fn round2_cloudkit_canonical_wire_v1_incoming_wire_replay_and_batch_withhold() {
         payload_json: r#"{"v":1,"kind":"text","body":{"text":"ok"}}"#.into(),
         participants: Vec::new(),
         group_name: None,
+        wants_delivered: false,
     };
     let huge_wire = BridgeEvent::IncomingWire {
         guid: "W-HUGE".into(),
@@ -3419,6 +3421,7 @@ fn round2_cloudkit_canonical_wire_v1_incoming_wire_replay_and_batch_withhold() {
         payload_json: "A".repeat(BRIDGE_MAX_FRAME_BYTES + 128),
         participants: Vec::new(),
         group_name: None,
+        wants_delivered: false,
     };
     let (queued_n, emitted_complete) = worker
         .session_mut()
@@ -3623,6 +3626,7 @@ fn round2_cloudkit_canonical_wire_v1_incoming_wire_replay_and_batch_withhold() {
             payload_json: r#"{"v":1,"kind":"text","body":{"text":"hi"}}"#.into(),
             participants: Vec::new(),
             group_name: None,
+            wants_delivered: false,
         };
         sess_a.session_mut().try_queue_incoming_wire(ev).unwrap();
     }

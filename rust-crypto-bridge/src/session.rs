@@ -4295,6 +4295,11 @@ impl BridgeSession {
                 } = *http;
                 let pt =
                     Zeroizing::new(finish_attachment_download(&attachment.0, &mmcs_cfg, &auth)?);
+                if pt.len() as u64 > 100 * 1024 * 1024 {
+                    return Err(BridgeError::Mmcs(
+                        "downloaded attachment exceeds maximum allowed size".into(),
+                    ));
+                }
                 if let Some(exp) = expected_size {
                     if pt.len() as u64 != exp {
                         return Err(BridgeError::Mmcs(format!(
@@ -4454,6 +4459,7 @@ impl BridgeSession {
                         payload_json,
                         participants: Vec::new(),
                         group_name: None,
+                        wants_delivered: false,
                     };
                     if self.try_queue_incoming_wire(wire_ev).is_ok() {
                         message_count = message_count.saturating_add(1);
@@ -4549,6 +4555,7 @@ impl BridgeSession {
                         payload_json: payload_obj.to_string(),
                         participants: Vec::new(),
                         group_name: None,
+                        wants_delivered: false,
                     };
                     if self.try_queue_incoming_wire(wire_ev).is_ok() {
                         message_count = message_count.saturating_add(1);
@@ -4597,6 +4604,7 @@ impl BridgeSession {
                         payload_json: payload_obj.to_string(),
                         participants: Vec::new(),
                         group_name: None,
+                        wants_delivered: false,
                     };
                     if self.try_queue_incoming_wire(wire_ev).is_ok() {
                         message_count = message_count.saturating_add(1);
@@ -4644,6 +4652,7 @@ impl BridgeSession {
                         payload_json: payload_obj.to_string(),
                         participants: Vec::new(),
                         group_name: None,
+                        wants_delivered: false,
                     };
                     if self.try_queue_incoming_wire(wire_ev).is_ok() {
                         message_count = message_count.saturating_add(1);
@@ -4694,6 +4703,7 @@ impl BridgeSession {
                         payload_json: payload_obj.to_string(),
                         participants: Vec::new(),
                         group_name: None,
+                        wants_delivered: false,
                     };
                     if self.try_queue_incoming_wire(wire_ev).is_ok() {
                         message_count = message_count.saturating_add(1);
@@ -4967,6 +4977,7 @@ impl BridgeSession {
                         payload_json,
                         participants: Vec::new(),
                         group_name: None,
+                        wants_delivered: false,
                     };
                     if self.try_queue_incoming_wire(wire_ev).is_ok() {
                         message_count = message_count.saturating_add(1);

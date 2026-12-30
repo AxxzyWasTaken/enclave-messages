@@ -583,6 +583,7 @@ impl BridgeWorker {
         let event_hub = ClientEventHub::new(proactive_push);
         let waker = PumpWaker::new()?;
         let accepting = std::sync::atomic::AtomicBool::new(true);
+        let fatal_fault = std::sync::atomic::AtomicBool::new(false);
         let active_clients = AtomicUsize::new(0);
         let next_client_id = AtomicU64::new(1);
         let mode = self.mode;
@@ -601,14 +602,47 @@ impl BridgeWorker {
             if proactive_push {
                 let finished = || {
                     shutdown.is_set()
+                        || fatal_fault.load(Ordering::Acquire)
                         || (!accepting.load(Ordering::Acquire)
                             && active_clients.load(Ordering::Acquire) == 0)
                 };
                 let (session_ref, hub_ref, ready_ref) = (&session_mutex, &event_hub, &ready_cache);
-                let (waker_ref, stop_ref) = (&waker, &shutdown);
+                let (waker_ref, stop_ref, fault_ref) = (&waker, &shutdown, &fatal_fault);
                 scope.spawn(move || {
+                    // M-3: If the pump thread unwinds on a panic, immediately flag a
+                    // fatal fault and trigger server shutdown so the supervisor restarts
+                    // the bridge instead of hanging forever with a poisoned mutex.
+                    struct PumpPanicGuard<'a>(
+                        &'a std::sync::atomic::AtomicBool,
+                        &'a ShutdownSignal,
+                        &'a ClientEventHub,
+                    );
+                    impl Drop for PumpPanicGuard<'_> {
+                        fn drop(&mut self) {
+                            if std::thread::panicking() {
+                                log::error!(
+                                    "bridge pump thread panicked; initiating clean restart exit"
+                                );
+                                self.0.store(true, Ordering::SeqCst);
+                                self.1.trigger();
+                                self.2.close_all();
+                            }
+                        }
+                    }
+                    let _panic_guard = PumpPanicGuard(fault_ref, stop_ref, hub_ref);
                     run_event_pump(PumpContext {
-                        lock: &|| session_ref.lock().ok(),
+                        lock: &|| match session_ref.lock() {
+                            Ok(g) => Some(g),
+                            Err(_) => {
+                                log::error!(
+                                    "session mutex poisoned in pump thread; initiating clean restart exit"
+                                );
+                                fault_ref.store(true, Ordering::SeqCst);
+                                stop_ref.trigger();
+                                hub_ref.close_all();
+                                None
+                            }
+                        },
                         finished: &finished,
                         has_clients: &|| hub_ref.has_clients(),
                         broadcast: &|events: &[BridgeEvent]| hub_ref.broadcast(events),
@@ -687,6 +721,7 @@ impl BridgeWorker {
                 let active_ref = &active_clients;
                 let waker_ref = &waker;
                 let shutdown_ref = &shutdown;
+                let fault_ref = &fatal_fault;
 
                 scope.spawn(move || {
                     let _slot_guard = ActiveClientGuard {
@@ -881,6 +916,10 @@ impl BridgeWorker {
                                                 }
                                                 Err(std::sync::TryLockError::WouldBlock) => {}
                                                 Err(std::sync::TryLockError::Poisoned(_)) => {
+                                                    fault_ref.store(true, Ordering::SeqCst);
+                                                    shutdown_ref.trigger();
+                                                    hub_ref.close_all();
+                                                    waker_ref.wake();
                                                     poll_err = Some(BridgeError::Protocol(
                                                         "session mutex poisoned".into(),
                                                     ));
@@ -994,6 +1033,10 @@ impl BridgeWorker {
                                             };
                                             let plan = {
                                                 let mut guard = session_ref.lock().map_err(|_| {
+                                                    fault_ref.store(true, Ordering::SeqCst);
+                                                    shutdown_ref.trigger();
+                                                    hub_ref.close_all();
+                                                    waker_ref.wake();
                                                     BridgeError::Io("session lock poisoned".into())
                                                 })?;
                                                 guard.prepare_mmcs_download(
@@ -1036,6 +1079,9 @@ impl BridgeWorker {
                                         session_ref,
                                         ready_ref,
                                         waker_ref,
+                                        shutdown_ref,
+                                        fault_ref,
+                                        || hub_ref.close_all(),
                                         request_id,
                                         move |s| s.prepare_auth_sign_in(apple_id, password),
                                     ),
@@ -1044,6 +1090,9 @@ impl BridgeWorker {
                                             session_ref,
                                             ready_ref,
                                             waker_ref,
+                                            shutdown_ref,
+                                            fault_ref,
+                                            || hub_ref.close_all(),
                                             request_id,
                                             move |s| s.prepare_auth_submit_2fa(code),
                                         )
@@ -1055,6 +1104,9 @@ impl BridgeWorker {
                                         session_ref,
                                         ready_ref,
                                         waker_ref,
+                                        shutdown_ref,
+                                        fault_ref,
+                                        || hub_ref.close_all(),
                                         request_id,
                                         move |s| s.prepare_auth_set_default_handle(handle),
                                     ),
@@ -1065,6 +1117,15 @@ impl BridgeWorker {
                                             let mut guard = match session_ref.lock() {
                                                 Ok(g) => g,
                                                 Err(_) => {
+                                                    // M-3: Exit cleanly (non-zero) on poisoned lock
+                                                    // so the supervisor restarts the bridge.
+                                                    log::error!(
+                                                        "session lock poisoned; triggering bridge shutdown for supervisor restart"
+                                                    );
+                                                    fault_ref.store(true, Ordering::SeqCst);
+                                                    shutdown_ref.trigger();
+                                                    hub_ref.close_all();
+                                                    waker_ref.wake();
                                                     let err = BridgeError::Io(
                                                         "session lock poisoned".into(),
                                                     );
@@ -1131,6 +1192,16 @@ impl BridgeWorker {
                 });
             }
         });
+        if fatal_fault.load(Ordering::Acquire) {
+            drop(listener);
+            if self.session.is_live_configured() {
+                let _ = self.session.shutdown_live();
+            }
+            return Err(BridgeError::Io(
+                "bridge fatal fault (pump panic or poisoned session lock); exiting for restart"
+                    .into(),
+            ));
+        }
         let saved = self.session.flush_live_state();
         drop(listener);
         if self.session.is_live_configured() {
@@ -2091,11 +2162,19 @@ fn dispatch_request(
             request_id,
             msg_guid,
             attachment_guid,
+            sender,
         } => {
-            session.queue_attachment_fetch(&msg_guid, &attachment_guid)?;
+            session.queue_attachment_fetch(&msg_guid, &attachment_guid, sender.as_deref())?;
             out.push(BridgeOutbound::Response(BridgeResponse::ok(
                 request_id,
                 json!({ "queued": true }),
+            )));
+        }
+        BridgeRequest::SendDeliveredReceipt { request_id, guid } => {
+            let queued = session.confirm_delivered_receipt(&guid);
+            out.push(BridgeOutbound::Response(BridgeResponse::ok(
+                request_id,
+                json!({ "queued": queued }),
             )));
         }
         BridgeRequest::SyncDelete {
@@ -2878,18 +2957,27 @@ fn finalize_auth_sync(
 }
 
 #[cfg(unix)]
-fn execute_unlocked_auth<F>(
+#[allow(clippy::too_many_arguments)]
+fn execute_unlocked_auth<F, C>(
     session_ref: &std::sync::Mutex<&mut BridgeSession>,
     ready_ref: &std::sync::RwLock<BridgeEvent>,
     waker_ref: &PumpWaker,
+    shutdown_ref: &ShutdownSignal,
+    fault_ref: &std::sync::atomic::AtomicBool,
+    close_clients: C,
     request_id: u64,
     prepare: F,
 ) -> Vec<BridgeOutbound>
 where
     F: FnOnce(&mut BridgeSession) -> crate::session::AuthPrepareResult,
+    C: FnOnce(),
 {
     let prep = {
         let Ok(mut guard) = session_ref.lock() else {
+            fault_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+            shutdown_ref.trigger();
+            close_clients();
+            waker_ref.wake();
             let err = BridgeError::Io("session lock poisoned".into());
             return vec![BridgeOutbound::Response(BridgeResponse::from_error(
                 Some(request_id),
@@ -2919,6 +3007,10 @@ where
     let live_res = job.run();
 
     let Ok(mut guard) = session_ref.lock() else {
+        fault_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+        shutdown_ref.trigger();
+        close_clients();
+        waker_ref.wake();
         let err = BridgeError::Io("session lock poisoned".into());
         return vec![BridgeOutbound::Response(BridgeResponse::from_error(
             Some(request_id),

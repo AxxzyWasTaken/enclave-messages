@@ -45,6 +45,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub const SESSION_LOCK_FILENAME: &str = "session.lock";
 pub const MESSENGER_STATE_FILENAME: &str = "messenger_state.json";
 pub const PEER_TARGETS_CACHE_FILENAME: &str = "peer_targets_cache.json";
+pub const IDS_REREGISTER_STATE_FILENAME: &str = "ids_reregister_state.json";
 pub const ATTACHMENTS_DIRNAME: &str = "attachments";
 
 /// Lifetime of a cached IDS device list before it is queried again.
@@ -53,7 +54,16 @@ const PEER_TARGETS_CACHE_VERSION: u32 = 1;
 const MAX_PERSISTED_PEER_URIS: usize = 256;
 const MAX_PERSISTED_DEVICES_PER_URI: usize = 16;
 const RECENT_OUTBOUND_RETRY_CAP: usize = 32;
-const AUTO_REREGISTER_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+/// Maximum age of an outbound message eligible for `c=120` decryption-error resend.
+pub(crate) const OUTBOUND_RETRY_TTL: Duration = Duration::from_secs(5 * 60);
+/// Rolling window for per-requester `c=120` resend rate limiting.
+pub(crate) const RETRY_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum `c=120` resends granted to one requester per [`RETRY_RATE_WINDOW`].
+pub(crate) const RETRY_MAX_PER_REQUESTER: usize = 4;
+const MAX_TRACKED_RETRY_REQUESTERS: usize = 128;
+/// Base cooldown for automatic IDS re-registration (15 min), backing off exponentially up to 4 h.
+pub(crate) const AUTO_REREGISTER_BASE_COOLDOWN_SECS: u64 = 15 * 60;
+pub(crate) const AUTO_REREGISTER_MAX_BACKOFF_EXP: u32 = 4;
 const IDS_CERT_EXPIRY_MARGIN_SECS: u64 = 24 * 3600;
 /// Boottime-vs-monotonic gap treated as a suspend/resume cycle.
 pub const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
@@ -76,7 +86,15 @@ pub fn normalize_handle(raw: &str) -> String {
         return lower;
     }
     if let Some(rest) = lower.strip_prefix("tel:") {
-        return format!("tel:{rest}");
+        let rest_trimmed = rest.trim();
+        let digits: String = rest_trimmed.chars().filter(char::is_ascii_digit).collect();
+        if !digits.is_empty() && !rest_trimmed.chars().any(|c| c.is_ascii_alphabetic()) {
+            if rest_trimmed.starts_with('+') {
+                return format!("tel:+{digits}");
+            }
+            return format!("tel:{digits}");
+        }
+        return format!("tel:{rest_trimmed}");
     }
     if trimmed.contains('@') {
         return format!("mailto:{lower}");
@@ -96,19 +114,45 @@ pub(crate) fn is_handle_uri(uri: &str) -> bool {
     uri.starts_with("tel:") || uri.starts_with("mailto:")
 }
 
-/// Whether two handles name the same person: equal after normalisation, or
-/// phone numbers sharing their last ten digits.
+/// Canonical comparison key matching the daemon's `handle_key`:
+/// strips `mailto:`/`tel:`/`sms:`/`imessage:` scheme; lowercases email addresses;
+/// preserves leading `+` (when present) + ASCII digits for phone numbers.
+pub(crate) fn handle_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let addr = lower
+        .strip_prefix("mailto:")
+        .or_else(|| lower.strip_prefix("tel:"))
+        .or_else(|| lower.strip_prefix("sms:"))
+        .or_else(|| lower.strip_prefix("imessage:"))
+        .unwrap_or(&lower)
+        .trim();
+    if addr.is_empty() || addr.contains('@') {
+        return addr.to_owned();
+    }
+    let mut digits = String::with_capacity(addr.len());
+    for c in addr.chars() {
+        if c.is_ascii_digit() || (c == '+' && digits.is_empty()) {
+            digits.push(c);
+        } else if !matches!(c, ' ' | '-' | '(' | ')' | '.' | '/') {
+            return addr.to_owned();
+        }
+    }
+    if digits.is_empty() {
+        addr.to_owned()
+    } else {
+        digits
+    }
+}
+
+/// Whether two handles name the same person under strict E.164 rules:
+/// two full E.164 numbers carrying country codes (`+...`) must be strictly equal
+/// (never matching across country codes by 10-digit suffix). A local number
+/// stored without a country code matches a full number by its last 10 digits.
+/// Strict normalized E.164 / URI handle equality (M-6: no cross-country 10-digit suffix matching).
 pub(crate) fn handles_match(a: &str, b: &str) -> bool {
-    fn suffix(uri: &str) -> Option<String> {
-        let rest = uri.strip_prefix("tel:")?;
-        let digits: Vec<char> = rest.chars().filter(char::is_ascii_digit).collect();
-        (digits.len() >= 10).then(|| digits[digits.len() - 10..].iter().collect())
-    }
-    let (na, nb) = (normalize_handle(a), normalize_handle(b));
-    if na.is_empty() || nb.is_empty() {
-        return false;
-    }
-    na == nb || matches!((suffix(&na), suffix(&nb)), (Some(x), Some(y)) if x == y)
+    let ka = handle_key(&normalize_handle(a));
+    let kb = handle_key(&normalize_handle(b));
+    !ka.is_empty() && !kb.is_empty() && ka == kb
 }
 
 // ---------------------------------------------------------------------------
@@ -717,26 +761,116 @@ pub(crate) struct DeviceRetryPlan {
     pub msg: IMMessage,
 }
 
-/// Recently sent messages, resent at most once per `(guid, device)`.
+struct RetryCacheEntry {
+    guid: String,
+    msg: IMMessage,
+    recorded_at: Instant,
+    /// Normalized handles originally targeted by this message (recipients + own aliases).
+    allowed_handles: HashSet<String>,
+    /// Original target device push tokens this message was sent to.
+    allowed_tokens: HashSet<Vec<u8>>,
+}
+
+/// Recently sent messages, resent at most once per `(guid, device)` strictly to
+/// an authorized original recipient and original target push token within TTL
+/// and per-requester rate limits.
 #[derive(Default)]
 pub(crate) struct OutboundRetryCache {
-    entries: VecDeque<(String, IMMessage)>,
+    entries: VecDeque<RetryCacheEntry>,
     retried: HashSet<(String, Vec<u8>)>,
+    requester_hits: HashMap<String, VecDeque<Instant>>,
 }
 
 impl OutboundRetryCache {
-    pub fn record(&mut self, msg: &IMMessage) {
+    pub fn record(
+        &mut self,
+        msg: &IMMessage,
+        allowed_handles: &[String],
+        allowed_tokens: &[Vec<u8>],
+    ) {
+        self.record_at(msg, allowed_handles, allowed_tokens, Instant::now());
+    }
+
+    pub(crate) fn record_at(
+        &mut self,
+        msg: &IMMessage,
+        allowed_handles: &[String],
+        allowed_tokens: &[Vec<u8>],
+        now: Instant,
+    ) {
         let key = msg.id.trim().to_ascii_uppercase();
         if key.is_empty() {
             return;
         }
-        self.entries.retain(|(g, _)| g != &key);
-        self.entries.push_back((key, msg.clone()));
+        let handles: HashSet<String> = allowed_handles
+            .iter()
+            .map(|h| normalize_handle(h))
+            .filter(|h| !h.is_empty())
+            .collect();
+        let tokens: HashSet<Vec<u8>> = allowed_tokens
+            .iter()
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .collect();
+        self.entries.retain(|e| e.guid != key);
+        self.entries.push_back(RetryCacheEntry {
+            guid: key,
+            msg: msg.clone(),
+            recorded_at: now,
+            allowed_handles: handles,
+            allowed_tokens: tokens,
+        });
         while self.entries.len() > RECENT_OUTBOUND_RETRY_CAP {
-            if let Some((evicted, _)) = self.entries.pop_front() {
-                self.retried.retain(|(g, _)| g != &evicted);
+            if let Some(evicted) = self.entries.pop_front() {
+                self.retried.retain(|(g, _)| g != &evicted.guid);
             }
         }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let mut expired = HashSet::new();
+        self.entries.retain(|e| {
+            let keep = now.saturating_duration_since(e.recorded_at) <= OUTBOUND_RETRY_TTL;
+            if !keep {
+                expired.insert(e.guid.clone());
+            }
+            keep
+        });
+        if !expired.is_empty() {
+            self.retried.retain(|(g, _)| !expired.contains(g));
+        }
+    }
+
+    /// Whether `guid` matches an unexpired outbound message sent to `sender`.
+    pub(crate) fn has_recent_guid_for_sender(
+        &mut self,
+        guid: &str,
+        sender: &str,
+        now: Instant,
+    ) -> bool {
+        self.prune_expired(now);
+        let key = guid.trim().to_ascii_uppercase();
+        let norm_sender = normalize_handle(sender);
+        if key.is_empty() || norm_sender.is_empty() {
+            return false;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .any(|e| e.guid == key && e.allowed_handles.contains(&norm_sender))
+    }
+
+    /// Whether `sender` is an authorized recipient of any unexpired recent outbound message.
+    pub(crate) fn has_recent_recipient(&mut self, sender: &str, now: Instant) -> bool {
+        self.prune_expired(now);
+        let norm_sender = normalize_handle(sender);
+        if norm_sender.is_empty() {
+            return false;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .any(|e| e.allowed_handles.contains(&norm_sender))
     }
 
     pub fn plan(
@@ -747,25 +881,84 @@ impl OutboundRetryCache {
         sender: Option<&str>,
         token: Option<&[u8]>,
     ) -> Option<DeviceRetryPlan> {
+        self.plan_at(for_uuid, status, error, sender, token, Instant::now())
+    }
+
+    pub(crate) fn plan_at(
+        &mut self,
+        for_uuid: Option<&str>,
+        status: Option<i64>,
+        error: Option<&str>,
+        sender: Option<&str>,
+        token: Option<&[u8]>,
+        now: Instant,
+    ) -> Option<DeviceRetryPlan> {
         if !Messenger::is_decryption_nack(status, error) {
             return None;
         }
+        self.prune_expired(now);
         let guid = for_uuid?.trim().to_ascii_uppercase();
+        if guid.is_empty() {
+            return None;
+        }
         let token = token.filter(|t| !t.is_empty())?;
+        // Require a non-empty requester handle and normalize it.
+        let requester = normalize_handle(sender?.trim());
+        if requester.is_empty() {
+            return None;
+        }
+
+        // Per-requester rate limiting.
+        self.requester_hits.retain(|_, times| {
+            while let Some(&front) = times.front() {
+                if now.saturating_duration_since(front) > RETRY_RATE_WINDOW {
+                    times.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !times.is_empty()
+        });
+        if let Some(times) = self.requester_hits.get(&requester) {
+            if times.len() >= RETRY_MAX_PER_REQUESTER {
+                return None;
+            }
+        }
+
+        // Authorize strictly against original recipient handles AND original target push tokens.
         let msg = self
             .entries
             .iter()
             .rev()
-            .find(|(g, _)| g == &guid)
-            .map(|(_, m)| m.clone())?;
+            .find(|e| {
+                e.guid == guid
+                    && e.allowed_handles.contains(&requester)
+                    && e.allowed_tokens.contains(token)
+            })
+            .map(|e| e.msg.clone())?;
+
         if !self.retried.insert((guid, token.to_vec())) {
             return None;
         }
+        if self.requester_hits.len() >= MAX_TRACKED_RETRY_REQUESTERS
+            && !self.requester_hits.contains_key(&requester)
+        {
+            if let Some(oldest_key) = self
+                .requester_hits
+                .iter()
+                .min_by_key(|(_, v)| v.back().copied())
+                .map(|(k, _)| k.clone())
+            {
+                self.requester_hits.remove(&oldest_key);
+            }
+        }
+        self.requester_hits
+            .entry(requester.clone())
+            .or_default()
+            .push_back(now);
+
         Some(DeviceRetryPlan {
-            sender: sender
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            sender: Some(requester),
             token: token.to_vec(),
             msg,
         })
@@ -839,6 +1032,55 @@ impl SleepWakeDetector {
 // Courier assembly
 // ---------------------------------------------------------------------------
 
+/// Persisted exponential backoff state for automatic IDS re-registration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IdsReregisterBackoff {
+    pub last_attempt_unix_s: u64,
+    pub consecutive_failures: u32,
+}
+
+impl IdsReregisterBackoff {
+    pub fn load(state_dir: &Path) -> Self {
+        std::fs::read(state_dir.join(IDS_REREGISTER_STATE_FILENAME))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, state_dir: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        write_atomic_0600(&state_dir.join(IDS_REREGISTER_STATE_FILENAME), &bytes)
+    }
+
+    pub fn cooldown_secs(&self) -> u64 {
+        let shift = self
+            .consecutive_failures
+            .min(AUTO_REREGISTER_MAX_BACKOFF_EXP);
+        AUTO_REREGISTER_BASE_COOLDOWN_SECS.saturating_mul(1u64 << shift)
+    }
+
+    pub fn is_allowed(&self, now_s: u64) -> bool {
+        if self.last_attempt_unix_s == 0 {
+            return true;
+        }
+        now_s >= self.last_attempt_unix_s.saturating_add(self.cooldown_secs())
+    }
+
+    pub fn note_attempt(&mut self, now_s: u64) {
+        self.last_attempt_unix_s = now_s;
+    }
+
+    pub fn note_success(&mut self, now_s: u64) {
+        self.last_attempt_unix_s = now_s;
+        self.consecutive_failures = 0;
+    }
+
+    pub fn note_failure(&mut self, now_s: u64) {
+        self.last_attempt_unix_s = now_s;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+    }
+}
+
 /// Everything a live session needs beyond the `Messenger` itself.
 pub struct LiveContext {
     pub(crate) state_dir: PathBuf,
@@ -847,7 +1089,7 @@ pub struct LiveContext {
     pub(crate) peer_targets: PeerTargetsCache,
     pub(crate) last_persisted_state_sha256: Option<[u8; 32]>,
     pub(crate) retry_cache: OutboundRetryCache,
-    pub(crate) last_reregister_at: Option<Instant>,
+    pub(crate) reregister_backoff: IdsReregisterBackoff,
 }
 
 impl std::fmt::Debug for LiveContext {
@@ -1042,6 +1284,7 @@ pub fn open_live_courier(
     }
 
     let peer_targets = PeerTargetsCache::load(state_dir);
+    let reregister_backoff = IdsReregisterBackoff::load(state_dir);
     let warm_targets = peer_targets.all_fresh_targets(unix_now_s());
     Ok(OpenedCourier {
         messenger,
@@ -1053,7 +1296,7 @@ pub fn open_live_courier(
             peer_targets,
             last_persisted_state_sha256,
             retry_cache: OutboundRetryCache::default(),
-            last_reregister_at: None,
+            reregister_backoff,
         },
         warm_targets,
         token_rotated,
@@ -1074,8 +1317,8 @@ pub(crate) fn ids_certificate_due(cert_der: &[u8], now_s: u64) -> bool {
 }
 
 /// Whether enough time has passed to attempt another automatic registration.
-pub(crate) fn reregister_allowed(last: Option<Instant>) -> bool {
-    last.is_none_or(|t| t.elapsed() >= AUTO_REREGISTER_COOLDOWN)
+pub(crate) fn reregister_allowed(backoff: &IdsReregisterBackoff, now_s: u64) -> bool {
+    backoff.is_allowed(now_s)
 }
 
 pub(crate) fn baa_signer(cfg: &StateConfig) -> BridgeResult<Option<Box<dyn BaaSigner>>> {
@@ -1211,6 +1454,68 @@ pub(crate) fn sanitize_filename(raw: &str) -> String {
 
 /// Write decrypted attachment bytes into `<state_dir>/attachments/` (`0600`) and
 /// return the bare file name. Never follows or escapes the directory.
+/// Sniff allowlisted safe image/audio/video magic bytes (M-8 defense-in-depth).
+pub(crate) fn sniff_safe_media_ext(data: &[u8]) -> Option<&'static str> {
+    if data.len() >= 8 && data[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("png");
+    }
+    if data.len() >= 3 && data[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("jpg");
+    }
+    if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        return Some("gif");
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        return Some("wav");
+    }
+    if data.len() >= 4 && &data[..4] == b"caff" {
+        return Some("caf");
+    }
+    if data.len() >= 4 && &data[..4] == b"OggS" {
+        return Some("ogg");
+    }
+    if data.len() >= 4 && &data[..4] == b"fLaC" {
+        return Some("flac");
+    }
+    if data.len() >= 4 && data[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Some("webm");
+    }
+    if data.len() >= 3 && &data[..3] == b"ID3" {
+        return Some("mp3");
+    }
+    if data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 {
+        return Some("mp3");
+    }
+    // ISO BMFF (`ftyp` box): HEIC/HEIF, QuickTime MOV, M4A, MP4.
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let brand = &data[8..12];
+        return match brand {
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => Some("heic"),
+            b"qt  " => Some("mov"),
+            b"M4A " | b"M4B " => Some("m4a"),
+            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"M4V " => Some("mp4"),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Normalize an inbound downloaded attachment's extension to match its content-sniffed
+/// safe media type, or `.bin` for any unrecognized/non-media payload (M-8).
+pub(crate) fn normalize_inbound_attachment_name(original_name: &str, data: &[u8]) -> String {
+    let clean = sanitize_filename(original_name);
+    let stem = match clean.rfind('.') {
+        Some(idx) if idx > 0 => &clean[..idx],
+        _ => clean.as_str(),
+    };
+    let safe_stem = if stem.is_empty() { "attachment" } else { stem };
+    let ext = sniff_safe_media_ext(data).unwrap_or("bin");
+    format!("{safe_stem}.{ext}")
+}
+
 pub(crate) fn save_attachment(
     state_dir: &Path,
     msg_guid: &str,
@@ -1399,29 +1704,167 @@ pub(crate) mod tests {
         let mut cache = OutboundRetryCache::default();
         let mut msg = IMMessage::new_text("x", Vec::new(), String::new());
         msg.id = "AAAA-1".into();
-        cache.record(&msg);
+        let allowed_handles = vec!["tel:+15551230001".to_owned()];
+        let allowed_tokens = vec![vec![1], vec![2]];
+        cache.record(&msg, &allowed_handles, &allowed_tokens);
         let nack = Some("MessageProtection.TetraRatchetingErrors-0");
         assert!(cache
-            .plan(Some("aaaa-1"), Some(200), nack, None, Some(&[1]))
+            .plan(
+                Some("aaaa-1"),
+                Some(200),
+                nack,
+                Some("tel:+15551230001"),
+                Some(&[1])
+            )
             .is_some());
         assert!(cache
-            .plan(Some("aaaa-1"), Some(200), nack, None, Some(&[1]))
+            .plan(
+                Some("aaaa-1"),
+                Some(200),
+                nack,
+                Some("tel:+15551230001"),
+                Some(&[1])
+            )
             .is_none());
         assert!(cache
-            .plan(Some("aaaa-1"), Some(200), nack, None, Some(&[2]))
+            .plan(
+                Some("aaaa-1"),
+                Some(200),
+                nack,
+                Some("tel:+15551230001"),
+                Some(&[2])
+            )
             .is_some());
         assert!(cache
-            .plan(Some("other"), Some(200), nack, None, Some(&[1]))
+            .plan(
+                Some("other"),
+                Some(200),
+                nack,
+                Some("tel:+15551230001"),
+                Some(&[1])
+            )
             .is_none());
     }
 
     #[test]
-    fn handles_compare_by_normal_form_or_phone_suffix() {
-        assert!(handles_match("(555) 123-0001", "tel:+15551230001"));
+    fn retry_cache_rejects_unauthorized_requester_token_expiry_and_flood() {
+        let mut cache = OutboundRetryCache::default();
+        let t0 = Instant::now();
+        let nack = Some("MessageProtection.TetraRatchetingErrors-0");
+
+        let mut msg = IMMessage::new_text("secret", Vec::new(), String::new());
+        msg.id = "11111111-1111-4111-8111-111111111111".into();
+        cache.record_at(
+            &msg,
+            &["tel:+15551230001".into()],
+            &[vec![0xaa, 0xbb]],
+            t0,
+        );
+
+        // Missing sender rejected.
+        assert!(cache
+            .plan_at(Some(&msg.id), Some(200), nack, None, Some(&[0xaa, 0xbb]), t0)
+            .is_none());
+        // Unauthorized handle rejected even with a valid push token.
+        assert!(cache
+            .plan_at(
+                Some(&msg.id),
+                Some(200),
+                nack,
+                Some("tel:+15559998888"),
+                Some(&[0xaa, 0xbb]),
+                t0
+            )
+            .is_none());
+        // Unauthorized device push token rejected even with an authorized handle.
+        assert!(cache
+            .plan_at(
+                Some(&msg.id),
+                Some(200),
+                nack,
+                Some("tel:+15551230001"),
+                Some(&[0xcc, 0xdd]),
+                t0
+            )
+            .is_none());
+        // Expired entry (> 5 min TTL) rejected.
+        assert!(cache
+            .plan_at(
+                Some(&msg.id),
+                Some(200),
+                nack,
+                Some("tel:+15551230001"),
+                Some(&[0xaa, 0xbb]),
+                t0 + OUTBOUND_RETRY_TTL + Duration::from_secs(1),
+            )
+            .is_none());
+
+        // Per-requester rate limit: max RETRY_MAX_PER_REQUESTER within RETRY_RATE_WINDOW.
+        let mut cache2 = OutboundRetryCache::default();
+        for i in 0..(RETRY_MAX_PER_REQUESTER + 2) {
+            let mut m = IMMessage::new_text("m", Vec::new(), String::new());
+            m.id = format!("GUID-{i}");
+            cache2.record_at(&m, &["tel:+15551230001".into()], &[vec![i as u8 + 1]], t0);
+        }
+        let mut granted = 0;
+        for i in 0..(RETRY_MAX_PER_REQUESTER + 2) {
+            if cache2
+                .plan_at(
+                    Some(&format!("GUID-{i}")),
+                    Some(200),
+                    nack,
+                    Some("tel:+15551230001"),
+                    Some(&[i as u8 + 1]),
+                    t0,
+                )
+                .is_some()
+            {
+                granted += 1;
+            }
+        }
+        assert_eq!(granted, RETRY_MAX_PER_REQUESTER);
+    }
+
+    #[test]
+    fn handles_compare_strictly_without_cross_country_suffix_collisions() {
         assert!(handles_match("ME@x.co", "mailto:me@x.co"));
+        assert!(handles_match("tel:+1 (555) 123-0001", "tel:+15551230001"));
         assert!(!handles_match("tel:+15551230001", "tel:+15551230002"));
+        // M-6: Cross-country numbers sharing the last 10 digits MUST NOT match.
+        assert!(!handles_match("tel:+442079460958", "tel:+12079460958"));
+        assert!(!handles_match("+442079460958", "+12079460958"));
+        assert!(!handles_match("(555) 123-0001", "tel:+445551230001"));
+        assert!(handles_match("(555) 123-0001", "tel:+15551230001"));
         assert!(!handles_match("", ""));
         assert_eq!(normalize_handle("chat12345"), "chat12345");
+    }
+
+    #[test]
+    fn ids_reregister_backoff_grows_exponentially_and_persists() {
+        let d = TempDir::new("rereg-backoff");
+        let mut b = IdsReregisterBackoff::load(&d.0);
+        assert!(b.is_allowed(1_000));
+        assert_eq!(b.cooldown_secs(), AUTO_REREGISTER_BASE_COOLDOWN_SECS);
+
+        b.note_attempt(1_000);
+        assert!(!b.is_allowed(1_000 + AUTO_REREGISTER_BASE_COOLDOWN_SECS - 1));
+        assert!(b.is_allowed(1_000 + AUTO_REREGISTER_BASE_COOLDOWN_SECS));
+
+        b.note_failure(1_000);
+        assert_eq!(b.cooldown_secs(), AUTO_REREGISTER_BASE_COOLDOWN_SECS * 2);
+        b.note_failure(2_000);
+        assert_eq!(b.cooldown_secs(), AUTO_REREGISTER_BASE_COOLDOWN_SECS * 4);
+        b.save(&d.0).expect("save");
+
+        let reloaded = IdsReregisterBackoff::load(&d.0);
+        assert_eq!(reloaded, b);
+        assert!(!reloaded.is_allowed(2_000 + AUTO_REREGISTER_BASE_COOLDOWN_SECS * 4 - 1));
+        assert!(reloaded.is_allowed(2_000 + AUTO_REREGISTER_BASE_COOLDOWN_SECS * 4));
+
+        let mut b2 = reloaded;
+        b2.note_success(9_000);
+        assert_eq!(b2.consecutive_failures, 0);
+        assert_eq!(b2.cooldown_secs(), AUTO_REREGISTER_BASE_COOLDOWN_SECS);
     }
 
     #[test]
@@ -1433,6 +1876,23 @@ pub(crate) mod tests {
         assert!(d.0.join(ATTACHMENTS_DIRNAME).join(&name).is_file());
         assert_eq!(sanitize_filename(".."), "attachment");
         assert_eq!(sanitize_filename("a/b\\c\u{202e}d.jpg"), "c_d.jpg");
+        // M-8: Inbound attachment extension follows sniffed magic bytes, never sender extension.
+        assert_eq!(
+            normalize_inbound_attachment_name("evil.desktop", b"\x89PNG\r\n\x1a\nrest"),
+            "evil.png"
+        );
+        assert_eq!(
+            normalize_inbound_attachment_name("photo.html", b"<html><script>alert(1)</script></html>"),
+            "photo.bin"
+        );
+        assert_eq!(
+            normalize_inbound_attachment_name("voice.sh", b"caff\x00\x01\x00\x00"),
+            "voice.caf"
+        );
+        assert_eq!(
+            normalize_inbound_attachment_name("clip.exe", b"\x00\x00\x00\x18ftypheic\x00\x00"),
+            "clip.heic"
+        );
     }
 
     #[test]

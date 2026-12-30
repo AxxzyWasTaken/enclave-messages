@@ -238,6 +238,11 @@ pub enum BridgeCommand {
         request_id: u64
         msg_guid: str
         attachment_guid: str
+        sender: Option<str> = .None
+    }
+    SendDeliveredReceipt {
+        request_id: u64
+        guid: str
     }
     AuthStatus {
         request_id: u64
@@ -350,6 +355,7 @@ pub enum BridgeEvent {
         // Everyone in the conversation, set by a live engine only.
         participants: Vec<str> = []
         group_name: Option<str> = .None
+        wants_delivered: bool = false
     }
     AttachmentDownloaded {
         msg_guid: str
@@ -476,10 +482,18 @@ pub fn send_bridge_command(cmd: BridgeCommand) needs { BridgeTransport } fails {
 }
 
 /// Poll and decode the next typed `BridgeEvent` from the active `BridgeTransport` service.
+/// L-6: Unknown future/advisory bridge event kinds are skipped so draining continues cleanly.
 pub fn poll_bridge_event() -> Option<BridgeEvent> needs { BridgeTransport } fails { BridgeError } {
-    let raw_opt = BridgeTransport.recv_frame()?
-    let .Some(raw) = raw_opt else { return .None }
-    .Some(decode_bridge_event(raw)?)
+    loop {
+        let raw_opt = BridgeTransport.recv_frame()?
+        let .Some(raw) = raw_opt else { return .None }
+        try {
+            return .Some(decode_bridge_event(raw)?)
+        } catch {
+            BridgeError.UnknownKind => continue
+            e => fail e
+        }
+    }
 }
 
 /// Encode a `BridgeCommand` into a versioned NDJSON v1 line (`\n`-terminated, RFC 8259 escaped).
@@ -822,11 +836,21 @@ pub fn encode_bridge_command(cmd: BridgeCommand) -> str fails { BridgeError } {
             push_route_fields(mut buf, recipients, group_id)
             push_bool_field(mut buf, "is_typing", is_typing)
         }
-        .FetchAttachment { request_id, msg_guid, attachment_guid } => {
+        .FetchAttachment { request_id, msg_guid, attachment_guid, sender } => {
             push_u64_field(mut buf, "id", request_id)
             push_str_field(mut buf, "kind", "fetch_attachment")
             push_str_field(mut buf, "msg_guid", msg_guid)
             push_str_field(mut buf, "attachment_guid", attachment_guid)
+            if sender is .Some(s) {
+                if !s.is_empty() {
+                    push_str_field(mut buf, "sender", s)
+                }
+            }
+        }
+        .SendDeliveredReceipt { request_id, guid } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "send_delivered_receipt")
+            push_str_field(mut buf, "guid", guid)
         }
         .AuthStatus { request_id } => {
             push_u64_field(mut buf, "id", request_id)
@@ -991,6 +1015,7 @@ pub fn decode_bridge_event(raw_frame: str) -> BridgeEvent fails { BridgeError } 
             replay_counter: read_u64(cur, "replay_counter")?
             participants: read_opt_str_list(cur, "participants")?
             group_name: cur.opt_str("group_name") catch { _ => fail .InvalidFieldValue }
+            wants_delivered: (cur.opt_bool("wants_delivered") catch { _ => fail .InvalidFieldValue }) ?? false
         }
         "attachment_downloaded" => .AttachmentDownloaded {
             msg_guid: read_str(cur, "msg_guid")?
@@ -1177,6 +1202,7 @@ pub fn encode_bridge_event(ev: BridgeEvent) -> str fails { BridgeError } {
             replay_counter
             participants
             group_name
+            wants_delivered
         } => {
             push_str_field(mut buf, "kind", "incoming_wire")
             push_str_field(mut buf, "guid", guid)
@@ -1195,6 +1221,9 @@ pub fn encode_bridge_event(ev: BridgeEvent) -> str fails { BridgeError } {
             }
             if group_name is .Some(gn) {
                 push_str_field(mut buf, "group_name", gn)
+            }
+            if wants_delivered {
+                push_bool_field(mut buf, "wants_delivered", true)
             }
         }
         .AttachmentDownloaded { msg_guid, attachment_guid, file_name, ok } => {

@@ -448,6 +448,12 @@ priv const MAX_REGISTERED_CLIENTS: u64 = 128
 priv const MAX_APP_MESSAGES_IN_RAM: u64 = 10_000
 priv const MAX_APP_CHATS_IN_RAM: u64 = 2048
 priv const MAX_APP_DRAFTS_IN_RAM: u64 = 2048
+/// Maximum participants accepted per conversation (M-4).
+priv const MAX_CHAT_PARTICIPANTS: u64 = 64
+/// Unknown-sender conversation creation limits (L-3).
+priv const UNKNOWN_CHAT_RATE_WINDOW_SECS: u64 = 60
+priv const UNKNOWN_CHAT_MAX_PER_WINDOW: u64 = 16
+priv const UNKNOWN_CHAT_MAX_TOTAL: u64 = 256
 
 /// Maximum signed 64-bit integer safely representable in SQLite INTEGER columns.
 priv const MAX_SQLITE_U64: u64 = 9_223_372_036_854_775_807
@@ -475,6 +481,14 @@ priv enum UnconfirmedChange {
         reaction: enclave_blood.Reaction
         enable: bool
     }
+}
+
+/// Outcome of applying one post-BlastDoor wire payload to SQLite + RAM.
+@derive(Copy, Eq, Show)
+priv enum WireApplyOutcome {
+    Inserted
+    Deduped
+    Deferred
 }
 
 /// Single-owner always-on daemon holding the WAL+FTS5 store, live `AppStore`,
@@ -515,6 +529,10 @@ pub linear struct ImAgentDaemon {
     /// Short explanation of the last failed action and the unix second it stops being shown.
     priv problem: str
     priv problem_until: u64
+    /// Rolling unix-second timestamps of recently created unknown-sender conversations (L-3).
+    priv unknown_chat_created_times: Vec<u64>
+    /// Fallback counter for UUIDv4 generation in MemFs tests (does NOT touch `next_req_id`).
+    priv uuid_fallback_seq: u64
     pub batch_committed_wires: u64
     pub batch_had_wire_failure: bool
     pub shutdown_requested: bool
@@ -839,9 +857,35 @@ priv fn push_app_message_bounded(mut app: enclave_blood.AppStore, move msg: encl
     app.messages.push(move msg)
 }
 
+/// Bounded RAM chat cache with LRU eviction of the oldest non-pinned chat (L-3).
+/// Never blindly evicts index `0` (which is frequently the most active or pinned chat).
 priv fn push_app_chat_bounded(mut app: enclave_blood.AppStore, move chat: enclave_blood.ChatSummary) {
     if app.chats.len() >= MAX_APP_CHATS_IN_RAM {
-        let _ = app.chats.remove(0) catch {
+        let victim: Option<u64> = .None
+        let victim_ns: u64 = std.u64.MAX
+        for i in 0..app.chats.len() {
+            let cid = app.chats[i].id
+            let is_pinned = app.pinned_chat_ids.contains(cid)
+            if !is_pinned && (victim.is_none() || app.chats[i].last_message_ns < victim_ns) {
+                victim = .Some(i)
+                victim_ns = app.chats[i].last_message_ns
+            }
+        }
+        let evict_idx = match victim {
+            .Some(idx) => idx
+            .None => {
+                let oldest_idx: u64 = 0
+                let oldest_ns = app.chats[0].last_message_ns
+                for i in 1..app.chats.len() {
+                    if app.chats[i].last_message_ns < oldest_ns {
+                        oldest_idx = i
+                        oldest_ns = app.chats[i].last_message_ns
+                    }
+                }
+                oldest_idx
+            }
+        }
+        let _ = app.chats.remove(evict_idx) catch {
             NotFound {} => enclave_blood.ChatSummary {
                 id: "",
                 display_title: "",
@@ -991,6 +1035,8 @@ priv fn make_daemon(
         pending_reads: Map.new(),
         problem: "",
         problem_until: 0,
+        unknown_chat_created_times: [],
+        uuid_fallback_seq: 0,
         batch_committed_wires: 0,
         batch_had_wire_failure: false,
         shutdown_requested: false,
@@ -1302,8 +1348,8 @@ priv fn may_act_in_chat(daemon: ImAgentDaemon, chat_id: str, sender: str, is_fro
 }
 
 /// Apply one sanitized `WirePayload` (post-BlastDoor) to SQLite store and live `AppStore`.
-/// Returns `true` when applied or terminally handled (deduped), or `false` when deferred
-/// due to `target_not_found` (so out-of-order CloudKit records stay `imported = 0`).
+/// Returns `.Inserted` when newly committed, `.Deduped` when already present (duplicate GUID/endpoint),
+/// or `.Deferred` when deferred due to `target_not_found` (so out-of-order CloudKit records stay `imported = 0`).
 priv fn apply_sanitized_wire_payload(
     mut daemon: ImAgentDaemon,
     guid: str,
@@ -1316,7 +1362,7 @@ priv fn apply_sanitized_wire_payload(
     replay_sender_key: str,
     replay_counter: u64,
     move payload: enclave_wire.WirePayload,
-) -> bool needs { std.sys.Fs } fails { DaemonError } {
+) -> WireApplyOutcome needs { std.sys.Fs } fails { DaemonError } {
     // H-2: Block self-handle spoofing whenever an unauthenticated/remote peer claims our own handle.
     let norm_self = normalize_handle(daemon.self_handle)
     if !is_from_me && !norm_self.is_empty() && normalize_handle(sender) == norm_self {
@@ -1450,7 +1496,7 @@ priv fn apply_sanitized_wire_payload(
                     daemon.total_blastdoor_rejected += 1
                     fail .InvalidRequest { message: "replay_rejected" }
                 }
-                return true
+                return .Deduped
             }
 
             // Auto-pair Live Photo still + video attachments sharing ANY non-empty `asset_identifier`.
@@ -1506,17 +1552,22 @@ priv fn apply_sanitized_wire_payload(
                 }
             }
             if !known_in_app {
-                push_app_chat_bounded(mut daemon.app, enclave_blood.ChatSummary {
-                    id: chat_id.clone(),
-                    display_title: sender.clone(),
-                    participants: [sender.clone()],
-                    service,
-                    encryption,
-                    last_message_ns: timestamp_ns,
-                    last_preview: preview,
-                    unread_count: if is_from_me { 0 } else { 1 },
-                    is_known_sender: is_from_me,
-                })
+                // L-3: Reload evicted conversations from SQLite instead of fabricating default flags.
+                let reloaded_opt = (try daemon.store.get_conversation(chat_id)).ok().unwrap_or(.None)
+                match reloaded_opt {
+                    .Some(stored_chat) => push_app_chat_bounded(mut daemon.app, move stored_chat)
+                    .None => push_app_chat_bounded(mut daemon.app, enclave_blood.ChatSummary {
+                        id: chat_id.clone(),
+                        display_title: sender.clone(),
+                        participants: [sender.clone()],
+                        service,
+                        encryption,
+                        last_message_ns: timestamp_ns,
+                        last_preview: preview,
+                        unread_count: if is_from_me { 0 } else { 1 },
+                        is_known_sender: is_from_me,
+                    })
+                }
             }
 
             let ui_audio: Option<enclave_blood.AudioMessageMeta> = match audio {
@@ -1549,7 +1600,7 @@ priv fn apply_sanitized_wire_payload(
                 guid: guid.clone(),
                 detail: "ok",
             })
-            true
+            .Inserted
         }
         .Tapback(env) => {
             let target = env.target_guid.clone()
@@ -1565,7 +1616,7 @@ priv fn apply_sanitized_wire_payload(
                     guid: target,
                     detail: "target_not_found",
                 })
-                return false
+                return .Deferred
             }
             if target_chat_id != chat_id && !may_act_in_chat(daemon, target_chat_id, sender, is_from_me) {
                 daemon.total_blastdoor_rejected += 1
@@ -1599,7 +1650,7 @@ priv fn apply_sanitized_wire_payload(
                 guid: target,
                 detail: if is_remove { "removed" } else if app_enabled { "added" } else { "synced" },
             })
-            true
+            .Inserted
         }
         .Edit { target_guid, new_body, edited_at_ns, .. } => {
             // H2: Enforce strict sender & chat authorization before modifying target message.
@@ -1615,7 +1666,7 @@ priv fn apply_sanitized_wire_payload(
                     guid: target_guid,
                     detail: "target_not_found",
                 })
-                return false
+                return .Deferred
             }
             let same_chat = target_chat_id == chat_id || may_act_in_chat(daemon, target_chat_id, sender, is_from_me)
             let sender_ok = same_chat
@@ -1677,7 +1728,7 @@ priv fn apply_sanitized_wire_payload(
                 guid: target_guid,
                 detail: if stored { "ok" } else { "target_not_found" },
             })
-            stored
+            if stored { .Inserted } else { .Deferred }
         }
         .Unsend { target_guid, .. } => {
             // H2: Enforce strict sender & chat authorization before unsending target message.
@@ -1693,7 +1744,7 @@ priv fn apply_sanitized_wire_payload(
                     guid: target_guid,
                     detail: "target_not_found",
                 })
-                return false
+                return .Deferred
             }
             let same_chat = target_chat_id == chat_id || may_act_in_chat(daemon, target_chat_id, sender, is_from_me)
             let sender_ok = same_chat
@@ -1759,7 +1810,7 @@ priv fn apply_sanitized_wire_payload(
                 guid: target_guid,
                 detail: if stored { "ok" } else { "target_not_found" },
             })
-            stored
+            if stored { .Inserted } else { .Deferred }
         }
         .SendLater(sl) => {
             // H2: Only authenticated self-device messages may create/edit/cancel Send Later items.
@@ -1800,7 +1851,7 @@ priv fn apply_sanitized_wire_payload(
                         guid: eff_guid,
                         detail: "scheduled",
                     })
-                    true
+                    .Inserted
                 }
                 .Edit { target_guid, new_send_at_unix_s, .. } => {
                     if (try daemon.store.get_message_auth_info(target_guid)).ok().unwrap_or(.None) is .Some((tcid, _, _)) {
@@ -1831,7 +1882,7 @@ priv fn apply_sanitized_wire_payload(
                         guid: target_guid,
                         detail: if updated { "rescheduled" } else { "not_found" },
                     })
-                    updated
+                    if updated { .Inserted } else { .Deferred }
                 }
                 .Cancel { target_guid, .. } => {
                     if (try daemon.store.get_message_auth_info(target_guid)).ok().unwrap_or(.None) is .Some((tcid, _, _)) {
@@ -1862,7 +1913,7 @@ priv fn apply_sanitized_wire_payload(
                         guid: target_guid,
                         detail: if cancelled { "cancelled" } else { "not_found" },
                     })
-                    cancelled
+                    if cancelled { .Inserted } else { .Deferred }
                 }
             }
         }
@@ -1897,7 +1948,7 @@ priv fn apply_sanitized_wire_payload(
                 guid: pid,
                 detail: if applied { "ok" } else { "poll_not_found" },
             })
-            applied
+            if applied { .Inserted } else { .Deferred }
         }
         .TranscriptBackground(bg) => {
             if is_ck_replay {
@@ -1910,7 +1961,7 @@ priv fn apply_sanitized_wire_payload(
                     guid: guid.clone(),
                     detail: "request",
                 })
-                return true
+                return .Inserted
             }
             let eff_preset = if bg.action is .Clear {
                 enclave_blood.ConversationBackground.None
@@ -1943,7 +1994,7 @@ priv fn apply_sanitized_wire_payload(
                 guid: guid.clone(),
                 detail: if stored { "$eff_preset" } else { "$eff_preset:deferred" },
             })
-            stored
+            if stored { .Inserted } else { .Deferred }
         }
         .Receipt { kind, target_guid, timestamp_ns: rts, .. } => {
             // H-2: Verify target message exists & belongs to `chat_id`, and ALWAYS attribute
@@ -1971,7 +2022,7 @@ priv fn apply_sanitized_wire_payload(
                     guid: target_guid,
                     detail: "c=$code:target_not_found",
                 })
-                return false
+                return .Deferred
             }
             if target_chat_id != chat_id {
                 daemon.total_blastdoor_rejected += 1
@@ -2024,7 +2075,7 @@ priv fn apply_sanitized_wire_payload(
                 guid: target_guid,
                 detail: if !stored_receipt { "c=$code:target_not_found" } else if app_updated { "c=$code" } else { "c=$code:db_only" },
             })
-            stored_receipt
+            if stored_receipt { .Inserted } else { .Deferred }
         }
         .Sync(sync_ev) => {
             let code = sync_ev.command_code()
@@ -2120,7 +2171,7 @@ priv fn apply_sanitized_wire_payload(
                             e => fail map_store_err(e)
                         }
                         let .Some((target_chat_id, _, _)) = auth_opt else {
-                            return false
+                            return .Deferred
                         }
                         if scid.is_empty() || target_chat_id != scid {
                             daemon.total_blastdoor_rejected += 1
@@ -2317,7 +2368,7 @@ priv fn apply_sanitized_wire_payload(
                 guid: guid.clone(),
                 detail: if applied { "c=$code" } else { "c=$code:no_target" },
             })
-            true
+            .Inserted
         }
     }
 }
@@ -2484,7 +2535,7 @@ priv fn ingest_unimported_cloudkit_zone(
                     ck_replay_ctr,
                     move q.payload,
                 ) {
-                    .Ok(true) => {
+                    .Ok(.Inserted) | .Ok(.Deduped) => {
                         try {
                             daemon.store.mark_cloudkit_imported(zone, u.record_name)?
                         } catch {
@@ -2492,7 +2543,7 @@ priv fn ingest_unimported_cloudkit_zone(
                         }
                         imported_count += 1
                     }
-                    .Ok(false) => {
+                    .Ok(.Deferred) => {
                         // C-1: Out-of-order target_not_found stays `decrypt_ok = 1, imported = 0`
                         // so the zone cursor holds and retries on the next sync.
                         skipped_count += 1
@@ -2584,8 +2635,8 @@ priv fn handle_key(raw: str) -> str {
     (try digits.to_str()).ok() ?? addr.clone()
 }
 
-/// Whether two addresses are the same person. A number stored without its country code matches the
-/// full one by its last ten digits; two full numbers must be equal.
+/// Whether two addresses are the same person (M-6: strict E.164 equality; no cross-country
+/// 10-digit suffix collision). A bare 10-digit national number without `+` matches only `+1<10 digits>`.
 priv fn handles_match(a: str, b: str) -> bool {
     let ka = handle_key(a)
     let kb = handle_key(b)
@@ -2598,9 +2649,202 @@ priv fn handles_match(a: str, b: str) -> bool {
     if ka.contains("@") || kb.contains("@") || (ka.starts_with("+") && kb.starts_with("+")) {
         return false
     }
-    let na = if ka.starts_with("+") { ka[1..ka.len()] } else { ka[0..ka.len()] }
-    let nb = if kb.starts_with("+") { kb[1..kb.len()] } else { kb[0..kb.len()] }
-    na.len() >= 10 && nb.len() >= 10 && na[na.len() - 10..na.len()] == nb[nb.len() - 10..nb.len()]
+    // Only allow a bare 10-digit national number to match a `+1` NANP E.164 number (11 digits).
+    if ka.starts_with("+1") && ka.len() == 12 && kb.len() == 10 && !kb.starts_with("+") {
+        return ka[2..12] == kb
+    }
+    if kb.starts_with("+1") && kb.len() == 12 && ka.len() == 10 && !ka.starts_with("+") {
+        return kb[2..12] == ka
+    }
+    false
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Strict canonical UUID check (`8-4-4-4-12` ASCII hex). Rejects URI-shaped strings like `tel:+...` / `mailto:...`.
+priv fn is_valid_uuid_str(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' {
+                return false
+            }
+        } else if !is_ascii_hex_byte(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Strip an optional `group:` namespace prefix (case-insensitive) to recover the bare wire UUID.
+priv fn strip_group_prefix(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 6 && s[0..6].lower() == "group:" {
+        s[6..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn hex_nibble_upper_u8(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+priv fn format_uuid_bytes(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let b = raw[i]
+        out.push_byte(hex_nibble_upper_u8((b >> 4) & 0x0Fu8))
+        out.push_byte(hex_nibble_upper_u8(b & 0x0Fu8))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Deterministic fallback `group:<UUID>` for inbound group frames omitting or spoofing `gid` (H-2/H-3).
+@overflow(wrap)
+priv fn derived_group_chat_id(people: Vec<str>) -> str {
+    let sorted: Vec<str> = []
+    for p in people {
+        let k = handle_key(p)
+        if !k.is_empty() && !sorted.contains(k) {
+            sorted.push(k)
+        }
+    }
+    sorted.sort()
+    let h1: u64 = 14695981039346656037
+    let h2: u64 = 1099511628211
+    for p in sorted {
+        for i in 0..p.len() {
+            let b = p.byte(i).to_u64()
+            h1 = (h1 ^ b) * 1099511628211
+            h2 = (h2 ^ (b + 131)) * 14695981039346656037
+        }
+        h1 = (h1 ^ 0xFF) * 1099511628211
+        h2 = (h2 ^ 0x5A) * 14695981039346656037
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(16)
+    for i in 0..8 {
+        bytes.push(((h1 >> (i * 8)) & 255).to_u8())
+    }
+    for i in 0..8 {
+        bytes.push(((h2 >> (i * 8)) & 255).to_u8())
+    }
+    bytes[6] = (bytes[6] & 0x0Fu8) | 0x50u8
+    bytes[8] = (bytes[8] & 0x3Fu8) | 0x80u8
+    "group:${format_uuid_bytes(bytes.view_of())}"
+}
+
+/// Cryptographically random RFC 4122 UUIDv4 from OS `/dev/urandom` (H-1).
+priv fn generate_daemon_uuid_v4(mut daemon: ImAgentDaemon, now_unix_s: u64) -> str needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = if (try std.sys.Fs.open("/dev/urandom", .Read)) is .Ok(fd) {
+        let buf = std.bytes.Bytes.with_capacity(16)
+        let ok = loop {
+            if buf.len() >= 16 {
+                break true
+            }
+            let need = 16 - buf.len()
+            let .Ok(n) = try std.sys.Fs.read_some_max(fd, mut buf, need) else { break false }
+            if n == 0 {
+                break false
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if ok && buf.len() == 16 {
+            .Some(std.bytes.Bytes.into_vec(move buf))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let bytes = match raw {
+        .Some(b) => b
+        .None => {
+            // MemFs test fallback: deterministic unique UUIDv4 when `/dev/urandom` is absent in virtual FS.
+            daemon.uuid_fallback_seq += 1
+            let seq = daemon.uuid_fallback_seq
+            let fb: Vec<u8> = Vec.with_capacity<u8>(16)
+            for i in 0..8 {
+                fb.push(((now_unix_s >> (i * 8)) & 255).to_u8())
+            }
+            for i in 0..8 {
+                fb.push(((seq >> (i * 8)) & 255).to_u8())
+            }
+            fb
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0Fu8) | 0x40u8
+    bytes[8] = (bytes[8] & 0x3Fu8) | 0x80u8
+    format_uuid_bytes(bytes.view_of())
+}
+
+/// Cap participants at `MAX_CHAT_PARTICIPANTS` (64), deduplicate in O(n), and guarantee
+/// the authenticated non-own `sender` is placed first (M-4).
+priv fn sanitize_live_participants(
+    raw: Vec<str>,
+    sender: str,
+    is_from_me: bool,
+    self_handle: str,
+) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    if !is_from_me {
+        let sk = handle_key(sender)
+        if !sk.is_empty() && !handles_match(sender, self_handle) {
+            let _ = seen.insert(sk)
+            out.push(sender.trim().clone())
+        }
+    }
+    for p in raw {
+        if out.len() >= MAX_CHAT_PARTICIPANTS {
+            break
+        }
+        let trimmed = p.trim()
+        let k = handle_key(trimmed)
+        if k.is_empty() || handles_match(trimmed, self_handle) {
+            continue
+        }
+        if seen.insert(k) {
+            out.push(trimmed.clone())
+        }
+    }
+    if out.is_empty() && !sender.trim().is_empty() {
+        out.push(sender.trim().clone())
+    }
+    out
+}
+
+/// Enforce strict namespace separation between 1:1 chats (`tel:`/`mailto:`) and groups (`group:<UUID>`) (H-2/H-3).
+priv fn normalize_incoming_live_chat_id(raw_chat_id: str, people: Vec<str>, is_group: bool) -> str {
+    if !is_group {
+        if !people.is_empty() {
+            return people[0].clone()
+        }
+        return raw_chat_id.trim().clone()
+    }
+    let inner = strip_group_prefix(raw_chat_id)
+    if is_valid_uuid_str(inner) {
+        return "group:${inner.upper()}"
+    }
+    derived_group_chat_id(people)
+}
+
+priv fn ensure_chat_in_ram(mut daemon: ImAgentDaemon, chat: enclave_blood.ChatSummary) {
+    for c in daemon.app.chats {
+        if c.id == chat.id {
+            return
+        }
+    }
+    push_app_chat_bounded(mut daemon.app, chat.clone())
 }
 
 priv fn is_live(daemon: ImAgentDaemon) -> bool {
@@ -2626,8 +2870,9 @@ priv fn note_problem(mut daemon: ImAgentDaemon, text: str, now_unix_s: u64) {
     daemon.problem_until = sat_add_u64(now_unix_s, PROBLEM_SHOWN_SECS)
 }
 
-/// Who a message to `chat_id` goes to, and the group id when it is a group.
-priv fn live_route(daemon: ImAgentDaemon, chat_id: str) -> (Vec<str>, Option<str>) {
+/// Who a message to `chat_id` goes to, and the bare wire group id when it is a group.
+/// Reloads evicted conversations from SQLite on RAM cache miss (L-3).
+priv fn live_route(mut daemon: ImAgentDaemon, chat_id: str) -> (Vec<str>, Option<str>) needs { std.sys.Fs } {
     if !is_live(daemon) {
         return ([], .None)
     }
@@ -2637,8 +2882,16 @@ priv fn live_route(daemon: ImAgentDaemon, chat_id: str) -> (Vec<str>, Option<str
             if people.is_empty() {
                 people.push(chat_id.clone())
             }
-            return (people, if c.is_group { .Some(chat_id.clone()) } else { .None })
+            return (people, if c.is_group { .Some(strip_group_prefix(chat_id)) } else { .None })
         }
+    }
+    if (try daemon.store.get_conversation(chat_id)).ok().unwrap_or(.None) is .Some(stored) {
+        ensure_chat_in_ram(mut daemon, stored)
+        let people = stored.participants.clone()
+        if people.is_empty() {
+            people.push(chat_id.clone())
+        }
+        return (people, if stored.is_group { .Some(strip_group_prefix(chat_id)) } else { .None })
     }
     ([chat_id.clone()], .None)
 }
@@ -2675,53 +2928,194 @@ priv fn same_people(a: Vec<str>, b: Vec<str>) -> bool {
     true
 }
 
-/// The stored conversation an incoming event belongs to, if there is one.
-priv fn find_live_chat(daemon: ImAgentDaemon, chat_id: str, people: Vec<str>, group_name: str) -> Option<str> {
+/// Verify that the authenticated `sender` is authorized to deliver into `chat` (H-2/H-3/L-4).
+priv fn sender_authorized_for_chat(
+    daemon: ImAgentDaemon,
+    chat: enclave_blood.ChatSummary,
+    sender: str,
+    is_from_me: bool,
+) -> bool {
+    if is_from_me || handles_match(sender, daemon.self_handle) {
+        return true
+    }
+    if sender.trim().is_empty() {
+        return false
+    }
+    if chat.is_group {
+        for p in chat.participants {
+            if handles_match(p, sender) {
+                return true
+            }
+        }
+        return false
+    }
+    if handles_match(chat.id, sender) {
+        return true
+    }
+    chat.participants.len() == 1 && handles_match(chat.participants[0], sender)
+}
+
+/// Match a candidate conversation against incoming `(chat_id, people, group_name, is_group)`.
+/// Strictly enforces `c.is_group == is_group` so 1:1 and group namespaces can never collide (H-2/H-3).
+priv fn chat_matches_live_id(c: enclave_blood.ChatSummary, chat_id: str, is_group: bool) -> bool {
+    if c.is_group != is_group {
+        return false
+    }
     let wanted = chat_id.lower()
+    if c.id.lower() == wanted {
+        return true
+    }
+    if is_group {
+        let bare_want = strip_group_prefix(wanted)
+        let bare_have = strip_group_prefix(c.id).lower()
+        return !bare_want.is_empty() && bare_have == bare_want
+    }
+    false
+}
+
+/// The stored conversation an incoming event belongs to, if there is one.
+/// Enforces `c.is_group == is_group` and reloads cache misses from SQLite (H-2, H-3, L-3).
+priv fn find_live_chat(
+    mut daemon: ImAgentDaemon,
+    chat_id: str,
+    people: Vec<str>,
+    group_name: str,
+    is_group: bool,
+) -> Option<enclave_blood.ChatSummary> needs { std.sys.Fs } {
+    // 1. Direct ID lookup in RAM (strictly enforcing `c.is_group == is_group`).
     for c in daemon.app.chats {
-        if c.id.lower() == wanted {
-            return .Some(c.id.clone())
+        if chat_matches_live_id(c, chat_id, is_group) {
+            return .Some(c.clone())
         }
     }
-    let best: Option<str> = .None
+    // 2. Direct ID lookup in SQLite on RAM cache miss (L-3).
+    if (try daemon.store.get_conversation_ci(chat_id)).ok().unwrap_or(.None) is .Some(db_c) {
+        if chat_matches_live_id(db_c, chat_id, is_group) {
+            ensure_chat_in_ram(mut daemon, db_c)
+            return .Some(db_c)
+        }
+    }
+    if is_group {
+        let bare = strip_group_prefix(chat_id)
+        if bare != chat_id {
+            if (try daemon.store.get_conversation_ci(bare)).ok().unwrap_or(.None) is .Some(db_c) {
+                if chat_matches_live_id(db_c, chat_id, true) {
+                    ensure_chat_in_ram(mut daemon, db_c)
+                    return .Some(db_c)
+                }
+            }
+        }
+    }
+    // 3. Participant lookup in RAM (strictly matching `c.is_group == is_group`).
+    let best: Option<enclave_blood.ChatSummary> = .None
     let best_ns: u64 = 0
     for c in daemon.app.chats {
-        let hit = if people.len() > 1 {
-            // A different name means a different group with the same people.
-            c.is_group
-                && same_people(c.participants, people)
+        if c.is_group != is_group {
+            continue
+        }
+        let hit = if is_group {
+            same_people(c.participants, people)
                 && (group_name.is_empty() || c.display_title == group_name)
         } else {
             let peer = if people.is_empty() { chat_id } else { people[0] }
-            !c.is_group
-                && (handles_match(c.id, peer) || (c.participants.len() == 1 && handles_match(c.participants[0], peer)))
+            handles_match(c.id, peer) || (c.participants.len() == 1 && handles_match(c.participants[0], peer))
         }
         if hit && (best.is_none() || c.last_message_ns > best_ns) {
-            best = .Some(c.id.clone())
+            best = .Some(c.clone())
             best_ns = c.last_message_ns
         }
     }
-    best
+    if best.is_some() {
+        return best
+    }
+    // 4. Participant lookup in SQLite on RAM cache miss (L-3).
+    if (try daemon.store.list_conversations_by_group(is_group)) is .Ok(db_chats) {
+        for c in db_chats {
+            let hit = if is_group {
+                same_people(c.participants, people)
+                    && (group_name.is_empty() || c.display_title == group_name)
+            } else {
+                let peer = if people.is_empty() { chat_id } else { people[0] }
+                handles_match(c.id, peer) || (c.participants.len() == 1 && handles_match(c.participants[0], peer))
+            }
+            if hit {
+                ensure_chat_in_ram(mut daemon, c.clone())
+                return .Some(c.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Compute BlastDoor / screening known-sender status strictly from the authenticated `sender` (M-1).
+/// Never marks a stranger as known merely because another claimed participant is in contacts!
+priv fn compute_sender_known(
+    mut daemon: ImAgentDaemon,
+    existing_chat: Option<enclave_blood.ChatSummary>,
+    sender: str,
+    is_from_me: bool,
+    is_group: bool,
+) -> bool needs { std.sys.Fs } {
+    if is_from_me || handles_match(sender, daemon.self_handle) {
+        return true
+    }
+    if existing_chat is .Some(c) {
+        if c.is_spam {
+            return false
+        }
+        if is_group {
+            // For an existing group (where sender membership is already verified),
+            // require the group itself to be known.
+            return c.is_known_sender
+        }
+        if c.is_known_sender {
+            return true
+        }
+    }
+    if contact_name_for(daemon, sender).is_some() {
+        return true
+    }
+    (try daemon.store.has_prior_outbound_to_sender(sender)).ok() ?? false
+}
+
+/// Enforce unknown-sender conversation creation rate limit and total cap (L-3).
+priv fn allow_unknown_chat_creation(
+    mut daemon: ImAgentDaemon,
+    now_unix_s: u64,
+) -> bool needs { std.sys.Fs } {
+    let cutoff = if now_unix_s > UNKNOWN_CHAT_RATE_WINDOW_SECS {
+        now_unix_s - UNKNOWN_CHAT_RATE_WINDOW_SECS
+    } else {
+        0
+    }
+    let kept: Vec<u64> = []
+    for ts in daemon.unknown_chat_created_times {
+        if ts >= cutoff {
+            kept.push(ts)
+        }
+    }
+    daemon.unknown_chat_created_times = kept
+    if daemon.unknown_chat_created_times.len() >= UNKNOWN_CHAT_MAX_PER_WINDOW {
+        return false
+    }
+    let total_unknown = (try daemon.store.count_unknown_sender_chats()).ok() ?? 0
+    total_unknown < UNKNOWN_CHAT_MAX_TOTAL
 }
 
 /// Create a conversation for people this account has no history with.
+/// `is_known_sender` MUST be computed from the authenticated sender only (M-1).
 priv fn create_live_chat(
     mut daemon: ImAgentDaemon,
     chat_id: str,
     people: Vec<str>,
     group_name: str,
-    started_here: bool,
+    is_known_sender: bool,
     last_message_ns: u64,
 ) needs { std.sys.Fs } fails { DaemonError } {
-    let known = started_here
     let title = group_name.clone()
     for p in people {
-        let name = contact_name_for(daemon, p)
-        if name.is_some() {
-            known = true
-        }
         if group_name.is_empty() {
-            let shown = name ?? p.clone()
+            let shown = contact_name_for(daemon, p) ?? p.clone()
             title = if title.is_empty() { shown } else { "$title, $shown" }
         }
     }
@@ -2734,49 +3128,9 @@ priv fn create_live_chat(
         service: .IMessage,
         encryption: .Unknown,
         last_message_ns,
-        is_known_sender: known,
+        is_known_sender,
     }
     daemon.upsert_conversation(chat, -1)?
-}
-
-/// Map an incoming event to its conversation, creating or updating the conversation as needed.
-priv fn resolve_live_chat(
-    mut daemon: ImAgentDaemon,
-    chat_id: str,
-    people: Vec<str>,
-    group_name: str,
-    is_from_me: bool,
-) -> str needs { std.sys.Fs } fails { DaemonError } {
-    let name = if contains_unsafe_control_or_bidi(group_name) { "" } else { truncate_utf8(group_name.trim(), 256) }
-    let .Some(found) = find_live_chat(daemon, chat_id, people, name) else {
-        create_live_chat(mut daemon, chat_id, people, name, is_from_me, 0)?
-        return chat_id.clone()
-    }
-    for c in mut daemon.app.chats {
-        if c.id != found {
-            continue
-        }
-        if c.is_group {
-            if people.len() > 1 && !same_people(c.participants, people) {
-                c.participants = people.clone()
-                try {
-                    daemon.store.set_chat_participants(found, people.view_of())?
-                } catch {
-                    e => fail map_store_err(e)
-                }
-            }
-            if !name.is_empty() && c.display_title != name {
-                c.display_title = name.clone()
-                try {
-                    daemon.store.set_chat_display_title(found, name)?
-                } catch {
-                    e => fail map_store_err(e)
-                }
-            }
-        }
-        break
-    }
-    found
 }
 
 /// A new message brings a recently deleted conversation back.
@@ -2802,11 +3156,23 @@ priv fn find_message_chat(daemon: ImAgentDaemon, guid: str) -> Option<str> {
     .None
 }
 
-/// Remember or forget that `sender` is typing. Only conversations that already exist show it.
-priv fn note_typing(mut daemon: ImAgentDaemon, chat_id: str, sender: str, is_typing: bool, now_unix_s: u64) {
+/// Remember or forget that `sender` is typing. Only conversations that already exist and
+/// contain `sender` as a member show it (H-2/H-3).
+priv fn note_typing(
+    mut daemon: ImAgentDaemon,
+    chat_id: str,
+    sender: str,
+    is_typing: bool,
+    now_unix_s: u64,
+) needs { std.sys.Fs } {
     let people: Vec<str> = [sender.clone()]
-    let .Some(cid) = find_live_chat(daemon, chat_id, people, "") else { return }
-    let key = "$cid\n${normalize_handle(sender)}"
+    let looks_group = chat_id.lower().starts_with("group:") || is_valid_uuid_str(chat_id)
+    let chat_opt = find_live_chat(mut daemon, chat_id, people, "", looks_group)
+    let .Some(chat) = chat_opt else { return }
+    if !sender_authorized_for_chat(daemon, chat, sender, false) {
+        return
+    }
+    let key = "${chat.id}\n${normalize_handle(sender)}"
     if is_typing {
         map_insert_str_u64_bounded(
             mut daemon.typing_until,
@@ -2836,9 +3202,11 @@ priv fn prune_typing(mut daemon: ImAgentDaemon, now_unix_s: u64) {
 }
 
 /// Ask the engine for pictures, videos, and audio messages from people the user knows. Files from strangers stay on the server.
+/// M-9: Passes the authenticated message `sender` so vault lookups are bound to `(sender, msg_guid, index)`.
 priv fn request_missing_pictures(
     mut daemon: ImAgentDaemon,
     msg_guid: str,
+    sender: Option<str>,
 ) needs { std.sys.Fs, enclave_blood.BridgeTransport } {
     let .Ok(atts) = try daemon.store.list_attachments_for_message(msg_guid) else { return }
     for a in atts {
@@ -2850,6 +3218,7 @@ priv fn request_missing_pictures(
             request_id: req_id,
             msg_guid: msg_guid.clone(),
             attachment_guid: a.guid.clone(),
+            sender: sender.clone(),
         })) is .Err(e) {
             emit_event(mut daemon, EventDraft {
                 kind: "attachment_fetch_error",
@@ -2867,8 +3236,8 @@ priv fn send_read_state(
     chat_id: str,
     last_guid: str,
     now_unix_s: u64,
-) -> bool needs { enclave_blood.BridgeTransport } {
-    let (people, _) = live_route(daemon, chat_id)
+) -> bool needs { std.sys.Fs, enclave_blood.BridgeTransport } {
+    let (people, _) = live_route(mut daemon, chat_id)
     let req_id = next_request_id(mut daemon)
     (try enclave_blood.send_bridge_command(.SyncReadState {
         request_id: req_id,
@@ -2943,7 +3312,7 @@ priv fn retry_due_outbox(
                 }
                 retry_reply = reply_to_guid
             }
-            let (recipients, group_id) = live_route(daemon, item.chat_id)
+            let (recipients, group_id) = live_route(mut daemon, item.chat_id)
             let req_id = next_request_id(mut daemon)
             if (try enclave_blood.send_bridge_command(.RetryMessage {
                 request_id: req_id,
@@ -3352,6 +3721,7 @@ pub fn ImAgentDaemon.handle_bridge_event(
             payload_json,
             participants,
             group_name,
+            wants_delivered,
         } => {
             let was_live = is_live(daemon)
             // H3: Enforce trusted outer `signature_verified` and Layer 3 anti-replay metadata
@@ -3380,19 +3750,56 @@ pub fn ImAgentDaemon.handle_bridge_event(
                 return
             }
 
-            let chat_id = if was_live {
-                resolve_live_chat(mut daemon, chat_id, participants, group_name ?? "", is_from_me)?
-            } else {
-                chat_id
-            }
             // Other devices of this account may use another of its addresses.
-            let sender = if was_live && is_from_me { daemon.self_handle.clone() } else { sender }
-            let typing_key = "$chat_id\n${normalize_handle(sender)}"
-            let known = if is_from_me {
+            let eff_sender = if was_live && is_from_me { daemon.self_handle.clone() } else { sender.clone() }
+
+            // H-2, H-3, M-4: Sanitize participants (capped at 64, authenticated sender first),
+            // separate 1:1 vs `group:<UUID>` namespaces, and perform a READ-ONLY lookup BEFORE
+            // BlastDoor / replay / dedup checks so rejected messages can NEVER create or mutate SQLite!
+            let clean_people: Vec<str> = []
+            let clean_group_name = truncate_utf8((group_name ?? "").trim(), 256)
+            let is_group = false
+            let norm_chat_id = chat_id.clone()
+            let existing_opt: Option<enclave_blood.ChatSummary> = .None
+
+            if was_live {
+                let raw_people: Vec<str> = if participants.is_empty() && is_from_me && !chat_id.trim().is_empty() {
+                    [chat_id.clone()]
+                } else {
+                    participants
+                }
+                clean_people = sanitize_live_participants(raw_people, eff_sender, is_from_me, daemon.self_handle)
+                is_group = clean_people.len() > 1
+                norm_chat_id = normalize_incoming_live_chat_id(chat_id, clean_people, is_group)
+                existing_opt = find_live_chat(mut daemon, norm_chat_id, clean_people, clean_group_name, is_group)
+                if existing_opt is .Some(existing) {
+                    // H-2 / H-3: Verify authenticated sender matches the 1:1 peer or an
+                    // already-stored group member before delivering into an existing chat!
+                    if !sender_authorized_for_chat(daemon, existing, eff_sender, is_from_me) {
+                        daemon.total_blastdoor_rejected += 1
+                        daemon.batch_had_wire_failure = true
+                        emit_event(mut daemon, EventDraft {
+                            kind: "blastdoor_rejected",
+                            chat_id: existing.id.clone(),
+                            guid,
+                            detail: "unauthorized_chat_sender",
+                        })
+                        return
+                    }
+                    norm_chat_id = existing.id.clone()
+                }
+            }
+
+            let typing_key = "$norm_chat_id\n${normalize_handle(eff_sender)}"
+            // M-1: Compute known-sender status strictly from the authenticated sender,
+            // never from other claimed participants in a spoofed group!
+            let known = if was_live {
+                compute_sender_known(mut daemon, existing_opt.clone(), eff_sender, is_from_me, is_group)
+            } else if is_from_me {
                 true
             } else {
                 try {
-                    daemon.store.is_known_sender(chat_id)?
+                    daemon.store.is_known_sender(norm_chat_id)?
                 } catch {
                     e => fail map_store_err(e)
                 }
@@ -3410,7 +3817,7 @@ pub fn ImAgentDaemon.handle_bridge_event(
                     daemon.batch_had_wire_failure = true
                     emit_event(mut daemon, EventDraft {
                         kind: "blastdoor_rejected",
-                        chat_id,
+                        chat_id: norm_chat_id,
                         guid,
                         detail: "$err",
                     })
@@ -3422,11 +3829,66 @@ pub fn ImAgentDaemon.handle_bridge_event(
             } else {
                 daemon.total_quarantined_unknown += 1
             }
+
+            // H-2 / H-3 / L-3: Create a new live conversation ONLY for an accepted TextMessage
+            // AFTER BlastDoor + read-only replay/dedup preflight + unknown-sender rate limit!
+            // Existing conversations are NEVER mutated by ordinary `c=100` messages.
+            if was_live && existing_opt.is_none() && (quarantined.payload is .TextMessage { .. }) {
+                let preflight = match try daemon.store.preflight_wire_ingest(
+                    guid,
+                    "$eff_sender:$guid",
+                    replay_sender_key,
+                    replay_counter,
+                ) {
+                    .Ok(o) => o
+                    .Err(e) => fail map_store_err(e)
+                }
+                match preflight {
+                    .ReplayRejected => {
+                        daemon.total_blastdoor_rejected += 1
+                        daemon.batch_had_wire_failure = true
+                        emit_event(mut daemon, EventDraft {
+                            kind: "wire_replay_rejected",
+                            chat_id: norm_chat_id,
+                            guid,
+                            detail: "sender=$replay_sender_key,counter=$replay_counter",
+                        })
+                        return
+                    }
+                    .DuplicateGuid | .DuplicateEndpoint => {
+                        daemon.batch_committed_wires += 1
+                        emit_event(mut daemon, EventDraft {
+                            kind: "message_deduped",
+                            chat_id: norm_chat_id,
+                            guid,
+                            detail: "$preflight",
+                        })
+                        return
+                    }
+                    .Inserted => {}
+                }
+                if !known && !allow_unknown_chat_creation(mut daemon, now_unix_s) {
+                    daemon.total_blastdoor_rejected += 1
+                    daemon.batch_had_wire_failure = true
+                    emit_event(mut daemon, EventDraft {
+                        kind: "blastdoor_rejected",
+                        chat_id: norm_chat_id,
+                        guid,
+                        detail: "unknown_chat_rate_limited",
+                    })
+                    return
+                }
+                create_live_chat(mut daemon, norm_chat_id, clean_people, clean_group_name, known, 0)?
+                if !known {
+                    daemon.unknown_chat_created_times.push(now_unix_s)
+                }
+            }
+
             match try apply_sanitized_wire_payload(
                 mut daemon,
                 guid.clone(),
-                chat_id.clone(),
-                sender,
+                norm_chat_id.clone(),
+                eff_sender.clone(),
                 is_from_me,
                 service,
                 timestamp_ns,
@@ -3435,15 +3897,32 @@ pub fn ImAgentDaemon.handle_bridge_event(
                 replay_counter,
                 move quarantined.payload,
             ) {
-                .Ok(applied) => {
-                    if applied {
+                .Ok(outcome) => {
+                    if !(outcome is .Deferred) {
                         daemon.batch_committed_wires += 1
                     }
                     if was_live {
                         let _ = daemon.typing_until.remove(typing_key)
-                        revive_deleted_chat(mut daemon, chat_id, now_unix_s)
-                        if known {
-                            request_missing_pictures(mut daemon, guid)
+                        revive_deleted_chat(mut daemon, norm_chat_id, now_unix_s)
+                        // M-9: Trigger auto-download ONLY on freshly inserted messages from known
+                        // senders, binding the fetch request to authenticated `eff_sender`.
+                        if known && (outcome is .Inserted) {
+                            request_missing_pictures(mut daemon, guid.clone(), .Some(eff_sender))
+                        }
+                        // L-2: Send `c=101` delivered receipt ONLY after BlastDoor + ingest succeeded!
+                        if wants_delivered && !is_from_me && !(outcome is .Deferred) {
+                            let d_req_id = next_request_id(mut daemon)
+                            if (try enclave_blood.send_bridge_command(.SendDeliveredReceipt {
+                                request_id: d_req_id,
+                                guid: guid.clone(),
+                            })) is .Err(de) {
+                                emit_event(mut daemon, EventDraft {
+                                    kind: "delivered_receipt_error",
+                                    chat_id: norm_chat_id.clone(),
+                                    guid: guid.clone(),
+                                    detail: "$de",
+                                })
+                            }
                         }
                     }
                 }
@@ -3451,7 +3930,7 @@ pub fn ImAgentDaemon.handle_bridge_event(
                     daemon.batch_had_wire_failure = true
                     emit_event(mut daemon, EventDraft {
                         kind: "wire_apply_failed",
-                        chat_id,
+                        chat_id: norm_chat_id,
                         guid,
                         detail: "$apply_err",
                     })
@@ -3769,6 +4248,12 @@ pub fn ImAgentDaemon.handle_bridge_event(
                 } else {
                     .None
                 }
+                if target.is_none() {
+                    // L-4: Fall back to SQLite when the message was evicted from RAM.
+                    if (try daemon.store.get_message_auth_info(guid)).ok().unwrap_or(.None) is .Some((db_cid, _, db_from_me)) {
+                        target = .Some((db_cid, db_from_me))
+                    }
+                }
                 let .Some((target_chat, from_me)) = target else { return }
                 chat_id = target_chat
                 if !from_me {
@@ -3776,6 +4261,36 @@ pub fn ImAgentDaemon.handle_bridge_event(
                     if status_tag == "read" && handles_match(raw_chat_id, daemon.self_handle) {
                         clear_unread_through(mut daemon, chat_id, guid)?
                     }
+                    return
+                }
+                // L-4: Verify the receipt sender actually belongs to `target_chat` before
+                // recording a delivery/read receipt for our outgoing message!
+                let chat_opt: Option<enclave_blood.ChatSummary> = for c in daemon.app.chats {
+                    if c.id == chat_id {
+                        break .Some(c.clone())
+                    }
+                } else {
+                    .None
+                }
+                if chat_opt.is_none() {
+                    chat_opt = (try daemon.store.get_conversation(chat_id)).ok().unwrap_or(.None)
+                }
+                let .Some(target_summary) = chat_opt else {
+                    emit_event(mut daemon, EventDraft {
+                        kind: "receipt_rejected",
+                        chat_id,
+                        guid,
+                        detail: "chat_not_found",
+                    })
+                    return
+                }
+                if !sender_authorized_for_chat(daemon, target_summary, raw_chat_id, false) {
+                    emit_event(mut daemon, EventDraft {
+                        kind: "receipt_rejected",
+                        chat_id,
+                        guid,
+                        detail: "unauthorized_receipt_sender",
+                    })
                     return
                 }
             }
@@ -4187,7 +4702,7 @@ pub fn ImAgentDaemon.tick(
         if is_live(daemon) && connection_label(daemon) != "connected" {
             break
         }
-        let (recipients, group_id) = live_route(daemon, rec.chat_id)
+        let (recipients, group_id) = live_route(mut daemon, rec.chat_id)
         let req_id = next_request_id(mut daemon)
         if (try enclave_blood.send_bridge_command(.SendMessage {
             request_id: req_id,
@@ -4219,6 +4734,19 @@ pub fn ImAgentDaemon.tick(
             daemon.store.enqueue_outbox(rec.guid, rec.chat_id, rec.service, wire_json, now_unix_s)?
         } catch {
             e => fail map_store_err(e)
+        }
+        let sched_wire_g = if is_valid_uuid_str(rec.guid) {
+            rec.guid.upper()
+        } else {
+            generate_daemon_uuid_v4(mut daemon, now_unix_s)
+        }
+        if (try daemon.store.set_outbox_wire_guid(rec.guid, sched_wire_g)) is .Err(we) {
+            emit_event(mut daemon, EventDraft {
+                kind: "outbox_wire_guid_error",
+                chat_id: rec.chat_id.clone(),
+                guid: rec.guid.clone(),
+                detail: "$we",
+            })
         }
         try {
             daemon.store.mark_outbox_in_flight(rec.guid, now_unix_s)?
@@ -5481,9 +6009,9 @@ priv fn handle_client_rpc_inner(
                 return err_response("start_conversation", "invalid_recipient")
             }
             let people: Vec<str> = [handle.clone()]
-            if find_live_chat(daemon, handle, people, "") is .Some(existing) {
-                revive_deleted_chat(mut daemon, existing, now_unix_s)
-                return ok_with_guid_response("start_conversation", "existing", existing)
+            if find_live_chat(mut daemon, handle, people, "", false) is .Some(existing) {
+                revive_deleted_chat(mut daemon, existing.id, now_unix_s)
+                return ok_with_guid_response("start_conversation", "existing", existing.id)
             }
             create_live_chat(mut daemon, handle, people, "", true, sat_s_to_ns(now_unix_s))?
             ok_with_guid_response("start_conversation", "created", handle)
@@ -5509,7 +6037,7 @@ priv fn handle_client_rpc_inner(
             if !known || !connected {
                 return ok_response(op, "ignored")
             }
-            let (recipients, group_id) = live_route(daemon, chat_id)
+            let (recipients, group_id) = live_route(mut daemon, chat_id)
             let req_id = next_request_id(mut daemon)
             if (try enclave_blood.send_bridge_command(.SendTyping {
                 request_id: req_id,
@@ -5592,6 +6120,19 @@ priv fn handle_client_rpc_inner(
                     }
                     return err_response("send_message", "$e")
                 }
+            }
+            let out_wire_g = if is_valid_uuid_str(guid) {
+                guid.upper()
+            } else {
+                generate_daemon_uuid_v4(mut daemon, now_unix_s)
+            }
+            if (try daemon.store.set_outbox_wire_guid(guid, out_wire_g)) is .Err(we) {
+                emit_event(mut daemon, EventDraft {
+                    kind: "outbox_wire_guid_error",
+                    chat_id: chat_id.clone(),
+                    guid: guid.clone(),
+                    detail: "$we",
+                })
             }
             let app_enq = if reply_to.is_none() {
                 try daemon.app.enqueue_outgoing_message(
@@ -5803,7 +6344,7 @@ priv fn handle_client_rpc_inner(
                     }
                 }
             }
-            let (recipients, group_id) = live_route(daemon, chat_id)
+            let (recipients, group_id) = live_route(mut daemon, chat_id)
             let req_id = next_request_id(mut daemon)
             map_insert_bounded(mut daemon.pending_bridge_ops, req_id, "send_attachment")
             let cap_opt: Option<str> = if caption.trim().is_empty() { .None } else { .Some(caption.clone()) }
@@ -5981,7 +6522,7 @@ priv fn handle_client_rpc_inner(
                     note_problem(mut daemon, "Could not save a change ($e)", now_unix_s)
                 }
             }
-            let (recipients, group_id) = live_route(daemon, chat_id)
+            let (recipients, group_id) = live_route(mut daemon, chat_id)
             let req_id = next_request_id(mut daemon)
             map_insert_bounded(mut daemon.pending_bridge_ops, req_id, "send_audio_message")
             if (try enclave_blood.send_bridge_command(.SendAudioMessage {
@@ -6273,7 +6814,7 @@ priv fn handle_client_rpc_inner(
             }
             let req_id = next_request_id(mut daemon)
             let live = is_live(daemon)
-            let (recipients, _) = live_route(daemon, chat_id)
+            let (recipients, _) = live_route(mut daemon, chat_id)
             map_insert_bounded(mut daemon.pending_bridge_ops, req_id, "edit_message")
             if (try enclave_blood.send_bridge_command(.EditMessage {
                 request_id: req_id,
@@ -6310,7 +6851,7 @@ priv fn handle_client_rpc_inner(
             }
             let req_id = next_request_id(mut daemon)
             let live = is_live(daemon)
-            let (recipients, _) = live_route(daemon, chat_id)
+            let (recipients, _) = live_route(mut daemon, chat_id)
             map_insert_bounded(mut daemon.pending_bridge_ops, req_id, "unsend_message")
             if (try enclave_blood.send_bridge_command(.UnsendMessage {
                 request_id: req_id,
@@ -6352,7 +6893,7 @@ priv fn handle_client_rpc_inner(
             }
             let req_id = next_request_id(mut daemon)
             let live = is_live(daemon)
-            let (recipients, group_id) = live_route(daemon, chat_id)
+            let (recipients, group_id) = live_route(mut daemon, chat_id)
             let target_text: Option<str> = .None
             if live {
                 for m in daemon.app.messages {
@@ -6442,6 +6983,19 @@ priv fn handle_client_rpc_inner(
                 } catch {
                     e => return err_response("retry_message", "$e")
                 }
+                let retry_wire_g = if is_valid_uuid_str(guid) {
+                    guid.upper()
+                } else {
+                    generate_daemon_uuid_v4(mut daemon, now_unix_s)
+                }
+                if (try daemon.store.set_outbox_wire_guid(guid, retry_wire_g)) is .Err(we) {
+                    emit_event(mut daemon, EventDraft {
+                        kind: "outbox_wire_guid_error",
+                        chat_id: chat_id.clone(),
+                        guid: guid.clone(),
+                        detail: "$we",
+                    })
+                }
                 if (try daemon.app.retry_failed_message(guid, false)) is .Err(e) {
                     return err_response("retry_message", "$e")
                 }
@@ -6486,11 +7040,16 @@ priv fn handle_client_rpc_inner(
             if msg_guid.trim().is_empty() || attachment_guid.trim().is_empty() {
                 return err_response("fetch_attachment", "missing_attachment_guid")
             }
+            let sender_opt: Option<str> = match (try daemon.store.get_message_auth_info(msg_guid)).ok().unwrap_or(.None) {
+                .Some((_, s, _)) if !s.is_empty() => .Some(s)
+                _ => .None
+            }
             let req_id = next_request_id(mut daemon)
             if (try enclave_blood.send_bridge_command(.FetchAttachment {
                 request_id: req_id,
                 msg_guid: msg_guid.clone(),
                 attachment_guid: attachment_guid.clone(),
+                sender: sender_opt,
             })) is .Err(e) {
                 return err_response("fetch_attachment", "$e")
             }
@@ -6571,14 +7130,14 @@ priv fn handle_client_rpc_inner(
                 return err_response("mark_sender_known", "$e")
             }
             if is_live(daemon) {
-                let with_files: Vec<str> = []
+                let with_files: Vec<(str, str)> = []
                 for m in daemon.app.messages {
                     if m.chat_id == chat_id && !m.attachments.is_empty() {
-                        with_files.push(m.guid.clone())
+                        with_files.push((m.guid.clone(), m.sender.clone()))
                     }
                 }
-                for g in with_files {
-                    request_missing_pictures(mut daemon, g)
+                for (g, s) in with_files {
+                    request_missing_pictures(mut daemon, g, if s.is_empty() { .None } else { .Some(s.clone()) })
                 }
             }
             ok_response("mark_sender_known", "known")
@@ -6722,7 +7281,7 @@ priv fn handle_client_rpc_inner(
             if last_guid.is_empty() {
                 last_guid = newest_incoming_guid(daemon, chat_id)
             }
-            let (participants, _) = live_route(daemon, chat_id)
+            let (participants, _) = live_route(mut daemon, chat_id)
             let req_id = next_request_id(mut daemon)
             map_insert_bounded(mut daemon.pending_bridge_ops, req_id, "mark_read")
             if (try enclave_blood.send_bridge_command(.SyncReadState {
