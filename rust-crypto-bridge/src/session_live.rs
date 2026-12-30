@@ -44,6 +44,10 @@ const SEND_CONFIRM_WAIT: Duration = Duration::from_secs(3);
 const MAX_CACHED_TARGETS: usize = 1_024;
 /// Attachment descriptors (keys included) remembered for `fetch_attachment`.
 const MAX_VAULTED_ATTACHMENTS: usize = 512;
+/// Maximum retry attempts allowed per vaulted attachment after transient fetch failure.
+const MAX_VAULT_FETCH_RETRIES: u8 = 5;
+/// Maximum lifetime of an unconsumed attachment vault entry.
+const VAULT_ENTRY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Largest attachment downloaded automatically.
 const MAX_FETCH_BYTES: u64 = 100 * 1024 * 1024;
 /// Largest outbound voice/audio message allowed (25 MiB).
@@ -86,10 +90,12 @@ pub(crate) struct VaultKey {
     pub index: usize,
 }
 
-struct VaultedAttachment {
-    att: ZeroizeAttachmentGuard,
-    msg_guid: String,
-    index: usize,
+pub(crate) struct VaultedAttachment {
+    pub(crate) att: ZeroizeAttachmentGuard,
+    pub(crate) msg_guid: String,
+    pub(crate) index: usize,
+    pub(crate) inserted_at: Instant,
+    pub(crate) failed_attempts: u8,
 }
 
 struct LiveBootstrap {
@@ -176,25 +182,31 @@ impl RegistrationPlan {
 
 /// An authorised attachment download. The transfer runs without the session mutex.
 pub(crate) struct AttachmentFetch {
+    vault_key: VaultKey,
     attachment_guid: String,
     msg_guid: String,
     index: usize,
     name: String,
     state_dir: PathBuf,
     att: ZeroizeAttachmentGuard,
+    inserted_at: Instant,
+    failed_attempts: u8,
     cfg: MmcsConfig,
     auth: BridgeResult<MmcsDownloadAuth>,
 }
 
 impl AttachmentFetch {
-    pub fn run(self) -> BridgeEvent {
+    pub fn run(self) -> (BridgeEvent, Option<(VaultKey, VaultedAttachment)>) {
         let Self {
+            vault_key,
             attachment_guid,
             msg_guid,
             index,
             name,
             state_dir,
             att,
+            inserted_at,
+            failed_attempts,
             cfg,
             auth,
         } = self;
@@ -208,15 +220,41 @@ impl AttachmentFetch {
             let safe_name = normalize_inbound_attachment_name(&name, &data);
             save_attachment(&state_dir, &msg_guid, index, &safe_name, &data)
         });
-        if let Err(e) = &saved {
-            log::warn!("attachment download failed: {}", e.code());
-        }
-        BridgeEvent::AttachmentDownloaded {
-            msg_guid,
-            attachment_guid,
-            ok: saved.is_ok(),
-            file_name: saved.unwrap_or_default(),
-        }
+        let retry_entry = match &saved {
+            Ok(_) => None,
+            Err(e) => {
+                log::warn!("attachment download failed: {}", e.code());
+                let next_attempts = failed_attempts.saturating_add(1);
+                let is_permanent = matches!(e, BridgeError::SecurityViolation(_))
+                    || matches!(e, BridgeError::Mmcs(msg) if msg.contains("exceeds maximum allowed size"));
+                if !is_permanent
+                    && next_attempts < MAX_VAULT_FETCH_RETRIES
+                    && inserted_at.elapsed() < VAULT_ENTRY_TTL
+                {
+                    Some((
+                        vault_key,
+                        VaultedAttachment {
+                            att,
+                            msg_guid: msg_guid.clone(),
+                            index,
+                            inserted_at,
+                            failed_attempts: next_attempts,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+        };
+        (
+            BridgeEvent::AttachmentDownloaded {
+                msg_guid,
+                attachment_guid,
+                ok: saved.is_ok(),
+                file_name: saved.unwrap_or_default(),
+            },
+            retry_entry,
+        )
     }
 }
 
@@ -362,13 +400,39 @@ fn attachment_kind(att: &AttachmentXml) -> &'static str {
     } else if mime.starts_with("audio/")
         || matches!(
             uti.as_str(),
-            "com.apple.coreaudio-format" | "public.mpeg-4-audio" | "public.audio" | "public.mp3"
+            "com.apple.coreaudio-format"
+                | "public.mpeg-4-audio"
+                | "public.audio"
+                | "public.mp3"
+                | "org.3gpp.adaptive-multi-rate-audio"
+                | "com.apple.m4a-audio"
+                | "public.aac-audio"
+                | "com.microsoft.waveform-audio"
         )
         || is_ext(&["caf", "m4a", "mp3", "amr", "wav", "ogg", "opus", "aac"])
     {
         "audio"
     } else {
         "document"
+    }
+}
+
+/// Canonical outbound `(filename, mime_type, uti_type)` metadata for supported audio extensions.
+pub(crate) fn audio_mime_and_uti_for_ext(ext: &str) -> (&'static str, &'static str, &'static str) {
+    match ext.to_ascii_lowercase().as_str() {
+        "caf" => ("Audio Message.caf", "audio/x-caf", "com.apple.coreaudio-format"),
+        "m4a" => ("Audio Message.m4a", "audio/mp4", "public.mpeg-4-audio"),
+        "opus" => ("Audio Message.opus", "audio/ogg", "org.xiph.opus"),
+        "ogg" => ("Audio Message.ogg", "audio/ogg", "org.xiph.ogg"),
+        "mp3" => ("Audio Message.mp3", "audio/mpeg", "public.mp3"),
+        "wav" => ("Audio Message.wav", "audio/wav", "com.microsoft.waveform-audio"),
+        "aac" => ("Audio Message.aac", "audio/aac", "public.aac-audio"),
+        "amr" => (
+            "Audio Message.amr",
+            "audio/amr",
+            "org.3gpp.adaptive-multi-rate-audio",
+        ),
+        _ => ("Audio Message.caf", "audio/x-caf", "com.apple.coreaudio-format"),
     }
 }
 
@@ -1162,9 +1226,10 @@ impl BridgeSession {
         reply_to_guid: Option<&str>,
         recipients: &[String],
         group_id: Option<&str>,
-    ) -> (BridgeEvent, Value) {
+    ) -> (Option<BridgeEvent>, BridgeEvent, Value) {
         let failed = |reason: String, can_fallback_sms: bool| {
             (
+                None,
                 BridgeEvent::SendFailed {
                     request_id,
                     chat_id: chat_id.to_owned(),
@@ -1235,6 +1300,7 @@ impl BridgeSession {
             }
         };
 
+        let (default_name, mime_type, uti_type) = audio_mime_and_uti_for_ext(ext);
         let mut att = AttachmentXml::audio_message(
             uploaded.url,
             uploaded.object,
@@ -1242,13 +1308,9 @@ impl BridgeSession {
             *mmcs_key,
             uploaded.size as u64,
         );
-        if ext == "m4a" {
-            att.name = "Audio Message.m4a".to_owned();
-            att.mime_type = Some("audio/mp4".to_owned());
-            att.uti_type = Some("public.mpeg-4-audio".to_owned());
-        } else if ext != "caf" {
-            att.name = format!("Audio Message.{ext}");
-        }
+        att.name = default_name.to_owned();
+        att.mime_type = Some(mime_type.to_owned());
+        att.uti_type = Some(uti_type.to_owned());
         let att_name = att.name.clone();
         let mut msg =
             IMMessage::new_audio_message(att, participants.clone(), self.self_handle.clone());
@@ -1352,21 +1414,30 @@ impl BridgeSession {
             .into_iter()
             .map(|t| t.push_token)
             .collect();
-        if let Some(ctx) = self.live.as_mut().and_then(|l| l.context.as_mut()) {
+        let local_name = if let Some(ctx) = self.live.as_mut().and_then(|l| l.context.as_mut()) {
             ctx.retry_cache
                 .record(&msg, &allowed_handles, &allowed_tokens);
-            if let Ok(saved_name) =
-                save_attachment(&ctx.state_dir, &msg.id, 0, &att_name, &audio_bytes)
-            {
-                self.push_event(BridgeEvent::AttachmentDownloaded {
-                    msg_guid: msg.id.clone(),
-                    attachment_guid: format!("{}:0", msg.id),
-                    file_name: saved_name,
-                    ok: true,
-                });
-            }
-        }
+            save_attachment(&ctx.state_dir, &msg.id, 0, &att_name, &audio_bytes).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let attachment_guid = format!("{}:0", msg.id);
+        let att_event = BridgeEvent::AttachmentSent {
+            request_id,
+            chat_id: chat_id.to_owned(),
+            client_temp_guid: client_temp_guid.to_owned(),
+            wire_guid: msg.id.clone(),
+            attachment_guid: attachment_guid.clone(),
+            local_name: local_name.clone(),
+            filename: att_name,
+            mime_type: mime_type.to_owned(),
+            kind: "audio".to_owned(),
+            size_bytes: audio_bytes.len() as u64,
+            width_px: 0,
+            height_px: 0,
+        };
         (
+            Some(att_event),
             BridgeEvent::SendConfirmed {
                 request_id,
                 chat_id: chat_id.to_owned(),
@@ -1376,6 +1447,8 @@ impl BridgeSession {
             },
             json!({
                 "wire_guid": msg.id,
+                "attachment_guid": attachment_guid,
+                "local_name": local_name,
                 "duration_ms": duration_ms,
                 "peaks_len": peaks.len(),
                 "encryption": record.encryption.as_tag(),
@@ -1686,6 +1759,8 @@ impl BridgeSession {
                 att: ZeroizeAttachmentGuard(att),
                 msg_guid: msg_guid.trim().to_ascii_uppercase(),
                 index,
+                inserted_at: Instant::now(),
+                failed_attempts: 0,
             },
         );
     }
@@ -2303,6 +2378,43 @@ impl BridgeSession {
 
     // -- attachments -------------------------------------------------------
 
+    fn prune_expired_vault_entries(&mut self) {
+        let expired: Vec<VaultKey> = self
+            .live_side
+            .vault
+            .iter()
+            .filter(|(_, v)| v.inserted_at.elapsed() >= VAULT_ENTRY_TTL)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            self.live_side.vault.remove(&k);
+            self.live_side.vault_order.retain(|existing| existing != &k);
+        }
+    }
+
+    /// Re-insert a vaulted attachment after a transient download failure so the user
+    /// can retry via `fetch_attachment` within the bounded retry count and TTL.
+    pub(crate) fn restore_vault_entry(&mut self, key: VaultKey, entry: VaultedAttachment) {
+        if entry.failed_attempts >= MAX_VAULT_FETCH_RETRIES
+            || entry.inserted_at.elapsed() >= VAULT_ENTRY_TTL
+        {
+            return;
+        }
+        if self.live_side.vault.contains_key(&key) {
+            return;
+        }
+        while self.live_side.vault.len() >= MAX_VAULTED_ATTACHMENTS {
+            match self.live_side.vault_order.pop_front() {
+                Some(old) => {
+                    self.live_side.vault.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.live_side.vault_order.push_back(key.clone());
+        self.live_side.vault.insert(key, entry);
+    }
+
     /// Queue an attachment announced by an earlier message (or imported from Stage 1
     /// `store.json`) for download. Decryption keys stay strictly inside this process.
     ///
@@ -2313,6 +2425,7 @@ impl BridgeSession {
         attachment_guid: &str,
         expected_sender: Option<&str>,
     ) -> BridgeResult<()> {
+        self.prune_expired_vault_entries();
         let msg_guid_up = msg_guid.trim().to_ascii_uppercase();
         let part_index = attachment_guid
             .rsplit_once(':')
@@ -2411,6 +2524,14 @@ impl BridgeSession {
         if !self.courier_usable() {
             return None;
         }
+        if self
+            .live
+            .as_ref()
+            .and_then(|l| l.context.as_ref())
+            .is_none()
+        {
+            return None;
+        }
         let (key, guid) = self.live_side.fetches.pop_front()?;
         let entry = self.live_side.vault.remove(&key)?;
         self.live_side.vault_order.retain(|k| k != &key);
@@ -2422,12 +2543,15 @@ impl BridgeSession {
             .request_attachment_download_auth(&entry.att.0, &cfg)
             .map_err(BridgeError::from);
         Some(AttachmentFetch {
+            vault_key: key,
             attachment_guid: guid,
             msg_guid: entry.msg_guid,
             index: entry.index,
             name: entry.att.0.name.clone(),
             state_dir: ctx.state_dir.clone(),
             att: entry.att,
+            inserted_at: entry.inserted_at,
+            failed_attempts: entry.failed_attempts,
             cfg,
             auth,
         })
@@ -2531,6 +2655,8 @@ fn load_stage1_attachment_from_store(
             att: ZeroizeAttachmentGuard(xml),
             msg_guid: want_msg.to_owned(),
             index,
+            inserted_at: Instant::now(),
+            failed_attempts: 0,
         },
     ))
 }
@@ -3062,6 +3188,140 @@ mod tests {
             selected.iter().all(|t| t.push_token != ipad_alias_only_tok),
             "alias-only sibling must not receive mismatched sP != tP self-sync"
         );
+    }
+
+    #[test]
+    fn audio_uti_classification_and_outbound_mime_mapping_cover_all_formats() {
+        for uti in [
+            "com.apple.coreaudio-format",
+            "public.mpeg-4-audio",
+            "public.audio",
+            "public.mp3",
+            "org.3gpp.adaptive-multi-rate-audio",
+            "com.apple.m4a-audio",
+            "public.aac-audio",
+            "com.microsoft.waveform-audio",
+        ] {
+            let att = AttachmentXml {
+                name: "unknown.bin".into(),
+                mmcs_url: String::new(),
+                mmcs_owner: String::new(),
+                signature: Vec::new(),
+                decryption_key: [0u8; 32],
+                file_size: 100,
+                uti_type: Some(uti.into()),
+                mime_type: None,
+                width: None,
+                height: None,
+                is_inline: false,
+                audio_transcription: None,
+                iris: None,
+                genmoji: None,
+                sticker: None,
+            };
+            assert_eq!(attachment_kind(&att), "audio", "UTI {uti} must classify as audio");
+        }
+
+        let expected = [
+            ("caf", "Audio Message.caf", "audio/x-caf", "com.apple.coreaudio-format"),
+            ("m4a", "Audio Message.m4a", "audio/mp4", "public.mpeg-4-audio"),
+            ("opus", "Audio Message.opus", "audio/ogg", "org.xiph.opus"),
+            ("ogg", "Audio Message.ogg", "audio/ogg", "org.xiph.ogg"),
+            ("mp3", "Audio Message.mp3", "audio/mpeg", "public.mp3"),
+            ("wav", "Audio Message.wav", "audio/wav", "com.microsoft.waveform-audio"),
+            ("aac", "Audio Message.aac", "audio/aac", "public.aac-audio"),
+            ("amr", "Audio Message.amr", "audio/amr", "org.3gpp.adaptive-multi-rate-audio"),
+        ];
+        for (ext, name, mime, uti) in expected {
+            assert_eq!(audio_mime_and_uti_for_ext(ext), (name, mime, uti));
+        }
+    }
+
+    #[test]
+    fn vault_entry_preserved_on_transient_failure_and_bounded_by_retries_and_ttl() {
+        let mut s = session();
+        let d = crate::live_courier::tests::TempDir::new("vault-retry");
+        let key = VaultKey {
+            sender: "tel:+15551230001".into(),
+            msg_guid: "AUD-RETRY-1".into(),
+            index: 0,
+        };
+        let make_att = || {
+            ZeroizeAttachmentGuard(AttachmentXml {
+                name: "Audio Message.caf".into(),
+                mmcs_url: "https://mmcs.example/1".into(),
+                mmcs_owner: "owner".into(),
+                signature: vec![1, 2, 3],
+                decryption_key: [7u8; 32],
+                file_size: 128,
+                uti_type: Some("com.apple.coreaudio-format".into()),
+                mime_type: Some("audio/x-caf".into()),
+                width: None,
+                height: None,
+                is_inline: false,
+                audio_transcription: None,
+                iris: None,
+                genmoji: None,
+                sticker: None,
+            })
+        };
+
+        // Simulate transient c=151 auth failure on attempt 1 -> vault entry is returned for restore.
+        let fetch1 = AttachmentFetch {
+            vault_key: key.clone(),
+            attachment_guid: "AUD-RETRY-1:0".into(),
+            msg_guid: "AUD-RETRY-1".into(),
+            index: 0,
+            name: "Audio Message.caf".into(),
+            state_dir: d.0.clone(),
+            att: make_att(),
+            inserted_at: Instant::now(),
+            failed_attempts: 0,
+            cfg: MmcsConfig::default(),
+            auth: Err(BridgeError::Mmcs("transient c=151 timeout".into())),
+        };
+        let (ev1, retry1) = fetch1.run();
+        assert!(matches!(ev1, BridgeEvent::AttachmentDownloaded { ok: false, .. }));
+        let (rk1, entry1) = retry1.expect("transient failure must return retry entry");
+        assert_eq!(entry1.failed_attempts, 1);
+
+        // Restoring into vault allows clicking Tap to Download again.
+        s.restore_vault_entry(rk1, entry1);
+        assert!(s.queue_attachment_fetch("AUD-RETRY-1", "AUD-RETRY-1:0", Some("tel:+15551230001")).is_ok());
+
+        // Reaching MAX_VAULT_FETCH_RETRIES drops the entry permanently.
+        let fetch_last = AttachmentFetch {
+            vault_key: key.clone(),
+            attachment_guid: "AUD-RETRY-1:0".into(),
+            msg_guid: "AUD-RETRY-1".into(),
+            index: 0,
+            name: "Audio Message.caf".into(),
+            state_dir: d.0.clone(),
+            att: make_att(),
+            inserted_at: Instant::now(),
+            failed_attempts: MAX_VAULT_FETCH_RETRIES - 1,
+            cfg: MmcsConfig::default(),
+            auth: Err(BridgeError::Mmcs("still failing".into())),
+        };
+        let (_ev_last, retry_last) = fetch_last.run();
+        assert!(retry_last.is_none(), "entry must expire after MAX_VAULT_FETCH_RETRIES");
+
+        // Expired TTL entry is never restored.
+        let fetch_expired = AttachmentFetch {
+            vault_key: key,
+            attachment_guid: "AUD-RETRY-1:0".into(),
+            msg_guid: "AUD-RETRY-1".into(),
+            index: 0,
+            name: "Audio Message.caf".into(),
+            state_dir: d.0.clone(),
+            att: make_att(),
+            inserted_at: Instant::now() - VAULT_ENTRY_TTL - Duration::from_secs(1),
+            failed_attempts: 0,
+            cfg: MmcsConfig::default(),
+            auth: Err(BridgeError::Mmcs("expired".into())),
+        };
+        let (_ev_exp, retry_exp) = fetch_expired.run();
+        assert!(retry_exp.is_none(), "expired vault entry must not be re-inserted");
     }
 }
 

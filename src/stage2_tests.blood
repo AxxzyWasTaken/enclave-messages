@@ -2681,6 +2681,81 @@ test "stage-2 audio Parity: SendAudioMessage encode, .Audio auto-download, send_
             assert snap_out.contains("\"WIRE-AUD-1\"")
             assert snap_out.contains("\"audio_peaks\":[20,60,95]")
             assert snap_out.contains("\"local_name\":\"wire_aud_1_voice.caf\"")
+
+            // 4. rebind_message_guid also updates attachments.guid from "$old:$part" to "$new:$part"
+            let rebound_atts = daemon.store.list_attachments_for_message("WIRE-AUD-1")?
+            assert rebound_atts.len() == 1
+            assert rebound_atts[0].guid == "WIRE-AUD-1:0"
+
+            // 5. SendPlayedReceipt (c=103), mark_audio_played RPC idempotency, audio_expire_ts_ns on play, & recipients encoding
+            let played_cmd = enclave_blood.encode_bridge_command(.SendPlayedReceipt {
+                request_id: 91
+                chat_id: "group:550E8400-E29B-41D4-A716-446655440000"
+                guid: "MSG-AUD-IN-1"
+                recipients: ["tel:+15550109999", "mailto:bob@example.com"]
+            })?
+            assert played_cmd.contains("\"kind\":\"send_played_receipt\"")
+            assert played_cmd.contains("\"recipients\":[\"tel:+15550109999\",\"mailto:bob@example.com\"]")
+            let saved_cmd = enclave_blood.encode_bridge_command(.SendAudioSavedReceipt {
+                request_id: 92
+                chat_id: "group:550E8400-E29B-41D4-A716-446655440000"
+                guid: "MSG-AUD-IN-1"
+                recipients: ["tel:+15550109999"]
+            })?
+            assert saved_cmd.contains("\"kind\":\"send_audio_saved_receipt\"")
+            assert saved_cmd.contains("\"recipients\":[\"tel:+15550109999\"]")
+
+            // Outgoing audio message is rejected by mark_audio_played
+            let out_play = daemon.handle_client_rpc(
+                "{\"op\":\"mark_audio_played\",\"chat_id\":\"tel:+15550109999\",\"guid\":\"WIRE-AUD-1\"}",
+                1000, 1, now_s + 10,
+            )
+            assert out_play.contains("\"ok\":false") && out_play.contains("NotIncomingMessage")
+
+            // First mark_audio_played fires c=103 once, sets delivery=played, and starts audio_expire_ts_ns
+            // countdown from play_now (proving receive did NOT pre-populate audio_expire_ts_ns from now_s!)
+            let play_now = now_s + 10
+            let expected_exp = (play_now + 120) * 1_000_000_000
+            let before_sent_count = bus.with_mutex { b => b.outgoing_frames.len() }
+            let play_resp_ev = enclave_blood.encode_bridge_event(.WorkerResponse {
+                request_id: 3
+                ok: true
+                result_json: "{\"command\":103}"
+            })?
+            bus.with_mutex { mut b => b.push_incoming(play_resp_ev) }
+            let rep_play1 = daemon.handle_client_rpc(
+                "{\"op\":\"mark_audio_played\",\"chat_id\":\"tel:+15550109999\",\"guid\":\"m-in-audio-1\"}",
+                1000, 1, play_now,
+            )
+            assert rep_play1.contains("\"ok\":true") && rep_play1.contains("played,expire_ts_ns=$expected_exp")
+            let after_play1_count = bus.with_mutex { b => b.outgoing_frames.len() }
+            assert after_play1_count == before_sent_count + 1
+            let last_sent = bus.with_mutex { b => b.outgoing_frames[b.outgoing_frames.len() - 1].clone() }
+            assert last_sent.contains("\"kind\":\"send_played_receipt\"") && last_sent.contains("\"guid\":\"m-in-audio-1\"")
+            // Re-calling set_audio_expire_on_play returns the existing play-time deadline unchanged
+            assert daemon.store.set_audio_expire_on_play("m-in-audio-1", (play_now + 99) * 1_000_000_000, 120)? == expected_exp
+
+            // Second mark_audio_played is a clean idempotent no-op (MUST NOT fire c=103 a second time!)
+            let rep_play2 = daemon.handle_client_rpc(
+                "{\"op\":\"mark_audio_played\",\"chat_id\":\"tel:+15550109999\",\"guid\":\"m-in-audio-1\"}",
+                1000, 1, play_now + 5,
+            )
+            assert rep_play2.contains("\"ok\":true") && rep_play2.contains("already_played")
+            assert bus.with_mutex { b => b.outgoing_frames.len() } == after_play1_count
+
+            // keep_audio clears audio_expire_ts_ns back to 0 and prevents post-play expiry
+            let keep_resp_ev = enclave_blood.encode_bridge_event(.WorkerResponse {
+                request_id: 4
+                ok: true
+                result_json: "{\"command\":104}"
+            })?
+            bus.with_mutex { mut b => b.push_incoming(keep_resp_ev) }
+            let rep_keep = daemon.handle_client_rpc(
+                "{\"op\":\"keep_audio\",\"chat_id\":\"tel:+15550109999\",\"guid\":\"m-in-audio-1\"}",
+                1000, 1, play_now + 10,
+            )
+            assert rep_keep.contains("\"ok\":true") && rep_keep.contains("kept")
+            assert daemon.store.set_audio_expire_on_play("m-in-audio-1", (play_now + 10) * 1_000_000_000, 120)? == 0
         }
     }
 }

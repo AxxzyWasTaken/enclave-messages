@@ -2060,6 +2060,79 @@ pub fn MessageStore.update_delivery_status(
     committed = true
 }
 
+/// Start the post-play expiration countdown on an unkept audio message when played.
+/// Returns the effective `audio_expire_ts_ns` (or `0` if kept / no expiry).
+pub fn MessageStore.set_audio_expire_on_play(
+    mut store: MessageStore,
+    guid: str,
+    played_ts_ns: u64,
+    default_expire_s: u64,
+) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    if guid.is_empty() {
+        fail .InvalidInput { message: "message guid must not be empty" }
+    }
+    exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try store.db.exec("ROLLBACK")
+        }
+    }
+    let rs = query_p(
+        mut store.db,
+        "SELECT audio_json, audio_kept, audio_expire_ts_ns, delivery_state FROM messages WHERE guid = ?",
+        [bsqlite.OwnedVal.text(guid)],
+    )?
+    if rs.is_empty() {
+        fail .NotFound
+    }
+    let audio_raw = cell_str(rs, 0, 0)
+    let audio_kept = cell_bool(rs, 0, 1)
+    let cur_expire = cell_u64(rs, 0, 2)
+    let deliv = cell_str(rs, 0, 3)
+    if audio_kept || deliv == "failed" {
+        exec_sql(mut store.db, "COMMIT")?
+        committed = true
+        return 0
+    }
+    if cur_expire > 0 {
+        exec_sql(mut store.db, "COMMIT")?
+        committed = true
+        return cur_expire
+    }
+    let expire_s = if !audio_raw.is_empty() {
+        match try enclave_wire.decode_wire_payload(audio_raw) {
+            .Ok(.TextMessage { audio: .Some(am), .. }) => am.expire_after_play_s
+            _ => default_expire_s
+        }
+    } else {
+        default_expire_s
+    }
+    let max_expire_s: u64 = 30 * 86_400
+    let clamped_s = if expire_s > max_expire_s { max_expire_s } else { expire_s }
+    if clamped_s == 0 {
+        exec_sql(mut store.db, "COMMIT")?
+        committed = true
+        return 0
+    }
+    let delta_ns = clamped_s * 1_000_000_000
+    let max_i64_u64: u64 = 9_223_372_036_854_775_807
+    let expire_ts_ns: u64 = if played_ts_ns >= max_i64_u64 || max_i64_u64 - played_ts_ns < delta_ns {
+        max_i64_u64
+    } else {
+        played_ts_ns + delta_ns
+    }
+    let exp_i64 = checked_i64(expire_ts_ns, "audio_expire_ts_ns")?
+    let _ = exec_p(
+        mut store.db,
+        "UPDATE messages SET audio_expire_ts_ns = ? WHERE guid = ? AND audio_kept = 0 AND audio_expire_ts_ns = 0 AND delivery_state <> 'failed'",
+        [bsqlite.OwnedVal.Int(exp_i64), bsqlite.OwnedVal.text(guid)],
+    )?
+    exec_sql(mut store.db, "COMMIT")?
+    committed = true
+    expire_ts_ns
+}
+
 /// Atomically rebind a client temporary message GUID to its confirmed wire GUID across all tables.
 pub fn MessageStore.rebind_message_guid(
     mut store: MessageStore,
@@ -2104,6 +2177,37 @@ pub fn MessageStore.rebind_message_guid(
         "UPDATE message_receipts SET msg_guid = ? WHERE msg_guid = ?",
         [bsqlite.OwnedVal.text(new_guid), bsqlite.OwnedVal.text(old_guid)],
     )?
+    let att_rows = query_p(
+        mut store.db,
+        "SELECT guid, part_index FROM attachments WHERE msg_guid = ?",
+        [bsqlite.OwnedVal.text(old_guid)],
+    )?
+    for r in 0..att_rows.len() {
+        let cur_att_guid = cell_str(att_rows, r, 0)
+        let part_idx = cell_i64(att_rows, r, 1)
+        let expected_old = "$old_guid:$part_idx"
+        if cur_att_guid == expected_old {
+            let rebound_att = "$new_guid:$part_idx"
+            let exists = scalar_u64(
+                mut store.db,
+                "SELECT count(*) FROM attachments WHERE guid = ?",
+                [bsqlite.OwnedVal.text(rebound_att)],
+            )?
+            if exists > 0 {
+                let _ = exec_p(
+                    mut store.db,
+                    "DELETE FROM attachments WHERE guid = ?",
+                    [bsqlite.OwnedVal.text(cur_att_guid)],
+                )?
+            } else {
+                let _ = exec_p(
+                    mut store.db,
+                    "UPDATE attachments SET guid = ? WHERE guid = ?",
+                    [bsqlite.OwnedVal.text(rebound_att), bsqlite.OwnedVal.text(cur_att_guid)],
+                )?
+            }
+        }
+    }
     let _ = exec_p(
         mut store.db,
         "UPDATE attachments SET msg_guid = ? WHERE msg_guid = ?",

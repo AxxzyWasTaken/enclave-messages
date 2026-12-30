@@ -36,6 +36,7 @@ pub enum HostEvent {
     VoiceRecordTick { elapsed_ms: u64 }
     VoiceRecorded { path: str, duration_ms: u64, peaks: Vec<u8> }
     VoiceRecordError { reason: str }
+    AudioPlayed { attachment_name: str }
     Tick
     Quit
 }
@@ -111,6 +112,10 @@ pub enum HostAction {
         msg_guid: str
         attachment_guid: str
     }
+    MarkAudioPlayed {
+        chat_id: str
+        guid: str
+    }
     /// A one-word operation on a conversation (`pin_chat`, `toggle_mute`, `mark_unread`, …).
     LiveChatOp {
         op: str
@@ -150,7 +155,12 @@ pub fn parse_host_event(line: str) -> HostEvent fails { IpcError } {
         if !(kind is std.json.Kind.Object) {
             fail IpcError.InvalidJson
         }
-        cur.str_or("type", "")?
+        let t = cur.str_or("type", "")?
+        if t.is_empty() {
+            cur.str_or("kind", "")?
+        } else {
+            t
+        }
     } catch {
         std.json.Bad { .. } => fail .InvalidJson
         _ => ?
@@ -313,6 +323,27 @@ pub fn parse_host_event(line: str) -> HostEvent fails { IpcError } {
                 std.json.Bad { .. } => fail .InvalidFieldValue
             }
             .VoiceRecordError { reason: sanitize_scene_text(reason) }
+        }
+        "audio_played" => {
+            let attachment_name = try {
+                cur.field("attachment_name")?.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidFieldValue
+            }
+            let trimmed_name = attachment_name.trim()
+            if trimmed_name.is_empty() || trimmed_name.len() > 256 {
+                fail .InvalidFieldValue
+            }
+            for i in 0..trimmed_name.len() {
+                let b = trimmed_name.byte(i)
+                if b == 0 || b == '/' || b == '\\' {
+                    fail .InvalidFieldValue
+                }
+            }
+            if trimmed_name == "." || trimmed_name == ".." || trimmed_name.contains("..") {
+                fail .InvalidFieldValue
+            }
+            .AudioPlayed { attachment_name: trimmed_name }
         }
         "tick" => .Tick
         "quit" => .Quit
@@ -1056,6 +1087,35 @@ pub fn apply_host_event(
             let _ = clear_active_recording(mut app)
             app.status_banner = if reason.is_empty() { "Voice recording failed." } else { reason.clone() }
             .Redraw
+        }
+        .AudioPlayed { attachment_name } => {
+            let found_idx: Option<u64> = for i in 0..app.messages.len() {
+                let msg = app.messages[i]
+                if msg.is_from_me || msg.audio.is_none() || !(msg.unsend_state is .Active) || (msg.delivery is .Failed) {
+                    continue
+                }
+                let owns_attachment = for a in msg.attachments {
+                    if a.local_name == attachment_name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if owns_attachment {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+            let .Some(idx) = found_idx else { return .None }
+            if (app.messages[idx].delivery is .Played { .. }) || app.messages[idx].delivery == .Saved {
+                return .None
+            }
+            app.messages[idx].delivery = .Played { timestamp_ns: now_unix_s * 1_000_000_000 }
+            .MarkAudioPlayed {
+                chat_id: app.messages[idx].chat_id.clone()
+                guid: app.messages[idx].guid.clone()
+            }
         }
         .VoiceRecorded { path, duration_ms, peaks } => {
             let target_cid = active_recording_chat_id(app) ?? app.selected_chat_id.clone() ?? ""
@@ -2704,6 +2764,13 @@ pub fn run_host_stdio(
                         let ok = live_reply_ok(call_live_raw(feed.sock, w.finish()))
                         app.status_banner = if ok { "Downloading attachment…" } else { "This attachment could not be downloaded." }
                         true
+                    }
+                    .MarkAudioPlayed { chat_id, guid } => {
+                        let ok = dispatch_live_rpc_fire(feed.sock, .MarkAudioPlayed {
+                            chat_id: chat_id.clone()
+                            guid: guid.clone()
+                        })
+                        !ok
                     }
                     .LiveChatOp { op, chat_id } => {
                         feed.keep_unread = if op == "mark_unread" { chat_id.clone() } else { "" }

@@ -1480,6 +1480,9 @@ pub(crate) fn sniff_safe_media_ext(data: &[u8]) -> Option<&'static str> {
     if data.len() >= 4 && &data[..4] == b"fLaC" {
         return Some("flac");
     }
+    if data.starts_with(b"#!AMR\n") || data.starts_with(b"#!AMR-WB\n") {
+        return Some("amr");
+    }
     if data.len() >= 4 && data[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return Some("webm");
     }
@@ -1487,32 +1490,174 @@ pub(crate) fn sniff_safe_media_ext(data: &[u8]) -> Option<&'static str> {
         return Some("mp3");
     }
     if data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 {
-        return Some("mp3");
+        // ADTS AAC: 12-bit syncword 0xFFF and layer bits == 0b00 (`(b1 & 0xF6) == 0xF0`).
+        if (data[1] & 0xF6) == 0xF0 {
+            return Some("aac");
+        }
+        // MPEG Audio Layer I/II/III: version != reserved (0b01) and layer != reserved (0b00).
+        let version = (data[1] >> 3) & 0x03;
+        let layer = (data[1] >> 1) & 0x03;
+        if version != 0x01 && layer != 0x00 {
+            return Some("mp3");
+        }
     }
-    // ISO BMFF (`ftyp` box): HEIC/HEIF, QuickTime MOV, M4A, MP4.
+    // ISO BMFF (`ftyp` box): AVIF, HEIC/HEIF, QuickTime MOV, M4A, 3GP, MP4.
     if data.len() >= 12 && &data[4..8] == b"ftyp" {
-        let brand = &data[8..12];
-        return match brand {
-            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => Some("heic"),
-            b"qt  " => Some("mov"),
-            b"M4A " | b"M4B " => Some("m4a"),
-            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"M4V " => Some("mp4"),
-            _ => None,
-        };
+        return sniff_isobmff_ext(data);
     }
     None
+}
+
+fn is_isobmff_avif_brand(b: &[u8]) -> bool {
+    matches!(b, b"avif" | b"avis")
+}
+
+fn is_isobmff_heif_brand(b: &[u8]) -> bool {
+    matches!(
+        b,
+        b"heic"
+            | b"heix"
+            | b"hevc"
+            | b"hevx"
+            | b"heim"
+            | b"heis"
+            | b"hevm"
+            | b"hevs"
+            | b"mif1"
+            | b"msf1"
+    )
+}
+
+fn is_isobmff_m4a_brand(b: &[u8]) -> bool {
+    matches!(b, b"M4A " | b"M4B " | b"M4P ")
+}
+
+fn is_isobmff_3gp_brand(b: &[u8]) -> bool {
+    matches!(b, b"3gp4" | b"3gp5" | b"3gp6" | b"3g2a" | b"3g2b")
+}
+
+fn is_isobmff_video_brand(b: &[u8]) -> bool {
+    matches!(
+        b,
+        b"qt  "
+            | b"isom"
+            | b"iso2"
+            | b"iso3"
+            | b"iso4"
+            | b"iso5"
+            | b"iso6"
+            | b"mp41"
+            | b"mp42"
+            | b"M4V "
+            | b"M4VH"
+            | b"M4VP"
+            | b"avc1"
+            | b"mmp4"
+            | b"dash"
+            | b"msnv"
+            | b"av01"
+            | b"mp71"
+    ) || is_isobmff_3gp_brand(b)
+}
+
+fn isobmff_compat_slice(data: &[u8]) -> &[u8] {
+    let box_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let end = if box_size >= 16 {
+        box_size.min(data.len()).min(256)
+    } else {
+        data.len().min(64)
+    };
+    if end >= 16 {
+        &data[16..end]
+    } else {
+        &[]
+    }
+}
+
+fn sniff_isobmff_ext(data: &[u8]) -> Option<&'static str> {
+    let major = &data[8..12];
+    if is_isobmff_avif_brand(major) {
+        return Some("avif");
+    }
+    if is_isobmff_heif_brand(major) {
+        return Some("heic");
+    }
+    if is_isobmff_m4a_brand(major) {
+        return Some("m4a");
+    }
+
+    let compat = isobmff_compat_slice(data);
+    let mut has_avif = false;
+    let mut has_heif = false;
+    let mut has_m4a = false;
+    let mut has_video = is_isobmff_video_brand(major);
+    for chunk in compat.chunks_exact(4) {
+        if is_isobmff_avif_brand(chunk) {
+            has_avif = true;
+        }
+        if is_isobmff_heif_brand(chunk) {
+            has_heif = true;
+        }
+        if is_isobmff_m4a_brand(chunk) {
+            has_m4a = true;
+        }
+        if is_isobmff_video_brand(chunk) {
+            has_video = true;
+        }
+    }
+
+    if has_avif && !has_video {
+        return Some("avif");
+    }
+    if has_heif && !has_video {
+        return Some("heic");
+    }
+    if has_m4a && !matches!(major, b"qt  " | b"M4V " | b"M4VH" | b"M4VP") {
+        return Some("m4a");
+    }
+    if major == b"qt  " {
+        return Some("mov");
+    }
+    if is_isobmff_3gp_brand(major) {
+        return Some("3gp");
+    }
+    if has_video {
+        return Some("mp4");
+    }
+    None
+}
+
+fn is_generic_isobmff_m4a_candidate(data: &[u8]) -> bool {
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return false;
+    }
+    let major = &data[8..12];
+    if matches!(major, b"qt  " | b"M4V " | b"M4VH" | b"M4VP" | b"avc1") {
+        return false;
+    }
+    let is_generic = |b: &[u8]| matches!(b, b"isom" | b"iso2" | b"mp41" | b"mp42");
+    if is_generic(major) {
+        return true;
+    }
+    isobmff_compat_slice(data)
+        .chunks_exact(4)
+        .any(is_generic)
 }
 
 /// Normalize an inbound downloaded attachment's extension to match its content-sniffed
 /// safe media type, or `.bin` for any unrecognized/non-media payload (M-8).
 pub(crate) fn normalize_inbound_attachment_name(original_name: &str, data: &[u8]) -> String {
     let clean = sanitize_filename(original_name);
-    let stem = match clean.rfind('.') {
-        Some(idx) if idx > 0 => &clean[..idx],
-        _ => clean.as_str(),
+    let (stem, orig_ext_lower) = match clean.rfind('.') {
+        Some(idx) if idx > 0 => (&clean[..idx], clean[idx + 1..].to_ascii_lowercase()),
+        _ => (clean.as_str(), String::new()),
     };
     let safe_stem = if stem.is_empty() { "attachment" } else { stem };
-    let ext = sniff_safe_media_ext(data).unwrap_or("bin");
+    let ext = match sniff_safe_media_ext(data) {
+        Some("mp4") if orig_ext_lower == "m4a" && is_generic_isobmff_m4a_candidate(data) => "m4a",
+        Some(e) => e,
+        None => "bin",
+    };
     format!("{safe_stem}.{ext}")
 }
 
@@ -1892,6 +2037,85 @@ pub(crate) mod tests {
         assert_eq!(
             normalize_inbound_attachment_name("clip.exe", b"\x00\x00\x00\x18ftypheic\x00\x00"),
             "clip.heic"
+        );
+    }
+
+    #[test]
+    fn sniff_and_normalize_audio_amr_aac_mp3_and_isobmff_compat_brands() {
+        // AMR & AMR-WB magic headers -> .amr
+        assert_eq!(sniff_safe_media_ext(b"#!AMR\n\x04\x00\x00"), Some("amr"));
+        assert_eq!(sniff_safe_media_ext(b"#!AMR-WB\n\x04\x00\x00"), Some("amr"));
+        assert_eq!(
+            normalize_inbound_attachment_name("voice.bin", b"#!AMR\n\x04\x00\x00"),
+            "voice.amr"
+        );
+
+        // ADTS AAC must be sniffed BEFORE MPEG Layer I-III MP3
+        assert_eq!(sniff_safe_media_ext(&[0xFF, 0xF1, 0x50, 0x80]), Some("aac"));
+        assert_eq!(sniff_safe_media_ext(&[0xFF, 0xF9, 0x50, 0x80]), Some("aac"));
+        assert_eq!(
+            normalize_inbound_attachment_name("note.aac", &[0xFF, 0xF1, 0x50, 0x80]),
+            "note.aac"
+        );
+        // MPEG1 Layer III (version=3, layer=1) -> mp3
+        assert_eq!(sniff_safe_media_ext(&[0xFF, 0xFB, 0x90, 0x00]), Some("mp3"));
+        // Reserved version=1 (0b01) or reserved layer=0 (not ADTS) -> None
+        assert_eq!(sniff_safe_media_ext(&[0xFF, 0xE8, 0x00, 0x00]), None);
+        assert_eq!(sniff_safe_media_ext(&[0xFF, 0xE0, 0x00, 0x00]), None);
+
+        // ISOBMFF compatible brands carrying M4A / M4B / M4P under generic isom major
+        let mut isom_with_m4a_compat = Vec::new();
+        isom_with_m4a_compat.extend_from_slice(&24u32.to_be_bytes());
+        isom_with_m4a_compat.extend_from_slice(b"ftypisom");
+        isom_with_m4a_compat.extend_from_slice(&0u32.to_be_bytes());
+        isom_with_m4a_compat.extend_from_slice(b"isomM4A ");
+        assert_eq!(sniff_safe_media_ext(&isom_with_m4a_compat), Some("m4a"));
+        assert_eq!(
+            normalize_inbound_attachment_name("voice.mp4", &isom_with_m4a_compat),
+            "voice.m4a"
+        );
+
+        let mut isom_with_m4p_compat = Vec::new();
+        isom_with_m4p_compat.extend_from_slice(&24u32.to_be_bytes());
+        isom_with_m4p_compat.extend_from_slice(b"ftypmp42");
+        isom_with_m4p_compat.extend_from_slice(&0u32.to_be_bytes());
+        isom_with_m4p_compat.extend_from_slice(b"mp42M4P ");
+        assert_eq!(sniff_safe_media_ext(&isom_with_m4p_compat), Some("m4a"));
+
+        // 3GP brands recognized
+        assert_eq!(
+            sniff_safe_media_ext(b"\x00\x00\x00\x14ftyp3gp4\x00\x00\x00\x003gp4"),
+            Some("3gp")
+        );
+        assert_eq!(
+            sniff_safe_media_ext(b"\x00\x00\x00\x14ftyp3gp5\x00\x00\x00\x003gp5"),
+            Some("3gp")
+        );
+        assert_eq!(
+            sniff_safe_media_ext(b"\x00\x00\x00\x14ftyp3gp6\x00\x00\x00\x003gp6"),
+            Some("3gp")
+        );
+
+        // Generic isom / mp42 preserves .m4a when original extension is .m4a, else .mp4
+        let generic_isom = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42";
+        assert_eq!(sniff_safe_media_ext(generic_isom), Some("mp4"));
+        assert_eq!(
+            normalize_inbound_attachment_name("Audio Message.m4a", generic_isom),
+            "Audio Message.m4a"
+        );
+        assert_eq!(
+            normalize_inbound_attachment_name("video.mp4", generic_isom),
+            "video.mp4"
+        );
+        assert_eq!(
+            normalize_inbound_attachment_name("sneaky.desktop", generic_isom),
+            "sneaky.mp4"
+        );
+        // Explicit M4V video must stay .mp4 even if named .m4a
+        let explicit_m4v = b"\x00\x00\x00\x18ftypM4V \x00\x00\x00\x00M4V isom";
+        assert_eq!(
+            normalize_inbound_attachment_name("fake.m4a", explicit_m4v),
+            "fake.mp4"
         );
     }
 

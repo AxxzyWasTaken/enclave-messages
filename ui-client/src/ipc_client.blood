@@ -112,6 +112,13 @@ pub enum IpcCommand {
         request_id: u64
         chat_id: str
         guid: str
+        recipients: Vec<str> = []
+    }
+    SendPlayedReceipt {
+        request_id: u64
+        chat_id: str
+        guid: str
+        recipients: Vec<str> = []
     }
 }
 
@@ -1089,11 +1096,33 @@ pub fn encode_ipc_command(cmd: IpcCommand) -> str fails { IpcError } {
             w.field_bool("unread", unread)
             w.field_u64("timestamp_ns", timestamp_ns)
         }
-        .SendAudioSavedReceipt { request_id, chat_id, guid } => {
+        .SendAudioSavedReceipt { request_id, chat_id, guid, recipients } => {
             w.field_u64("id", request_id)
             w.field_str("kind", "send_audio_saved_receipt")
             w.field_str("chat_id", chat_id)
             w.field_str("guid", guid)
+            if !recipients.is_empty() {
+                w.key("recipients")
+                w.begin_array()
+                for r in recipients {
+                    w.str(r)
+                }
+                w.end_array()
+            }
+        }
+        .SendPlayedReceipt { request_id, chat_id, guid, recipients } => {
+            w.field_u64("id", request_id)
+            w.field_str("kind", "send_played_receipt")
+            w.field_str("chat_id", chat_id)
+            w.field_str("guid", guid)
+            if !recipients.is_empty() {
+                w.key("recipients")
+                w.begin_array()
+                for r in recipients {
+                    w.str(r)
+                }
+                w.end_array()
+            }
         }
     }
 
@@ -1444,6 +1473,10 @@ pub enum DaemonRpcRequest {
         chat_id: str
         guid: str
     }
+    MarkAudioPlayed {
+        chat_id: str
+        guid: str
+    }
     SendAudioMessage {
         guid: str
         chat_id: str
@@ -1569,6 +1602,11 @@ pub fn encode_daemon_rpc(req: DaemonRpcRequest) -> str fails { IpcError } {
         }
         .KeepAudio { chat_id, guid } => {
             w.field_str("op", "keep_audio")
+            w.field_str("chat_id", chat_id)
+            w.field_str("guid", guid)
+        }
+        .MarkAudioPlayed { chat_id, guid } => {
+            w.field_str("op", "mark_audio_played")
             w.field_str("chat_id", chat_id)
             w.field_str("guid", guid)
         }

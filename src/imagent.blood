@@ -1410,18 +1410,11 @@ priv fn apply_sanitized_wire_payload(
                 }
                 .None => ""
             }
-            let audio_expire: u64 = match audio {
-                .Some(am) => if am.expire_after_play_s > 0 {
-                    if am.expire_after_play_s > enclave_blastdoor.MAX_AUDIO_EXPIRE_AFTER_PLAY_SECS {
-                        fail .InvalidRequest { message: "audio_expire_after_play_out_of_range" }
-                    }
-                    let exp = sat_add_u64(timestamp_ns, sat_s_to_ns(am.expire_after_play_s))
-                    if exp > MAX_SQLITE_U64 { MAX_SQLITE_U64 } else { exp }
-                } else {
-                    0
-                }
-                .None => 0
+            if audio is .Some(am) && am.expire_after_play_s > enclave_blastdoor.MAX_AUDIO_EXPIRE_AFTER_PLAY_SECS {
+                fail .InvalidRequest { message: "audio_expire_after_play_out_of_range" }
             }
+            // Expiration countdown starts when the audio message is played, not on receive.
+            let audio_expire: u64 = 0
             let audio_kept = match audio {
                 .Some(am) => am.kept
                 .None => false
@@ -4058,7 +4051,8 @@ pub fn ImAgentDaemon.handle_bridge_event(
                 | .Some("toggle_tapback")
                 | .Some("reschedule_send_later")
                 | .Some("cancel_send_later")
-                | .Some("keep_audio") => true
+                | .Some("keep_audio")
+                | .Some("mark_audio_played") => true
                 _ => false
             }
             let is_sched_op = match pending_op {
@@ -4163,7 +4157,8 @@ pub fn ImAgentDaemon.handle_bridge_event(
                 | .Some("schedule_send_later")
                 | .Some("reschedule_send_later")
                 | .Some("cancel_send_later")
-                | .Some("keep_audio") => true
+                | .Some("keep_audio")
+                | .Some("mark_audio_played") => true
                 _ => false
             }
             settle_unconfirmed(mut daemon, request_id, .Some(reason.clone()), now_unix_s)
@@ -6448,7 +6443,7 @@ priv fn handle_client_rpc_inner(
             }
             let att_guid = "$guid:0"
             let ts_ns = sat_s_to_ns(now_unix_s)
-            let expire_ts_ns = sat_add_u64(ts_ns, sat_s_to_ns(120))
+            let expire_ts_ns: u64 = 0
             let stored_att = enclave_store.StoredAttachment {
                 guid: att_guid.clone(),
                 msg_guid: guid.clone(),
@@ -7369,12 +7364,14 @@ priv fn handle_client_rpc_inner(
             if found_status == 2u8 {
                 return ok_response("keep_audio", "already_kept")
             }
+            let (recipients, _) = live_route(mut daemon, chat_id)
             let req_id = next_request_id(mut daemon)
             map_insert_bounded(mut daemon.pending_bridge_ops, req_id, "keep_audio")
             if (try enclave_blood.send_bridge_command(.SendAudioSavedReceipt {
                 request_id: req_id,
                 chat_id,
                 guid: guid.clone(),
+                recipients,
             })) is .Err(e) {
                 let _ = daemon.pending_bridge_ops.remove(req_id)
                 return err_response("keep_audio", "$e")
@@ -7398,6 +7395,77 @@ priv fn handle_client_rpc_inner(
                 }
             }
             ok_response("keep_audio", "kept")
+        }
+        "mark_audio_played" => {
+            let chat_id = rpc_opt_str(cur, "chat_id")? ?? ""
+            let guid = rpc_opt_str(cur, "guid")? ?? ""
+            if verify_rpc_msg_chat_id(daemon.app, guid, chat_id) is .Some(err_msg) {
+                return err_response("mark_audio_played", err_msg)
+            }
+            let found_status: u8 = for m in daemon.app.messages {
+                if m.guid == guid {
+                    if !(m.unsend_state is .Active) {
+                        return err_response("mark_audio_played", "AlreadyUnsent")
+                    }
+                    if m.delivery is .Failed {
+                        return err_response("mark_audio_played", "MessageFailed")
+                    }
+                    if m.is_from_me {
+                        return err_response("mark_audio_played", "NotIncomingMessage")
+                    }
+                    let .Some(_) = m.audio else {
+                        return err_response("mark_audio_played", "NotAudioMessage")
+                    }
+                    if (m.delivery is .Played { .. }) || m.delivery == .Saved {
+                        break 2u8
+                    }
+                    break 1u8
+                }
+            } else {
+                0u8
+            }
+            if found_status == 0u8 {
+                return err_response("mark_audio_played", "MessageNotFound")
+            }
+            if found_status == 2u8 {
+                return ok_response("mark_audio_played", "already_played")
+            }
+            let (recipients, _) = live_route(mut daemon, chat_id)
+            let req_id = next_request_id(mut daemon)
+            map_insert_bounded(mut daemon.pending_bridge_ops, req_id, "mark_audio_played")
+            if (try enclave_blood.send_bridge_command(.SendPlayedReceipt {
+                request_id: req_id,
+                chat_id: chat_id.clone(),
+                guid: guid.clone(),
+                recipients,
+            })) is .Err(e) {
+                let _ = daemon.pending_bridge_ops.remove(req_id)
+                return err_response("mark_audio_played", "$e")
+            }
+            daemon.pump_bridge_request(req_id, now_unix_s)
+            if daemon.last_send_outcomes.remove(req_id) is .Some(outcome) && (outcome.starts_with("failed:") || outcome.starts_with("retryable:")) {
+                return err_response("mark_audio_played", outcome)
+            }
+            let play_ts_ns = sat_s_to_ns(now_unix_s)
+            if (try daemon.store.record_receipt(guid, daemon.self_handle, .Played, play_ts_ns)) is .Err(e) {
+                return err_response("mark_audio_played", "$e")
+            }
+            let expire_ts_ns: u64 = match try daemon.store.set_audio_expire_on_play(guid, play_ts_ns, 120) {
+                .Ok(exp) => exp
+                .Err(e) => {
+                    note_problem(mut daemon, "Could not update audio expiry ($e)", now_unix_s)
+                    0
+                }
+            }
+            for m in mut daemon.app.messages {
+                if m.guid == guid {
+                    if m.delivery != .Saved {
+                        m.delivery = .Played { timestamp_ns: play_ts_ns }
+                    }
+                    break
+                }
+            }
+            ok_response("mark_audio_played", "played,expire_ts_ns=$expire_ts_ns")
         }
         "soft_delete_chat" => {
             let chat_id = rpc_opt_str(cur, "chat_id")? ?? ""

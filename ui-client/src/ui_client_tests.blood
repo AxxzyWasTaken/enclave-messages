@@ -1407,6 +1407,73 @@ test "stage-2 parity: audio cards, AudioSource commands, pending download hit-te
 
     let host_ctl = encode_framed_host_control("start_voice_record")
     assert host_ctl.len() > 8 && host_ctl[4] == 'H' && host_ctl[5] == 'O' && host_ctl[6] == 'S' && host_ctl[7] == 'T'
+
+    // 6. audio_played host-stdio event parsing (both "kind" and "type"), once-per-message MarkAudioPlayed action, & RPC encoding
+    let ev_kind = parse_host_event("{\"kind\":\"audio_played\",\"attachment_name\":\"aud-in_0_voice.caf\"}")?
+    assert ev_kind is .AudioPlayed { attachment_name: "aud-in_0_voice.caf" }
+    let ev_type = parse_host_event("{\"type\":\"audio_played\",\"attachment_name\":\"aud-in_0_voice.caf\"}")?
+    assert ev_type is .AudioPlayed { attachment_name: "aud-in_0_voice.caf" }
+    assert (try parse_host_event("{\"kind\":\"audio_played\",\"attachment_name\":\"../secret.caf\"}")) is .Err(.InvalidFieldValue)
+    assert (try parse_host_event("{\"kind\":\"audio_played\",\"attachment_name\":\"sub/voice.caf\"}")) is .Err(.InvalidFieldValue)
+    assert (try parse_host_event("{\"kind\":\"audio_played\",\"attachment_name\":\"\"}")) is .Err(.InvalidFieldValue)
+
+    // Inject incoming audio message with local_name + outgoing audio message with local_name
+    app.messages.push(MessageItem {
+        guid: "msg-aud-in-play"
+        chat_id: "chat-aud"
+        sender: "tel:+15550109999"
+        is_from_me: false
+        service: .IMessage
+        text: .None
+        timestamp_ns: now * 1_000_000_000
+        audio: .Some(AudioMessageMeta { duration_ms: 4200 })
+        attachments: [AttachmentSummary {
+            guid: "msg-aud-in-play:0"
+            filename: "Audio Message.caf"
+            kind: .Audio
+            size_bytes: 2048
+            local_name: "aud-in_0_voice.caf"
+        }]
+        delivery: .Delivered
+    })
+    app.messages.push(MessageItem {
+        guid: "msg-aud-out-play"
+        chat_id: "chat-aud"
+        sender: "me"
+        is_from_me: true
+        service: .IMessage
+        text: .None
+        timestamp_ns: now * 1_000_000_000
+        audio: .Some(AudioMessageMeta { duration_ms: 1200 })
+        attachments: [AttachmentSummary {
+            guid: "msg-aud-out-play:0"
+            filename: "Audio Message.caf"
+            kind: .Audio
+            size_bytes: 1024
+            local_name: "aud-out_0_voice.caf"
+        }]
+        delivery: .Delivered
+    })
+    // First playback of incoming voice message emits MarkAudioPlayed once
+    let play_act1 = apply_host_event(mut app, ev_kind, now)
+    assert play_act1 == .MarkAudioPlayed { chat_id: "chat-aud", guid: "msg-aud-in-play" }
+    // Replay of the same incoming voice message is a no-op
+    let play_act2 = apply_host_event(mut app, ev_type, now + 1)
+    assert play_act2 == .None
+    // Outgoing voice message playback never fires MarkAudioPlayed
+    let out_ev = parse_host_event("{\"kind\":\"audio_played\",\"attachment_name\":\"aud-out_0_voice.caf\"}")?
+    assert apply_host_event(mut app, out_ev, now) == .None
+    // Unknown attachment is a clean no-op
+    let unk_ev = parse_host_event("{\"kind\":\"audio_played\",\"attachment_name\":\"missing.caf\"}")?
+    assert apply_host_event(mut app, unk_ev, now) == .None
+
+    let mark_rpc = encode_daemon_rpc(.MarkAudioPlayed {
+        chat_id: "chat-aud"
+        guid: "msg-aud-in-play"
+    })?
+    assert mark_rpc.contains("\"op\":\"mark_audio_played\"")
+    assert mark_rpc.contains("\"chat_id\":\"chat-aud\"")
+    assert mark_rpc.contains("\"guid\":\"msg-aud-in-play\"")
     }
 }
 

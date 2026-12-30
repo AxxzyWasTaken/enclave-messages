@@ -1525,7 +1525,13 @@ fn run_event_pump(ctx: PumpContext<'_, '_>) {
             let job = guard.next_attachment_fetch();
             drop(guard);
             if let Some(job) = job {
-                (ctx.broadcast)(&[job.run()]);
+                let (ev, retry_entry) = job.run();
+                if let Some((key, entry)) = retry_entry {
+                    if let Some(mut guard) = (ctx.lock)() {
+                        guard.restore_vault_entry(key, entry);
+                    }
+                }
+                (ctx.broadcast)(&[ev]);
             }
             ctx.waker.wake();
         }
@@ -1729,7 +1735,7 @@ fn dispatch_request(
             recipients,
             group_id,
         } => {
-            let (ev, _meta) = session.send_audio_message(
+            let (att_ev, ev, _meta) = session.send_audio_message(
                 request_id,
                 &chat_id,
                 &client_temp_guid,
@@ -1741,6 +1747,9 @@ fn dispatch_request(
                 &recipients,
                 group_id.as_deref(),
             );
+            if let Some(att) = att_ev {
+                out.push(BridgeOutbound::Event(att));
+            }
             out.push(BridgeOutbound::Event(ev));
         }
         BridgeRequest::ScheduleSendLater {
@@ -2278,6 +2287,18 @@ fn dispatch_request(
             recipients,
         } => {
             let (ev, res) = session.send_audio_saved_receipt(&chat_id, &guid, &recipients)?;
+            out.push(BridgeOutbound::Event(ev));
+            out.push(BridgeOutbound::Response(BridgeResponse::ok(
+                request_id, res,
+            )));
+        }
+        BridgeRequest::SendPlayedReceipt {
+            request_id,
+            chat_id,
+            guid,
+            recipients,
+        } => {
+            let (ev, res) = session.send_played_receipt(&chat_id, &guid, &recipients)?;
             out.push(BridgeOutbound::Event(ev));
             out.push(BridgeOutbound::Response(BridgeResponse::ok(
                 request_id, res,

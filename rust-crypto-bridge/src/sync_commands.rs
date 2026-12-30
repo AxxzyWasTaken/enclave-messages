@@ -11,11 +11,13 @@ use crate::protocol::{ServiceKind, StickerDescriptor};
 use imsg::message_ops::{build_reaction, parse_reaction, AttachmentXml, Reaction, ReactionPayload};
 use imsg::messages::{
     build_receipt_envelope, gzip_compress, gzip_decompress, parse_uuid_bytes, random_uuid,
-    uuid_string, write_bplist, BValue, DeviceTarget, IMMessage, RECEIPT_SAVED,
+    uuid_string, write_bplist, BValue, DeviceTarget, IMMessage, RECEIPT_PLAYED, RECEIPT_SAVED,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
+/// Madrid receipt command for Audio Message Played (`c = 103`).
+pub const CMD_PLAYED_RECEIPT: u64 = RECEIPT_PLAYED as u64;
 /// Madrid receipt command for Audio Message Saved (`c = 104`).
 pub const CMD_AUDIO_SAVED_RECEIPT: u64 = RECEIPT_SAVED as u64;
 /// Cross-device peer message synchronization (`c = 105`).
@@ -172,6 +174,30 @@ pub fn filter_self_sync_targets<'a>(
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// c = 103: Audio Message Played Receipt
+// ---------------------------------------------------------------------------
+
+/// Encode an unencrypted `c = 103` Audio Played receipt envelope via `imsg`'s
+/// canonical `build_receipt_envelope`.
+pub fn encode_played_receipt(
+    guid: &str,
+    self_handle: &str,
+    self_token: &[u8],
+    targets: &[DeviceTarget],
+    msg_id: u64,
+) -> BridgeResult<Option<Vec<u8>>> {
+    let env = build_receipt_envelope(
+        RECEIPT_PLAYED,
+        guid,
+        self_handle,
+        self_token,
+        targets,
+        msg_id,
+    )?;
+    Ok(env)
 }
 
 // ---------------------------------------------------------------------------

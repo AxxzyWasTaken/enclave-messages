@@ -184,6 +184,13 @@ pub enum BridgeCommand {
         request_id: u64
         chat_id: str
         guid: str
+        recipients: Vec<str> = []
+    }
+    SendPlayedReceipt {
+        request_id: u64
+        chat_id: str
+        guid: str
+        recipients: Vec<str> = []
     }
     CloudKitSyncZone {
         request_id: u64
@@ -758,11 +765,23 @@ pub fn encode_bridge_command(cmd: BridgeCommand) -> str fails { BridgeError } {
             push_bool_field(mut buf, "unread", unread)
             push_u64_field(mut buf, "timestamp_ns", timestamp_ns)
         }
-        .SendAudioSavedReceipt { request_id, chat_id, guid } => {
+        .SendAudioSavedReceipt { request_id, chat_id, guid, recipients } => {
             push_u64_field(mut buf, "id", request_id)
             push_str_field(mut buf, "kind", "send_audio_saved_receipt")
             push_str_field(mut buf, "chat_id", chat_id)
             push_str_field(mut buf, "guid", guid)
+            if !recipients.is_empty() {
+                push_str_list_field(mut buf, "recipients", recipients)
+            }
+        }
+        .SendPlayedReceipt { request_id, chat_id, guid, recipients } => {
+            push_u64_field(mut buf, "id", request_id)
+            push_str_field(mut buf, "kind", "send_played_receipt")
+            push_str_field(mut buf, "chat_id", chat_id)
+            push_str_field(mut buf, "guid", guid)
+            if !recipients.is_empty() {
+                push_str_list_field(mut buf, "recipients", recipients)
+            }
         }
         .CloudKitSyncZone { request_id, zone_name, change_token_b64, max_records } => {
             if max_records == 0 || max_records > 1000 {
@@ -1335,9 +1354,16 @@ pub fn apply_bridge_event(mut store: AppStore, ev: BridgeEvent) {
             store.sms_relay_available = sms_relay_available
         }
         .SendConfirmed { client_temp_guid, wire_guid, service, .. } => {
+            let old_prefix = "$client_temp_guid:"
             for msg in mut store.messages {
                 if msg.guid == client_temp_guid && msg.is_from_me {
                     msg.guid = wire_guid.clone()
+                    for a in mut msg.attachments {
+                        if a.guid.starts_with(old_prefix) {
+                            let suffix = a.guid[old_prefix.len()..a.guid.len()].clone()
+                            a.guid = "$wire_guid:$suffix"
+                        }
+                    }
                     msg.service = service
                     if !(msg.delivery is .Scheduled { .. }) && delivery_rank_for_bridge(msg.delivery) < 2 {
                         msg.delivery = .Sent
@@ -1421,10 +1447,12 @@ pub fn apply_bridge_event(mut store: AppStore, ev: BridgeEvent) {
             ..
         } => {
             let kind = attachment_kind_from_tag(attachment_kind)
+            let temp_att_guid = "$client_temp_guid:0"
             for msg in mut store.messages {
                 if msg.guid == client_temp_guid || msg.guid == wire_guid {
                     let updated = for a in mut msg.attachments {
-                        if a.guid == attachment_guid {
+                        if a.guid == attachment_guid || (!client_temp_guid.is_empty() && a.guid == temp_att_guid) {
+                            a.guid = attachment_guid.clone()
                             a.filename = filename.clone()
                             a.kind = kind
                             a.size_bytes = size_bytes

@@ -33,11 +33,12 @@ use crate::sender_key_wire::{
 use crate::sync_commands::{
     build_send_later_immessage, build_sticker_tapback_payload, dispatch_sync_command,
     encode_audio_saved_receipt, encode_delete_sync, encode_mark_unread_sync, encode_nickname_sync,
-    encode_peer_sync, encode_read_sync, encode_send_later_control, encode_spam_report,
-    encode_storage_flush_ack, filter_self_sync_targets, DecodedSyncCommand, DeleteSyncPayload,
-    MarkUnreadSyncPayload, NicknameSyncAction, NicknameSyncPayload, PeerSyncPayload,
-    ReadSyncPayload, SendLaterControlOp, SpamReportPayload, SpamReportReason, CMD_REPORT_SPAM,
-    CMD_SYNC_DELETE, CMD_SYNC_NICKNAME, CMD_SYNC_PEER_MESSAGE, CMD_SYNC_READ_STATE,
+    encode_peer_sync, encode_played_receipt, encode_read_sync, encode_send_later_control,
+    encode_spam_report, encode_storage_flush_ack, filter_self_sync_targets, DecodedSyncCommand,
+    DeleteSyncPayload, MarkUnreadSyncPayload, NicknameSyncAction, NicknameSyncPayload,
+    PeerSyncPayload, ReadSyncPayload, SendLaterControlOp, SpamReportPayload, SpamReportReason,
+    CMD_PLAYED_RECEIPT, CMD_REPORT_SPAM, CMD_SYNC_DELETE, CMD_SYNC_NICKNAME,
+    CMD_SYNC_PEER_MESSAGE, CMD_SYNC_READ_STATE,
 };
 use imsg::apns::CourierLifecycle;
 use imsg::message_ops::{
@@ -2393,9 +2394,10 @@ impl BridgeSession {
         reply_to_guid: Option<&str>,
         recipients: &[String],
         group_id: Option<&str>,
-    ) -> (BridgeEvent, Value) {
+    ) -> (Option<BridgeEvent>, BridgeEvent, Value) {
         if let Err(err) = self.require_transport("send_audio_message") {
             return (
+                None,
                 BridgeEvent::SendFailed {
                     request_id,
                     chat_id: chat_id.to_owned(),
@@ -2408,6 +2410,7 @@ impl BridgeSession {
         }
         if chat_id.trim().is_empty() || client_temp_guid.trim().is_empty() {
             return (
+                None,
                 BridgeEvent::SendFailed {
                     request_id,
                     chat_id: chat_id.to_owned(),
@@ -2421,6 +2424,7 @@ impl BridgeSession {
         if let Some(prev) = self.outbound_messages.get(client_temp_guid) {
             if prev.chat_id != chat_id {
                 return (
+                    None,
                     BridgeEvent::SendFailed {
                         request_id,
                         chat_id: chat_id.to_owned(),
@@ -2435,6 +2439,7 @@ impl BridgeSession {
         }
         if service != ServiceKind::IMessage {
             return (
+                None,
                 BridgeEvent::SendFailed {
                     request_id,
                     chat_id: chat_id.to_owned(),
@@ -2450,6 +2455,7 @@ impl BridgeSession {
             Ok(v) => v,
             Err(reason) => {
                 return (
+                    None,
                     BridgeEvent::SendFailed {
                         request_id,
                         chat_id: chat_id.to_owned(),
@@ -2485,6 +2491,7 @@ impl BridgeSession {
         let live_targets = self.resolve_live_targets(&effective_recipients);
         if self.live.is_some() && live_targets.is_empty() {
             return (
+                None,
                 BridgeEvent::SendFailed {
                     request_id,
                     chat_id: chat_id.to_owned(),
@@ -2524,23 +2531,35 @@ impl BridgeSession {
             client_temp_guid.to_owned(),
             rec,
         );
-        if let Some(dir) = self.state_dir.clone() {
-            if let Ok(saved_name) = crate::live_courier::save_attachment(
+        let (_, mime_type, _) = live::audio_mime_and_uti_for_ext(ext);
+        let local_name = match self.state_dir.clone() {
+            Some(dir) => crate::live_courier::save_attachment(
                 Path::new(&dir),
                 &wire_guid,
                 0,
                 &clean_name,
                 &audio_bytes,
-            ) {
-                self.push_event(BridgeEvent::AttachmentDownloaded {
-                    msg_guid: wire_guid.clone(),
-                    attachment_guid: format!("{wire_guid}:0"),
-                    file_name: saved_name,
-                    ok: true,
-                });
-            }
-        }
+            )
+            .unwrap_or_default(),
+            None => String::new(),
+        };
+        let attachment_guid = format!("{wire_guid}:0");
+        let att_event = BridgeEvent::AttachmentSent {
+            request_id,
+            chat_id: chat_id.to_owned(),
+            client_temp_guid: client_temp_guid.to_owned(),
+            wire_guid: wire_guid.clone(),
+            attachment_guid: attachment_guid.clone(),
+            local_name: local_name.clone(),
+            filename: clean_name,
+            mime_type: mime_type.to_owned(),
+            kind: "audio".to_owned(),
+            size_bytes: audio_bytes.len() as u64,
+            width_px: 0,
+            height_px: 0,
+        };
         (
+            Some(att_event),
             BridgeEvent::SendConfirmed {
                 request_id,
                 chat_id: chat_id.to_owned(),
@@ -2550,6 +2569,8 @@ impl BridgeSession {
             },
             json!({
                 "wire_guid": wire_guid,
+                "attachment_guid": attachment_guid,
+                "local_name": local_name,
                 "duration_ms": duration_ms,
                 "peaks_len": peaks.len(),
                 "encryption": encryption_tier.as_tag(),
@@ -3795,6 +3816,105 @@ impl BridgeSession {
             "msg_id": msg_id,
             "target_count": targets.len(),
             "wire_bytes": env.as_ref().map(Vec::len).unwrap_or(0),
+        });
+        Ok((ev, meta))
+    }
+
+    /// Emit an Audio Message Played receipt (`c = 103`) and corresponding
+    /// `DeliveryUpdated { status: Played }` event.
+    pub fn send_played_receipt(
+        &mut self,
+        chat_id: &str,
+        guid: &str,
+        recipients: &[String],
+    ) -> BridgeResult<(BridgeEvent, Value)> {
+        self.require_transport("send_played_receipt")?;
+        let trimmed_guid = guid.trim();
+        if trimmed_guid.is_empty()
+            || trimmed_guid.len() > 128
+            || trimmed_guid.bytes().any(|b| b < 0x20 || b == 0x7F)
+        {
+            return Err(BridgeError::InvalidFieldValue(
+                "send_played_receipt requires valid non-empty guid".into(),
+            ));
+        }
+        let recips: Vec<String> = if self.has_live_context() {
+            self.live_recipients(chat_id, recipients)
+        } else if recipients.is_empty() {
+            let trimmed_chat = chat_id.trim();
+            if trimmed_chat.is_empty() {
+                return Err(BridgeError::InvalidFieldValue(
+                    "send_played_receipt requires chat_id or recipients".into(),
+                ));
+            }
+            vec![trimmed_chat.to_owned()]
+        } else {
+            recipients
+                .iter()
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty() && !r.bytes().any(|b| b < 0x20 || b == 0x7F))
+                .map(str::to_owned)
+                .collect()
+        };
+        if recips.is_empty() {
+            return Err(BridgeError::InvalidFieldValue(
+                "send_played_receipt requires at least one valid recipient".into(),
+            ));
+        }
+        let msg_id = self.next_msg_id_u32();
+        let targets: Vec<DeviceTarget> = if self.live.is_some() {
+            let resolved = self.resolve_live_targets(&recips);
+            if resolved.is_empty() {
+                return Err(BridgeError::Protocol(
+                    "no resolved IDS targets for send_played_receipt".into(),
+                ));
+            }
+            resolved
+        } else {
+            recips
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| DeviceTarget {
+                    push_token: Sha256::digest(format!("offline-target:{i}:{p}")).to_vec(),
+                    participant: p,
+                    session_token: Vec::new(),
+                    identity: IdsPublicIdentity {
+                        ec_public: Vec::new(),
+                        rsa_public_der: Vec::new(),
+                    },
+                    ngm: None,
+                    tetra: None,
+                    capabilities: PeerCapabilities::default(),
+                    linked_uris: Vec::new(),
+                })
+                .collect()
+        };
+        let wire_bytes = if let Some(live) = &mut self.live {
+            live.messenger.send_played_receipt(trimmed_guid, &targets)?;
+            0usize
+        } else {
+            let env = encode_played_receipt(
+                trimmed_guid,
+                &self.self_handle,
+                self.push_token(),
+                &targets,
+                u64::from(msg_id),
+            )?;
+            env.as_ref().map(Vec::len).unwrap_or(0)
+        };
+        let ts = now_unix_ns();
+        let ev = BridgeEvent::DeliveryUpdated {
+            chat_id: chat_id.to_owned(),
+            guid: trimmed_guid.to_owned(),
+            status: DeliveryStatusTag::Played,
+            timestamp_ns: ts,
+        };
+        let meta = json!({
+            "command": CMD_PLAYED_RECEIPT,
+            "guid": trimmed_guid,
+            "msg_id": msg_id,
+            "target_count": targets.len(),
+            "wire_bytes": wire_bytes,
         });
         Ok((ev, meta))
     }

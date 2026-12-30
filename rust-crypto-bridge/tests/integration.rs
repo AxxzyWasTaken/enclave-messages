@@ -257,6 +257,7 @@ fn crypto_bridge_blood_all_19_commands_and_events_wire_compatible() {
         r#"{"v":1,"id":16,"kind":"sync_read_state","chat_id":"c-1","last_read_guid":"M-2","timestamp_ns":1000}"#,
         r#"{"v":1,"id":17,"kind":"sync_mark_unread","chat_id":"c-1","unread":true,"timestamp_ns":1001}"#,
         r#"{"v":1,"id":18,"kind":"send_audio_saved_receipt","chat_id":"c-1","guid":"550E8400-E29B-41D4-A716-446655440000"}"#,
+        r#"{"v":1,"id":22,"kind":"send_played_receipt","chat_id":"c-1","guid":"550E8400-E29B-41D4-A716-446655440000","recipients":["tel:+15550109999"]}"#,
         r#"{"v":1,"id":19,"kind":"cloudkit_sync_zone","zone_name":"scheduledMessageZone","max_records":50}"#,
         r#"{"v":1,"id":20,"kind":"session_connect","self_handle":"mailto:alice@example.com"}"#,
         r#"{"v":1,"id":21,"kind":"session_keepalive"}"#,
@@ -681,6 +682,65 @@ fn macos_27_2_sync_commands_roundtrip_and_self_only_target_isolation() {
         }
     ));
     assert_eq!(saved_meta["target_count"], 120);
+
+    // c=103 Played receipt protocol + session validation
+    let (played_ev, played_meta) = session
+        .send_played_receipt("c-1", guid, &["tel:+15550109999".to_owned()])
+        .unwrap();
+    assert!(matches!(
+        played_ev,
+        BridgeEvent::DeliveryUpdated {
+            status: DeliveryStatusTag::Played,
+            ..
+        }
+    ));
+    assert_eq!(played_meta["command"], 103);
+    assert_eq!(played_meta["target_count"], 1);
+    assert!(played_meta["wire_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(session.send_played_receipt("c-1", "   ", &[]).is_err());
+    assert!(session
+        .send_played_receipt("c-1", "bad\nguid", &["tel:+15550109999".to_owned()])
+        .is_err());
+
+    // Outbound send_audio_message emits AttachmentSent (with accurate MIME) + SendConfirmed
+    let tmp_opus = std::env::temp_dir().join(format!(
+        "enclave-test-audio-{}.opus",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_opus, b"OggS\x00\x02fakeopuspayload").unwrap();
+    let (att_ev, conf_ev, aud_meta) = session.send_audio_message(
+        99,
+        "tel:+15550109999",
+        "temp-aud-99",
+        ServiceKind::IMessage,
+        tmp_opus.to_str().unwrap(),
+        2500,
+        &[10, 40, 80],
+        None,
+        &[],
+        None,
+    );
+    let _ = std::fs::remove_file(&tmp_opus);
+    match att_ev.expect("send_audio_message must emit AttachmentSent") {
+        BridgeEvent::AttachmentSent {
+            client_temp_guid,
+            wire_guid,
+            mime_type,
+            kind,
+            ..
+        } => {
+            assert_eq!(client_temp_guid, "temp-aud-99");
+            assert_eq!(wire_guid, "WIRE-temp-aud-99");
+            assert_eq!(mime_type, "audio/ogg");
+            assert_eq!(kind, "audio");
+        }
+        other => panic!("expected AttachmentSent, got {other:?}"),
+    }
+    assert!(matches!(
+        conf_ev,
+        BridgeEvent::SendConfirmed { ref wire_guid, .. } if wire_guid == "WIRE-temp-aud-99"
+    ));
+    assert_eq!(aud_meta["wire_guid"], "WIRE-temp-aud-99");
 }
 
 // ---------------------------------------------------------------------------

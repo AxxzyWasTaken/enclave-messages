@@ -679,6 +679,12 @@ pub enum BridgeRequest {
         guid: String,
         recipients: Vec<String>,
     },
+    SendPlayedReceipt {
+        request_id: u64,
+        chat_id: String,
+        guid: String,
+        recipients: Vec<String>,
+    },
     CancelSendLater {
         request_id: u64,
         chat_id: String,
@@ -868,6 +874,7 @@ impl BridgeRequest {
             | Self::ReportSpam { request_id, .. }
             | Self::FlushStorageAck { request_id, .. }
             | Self::SendAudioSavedReceipt { request_id, .. }
+            | Self::SendPlayedReceipt { request_id, .. }
             | Self::CancelSendLater { request_id, .. }
             | Self::RescheduleSendLater { request_id, .. }
             | Self::StatusKitSubscribe { request_id, .. }
@@ -2024,6 +2031,12 @@ fn parse_bridge_request_obj(obj: &mut Map<String, Value>) -> BridgeResult<Bridge
             committed_count: opt_u64(obj, "committed_count")?.unwrap_or(0),
         }),
         "send_audio_saved_receipt" => Ok(BridgeRequest::SendAudioSavedReceipt {
+            request_id: req_u64(obj, "id")?,
+            chat_id: req_str(obj, "chat_id")?,
+            guid: req_str(obj, "guid")?,
+            recipients: opt_str_vec(obj, "recipients")?,
+        }),
+        "send_played_receipt" => Ok(BridgeRequest::SendPlayedReceipt {
             request_id: req_u64(obj, "id")?,
             chat_id: req_str(obj, "chat_id")?,
             guid: req_str(obj, "guid")?,
