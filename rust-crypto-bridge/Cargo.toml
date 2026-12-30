@@ -8,7 +8,7 @@ description = "Audited Rust cryptography, TLS 1.3, and macOS 27.2 protocol worke
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-imsg = { git = "https://github.com/AxxzyWasTaken/enclave-imsg.git", rev = "e4812767a5fd61151f1bf8d13f8e388dd3297fbe" }
+imsg = { git = "https://github.com/AxxzyWasTaken/enclave-imsg.git", rev = "9141eeaf71b72005e3703052966c8daa80c1b7c9" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"

@@ -690,7 +690,7 @@ dependencies = [
 [[package]]
 name = "imsg"
 version = "0.1.1"
-source = "git+https://github.com/AxxzyWasTaken/enclave-imsg.git?rev=e4812767a5fd61151f1bf8d13f8e388dd3297fbe#e4812767a5fd61151f1bf8d13f8e388dd3297fbe"
+source = "git+https://github.com/AxxzyWasTaken/enclave-imsg.git?rev=9141eeaf71b72005e3703052966c8daa80c1b7c9#9141eeaf71b72005e3703052966c8daa80c1b7c9"
 dependencies = [
  "aes 0.8.4",
  "aes 0.9.4",

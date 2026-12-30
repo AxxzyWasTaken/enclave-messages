@@ -807,11 +807,7 @@ mod tests {
                 (ser, body)
             };
             let send_reply = |c: &mut UnixStream, reply_to: u32| {
-                let mut fields = Vec::new();
-                fields.push(5); // REPLY_SERIAL
-                fields.push(1);
-                fields.push(b'u');
-                fields.push(0);
+                let mut fields = vec![5, 1, b'u', 0]; // REPLY_SERIAL
                 fields.extend_from_slice(&reply_to.to_le_bytes());
                 let mut rep = Vec::new();
                 rep.extend_from_slice(&[b'l', 2, 0, 1]);

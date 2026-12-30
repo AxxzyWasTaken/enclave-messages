@@ -22,6 +22,7 @@ const MAX_PENDING_CONTROL_CMDS: usize = 64;
 
 /// Host-side action emitted by `enclave-ui-client` over stdout as `"HOST<json>"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum HostControlCmd {
     StartVoiceRecord,
     StopVoiceRecord,

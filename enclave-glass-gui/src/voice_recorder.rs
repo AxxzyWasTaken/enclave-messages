@@ -291,8 +291,10 @@ fn extract_waveform_peaks(path: &Path, bar_count: usize) -> Vec<u8> {
     }
     let samples: Vec<i16> = out
         .stdout
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| i16::from_le_bytes(pair))
         .collect();
     if samples.is_empty() {
         return fallback;

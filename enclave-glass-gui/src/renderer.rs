@@ -572,6 +572,7 @@ impl SceneRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
         ctx: &mut Context,

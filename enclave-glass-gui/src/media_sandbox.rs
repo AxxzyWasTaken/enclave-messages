@@ -1301,7 +1301,7 @@ mod tests {
     fn rejects_extension_magic_mismatch_and_unsafe_xdg_open_files() {
         let dir = temp_sandbox_dir("mismatch");
         let fake_html = dir.join("photo.html");
-        fs::write(&fake_html, &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).expect("write");
+        fs::write(&fake_html, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).expect("write");
         assert!(validate_file_with_extension(&fake_html, true).is_err());
         assert!(!is_safe_for_xdg_open(&fake_html));
 
@@ -1329,7 +1329,7 @@ mod tests {
         let png_as_jpg = dir.join("wrong.jpg");
         fs::write(
             &png_as_jpg,
-            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
         )
         .expect("write");
         assert!(validate_file_with_extension(&png_as_jpg, true).is_err());
@@ -1338,7 +1338,7 @@ mod tests {
         let valid_png = dir.join("real.png");
         fs::write(
             &valid_png,
-            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
         )
         .expect("write");
         assert_eq!(

@@ -664,7 +664,7 @@ mod tests {
         );
 
         let html_with_jpg_magic = dir.join("polyglot.html");
-        fs::write(&html_with_jpg_magic, &[0xFF, 0xD8, 0xFF, 0xE0]).expect("write");
+        fs::write(&html_with_jpg_magic, [0xFF, 0xD8, 0xFF, 0xE0]).expect("write");
         assert_eq!(
             classify_external_open(&html_with_jpg_magic),
             ExternalOpenAction::ShowInFolder(canon_dir.clone())
@@ -694,7 +694,7 @@ mod tests {
         let valid_png = dir.join("photo.png");
         fs::write(
             &valid_png,
-            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00],
         )
         .expect("write");
         assert_eq!(
