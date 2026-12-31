@@ -1880,6 +1880,17 @@ fn run_event_pump(ctx: PumpContext<'_, '_>) {
         (events, ft_events)
     };
 
+    let run_one_fetch = |job: crate::session::live::AttachmentFetch| {
+        let (ev, retry_entry) = job.run();
+        if let Some((key, entry)) = retry_entry {
+            if let Some(mut guard) = (ctx.lock)() {
+                guard.restore_vault_entry(key, entry);
+            }
+        }
+        (ctx.broadcast)(&[ev]);
+        ctx.waker.wake();
+    };
+
     while !(ctx.finished)() {
         if !(ctx.has_clients)() {
             ctx.waker.wait(None, ctx.shutdown, PUMP_IDLE_WAIT);
@@ -1892,10 +1903,15 @@ fn run_event_pump(ctx: PumpContext<'_, '_>) {
         };
         if !guard.is_live_configured() {
             let (events, ft_events) = publish(&mut guard);
+            let job = guard.next_attachment_fetch();
             drop(guard);
             (ctx.broadcast)(&events);
             (ctx.broadcast_facetime)(&ft_events);
-            ctx.waker.wait(None, ctx.shutdown, PUMP_IDLE_WAIT);
+            if let Some(job) = job {
+                run_one_fetch(job);
+            } else {
+                ctx.waker.wait(None, ctx.shutdown, PUMP_IDLE_WAIT);
+            }
             continue;
         }
         if wake_detector.check().is_some() {
@@ -1906,9 +1922,14 @@ fn run_event_pump(ctx: PumpContext<'_, '_>) {
         }
         if let Some(plan) = guard.live_connect_plan() {
             let (events, ft_events) = publish(&mut guard);
+            let job = guard.next_attachment_fetch();
             drop(guard);
             (ctx.broadcast)(&events);
             (ctx.broadcast_facetime)(&ft_events);
+            if let Some(job) = job {
+                run_one_fetch(job);
+                continue;
+            }
             socket = None;
             let now = Instant::now();
             if now < next_attempt {
@@ -2010,15 +2031,8 @@ fn run_event_pump(ctx: PumpContext<'_, '_>) {
             let job = guard.next_attachment_fetch();
             drop(guard);
             if let Some(job) = job {
-                let (ev, retry_entry) = job.run();
-                if let Some((key, entry)) = retry_entry {
-                    if let Some(mut guard) = (ctx.lock)() {
-                        guard.restore_vault_entry(key, entry);
-                    }
-                }
-                (ctx.broadcast)(&[ev]);
+                run_one_fetch(job);
             }
-            ctx.waker.wake();
         }
     }
 }

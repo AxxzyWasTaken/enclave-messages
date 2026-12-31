@@ -4447,7 +4447,35 @@ pub fn ImAgentDaemon.handle_bridge_event(
                                     e => fail map_store_err(e)
                                 }
                             } else {
-                                fail map_store_err(.NotFound)
+                                let part_match: Option<str> = match attachment_guid.split(":") {
+                                    parts if parts.len() >= 2 => {
+                                        let tail = parts[parts.len() - 1]
+                                        let parsed_idx: Option<u64> = try std.num.parse_u64(tail)
+                                        if parsed_idx is .Some(pidx) {
+                                            let found: Option<str> = .None
+                                            for da in db_atts {
+                                                if da.part_index == pidx {
+                                                    found = .Some(da.guid.clone())
+                                                    break
+                                                }
+                                            }
+                                            found
+                                        } else {
+                                            .None
+                                        }
+                                    }
+                                    _ => .None
+                                }
+                                if part_match is .Some(pg) {
+                                    effective_att_guid = pg.clone()
+                                    try {
+                                        daemon.store.set_attachment_local_name(effective_att_guid, msg_guid, file_name)?
+                                    } catch {
+                                        e => fail map_store_err(e)
+                                    }
+                                } else {
+                                    fail map_store_err(.NotFound)
+                                }
                             }
                         }
                     }

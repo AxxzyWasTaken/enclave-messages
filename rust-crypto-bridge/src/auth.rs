@@ -332,6 +332,67 @@ fn build_anisette(state_dir: &Path, adi_identifier: &str) -> BridgeResult<Box<dy
     Ok(Box::new(provider))
 }
 
+/// Load `device.json`, Anisette (`direct-state.json` or `MacAnisetteProvider`), and
+/// `client.json` to build an initialized Messages-in-iCloud [`imsg::CloudKitClient`].
+/// Never mutates `device.json`; fails cleanly when credentials are absent.
+pub(crate) fn open_cloudkit_messages_client(
+    state_dir: &Path,
+) -> BridgeResult<(imsg::CloudKitClient, Box<dyn AnisetteProvider>)> {
+    let v = load_device_json(state_dir)?;
+    let get = |k: &str| {
+        v[k].as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| BridgeError::Protocol(format!("device.json missing {k}")))
+    };
+    let unique_device_id = get("unique_device_id")?;
+    let adi_identifier = get("adi_identifier")?;
+    let mut ani = build_anisette(state_dir, &adi_identifier)?;
+
+    let mut client = Client::new();
+    let client_path = state_dir.join("client.json");
+    if !client.load_state(&client_path)? {
+        return Err(BridgeError::NotConnected("client.json is missing".into()));
+    }
+    let had_cached_session = client.cloudkit_session().is_some();
+    let mme_token = if let Some(ck_sess) = client.cloudkit_session() {
+        Zeroizing::new(ck_sess.mme_auth_token.clone())
+    } else {
+        let cfg = load_config(state_dir);
+        let email = cfg
+            .apple_id_email
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| BridgeError::NotConnected("Apple ID email is missing".into()))?;
+        let tok = Zeroizing::new(
+            client
+                .mme_login(&email, &unique_device_id, &mut *ani)?
+                .mme_auth_token
+                .clone(),
+        );
+        client.save_state(&client_path)?;
+        tok
+    };
+
+    let mut ck = client.cloudkit_messages_client()?;
+    let ani_data = ani.get_data()?;
+    if let Err(first_err) = ck.ck_app_init(&mme_token, &ani_data) {
+        if had_cached_session {
+            let cfg = load_config(state_dir);
+            if let Some(email) = cfg.apple_id_email.filter(|s| !s.trim().is_empty()) {
+                if let Ok(refreshed) = client.mme_login(&email, &unique_device_id, &mut *ani) {
+                    let refreshed_tok = Zeroizing::new(refreshed.mme_auth_token.clone());
+                    let _ = client.save_state(&client_path);
+                    ck = client.cloudkit_messages_client()?;
+                    let ani_data2 = ani.get_data()?;
+                    ck.ck_app_init(&refreshed_tok, &ani_data2)?;
+                    return Ok((ck, ani));
+                }
+            }
+        }
+        return Err(BridgeError::from(first_err));
+    }
+    Ok((ck, ani))
+}
+
 fn provision_adi(state_dir: &Path) -> BridgeResult<()> {
     let state_path = state_dir.join("direct-state.json");
     if state_path.exists() && state_dir.join("device.json").exists() {

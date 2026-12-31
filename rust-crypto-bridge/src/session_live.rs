@@ -13,26 +13,33 @@ use crate::live_courier::{
     handle_key, handles_match, ids_certificate_due, is_handle_uri, is_peer_key_verification_error,
     is_placeholder_handle, normalize_handle, normalize_inbound_attachment_name, open_live_courier,
     persist_push_token, reregister_allowed, reregister_ids, sanitize_filename, save_attachment,
-    DeviceRetryPlan, LiveIdentity, OpenedCourier, SessionLock,
+    write_atomic_0600, DeviceRetryPlan, LiveIdentity, OpenedCourier, SessionLock,
 };
 use crate::protocol::{
     BridgeEvent, DeliveryStatusTag, EncryptionTier, PeerReachability, ServiceKind,
 };
 use crate::sync_commands::ReadSyncPayload;
+use base64::Engine as _;
 use imsg::apns::{Courier, CourierLifecycle, RsaPrivateKey};
+use imsg::cloud_records::{
+    decrypt_record_fields_with_context, parse_service_private_keys, unwrap_zone_context,
+    DecryptedRecord, UnencryptedFieldValue, ATTACHMENT_MANATEE_ZONE,
+};
 use imsg::ids::MultiHandleRegistration;
 use imsg::message_ops::{AttachmentXml, MessageEffect, Reaction, TypingPayload};
 use imsg::messages::{
     finish_attachment_download, parse_uuid_bytes, random_uuid, DeviceTarget, EventMeta, IMMessage,
     IdSigningKey, MmcsDownloadAuth, ReceivedEvent,
 };
-use imsg::mmcs::mmcs_agent;
+use imsg::mmcs::{download_record_asset_with_keys, mmcs_agent};
 use imsg::mmcs_upload::{parse_image_dimensions, prepare_attachment, upload_attachment, MmcsConfig};
+use imsg::msgtext::decode_attachment_record;
 use imsg::IMessageError;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,6 +57,19 @@ const MAX_VAULT_FETCH_RETRIES: u8 = 5;
 const VAULT_ENTRY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Largest attachment downloaded automatically.
 const MAX_FETCH_BYTES: u64 = 100 * 1024 * 1024;
+/// Bridge-private persistent vault of pending/failed V1 MMCS attachment descriptors (`0600`).
+pub(crate) const ATTACHMENT_VAULT_FILENAME: &str = "attachment_vault.json";
+const ATTACHMENT_VAULT_VERSION: u32 = 1;
+const MAX_ATTACHMENT_VAULT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Bridge-private cached CloudKit `attachmentManateeZone` locator index (`0600`).
+pub(crate) const CLOUD_ATTACHMENT_INDEX_FILENAME: &str = "cloud_attachment_index.json";
+const CLOUD_ATTACHMENT_INDEX_VERSION: u32 = 1;
+const MAX_CLOUD_ATTACHMENT_INDEX_ENTRIES: usize = 32_768;
+const MAX_CLOUD_ATTACHMENT_INDEX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_STORE_JSON_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CLOUD_SYNC_INCREMENTAL_PAGES: usize = 20;
+const MAX_CLOUD_SYNC_NEWEST_PAGES: usize = 10;
+const MAX_CLOUD_RECORD_NAME_BYTES: usize = 256;
 /// Largest outbound voice/audio message allowed (25 MiB).
 pub(crate) const MAX_AUDIO_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 /// Maximum participants accepted in a single conversation route (M-4).
@@ -83,7 +103,7 @@ impl LiveStatus {
 }
 
 /// Vault key binding each attachment descriptor to `(authenticated_sender, msg_guid, index)`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct VaultKey {
     pub sender: String,
     pub msg_guid: String,
@@ -94,8 +114,34 @@ pub(crate) struct VaultedAttachment {
     pub(crate) att: ZeroizeAttachmentGuard,
     pub(crate) msg_guid: String,
     pub(crate) index: usize,
-    pub(crate) inserted_at: Instant,
+    pub(crate) inserted_at_unix_s: u64,
     pub(crate) failed_attempts: u8,
+}
+
+/// Validated CloudKit `attachmentManateeZone` record locator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CloudAttachmentLocator {
+    pub zone_name: String,
+    pub record_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub has_asset: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QueuedAttachmentFetch {
+    V1 {
+        vault_key: VaultKey,
+        attachment_guid: String,
+    },
+    CloudKit {
+        msg_guid: String,
+        attachment_guid: String,
+        index: usize,
+        state_dir: PathBuf,
+        locator: Option<CloudAttachmentLocator>,
+    },
 }
 
 struct LiveBootstrap {
@@ -118,9 +164,10 @@ pub(crate) struct LiveSide {
     needs_registration: bool,
     /// Bumped whenever the courier socket is replaced.
     generation: u64,
+    vault_loaded: bool,
     vault: HashMap<VaultKey, VaultedAttachment>,
     vault_order: VecDeque<VaultKey>,
-    fetches: VecDeque<(VaultKey, String)>,
+    fetches: VecDeque<QueuedAttachmentFetch>,
     /// Per-peer cooldown for `c=120`/`c=130` peer-cache evictions (L-5).
     peer_evict_cooldowns: HashMap<String, Instant>,
     /// Ratchet snapshot to save in place of a messenger's (tests have no courier).
@@ -181,84 +228,158 @@ impl RegistrationPlan {
 }
 
 /// An authorised attachment download. The transfer runs without the session mutex.
-pub(crate) struct AttachmentFetch {
-    vault_key: VaultKey,
-    attachment_guid: String,
-    msg_guid: String,
-    index: usize,
-    name: String,
-    state_dir: PathBuf,
-    att: ZeroizeAttachmentGuard,
-    inserted_at: Instant,
-    failed_attempts: u8,
-    cfg: MmcsConfig,
-    auth: BridgeResult<MmcsDownloadAuth>,
+pub(crate) enum AttachmentFetch {
+    V1 {
+        vault_key: VaultKey,
+        attachment_guid: String,
+        msg_guid: String,
+        index: usize,
+        name: String,
+        state_dir: PathBuf,
+        att: ZeroizeAttachmentGuard,
+        inserted_at_unix_s: u64,
+        failed_attempts: u8,
+        cfg: MmcsConfig,
+        auth: BridgeResult<MmcsDownloadAuth>,
+    },
+    CloudKit {
+        attachment_guid: String,
+        msg_guid: String,
+        index: usize,
+        state_dir: PathBuf,
+        locator: Option<CloudAttachmentLocator>,
+    },
 }
 
 impl AttachmentFetch {
     pub fn run(self) -> (BridgeEvent, Option<(VaultKey, VaultedAttachment)>) {
-        let Self {
-            vault_key,
-            attachment_guid,
-            msg_guid,
-            index,
-            name,
-            state_dir,
-            att,
-            inserted_at,
-            failed_attempts,
-            cfg,
-            auth,
-        } = self;
-        let saved: BridgeResult<String> = auth.and_then(|auth| {
-            let data = Zeroizing::new(finish_attachment_download(&att.0, &cfg, &auth)?);
-            if data.len() as u64 > MAX_FETCH_BYTES {
-                return Err(BridgeError::Mmcs(
-                    "downloaded attachment exceeds maximum allowed size".into(),
-                ));
-            }
-            let safe_name = normalize_inbound_attachment_name(&name, &data);
-            save_attachment(&state_dir, &msg_guid, index, &safe_name, &data)
-        });
-        let retry_entry = match &saved {
-            Ok(_) => None,
-            Err(e) => {
-                log::warn!(
-                    "attachment download failed ({}): {}",
-                    e.code(),
-                    e.safe_message()
-                );
-                let next_attempts = failed_attempts.saturating_add(1);
-                let is_permanent = matches!(e, BridgeError::SecurityViolation(_))
-                    || matches!(e, BridgeError::Mmcs(msg) if msg.contains("exceeds maximum allowed size"));
-                if !is_permanent
-                    && next_attempts < MAX_VAULT_FETCH_RETRIES
-                    && inserted_at.elapsed() < VAULT_ENTRY_TTL
-                {
-                    Some((
-                        vault_key,
-                        VaultedAttachment {
-                            att,
-                            msg_guid: msg_guid.clone(),
-                            index,
-                            inserted_at,
-                            failed_attempts: next_attempts,
-                        },
-                    ))
-                } else {
-                    None
-                }
-            }
-        };
-        (
-            BridgeEvent::AttachmentDownloaded {
-                msg_guid,
+        match self {
+            Self::V1 {
+                vault_key,
                 attachment_guid,
-                ok: saved.is_ok(),
-                file_name: saved.unwrap_or_default(),
-            },
-            retry_entry,
-        )
+                msg_guid,
+                index,
+                name,
+                state_dir,
+                att,
+                inserted_at_unix_s,
+                failed_attempts,
+                cfg,
+                auth,
+            } => {
+                let mut saved: BridgeResult<String> = auth.and_then(|auth| {
+                    let data = Zeroizing::new(finish_attachment_download(&att.0, &cfg, &auth)?);
+                    if data.len() as u64 > MAX_FETCH_BYTES {
+                        return Err(BridgeError::Mmcs(
+                            "downloaded attachment exceeds maximum allowed size".into(),
+                        ));
+                    }
+                    let safe_name = normalize_inbound_attachment_name(&name, &data);
+                    save_attachment(&state_dir, &msg_guid, index, &safe_name, &data)
+                });
+                if let Err(ref e) = saved {
+                    let is_permanent = matches!(e, BridgeError::SecurityViolation(_))
+                        || matches!(e, BridgeError::Mmcs(msg) if msg.contains("exceeds maximum allowed size"));
+                    if !is_permanent && has_cloudkit_attachment_credentials(&state_dir) {
+                        log::warn!(
+                            "V1 attachment download failed ({}): {}; trying CloudKit attachmentManateeZone fallback",
+                            e.code(),
+                            e.safe_message()
+                        );
+                        match run_cloudkit_attachment_download(
+                            &state_dir,
+                            &msg_guid,
+                            &attachment_guid,
+                            index,
+                            None,
+                            Some(&name),
+                        ) {
+                            Ok(file_name) => {
+                                saved = Ok(file_name);
+                            }
+                            Err(ck_err) => {
+                                log::warn!(
+                                    "CloudKit attachment fallback failed ({}): {}",
+                                    ck_err.code(),
+                                    ck_err.safe_message()
+                                );
+                            }
+                        }
+                    }
+                }
+                let retry_entry = match &saved {
+                    Ok(_) => None,
+                    Err(e) => {
+                        log::warn!(
+                            "attachment download failed ({}): {}",
+                            e.code(),
+                            e.safe_message()
+                        );
+                        let next_attempts = failed_attempts.saturating_add(1);
+                        let is_permanent = matches!(e, BridgeError::SecurityViolation(_))
+                            || matches!(e, BridgeError::Mmcs(msg) if msg.contains("exceeds maximum allowed size"));
+                        if !is_permanent
+                            && next_attempts < MAX_VAULT_FETCH_RETRIES
+                            && !vault_entry_expired(inserted_at_unix_s, now_unix_s())
+                        {
+                            Some((
+                                vault_key,
+                                VaultedAttachment {
+                                    att,
+                                    msg_guid: msg_guid.clone(),
+                                    index,
+                                    inserted_at_unix_s,
+                                    failed_attempts: next_attempts,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                (
+                    BridgeEvent::AttachmentDownloaded {
+                        msg_guid,
+                        attachment_guid,
+                        ok: saved.is_ok(),
+                        file_name: saved.unwrap_or_default(),
+                    },
+                    retry_entry,
+                )
+            }
+            Self::CloudKit {
+                attachment_guid,
+                msg_guid,
+                index,
+                state_dir,
+                locator,
+            } => {
+                let saved = run_cloudkit_attachment_download(
+                    &state_dir,
+                    &msg_guid,
+                    &attachment_guid,
+                    index,
+                    locator,
+                    None,
+                );
+                if let Err(ref e) = saved {
+                    log::warn!(
+                        "CloudKit attachment download failed ({}): {}",
+                        e.code(),
+                        e.safe_message()
+                    );
+                }
+                (
+                    BridgeEvent::AttachmentDownloaded {
+                        msg_guid,
+                        attachment_guid,
+                        ok: saved.is_ok(),
+                        file_name: saved.unwrap_or_default(),
+                    },
+                    None,
+                )
+            }
+        }
     }
 }
 
@@ -522,6 +643,7 @@ impl BridgeSession {
             identity,
             lock,
         });
+        self.load_persisted_vault_for(state_dir);
     }
 
     pub(crate) fn clone_live_lock_for(&self, state_dir: &Path) -> Option<Arc<SessionLock>> {
@@ -654,6 +776,11 @@ impl BridgeSession {
                 self.attach_live_messenger(messenger, lifecycle, warm_targets);
                 if let Some(live) = &mut self.live {
                     live.context = Some(Box::new(context));
+                }
+                if !self.live_side.vault_loaded {
+                    if let Some(dir) = self.live_state_dir() {
+                        self.load_persisted_vault_for(&dir);
+                    }
                 }
                 self.pq3_active = pq3_ready;
                 self.sep_baa_active |= sep_baa_active;
@@ -1763,10 +1890,11 @@ impl BridgeSession {
                 att: ZeroizeAttachmentGuard(att),
                 msg_guid: msg_guid.trim().to_ascii_uppercase(),
                 index,
-                inserted_at: Instant::now(),
+                inserted_at_unix_s: now_unix_s(),
                 failed_attempts: 0,
             },
         );
+        self.persist_attachment_vault();
     }
 
     fn message_payload(
@@ -2387,26 +2515,100 @@ impl BridgeSession {
 
     // -- attachments -------------------------------------------------------
 
-    fn prune_expired_vault_entries(&mut self) {
+    fn live_state_dir(&self) -> Option<PathBuf> {
+        self.live
+            .as_ref()
+            .and_then(|l| l.context.as_ref().map(|c| c.state_dir.clone()))
+            .or_else(|| self.live_side.bootstrap.as_ref().map(|b| b.state_dir.clone()))
+            .or_else(|| {
+                self.state_dir
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+    }
+
+    pub(crate) fn load_persisted_vault_for(&mut self, state_dir: &Path) {
+        let now_s = now_unix_s();
+        let (loaded, order, pruned) = load_attachment_vault_at(state_dir, now_s);
+        let mut merged_any = false;
+        for key in order {
+            if self.live_side.vault.contains_key(&key) {
+                continue;
+            }
+            if let Some(entry) = loaded.get(&key) {
+                while self.live_side.vault.len() >= MAX_VAULTED_ATTACHMENTS {
+                    match self.live_side.vault_order.pop_front() {
+                        Some(old) => {
+                            self.live_side.vault.remove(&old);
+                        }
+                        None => break,
+                    }
+                }
+                let cloned = VaultedAttachment {
+                    att: ZeroizeAttachmentGuard(entry.att.0.clone()),
+                    msg_guid: entry.msg_guid.clone(),
+                    index: entry.index,
+                    inserted_at_unix_s: entry.inserted_at_unix_s,
+                    failed_attempts: entry.failed_attempts,
+                };
+                self.live_side.vault_order.push_back(key.clone());
+                self.live_side.vault.insert(key, cloned);
+                merged_any = true;
+            }
+        }
+        self.live_side.vault_loaded = true;
+        if pruned || (merged_any && self.live_side.vault.len() > MAX_VAULTED_ATTACHMENTS) {
+            self.persist_attachment_vault();
+        }
+    }
+
+    fn persist_attachment_vault(&mut self) {
+        self.prune_expired_vault_entries();
+        let Some(dir) = self.live_state_dir() else {
+            return;
+        };
+        if let Err(e) = save_attachment_vault_at(
+            &dir,
+            &self.live_side.vault,
+            &self.live_side.vault_order,
+            now_unix_s(),
+        ) {
+            log::warn!(
+                "attachment vault persist failed ({}): {}",
+                e.code(),
+                e.safe_message()
+            );
+        }
+    }
+
+    fn prune_expired_vault_entries(&mut self) -> bool {
+        let now_s = now_unix_s();
         let expired: Vec<VaultKey> = self
             .live_side
             .vault
             .iter()
-            .filter(|(_, v)| v.inserted_at.elapsed() >= VAULT_ENTRY_TTL)
+            .filter(|(_, v)| {
+                v.failed_attempts >= MAX_VAULT_FETCH_RETRIES
+                    || vault_entry_expired(v.inserted_at_unix_s, now_s)
+            })
             .map(|(k, _)| k.clone())
             .collect();
+        let removed = !expired.is_empty();
         for k in expired {
             self.live_side.vault.remove(&k);
             self.live_side.vault_order.retain(|existing| existing != &k);
         }
+        removed
     }
 
     /// Re-insert a vaulted attachment after a transient download failure so the user
     /// can retry via `fetch_attachment` within the bounded retry count and TTL.
     pub(crate) fn restore_vault_entry(&mut self, key: VaultKey, entry: VaultedAttachment) {
         if entry.failed_attempts >= MAX_VAULT_FETCH_RETRIES
-            || entry.inserted_at.elapsed() >= VAULT_ENTRY_TTL
+            || vault_entry_expired(entry.inserted_at_unix_s, now_unix_s())
         {
+            self.persist_attachment_vault();
             return;
         }
         if self.live_side.vault.contains_key(&key) {
@@ -2422,20 +2624,35 @@ impl BridgeSession {
         }
         self.live_side.vault_order.push_back(key.clone());
         self.live_side.vault.insert(key, entry);
+        self.persist_attachment_vault();
     }
 
-    /// Queue an attachment announced by an earlier message (or imported from Stage 1
-    /// `store.json`) for download. Decryption keys stay strictly inside this process.
+    /// Queue an attachment announced by an earlier message, imported from Stage 1
+    /// `store.json`, or resolvable via CloudKit `attachmentManateeZone` for download.
+    /// Decryption keys stay strictly inside this process.
     ///
-    /// M-9: Vault entries are bound to `(authenticated_sender, msg_guid, index)`.
+    /// M-9: V1 vault entries are bound to `(authenticated_sender, msg_guid, index)`.
     pub fn queue_attachment_fetch(
         &mut self,
         msg_guid: &str,
         attachment_guid: &str,
         expected_sender: Option<&str>,
     ) -> BridgeResult<()> {
-        self.prune_expired_vault_entries();
+        if !self.live_side.vault_loaded {
+            if let Some(dir) = self.live_state_dir() {
+                self.load_persisted_vault_for(&dir);
+            }
+        }
+        let pruned = self.prune_expired_vault_entries();
+        if pruned {
+            self.persist_attachment_vault();
+        }
         let msg_guid_up = msg_guid.trim().to_ascii_uppercase();
+        if msg_guid_up.is_empty() {
+            return Err(BridgeError::InvalidFieldValue(
+                "attachment msg_guid must not be empty".into(),
+            ));
+        }
         let part_index = attachment_guid
             .rsplit_once(':')
             .and_then(|(_, idx)| idx.parse::<usize>().ok())
@@ -2474,89 +2691,155 @@ impl BridgeSession {
         };
 
         let key = match found_key {
-            Some(k) => k,
+            Some(k) => Some(k),
             None => {
-                let state_dir = self
-                    .live
-                    .as_ref()
-                    .and_then(|l| l.context.as_ref().map(|c| c.state_dir.clone()))
-                    .or_else(|| self.live_side.bootstrap.as_ref().map(|b| b.state_dir.clone()));
-                if let Some(dir) = state_dir {
+                if let Some(dir) = self.live_state_dir() {
                     if let Some((stage1_sender, vaulted)) =
                         load_stage1_attachment_from_store(&dir, msg_guid, attachment_guid)
                     {
                         let effective_sender = norm_expected.unwrap_or(stage1_sender);
                         let k = VaultKey {
                             sender: effective_sender,
-                            msg_guid: msg_guid_up,
+                            msg_guid: msg_guid_up.clone(),
                             index: vaulted.index,
                         };
                         if !self.live_side.vault.contains_key(&k) {
-                            if self.live_side.vault.len() >= MAX_VAULTED_ATTACHMENTS {
-                                if let Some(oldest) = self.live_side.vault_order.pop_front() {
-                                    self.live_side.vault.remove(&oldest);
+                            while self.live_side.vault.len() >= MAX_VAULTED_ATTACHMENTS {
+                                match self.live_side.vault_order.pop_front() {
+                                    Some(oldest) => {
+                                        self.live_side.vault.remove(&oldest);
+                                    }
+                                    None => break,
                                 }
                             }
                             self.live_side.vault.insert(k.clone(), vaulted);
                             self.live_side.vault_order.push_back(k.clone());
+                            self.persist_attachment_vault();
                         }
-                        k
+                        Some(k)
+                    } else if has_cloudkit_attachment_credentials(&dir) {
+                        let locator = load_cloud_attachment_locator_from_store(
+                            &dir,
+                            msg_guid,
+                            attachment_guid,
+                            part_index,
+                        )
+                        .or_else(|| {
+                            load_cloud_attachment_index(&dir).lookup(
+                                &msg_guid_up,
+                                part_index,
+                                attachment_guid,
+                            )
+                        });
+                        let already_queued = self.live_side.fetches.iter().any(|q| {
+                            matches!(
+                                q,
+                                QueuedAttachmentFetch::CloudKit {
+                                    msg_guid: qm,
+                                    index: qi,
+                                    ..
+                                } if qm == &msg_guid_up && *qi == part_index
+                            )
+                        });
+                        if !already_queued {
+                            self.live_side.fetches.push_back(QueuedAttachmentFetch::CloudKit {
+                                msg_guid: msg_guid_up,
+                                attachment_guid: attachment_guid.to_owned(),
+                                index: part_index,
+                                state_dir: dir,
+                                locator,
+                            });
+                        }
+                        return Ok(());
                     } else {
-                        return Err(BridgeError::Mmcs(
-                            "attachment is no longer available for download".into(),
-                        ));
+                        None
                     }
                 } else {
-                    return Err(BridgeError::Mmcs(
-                        "attachment is no longer available for download".into(),
-                    ));
+                    None
                 }
             }
         };
 
+        let key = key.ok_or_else(|| {
+            BridgeError::Mmcs("attachment is no longer available for download".into())
+        })?;
         let entry = self.live_side.vault.get(&key).ok_or_else(|| {
             BridgeError::Mmcs("attachment is no longer available for download".into())
         })?;
         if entry.att.0.file_size > MAX_FETCH_BYTES {
             return Err(BridgeError::Mmcs("attachment is too large".into()));
         }
-        if !self.live_side.fetches.iter().any(|(k, _)| k == &key) {
-            self.live_side
-                .fetches
-                .push_back((key, attachment_guid.to_owned()));
+        let already_queued = self.live_side.fetches.iter().any(|q| {
+            matches!(
+                q,
+                QueuedAttachmentFetch::V1 { vault_key, .. } if vault_key == &key
+            )
+        });
+        if !already_queued {
+            self.live_side.fetches.push_back(QueuedAttachmentFetch::V1 {
+                vault_key: key,
+                attachment_guid: attachment_guid.to_owned(),
+            });
         }
         Ok(())
     }
 
-    /// Authorise the next queued download. Holds the courier while Apple replies.
+    /// Pop the next runnable queued download.
+    ///
+    /// CloudKit `attachmentManateeZone` downloads run independently over HTTPS and do
+    /// NOT require APNs courier auth (`c=151`). V1 MMCS downloads require a usable
+    /// courier so `request_attachment_download_auth` can complete.
     pub(crate) fn next_attachment_fetch(&mut self) -> Option<AttachmentFetch> {
-        if !self.courier_usable() {
-            return None;
+        let v1_ready =
+            self.courier_usable() && self.live.as_ref().and_then(|l| l.context.as_ref()).is_some();
+        let pos = self.live_side.fetches.iter().position(|q| match q {
+            QueuedAttachmentFetch::CloudKit { .. } => true,
+            QueuedAttachmentFetch::V1 { .. } => v1_ready,
+        })?;
+        let queued = self.live_side.fetches.remove(pos)?;
+        match queued {
+            QueuedAttachmentFetch::CloudKit {
+                msg_guid,
+                attachment_guid,
+                index,
+                state_dir,
+                locator,
+            } => Some(AttachmentFetch::CloudKit {
+                attachment_guid,
+                msg_guid,
+                index,
+                state_dir,
+                locator,
+            }),
+            QueuedAttachmentFetch::V1 {
+                vault_key: key,
+                attachment_guid: guid,
+            } => {
+                let entry = self.live_side.vault.remove(&key)?;
+                self.live_side.vault_order.retain(|k| k != &key);
+                self.persist_attachment_vault();
+                let live = self.live.as_mut()?;
+                let ctx = live.context.as_ref()?;
+                let cfg = self.mmcs.config().clone();
+                let auth = live
+                    .messenger
+                    .request_attachment_download_auth(&entry.att.0, &cfg)
+                    .map_err(BridgeError::from);
+                Some(AttachmentFetch::V1 {
+                    vault_key: key,
+                    attachment_guid: guid,
+                    msg_guid: entry.msg_guid,
+                    index: entry.index,
+                    name: entry.att.0.name.clone(),
+                    state_dir: ctx.state_dir.clone(),
+                    att: entry.att,
+                    inserted_at_unix_s: entry.inserted_at_unix_s,
+                    failed_attempts: entry.failed_attempts,
+                    cfg,
+                    auth,
+                })
+            }
         }
-        self.live.as_ref().and_then(|l| l.context.as_ref())?;
-        let (key, guid) = self.live_side.fetches.pop_front()?;
-        let entry = self.live_side.vault.remove(&key)?;
-        self.live_side.vault_order.retain(|k| k != &key);
-        let live = self.live.as_mut()?;
-        let ctx = live.context.as_ref()?;
-        let cfg = self.mmcs.config().clone();
-        let auth = live
-            .messenger
-            .request_attachment_download_auth(&entry.att.0, &cfg)
-            .map_err(BridgeError::from);
-        Some(AttachmentFetch {
-            vault_key: key,
-            attachment_guid: guid,
-            msg_guid: entry.msg_guid,
-            index: entry.index,
-            name: entry.att.0.name.clone(),
-            state_dir: ctx.state_dir.clone(),
-            att: entry.att,
-            inserted_at: entry.inserted_at,
-            failed_attempts: entry.failed_attempts,
-            cfg,
-            auth,
-        })
     }
 }
 
@@ -2572,6 +2855,850 @@ fn event_guid(meta: &EventMeta, fallback: Option<&str>) -> String {
 
 fn messenger_mmcs_config(state_dir: &Path) -> MmcsConfig {
     crate::live_courier::build_mmcs_config(state_dir)
+}
+
+fn vault_entry_expired(inserted_at_unix_s: u64, now_s: u64) -> bool {
+    inserted_at_unix_s == 0 || now_s.saturating_sub(inserted_at_unix_s) >= VAULT_ENTRY_TTL.as_secs()
+}
+
+/// Read a non-symlink regular file into a zeroizing buffer up to `max_bytes`.
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<Zeroizing<Vec<u8>>> {
+    use std::fs::OpenOptions;
+    use std::io::Read as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(meta.len().min(1024 * 1024) as usize));
+    let mut limited = f.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedVaultFile {
+    version: u32,
+    entries: Vec<PersistedVaultEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedVaultEntry {
+    key: VaultKey,
+    msg_guid: String,
+    index: usize,
+    inserted_at_unix_s: u64,
+    failed_attempts: u8,
+    name: String,
+    mmcs_url: String,
+    mmcs_owner: String,
+    signature_hex: String,
+    decryption_key_hex: String,
+    file_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uti_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    width: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    height: Option<u64>,
+    #[serde(default)]
+    is_inline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_transcription: Option<String>,
+}
+
+impl Drop for PersistedVaultEntry {
+    fn drop(&mut self) {
+        self.decryption_key_hex.zeroize();
+    }
+}
+
+fn load_attachment_vault_at(
+    state_dir: &Path,
+    now_s: u64,
+) -> (
+    HashMap<VaultKey, VaultedAttachment>,
+    VecDeque<VaultKey>,
+    bool,
+) {
+    let path = state_dir.join(ATTACHMENT_VAULT_FILENAME);
+    let Some(raw) = read_regular_file_capped(&path, MAX_ATTACHMENT_VAULT_FILE_BYTES) else {
+        return (HashMap::new(), VecDeque::new(), false);
+    };
+    let parsed: PersistedVaultFile = match serde_json::from_slice(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!(
+                "attachment vault unreadable; starting empty: {}",
+                scrub_secrets(&e.to_string())
+            );
+            return (HashMap::new(), VecDeque::new(), false);
+        }
+    };
+    if parsed.version != ATTACHMENT_VAULT_VERSION {
+        return (HashMap::new(), VecDeque::new(), true);
+    }
+
+    let mut vault = HashMap::new();
+    let mut order = VecDeque::new();
+    let mut pruned = false;
+    for entry in parsed.entries {
+        if entry.failed_attempts >= MAX_VAULT_FETCH_RETRIES
+            || vault_entry_expired(entry.inserted_at_unix_s, now_s)
+        {
+            pruned = true;
+            continue;
+        }
+        let mmcs_url = entry.mmcs_url.trim().to_owned();
+        let mmcs_owner = entry.mmcs_owner.trim().to_owned();
+        let msg_guid = entry.msg_guid.trim().to_ascii_uppercase();
+        if mmcs_url.is_empty() || mmcs_owner.is_empty() || msg_guid.is_empty() {
+            pruned = true;
+            continue;
+        }
+        let Ok(signature) = hex::decode(entry.signature_hex.trim()) else {
+            pruned = true;
+            continue;
+        };
+        let Ok(key_bytes) = hex::decode(entry.decryption_key_hex.trim()).map(Zeroizing::new) else {
+            pruned = true;
+            continue;
+        };
+        if key_bytes.len() != 32 {
+            pruned = true;
+            continue;
+        }
+        let mut decryption_key = [0u8; 32];
+        decryption_key.copy_from_slice(&key_bytes);
+
+        let key = VaultKey {
+            sender: normalize_handle(&entry.key.sender),
+            msg_guid: entry.key.msg_guid.trim().to_ascii_uppercase(),
+            index: entry.key.index,
+        };
+        if key.msg_guid.is_empty() || vault.contains_key(&key) {
+            pruned = true;
+            continue;
+        }
+        while vault.len() >= MAX_VAULTED_ATTACHMENTS {
+            if let Some(old) = order.pop_front() {
+                vault.remove(&old);
+                pruned = true;
+            } else {
+                break;
+            }
+        }
+        let xml = AttachmentXml {
+            name: entry.name.clone(),
+            mmcs_url,
+            mmcs_owner,
+            signature,
+            decryption_key,
+            file_size: entry.file_size,
+            uti_type: entry.uti_type.clone(),
+            mime_type: entry.mime_type.clone(),
+            width: entry.width,
+            height: entry.height,
+            is_inline: entry.is_inline,
+            audio_transcription: entry.audio_transcription.clone(),
+            iris: None,
+            genmoji: None,
+            sticker: None,
+        };
+        let clamped_ts = entry.inserted_at_unix_s.min(now_s);
+        order.push_back(key.clone());
+        vault.insert(
+            key,
+            VaultedAttachment {
+                att: ZeroizeAttachmentGuard(xml),
+                msg_guid,
+                index: entry.index,
+                inserted_at_unix_s: clamped_ts,
+                failed_attempts: entry.failed_attempts,
+            },
+        );
+    }
+    (vault, order, pruned)
+}
+
+fn save_attachment_vault_at(
+    state_dir: &Path,
+    vault: &HashMap<VaultKey, VaultedAttachment>,
+    order: &VecDeque<VaultKey>,
+    now_s: u64,
+) -> BridgeResult<()> {
+    let mut entries = Vec::with_capacity(vault.len().min(MAX_VAULTED_ATTACHMENTS));
+    for key in order {
+        if entries.len() >= MAX_VAULTED_ATTACHMENTS {
+            break;
+        }
+        let Some(v) = vault.get(key) else {
+            continue;
+        };
+        if v.failed_attempts >= MAX_VAULT_FETCH_RETRIES
+            || vault_entry_expired(v.inserted_at_unix_s, now_s)
+        {
+            continue;
+        }
+        entries.push(PersistedVaultEntry {
+            key: key.clone(),
+            msg_guid: v.msg_guid.clone(),
+            index: v.index,
+            inserted_at_unix_s: v.inserted_at_unix_s,
+            failed_attempts: v.failed_attempts,
+            name: v.att.0.name.clone(),
+            mmcs_url: v.att.0.mmcs_url.clone(),
+            mmcs_owner: v.att.0.mmcs_owner.clone(),
+            signature_hex: hex::encode(&v.att.0.signature),
+            decryption_key_hex: hex::encode(v.att.0.decryption_key),
+            file_size: v.att.0.file_size,
+            uti_type: v.att.0.uti_type.clone(),
+            mime_type: v.att.0.mime_type.clone(),
+            width: v.att.0.width,
+            height: v.att.0.height,
+            is_inline: v.att.0.is_inline,
+            audio_transcription: v.att.0.audio_transcription.clone(),
+        });
+    }
+    let payload = PersistedVaultFile {
+        version: ATTACHMENT_VAULT_VERSION,
+        entries,
+    };
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(&payload)
+            .map_err(|e| BridgeError::Protocol(format!("encode attachment vault: {e}")))?,
+    );
+    write_atomic_0600(&state_dir.join(ATTACHMENT_VAULT_FILENAME), &bytes)?;
+    Ok(())
+}
+
+// -- CloudKit attachmentManateeZone locator index & download ---------------
+
+pub(crate) fn has_cloudkit_attachment_credentials(state_dir: &Path) -> bool {
+    state_dir.join("pcs_messages3.bin").is_file() && state_dir.join("client.json").is_file()
+}
+
+/// Validate a CloudKit attachment zone & record name (fail-closed against path
+/// traversal, control characters, whitespace, or unexpected zones).
+pub(crate) fn validate_cloud_attachment_locator(
+    zone_name: &str,
+    record_name: &str,
+) -> BridgeResult<()> {
+    let z = zone_name.trim();
+    if z != ATTACHMENT_MANATEE_ZONE {
+        return Err(BridgeError::SecurityViolation(
+            "invalid CloudKit attachment zone name".into(),
+        ));
+    }
+    let r = record_name.trim();
+    if r.is_empty()
+        || r.len() > MAX_CLOUD_RECORD_NAME_BYTES
+        || r == "."
+        || r == ".."
+        || r.contains("..")
+        || r.contains('/')
+        || r.contains('\\')
+        || !r
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(BridgeError::SecurityViolation(
+            "invalid CloudKit attachment record name".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse a `cloudkit:<zone>:<record_name>` locator string if valid.
+pub(crate) fn parse_cloudkit_locator(
+    raw_url: &str,
+    filename: Option<String>,
+    has_asset: bool,
+) -> Option<CloudAttachmentLocator> {
+    let rest = raw_url.trim().strip_prefix("cloudkit:")?;
+    let (zone, record) = rest.split_once(':')?;
+    let zone = zone.trim();
+    let record = record.trim();
+    validate_cloud_attachment_locator(zone, record).ok()?;
+    let clean_name = filename
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Some(CloudAttachmentLocator {
+        zone_name: zone.to_owned(),
+        record_name: record.to_owned(),
+        filename: clean_name,
+        has_asset,
+    })
+}
+
+/// Strip Apple's `at_<part>_` transfer GUID prefix, returning `(Some(part_index), base_guid)`
+/// or `(None, trimmed)`.
+fn split_at_part_prefix(raw: &str) -> (Option<usize>, &str) {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("AT_").or_else(|| t.strip_prefix("at_")) {
+        if let Some((part_str, uuid)) = rest.split_once('_') {
+            if let Ok(part) = part_str.parse::<usize>() {
+                if !uuid.trim().is_empty() {
+                    return (Some(part), uuid.trim());
+                }
+            }
+        }
+    }
+    (None, t)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct CloudAttachmentIndex {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_token_b64: Option<String>,
+    #[serde(default)]
+    pub entries: BTreeMap<String, CloudAttachmentLocator>,
+}
+
+impl CloudAttachmentIndex {
+    pub(crate) fn lookup(
+        &self,
+        msg_guid_up: &str,
+        part_index: usize,
+        attachment_guid: &str,
+    ) -> Option<CloudAttachmentLocator> {
+        let mut candidates = Vec::with_capacity(4);
+        let ag_up = attachment_guid.trim().to_ascii_uppercase();
+        if !ag_up.is_empty() {
+            candidates.push(ag_up);
+        }
+        candidates.push(format!("{msg_guid_up}:{part_index}"));
+        candidates.push(format!("AT_{part_index}_{msg_guid_up}"));
+        if part_index == 0 {
+            candidates.push(msg_guid_up.to_owned());
+        }
+        let mut best: Option<CloudAttachmentLocator> = None;
+        for key in candidates {
+            if let Some(loc) = self.entries.get(&key) {
+                if validate_cloud_attachment_locator(&loc.zone_name, &loc.record_name).is_err() {
+                    continue;
+                }
+                if loc.has_asset {
+                    return Some(loc.clone());
+                }
+                if best.is_none() {
+                    best = Some(loc.clone());
+                }
+            }
+        }
+        best
+    }
+
+    fn upsert_key(&mut self, key: String, incoming: &CloudAttachmentLocator) {
+        if key.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            let upgrading = !existing.has_asset && incoming.has_asset;
+            if upgrading {
+                *existing = incoming.clone();
+            } else if existing.has_asset == incoming.has_asset {
+                if existing.filename.is_none() && incoming.filename.is_some() {
+                    existing.filename = incoming.filename.clone();
+                }
+                if !incoming.record_name.is_empty() {
+                    existing.record_name = incoming.record_name.clone();
+                }
+            }
+            return;
+        }
+        if self.entries.len() >= MAX_CLOUD_ATTACHMENT_INDEX_ENTRIES {
+            if let Some(first_key) = self.entries.keys().next().cloned() {
+                self.entries.remove(&first_key);
+            }
+        }
+        self.entries.insert(key, incoming.clone());
+    }
+
+    pub(crate) fn index_record(&mut self, rec: &DecryptedRecord) -> Option<CloudAttachmentLocator> {
+        if validate_cloud_attachment_locator(ATTACHMENT_MANATEE_ZONE, &rec.record_name).is_err() {
+            return None;
+        }
+        let mut all_fields: Vec<(String, Vec<u8>)> = rec.fields.clone();
+        for (fname, val) in &rec.unencrypted_fields {
+            match val {
+                UnencryptedFieldValue::Bytes(b) => all_fields.push((fname.clone(), b.clone())),
+                UnencryptedFieldValue::String(s) => {
+                    all_fields.push((fname.clone(), s.as_bytes().to_vec()))
+                }
+                _ => {}
+            }
+        }
+        let parsed = decode_attachment_record(&rec.record_name, &all_fields).ok()?;
+        let has_asset = rec
+            .unencrypted_fields
+            .iter()
+            .any(|(_, v)| matches!(v, UnencryptedFieldValue::Asset));
+        let locator = CloudAttachmentLocator {
+            zone_name: ATTACHMENT_MANATEE_ZONE.to_owned(),
+            record_name: rec.record_name.clone(),
+            filename: parsed.filename.or(parsed.transfer_name),
+            has_asset,
+        };
+        let aguid_up = parsed
+            .guid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&rec.record_name)
+            .to_ascii_uppercase();
+        self.upsert_key(aguid_up.clone(), &locator);
+        let (part_opt, base_guid) = split_at_part_prefix(&aguid_up);
+        let base_up = base_guid.to_ascii_uppercase();
+        if let Some(part) = part_opt {
+            self.upsert_key(format!("{base_up}:{part}"), &locator);
+            if part == 0 {
+                self.upsert_key(base_up, &locator);
+            }
+        }
+        Some(locator)
+    }
+}
+
+pub(crate) fn load_cloud_attachment_index(state_dir: &Path) -> CloudAttachmentIndex {
+    let path = state_dir.join(CLOUD_ATTACHMENT_INDEX_FILENAME);
+    let Some(raw) = read_regular_file_capped(&path, MAX_CLOUD_ATTACHMENT_INDEX_FILE_BYTES) else {
+        return CloudAttachmentIndex {
+            version: CLOUD_ATTACHMENT_INDEX_VERSION,
+            ..Default::default()
+        };
+    };
+    match serde_json::from_slice::<CloudAttachmentIndex>(&raw) {
+        Ok(mut idx) if idx.version == CLOUD_ATTACHMENT_INDEX_VERSION => {
+            idx.entries.retain(|_, v| {
+                validate_cloud_attachment_locator(&v.zone_name, &v.record_name).is_ok()
+            });
+            idx
+        }
+        _ => CloudAttachmentIndex {
+            version: CLOUD_ATTACHMENT_INDEX_VERSION,
+            ..Default::default()
+        },
+    }
+}
+
+pub(crate) fn save_cloud_attachment_index(
+    state_dir: &Path,
+    index: &CloudAttachmentIndex,
+) -> BridgeResult<()> {
+    let bytes = serde_json::to_vec(index)
+        .map_err(|e| BridgeError::Protocol(format!("encode cloud attachment index: {e}")))?;
+    write_atomic_0600(&state_dir.join(CLOUD_ATTACHMENT_INDEX_FILENAME), &bytes)?;
+    Ok(())
+}
+
+/// Extract a validated `cloudkit:attachmentManateeZone:<record_name>` locator from
+/// `<state_dir>/store.json` (checking both `messages[msg_guid].attachments` and
+/// `cloud_attachments`).
+pub(crate) fn load_cloud_attachment_locator_from_store(
+    state_dir: &Path,
+    msg_guid: &str,
+    attachment_guid: &str,
+    part_index: usize,
+) -> Option<CloudAttachmentLocator> {
+    let raw = read_regular_file_capped(&state_dir.join("store.json"), MAX_STORE_JSON_BYTES)?;
+    let root: Value = serde_json::from_slice(&raw).ok()?;
+    let want_msg = msg_guid.trim();
+    let want_msg_up = want_msg.to_ascii_uppercase();
+    let want_att_up = attachment_guid.trim().to_ascii_uppercase();
+
+    let extract_from_val = |v: &Value| -> Option<CloudAttachmentLocator> {
+        let url = v.get("mmcs_url").and_then(Value::as_str)?;
+        let fname = v
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let has_asset = v
+            .get("has_cloud_asset")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        parse_cloudkit_locator(url, fname, has_asset)
+    };
+
+    let mut fallback: Option<CloudAttachmentLocator> = None;
+
+    // 1. Check `messages[msg_guid].attachments`.
+    if let Some(msgs) = root.get("messages").and_then(Value::as_object) {
+        if let Some(msg) = msgs.get(want_msg).or_else(|| {
+            msgs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(want_msg))
+                .map(|(_, v)| v)
+        }) {
+            if let Some(atts) = msg.get("attachments").and_then(Value::as_array) {
+                let candidate = atts
+                    .get(part_index)
+                    .or_else(|| {
+                        atts.iter().find(|a| {
+                            a.get("guid").and_then(Value::as_str).is_some_and(|g| {
+                                let gu = g.trim().to_ascii_uppercase();
+                                gu == want_att_up
+                                    || gu == format!("AT_{part_index}_{want_msg_up}")
+                                    || (part_index == 0 && gu == want_msg_up)
+                            })
+                        })
+                    });
+                if let Some(att_val) = candidate {
+                    if let Some(loc) = extract_from_val(att_val) {
+                        if loc.has_asset {
+                            return Some(loc);
+                        }
+                        fallback = Some(loc);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check `cloud_attachments` index in `store.json`.
+    if let Some(cloud_atts) = root.get("cloud_attachments").and_then(Value::as_object) {
+        let mut keys = Vec::with_capacity(3);
+        if !want_att_up.is_empty() {
+            keys.push(want_att_up.clone());
+        }
+        keys.push(format!("AT_{part_index}_{want_msg_up}"));
+        if part_index == 0 {
+            keys.push(want_msg_up.clone());
+        }
+        for key in &keys {
+            if let Some(v) = cloud_atts.get(key).or_else(|| {
+                cloud_atts
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            }) {
+                if let Some(loc) = extract_from_val(v) {
+                    if loc.has_asset {
+                        return Some(loc);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(loc);
+                    }
+                }
+            }
+        }
+        // Secondary scan for any `cloud_attachments` entry whose `guid` maps to `(want_msg_up, part_index)`.
+        for v in cloud_atts.values() {
+            let Some(g) = v.get("guid").and_then(Value::as_str) else {
+                continue;
+            };
+            let (p_opt, base) = split_at_part_prefix(g);
+            let matches_msg = base.eq_ignore_ascii_case(&want_msg_up);
+            let matches_part = p_opt.unwrap_or(0) == part_index;
+            if matches_msg && matches_part {
+                if let Some(loc) = extract_from_val(v) {
+                    if loc.has_asset {
+                        return Some(loc);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(loc);
+                    }
+                }
+            }
+        }
+    }
+
+    fallback
+}
+
+fn load_store_attachment_sync_token(state_dir: &Path) -> Option<Vec<u8>> {
+    let raw = read_regular_file_capped(&state_dir.join("store.json"), MAX_STORE_JSON_BYTES)?;
+    let root: Value = serde_json::from_slice(&raw).ok()?;
+    let tok_b64 = root
+        .get("sync_tokens_b64")
+        .and_then(|m| m.get(ATTACHMENT_MANATEE_ZONE))
+        .and_then(Value::as_str)?;
+    base64::engine::general_purpose::STANDARD
+        .decode(tok_b64.trim())
+        .ok()
+        .filter(|b| !b.is_empty())
+}
+
+fn sync_cloud_attachment_index_for_target(
+    state_dir: &Path,
+    ck: &imsg::CloudKitClient,
+    ani: &mut dyn imsg::anisette::AnisetteProvider,
+    zone_ctx: &imsg::cloud_records::ZoneDecryptionContext,
+    owner: &str,
+    msg_guid_up: &str,
+    part_index: usize,
+    attachment_guid: &str,
+) -> BridgeResult<Option<CloudAttachmentLocator>> {
+    let mut index = load_cloud_attachment_index(state_dir);
+    let mut dirty = false;
+
+    // 1. Bounded incremental sync from persisted index token (or store.json's token).
+    let mut token: Option<Vec<u8>> = index
+        .sync_token_b64
+        .as_deref()
+        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
+        .filter(|b| !b.is_empty())
+        .or_else(|| load_store_attachment_sync_token(state_dir));
+
+    if token.is_some() {
+        for _ in 0..MAX_CLOUD_SYNC_INCREMENTAL_PAGES {
+            let page = ck.retrieve_changes_opts(
+                ani,
+                ATTACHMENT_MANATEE_ZONE,
+                owner,
+                token.as_deref(),
+                500,
+                None,
+            )?;
+            let mut decrypted_page = Vec::with_capacity(page.changes.len());
+            let mut page_ok = true;
+            for change in &page.changes {
+                let Some(rec) = &change.record else { continue };
+                match decrypt_record_fields_with_context(rec, zone_ctx) {
+                    Ok(dec) => decrypted_page.push(dec),
+                    Err(_) => {
+                        page_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !page_ok {
+                // Fail closed on cursor advance if any record on the page could not decrypt.
+                break;
+            }
+            for dec in &decrypted_page {
+                if index.index_record(dec).is_some() {
+                    dirty = true;
+                }
+            }
+            let more_coming = match page.status {
+                1 => true,
+                3 => false,
+                _ => !page.changes.is_empty(),
+            };
+            let unchanged = page.continuation_token.as_deref() == token.as_deref();
+            if let Some(t) = page.continuation_token.filter(|t| !t.is_empty()) {
+                index.sync_token_b64 = Some(base64::engine::general_purpose::STANDARD.encode(&t));
+                token = Some(t);
+                dirty = true;
+            } else {
+                break;
+            }
+            if index
+                .lookup(msg_guid_up, part_index, attachment_guid)
+                .is_some_and(|l| l.has_asset)
+            {
+                break;
+            }
+            if !more_coming || unchanged {
+                break;
+            }
+        }
+    }
+
+    // 2. If still missing (or asset-less), scan newest pages directly without clobbering
+    //    the incremental cursor.
+    let found_after_inc = index.lookup(msg_guid_up, part_index, attachment_guid);
+    if !found_after_inc.as_ref().is_some_and(|l| l.has_asset) {
+        let mut newest_token: Option<Vec<u8>> = None;
+        for _ in 0..MAX_CLOUD_SYNC_NEWEST_PAGES {
+            let page = ck.retrieve_changes_opts(
+                ani,
+                ATTACHMENT_MANATEE_ZONE,
+                owner,
+                newest_token.as_deref(),
+                500,
+                Some(true),
+            )?;
+            for change in &page.changes {
+                let Some(rec) = &change.record else { continue };
+                if let Ok(dec) = decrypt_record_fields_with_context(rec, zone_ctx) {
+                    if index.index_record(&dec).is_some() {
+                        dirty = true;
+                    }
+                }
+            }
+            if index
+                .lookup(msg_guid_up, part_index, attachment_guid)
+                .is_some_and(|l| l.has_asset)
+            {
+                break;
+            }
+            let more_coming = match page.status {
+                1 => true,
+                3 => false,
+                _ => !page.changes.is_empty(),
+            };
+            let unchanged = page.continuation_token.as_deref() == newest_token.as_deref();
+            if let Some(t) = page.continuation_token.filter(|t| !t.is_empty()) {
+                newest_token = Some(t);
+            } else {
+                break;
+            }
+            if !more_coming || unchanged {
+                break;
+            }
+        }
+    }
+
+    if dirty {
+        if let Err(e) = save_cloud_attachment_index(state_dir, &index) {
+            log::warn!(
+                "cloud attachment index persist failed ({}): {}",
+                e.code(),
+                e.safe_message()
+            );
+        }
+    }
+
+    Ok(index.lookup(msg_guid_up, part_index, attachment_guid))
+}
+
+fn run_cloudkit_attachment_download(
+    state_dir: &Path,
+    msg_guid: &str,
+    attachment_guid: &str,
+    index: usize,
+    initial_locator: Option<CloudAttachmentLocator>,
+    fallback_name: Option<&str>,
+) -> BridgeResult<String> {
+    let pcs_path = state_dir.join("pcs_messages3.bin");
+    let pcs_raw = read_regular_file_capped(&pcs_path, 4 * 1024 * 1024)
+        .ok_or_else(|| BridgeError::NotConnected("pcs_messages3.bin is missing".into()))?;
+    let mut svc_privs = parse_service_private_keys(&pcs_raw)?;
+
+    let (ck, mut ani) = crate::auth::open_cloudkit_messages_client(state_dir)?;
+    let owner = ck.owner_id();
+    let zone_obj = ck.fetch_zone(&mut *ani, ATTACHMENT_MANATEE_ZONE, &owner)?;
+    let zone_ctx = unwrap_zone_context(&zone_obj, ATTACHMENT_MANATEE_ZONE, &svc_privs);
+    for k in &mut svc_privs {
+        k.zeroize();
+    }
+    let zone_ctx = zone_ctx?;
+    let mut record_keys = zone_ctx.zone_field_keys();
+
+    let msg_guid_up = msg_guid.trim().to_ascii_uppercase();
+    // Re-check local index & store.json at execution time so burst backfills reuse
+    // the freshly synced index without repeating CloudKit zone walks.
+    let mut locator = initial_locator
+        .or_else(|| load_cloud_attachment_index(state_dir).lookup(&msg_guid_up, index, attachment_guid))
+        .or_else(|| {
+            load_cloud_attachment_locator_from_store(state_dir, msg_guid, attachment_guid, index)
+        });
+
+    let mut synced = false;
+    if locator.is_none() {
+        locator = sync_cloud_attachment_index_for_target(
+            state_dir,
+            &ck,
+            &mut *ani,
+            &zone_ctx,
+            &owner,
+            &msg_guid_up,
+            index,
+            attachment_guid,
+        )?;
+        synced = true;
+    }
+
+    let mut loc = locator.ok_or_else(|| {
+        BridgeError::Mmcs("attachment is no longer available for download".into())
+    })?;
+    validate_cloud_attachment_locator(&loc.zone_name, &loc.record_name)?;
+
+    let agent = mmcs_agent();
+    let download_res = download_record_asset_with_keys(
+        &agent,
+        &ck,
+        &mut *ani,
+        &record_keys,
+        &loc.zone_name,
+        &owner,
+        &loc.record_name,
+        None,
+    );
+
+    let data = match download_res {
+        Ok((_field, bytes)) => Zeroizing::new(bytes),
+        Err(first_err) if !synced => {
+            // If cached metadata pointed to a stale metadata-only record, refresh once.
+            if let Ok(Some(refreshed)) = sync_cloud_attachment_index_for_target(
+                state_dir,
+                &ck,
+                &mut *ani,
+                &zone_ctx,
+                &owner,
+                &msg_guid_up,
+                index,
+                attachment_guid,
+            ) {
+                if refreshed.record_name != loc.record_name {
+                    validate_cloud_attachment_locator(&refreshed.zone_name, &refreshed.record_name)?;
+                    loc = refreshed;
+                    let (_field, bytes) = download_record_asset_with_keys(
+                        &agent,
+                        &ck,
+                        &mut *ani,
+                        &record_keys,
+                        &loc.zone_name,
+                        &owner,
+                        &loc.record_name,
+                        None,
+                    )?;
+                    Zeroizing::new(bytes)
+                } else {
+                    for k in &mut record_keys {
+                        k.zeroize();
+                    }
+                    return Err(BridgeError::from(first_err));
+                }
+            } else {
+                for k in &mut record_keys {
+                    k.zeroize();
+                }
+                return Err(BridgeError::from(first_err));
+            }
+        }
+        Err(e) => {
+            for k in &mut record_keys {
+                k.zeroize();
+            }
+            return Err(BridgeError::from(e));
+        }
+    };
+
+    for k in &mut record_keys {
+        k.zeroize();
+    }
+
+    if data.len() as u64 > MAX_FETCH_BYTES {
+        return Err(BridgeError::Mmcs(
+            "downloaded attachment exceeds maximum allowed size".into(),
+        ));
+    }
+
+    let raw_name = loc
+        .filename
+        .as_deref()
+        .or(fallback_name)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("attachment");
+    let safe_name = normalize_inbound_attachment_name(raw_name, &data);
+    save_attachment(state_dir, &msg_guid_up, index, &safe_name, &data)
 }
 
 /// Recover an undownloaded attachment's MMCS descriptor directly from `<state_dir>/store.json`
@@ -2655,9 +3782,9 @@ fn load_stage1_attachment_from_store(
         stage1_sender,
         VaultedAttachment {
             att: ZeroizeAttachmentGuard(xml),
-            msg_guid: want_msg.to_owned(),
+            msg_guid: want_msg.to_ascii_uppercase(),
             index,
-            inserted_at: Instant::now(),
+            inserted_at_unix_s: now_unix_s(),
             failed_attempts: 0,
         },
     ))
@@ -3315,7 +4442,7 @@ mod tests {
         };
 
         // Simulate transient c=151 auth failure on attempt 1 -> vault entry is returned for restore.
-        let fetch1 = AttachmentFetch {
+        let fetch1 = AttachmentFetch::V1 {
             vault_key: key.clone(),
             attachment_guid: "AUD-RETRY-1:0".into(),
             msg_guid: "AUD-RETRY-1".into(),
@@ -3323,7 +4450,7 @@ mod tests {
             name: "Audio Message.caf".into(),
             state_dir: d.0.clone(),
             att: make_att(),
-            inserted_at: Instant::now(),
+            inserted_at_unix_s: now_unix_s(),
             failed_attempts: 0,
             cfg: MmcsConfig::default(),
             auth: Err(BridgeError::Mmcs("transient c=151 timeout".into())),
@@ -3338,7 +4465,7 @@ mod tests {
         assert!(s.queue_attachment_fetch("AUD-RETRY-1", "AUD-RETRY-1:0", Some("tel:+15551230001")).is_ok());
 
         // Reaching MAX_VAULT_FETCH_RETRIES drops the entry permanently.
-        let fetch_last = AttachmentFetch {
+        let fetch_last = AttachmentFetch::V1 {
             vault_key: key.clone(),
             attachment_guid: "AUD-RETRY-1:0".into(),
             msg_guid: "AUD-RETRY-1".into(),
@@ -3346,7 +4473,7 @@ mod tests {
             name: "Audio Message.caf".into(),
             state_dir: d.0.clone(),
             att: make_att(),
-            inserted_at: Instant::now(),
+            inserted_at_unix_s: now_unix_s(),
             failed_attempts: MAX_VAULT_FETCH_RETRIES - 1,
             cfg: MmcsConfig::default(),
             auth: Err(BridgeError::Mmcs("still failing".into())),
@@ -3355,7 +4482,7 @@ mod tests {
         assert!(retry_last.is_none(), "entry must expire after MAX_VAULT_FETCH_RETRIES");
 
         // Expired TTL entry is never restored.
-        let fetch_expired = AttachmentFetch {
+        let fetch_expired = AttachmentFetch::V1 {
             vault_key: key,
             attachment_guid: "AUD-RETRY-1:0".into(),
             msg_guid: "AUD-RETRY-1".into(),
@@ -3363,12 +4490,378 @@ mod tests {
             name: "Audio Message.caf".into(),
             state_dir: d.0.clone(),
             att: make_att(),
-            inserted_at: Instant::now() - VAULT_ENTRY_TTL - Duration::from_secs(1),
+            inserted_at_unix_s: now_unix_s().saturating_sub(VAULT_ENTRY_TTL.as_secs() + 1),
             failed_attempts: 0,
             cfg: MmcsConfig::default(),
             auth: Err(BridgeError::Mmcs("expired".into())),
         };
         let (_ev_exp, retry_exp) = fetch_expired.run();
         assert!(retry_exp.is_none(), "expired vault entry must not be re-inserted");
+    }
+
+    #[test]
+    fn attachment_vault_persists_0600_roundtrips_and_prunes_ttl_and_max_retries() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = crate::live_courier::tests::TempDir::new("vault-persist");
+        let vault_path = d.0.join(ATTACHMENT_VAULT_FILENAME);
+
+        let make_xml = |name: &str, url: &str, key_byte: u8| AttachmentXml {
+            name: name.into(),
+            mmcs_url: url.into(),
+            mmcs_owner: "owner-1".into(),
+            signature: vec![0xaa, 0xbb, key_byte],
+            decryption_key: [key_byte; 32],
+            file_size: 4096,
+            uti_type: Some("public.movie".into()),
+            mime_type: Some("video/quicktime".into()),
+            width: Some(1920),
+            height: Some(1080),
+            is_inline: false,
+            audio_transcription: None,
+            iris: None,
+            genmoji: None,
+            sticker: None,
+        };
+
+        // 1. Vault an attachment and confirm atomic 0600 persistence.
+        let mut s1 =
+            BridgeSession::new_with_mode("tel:+15550000001", Some(d.0.to_string_lossy().into_owned()), TransportMode::LocalLoopback)
+                .expect("session 1");
+        s1.vault_attachment(
+            "tel:+15551230001",
+            "VID-PERSIST-1",
+            0,
+            make_xml("IMG_1001.MOV", "https://mmcs.icloud.com/v1", 0x11),
+        );
+        assert!(vault_path.is_file(), "attachment_vault.json must be persisted");
+        let mode = std::fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "attachment_vault.json must be mode 0600");
+
+        // 2. Simulate daemon restart into a fresh BridgeSession -> vault loads from disk.
+        let mut s2 =
+            BridgeSession::new_with_mode("tel:+15550000001", Some(d.0.to_string_lossy().into_owned()), TransportMode::LocalLoopback)
+                .expect("session 2");
+        s2.load_persisted_vault_for(&d.0);
+        let k1 = VaultKey {
+            sender: "tel:+15551230001".into(),
+            msg_guid: "VID-PERSIST-1".into(),
+            index: 0,
+        };
+        let loaded = s2.live_side.vault.get(&k1).expect("persisted entry restored");
+        assert_eq!(loaded.att.0.name, "IMG_1001.MOV");
+        assert_eq!(loaded.att.0.mmcs_url, "https://mmcs.icloud.com/v1");
+        assert_eq!(loaded.att.0.decryption_key, [0x11u8; 32]);
+        assert_eq!(loaded.att.0.width, Some(1920));
+        assert_eq!(loaded.att.0.height, Some(1080));
+        assert!(
+            s2.queue_attachment_fetch("VID-PERSIST-1", "VID-PERSIST-1:0", Some("tel:+15551230001"))
+                .is_ok()
+        );
+
+        // 3. Inject an expired TTL entry and a max-retried entry directly on disk; verify both are pruned on load.
+        let now_s = now_unix_s();
+        let file_payload = PersistedVaultFile {
+            version: ATTACHMENT_VAULT_VERSION,
+            entries: vec![
+                PersistedVaultEntry {
+                    key: k1.clone(),
+                    msg_guid: "VID-PERSIST-1".into(),
+                    index: 0,
+                    inserted_at_unix_s: now_s.saturating_sub(60),
+                    failed_attempts: 2,
+                    name: "fresh.mov".into(),
+                    mmcs_url: "https://mmcs.icloud.com/fresh".into(),
+                    mmcs_owner: "owner".into(),
+                    signature_hex: hex::encode([1u8, 2, 3]),
+                    decryption_key_hex: hex::encode([0x22u8; 32]),
+                    file_size: 100,
+                    uti_type: None,
+                    mime_type: Some("video/quicktime".into()),
+                    width: None,
+                    height: None,
+                    is_inline: false,
+                    audio_transcription: None,
+                },
+                PersistedVaultEntry {
+                    key: VaultKey {
+                        sender: "tel:+15551230001".into(),
+                        msg_guid: "VID-EXPIRED-1".into(),
+                        index: 0,
+                    },
+                    msg_guid: "VID-EXPIRED-1".into(),
+                    index: 0,
+                    inserted_at_unix_s: now_s.saturating_sub(VAULT_ENTRY_TTL.as_secs() + 10),
+                    failed_attempts: 0,
+                    name: "expired.mov".into(),
+                    mmcs_url: "https://mmcs.icloud.com/expired".into(),
+                    mmcs_owner: "owner".into(),
+                    signature_hex: hex::encode([4u8, 5, 6]),
+                    decryption_key_hex: hex::encode([0x33u8; 32]),
+                    file_size: 100,
+                    uti_type: None,
+                    mime_type: None,
+                    width: None,
+                    height: None,
+                    is_inline: false,
+                    audio_transcription: None,
+                },
+                PersistedVaultEntry {
+                    key: VaultKey {
+                        sender: "tel:+15551230001".into(),
+                        msg_guid: "VID-MAXRETRY-1".into(),
+                        index: 0,
+                    },
+                    msg_guid: "VID-MAXRETRY-1".into(),
+                    index: 0,
+                    inserted_at_unix_s: now_s.saturating_sub(30),
+                    failed_attempts: MAX_VAULT_FETCH_RETRIES,
+                    name: "maxretry.mov".into(),
+                    mmcs_url: "https://mmcs.icloud.com/maxretry".into(),
+                    mmcs_owner: "owner".into(),
+                    signature_hex: hex::encode([7u8, 8, 9]),
+                    decryption_key_hex: hex::encode([0x44u8; 32]),
+                    file_size: 100,
+                    uti_type: None,
+                    mime_type: None,
+                    width: None,
+                    height: None,
+                    is_inline: false,
+                    audio_transcription: None,
+                },
+            ],
+        };
+        let bytes = serde_json::to_vec(&file_payload).unwrap();
+        write_atomic_0600(&vault_path, &bytes).unwrap();
+
+        let mut s3 =
+            BridgeSession::new_with_mode("tel:+15550000001", Some(d.0.to_string_lossy().into_owned()), TransportMode::LocalLoopback)
+                .expect("session 3");
+        s3.load_persisted_vault_for(&d.0);
+        assert_eq!(s3.live_side.vault.len(), 1, "expired and max-retry entries must be pruned on load");
+        assert!(s3.live_side.vault.contains_key(&k1));
+        assert_eq!(s3.live_side.vault.get(&k1).unwrap().failed_attempts, 2);
+
+        // Reloading raw file confirms pruned entries were purged from disk too.
+        let disk_after: PersistedVaultFile =
+            serde_json::from_slice(&std::fs::read(&vault_path).unwrap()).unwrap();
+        assert_eq!(disk_after.entries.len(), 1);
+        assert_eq!(disk_after.entries[0].msg_guid, "VID-PERSIST-1");
+    }
+
+    #[test]
+    fn store_json_cloudkit_locator_extraction_and_courier_free_cloudkit_queueing() {
+        let d = crate::live_courier::tests::TempDir::new("store-ck-locator");
+        let store_json = json!({
+            "schema_version": 1,
+            "conversations": {},
+            "messages": {
+                "MSG-CK-1": {
+                    "guid": "MSG-CK-1",
+                    "chat_id": "tel:+15551230001",
+                    "sender": "tel:+15551230001",
+                    "attachments": [
+                        {
+                            "guid": "at_0_MSG-CK-1",
+                            "filename": "IMG_2026.MOV",
+                            "mmcs_url": "cloudkit:attachmentManateeZone:REC-MSG-ATT-1",
+                            "has_cloud_asset": true
+                        }
+                    ]
+                },
+                "MSG-CK-2": {
+                    "guid": "MSG-CK-2",
+                    "chat_id": "tel:+15551230001",
+                    "sender": "tel:+15551230001",
+                    "attachments": [
+                        {
+                            "guid": "at_0_MSG-CK-2",
+                            "filename": "clip.mov",
+                            "mmcs_url": "cloudkit:attachmentManateeZone:REC-OLD-EMPTY",
+                            "has_cloud_asset": false
+                        }
+                    ]
+                }
+            },
+            "cloud_attachments": {
+                "AT_0_MSG-CK-2": {
+                    "guid": "at_0_MSG-CK-2",
+                    "filename": "clip_upgraded.mov",
+                    "mmcs_url": "cloudkit:attachmentManateeZone:REC-NEW-ASSET-2",
+                    "has_cloud_asset": true
+                },
+                "AT_1_MSG-CK-3": {
+                    "guid": "at_1_MSG-CK-3",
+                    "filename": "part1.heic",
+                    "mmcs_url": "cloudkit:attachmentManateeZone:REC-PART1-3",
+                    "has_cloud_asset": true
+                }
+            }
+        });
+        std::fs::write(
+            d.0.join("store.json"),
+            serde_json::to_vec(&store_json).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Direct extraction from `messages[].attachments`.
+        let loc1 = load_cloud_attachment_locator_from_store(&d.0, "msg-ck-1", "MSG-CK-1:0", 0)
+            .expect("locator from messages[].attachments");
+        assert_eq!(loc1.zone_name, ATTACHMENT_MANATEE_ZONE);
+        assert_eq!(loc1.record_name, "REC-MSG-ATT-1");
+        assert_eq!(loc1.filename.as_deref(), Some("IMG_2026.MOV"));
+        assert!(loc1.has_asset);
+
+        // 2. Upgrades metadata-only message entry via `cloud_attachments` with `has_cloud_asset: true`.
+        let loc2 = load_cloud_attachment_locator_from_store(&d.0, "MSG-CK-2", "MSG-CK-2:0", 0)
+            .expect("locator upgraded from cloud_attachments");
+        assert_eq!(loc2.record_name, "REC-NEW-ASSET-2");
+        assert_eq!(loc2.filename.as_deref(), Some("clip_upgraded.mov"));
+        assert!(loc2.has_asset);
+
+        // 3. Multi-part attachment lookup purely from `cloud_attachments`.
+        let loc3 = load_cloud_attachment_locator_from_store(&d.0, "MSG-CK-3", "MSG-CK-3:1", 1)
+            .expect("part 1 locator from cloud_attachments");
+        assert_eq!(loc3.record_name, "REC-PART1-3");
+        assert_eq!(loc3.filename.as_deref(), Some("part1.heic"));
+
+        // 4. Without `pcs_messages3.bin` + `client.json`, queue_attachment_fetch fails cleanly.
+        let mut s = BridgeSession::new_with_mode(
+            "tel:+15550000001",
+            Some(d.0.to_string_lossy().into_owned()),
+            TransportMode::LocalLoopback,
+        )
+        .expect("session");
+        assert!(s
+            .queue_attachment_fetch("MSG-CK-1", "MSG-CK-1:0", None)
+            .is_err());
+
+        // 5. With `pcs_messages3.bin` + `client.json` present, queues CloudKit fetch AND
+        //    `next_attachment_fetch` pops it WITHOUT requiring APNs courier auth (`!courier_usable()`).
+        std::fs::write(d.0.join("pcs_messages3.bin"), b"dummy-pcs").unwrap();
+        std::fs::write(d.0.join("client.json"), b"{}").unwrap();
+        assert!(!s.courier_usable());
+        assert!(s
+            .queue_attachment_fetch("MSG-CK-1", "MSG-CK-1:0", None)
+            .is_ok());
+        let popped = s
+            .next_attachment_fetch()
+            .expect("CloudKit fetch must pop even without usable APNs courier");
+        match popped {
+            AttachmentFetch::CloudKit {
+                msg_guid,
+                attachment_guid,
+                index,
+                locator,
+                ..
+            } => {
+                assert_eq!(msg_guid, "MSG-CK-1");
+                assert_eq!(attachment_guid, "MSG-CK-1:0");
+                assert_eq!(index, 0);
+                let loc = locator.expect("resolved locator from store.json");
+                assert_eq!(loc.record_name, "REC-MSG-ATT-1");
+            }
+            AttachmentFetch::V1 { .. } => panic!("expected CloudKit fetch variant"),
+        }
+    }
+
+    #[test]
+    fn cloud_attachment_index_lookup_persistence_and_locator_validation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. Validate strict locator checks against malformed zones & path traversal.
+        assert!(validate_cloud_attachment_locator("attachmentManateeZone", "a1234-BC_56.78:9").is_ok());
+        for (zone, rec) in [
+            ("messageManateeZone", "REC-1"),
+            ("", "REC-1"),
+            ("../attachmentManateeZone", "REC-1"),
+            ("attachmentManateeZone", ""),
+            ("attachmentManateeZone", "."),
+            ("attachmentManateeZone", ".."),
+            ("attachmentManateeZone", "../etc/passwd"),
+            ("attachmentManateeZone", "dir/rec"),
+            ("attachmentManateeZone", "dir\\rec"),
+            ("attachmentManateeZone", "rec with space"),
+            ("attachmentManateeZone", "rec\nnewline"),
+        ] {
+            assert!(
+                validate_cloud_attachment_locator(zone, rec).is_err(),
+                "must reject zone={zone:?} rec={rec:?}"
+            );
+            assert!(
+                parse_cloudkit_locator(&format!("cloudkit:{zone}:{rec}"), None, true).is_none()
+            );
+        }
+        let oversized = "A".repeat(MAX_CLOUD_RECORD_NAME_BYTES + 1);
+        assert!(validate_cloud_attachment_locator("attachmentManateeZone", &oversized).is_err());
+
+        // 2. Index a decoded CloudKit `attachmentManateeZone` record, persist 0600, reload, and verify lookup.
+        let d = crate::live_courier::tests::TempDir::new("ck-index");
+        let mut dict = plist::Dictionary::new();
+        dict.insert("aguid".into(), plist::Value::String("at_0_E8A30000-1111-2222-3333-444455556666".into()));
+        dict.insert("fn".into(), plist::Value::String("night_video.MOV".into()));
+        let mut cm_bytes = Vec::new();
+        plist::to_writer_binary(&mut cm_bytes, &plist::Value::Dictionary(dict)).unwrap();
+
+        let rec_no_asset = DecryptedRecord {
+            record_name: "REC-META-ONLY".into(),
+            record_type: "attachment".into(),
+            fields: vec![("cm".into(), cm_bytes.clone())],
+            unencrypted_fields: vec![],
+        };
+        let rec_with_asset = DecryptedRecord {
+            record_name: "REC-FULL-ASSET".into(),
+            record_type: "attachment".into(),
+            fields: vec![("cm".into(), cm_bytes)],
+            unencrypted_fields: vec![("lqa".into(), UnencryptedFieldValue::Asset)],
+        };
+
+        let mut idx = CloudAttachmentIndex {
+            version: CLOUD_ATTACHMENT_INDEX_VERSION,
+            sync_token_b64: Some(base64::engine::general_purpose::STANDARD.encode(b"tok-1")),
+            entries: BTreeMap::new(),
+        };
+        idx.index_record(&rec_no_asset).expect("indexed meta-only");
+        assert_eq!(
+            idx.lookup("E8A30000-1111-2222-3333-444455556666", 0, "E8A30000-1111-2222-3333-444455556666:0")
+                .unwrap()
+                .record_name,
+            "REC-META-ONLY"
+        );
+        // Upgrade monotonically when asset appears, and refuse downgrade back to meta-only.
+        idx.index_record(&rec_with_asset).expect("upgraded with asset");
+        idx.index_record(&rec_no_asset).expect("downgrade ignored");
+
+        save_cloud_attachment_index(&d.0, &idx).unwrap();
+        let idx_path = d.0.join(CLOUD_ATTACHMENT_INDEX_FILENAME);
+        let mode = std::fs::metadata(&idx_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "cloud_attachment_index.json must be mode 0600");
+
+        let reloaded = load_cloud_attachment_index(&d.0);
+        let hit = reloaded
+            .lookup(
+                "E8A30000-1111-2222-3333-444455556666",
+                0,
+                "E8A30000-1111-2222-3333-444455556666:0",
+            )
+            .expect("reloaded lookup hit");
+        assert_eq!(hit.record_name, "REC-FULL-ASSET");
+        assert_eq!(hit.filename.as_deref(), Some("night_video.MOV"));
+        assert!(hit.has_asset);
+
+        // 3. Running AttachmentFetch::CloudKit when pcs_messages3.bin is missing fails cleanly.
+        let fetch = AttachmentFetch::CloudKit {
+            attachment_guid: "E8A30000-1111-2222-3333-444455556666:0".into(),
+            msg_guid: "E8A30000-1111-2222-3333-444455556666".into(),
+            index: 0,
+            state_dir: d.0.clone(),
+            locator: Some(hit),
+        };
+        let (ev, retry) = fetch.run();
+        assert!(retry.is_none());
+        assert!(matches!(
+            ev,
+            BridgeEvent::AttachmentDownloaded { ok: false, ref file_name, .. } if file_name.is_empty()
+        ));
     }
 }

@@ -2315,6 +2315,18 @@ priv fn save_live_draft(app: UiAppState, mut feed: LiveFeed, chat_id: str) needs
     }
 }
 
+priv fn count_downloaded_attachments(msgs: [MessageItem]) -> u64 {
+    let n: u64 = 0
+    for m in msgs {
+        for a in m.attachments {
+            if !a.local_name.is_empty() {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
 /// Bring `app` up to date with the daemon after an event: load a newly opened conversation, load
 /// older messages when they come into view, and with `poll` pick up anything new.
 priv fn sync_live_view(mut app: UiAppState, mut feed: LiveFeed, poll: bool, now_unix_s: u64) needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
@@ -2340,6 +2352,7 @@ priv fn sync_live_view(mut app: UiAppState, mut feed: LiveFeed, poll: bool, now_
     }
     // A longer page that hits the frame limit comes back unchanged; stop asking for more then.
     let before = app.messages.len()
+    let before_dl = count_downloaded_attachments(app.messages)
     let req_etag = if opened { "" } else { app.snapshot_etag }
     match fetch_live_snapshot(feed, wanted, req_etag) {
         .Ok(snap) => {
@@ -2347,6 +2360,8 @@ priv fn sync_live_view(mut app: UiAppState, mut feed: LiveFeed, poll: bool, now_
                 std.sys.Stdio.eprintln("host-stdio: snapshot refresh failed ($e)")
             }
             if app.status_banner == UNREACHABLE_BANNER {
+                app.status_banner = ""
+            } else if app.status_banner == "Downloading attachment…" && count_downloaded_attachments(app.messages) > before_dl {
                 app.status_banner = ""
             }
             if grow && app.messages.len() <= before {
