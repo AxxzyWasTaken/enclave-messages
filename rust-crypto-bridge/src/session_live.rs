@@ -142,6 +142,13 @@ pub(crate) enum QueuedAttachmentFetch {
         state_dir: PathBuf,
         locator: Option<CloudAttachmentLocator>,
     },
+    #[cfg(test)]
+    TestDelay {
+        msg_guid: String,
+        attachment_guid: String,
+        delay: Duration,
+        file_name: String,
+    },
 }
 
 struct LiveBootstrap {
@@ -249,9 +256,37 @@ pub(crate) enum AttachmentFetch {
         state_dir: PathBuf,
         locator: Option<CloudAttachmentLocator>,
     },
+    #[cfg(test)]
+    TestDelay {
+        attachment_guid: String,
+        msg_guid: String,
+        delay: Duration,
+        file_name: String,
+    },
 }
 
 impl AttachmentFetch {
+    pub(crate) fn guids(&self) -> (String, String) {
+        match self {
+            Self::V1 {
+                msg_guid,
+                attachment_guid,
+                ..
+            }
+            | Self::CloudKit {
+                msg_guid,
+                attachment_guid,
+                ..
+            } => (msg_guid.clone(), attachment_guid.clone()),
+            #[cfg(test)]
+            Self::TestDelay {
+                msg_guid,
+                attachment_guid,
+                ..
+            } => (msg_guid.clone(), attachment_guid.clone()),
+        }
+    }
+
     pub fn run(self) -> (BridgeEvent, Option<(VaultKey, VaultedAttachment)>) {
         match self {
             Self::V1 {
@@ -375,6 +410,24 @@ impl AttachmentFetch {
                         attachment_guid,
                         ok: saved.is_ok(),
                         file_name: saved.unwrap_or_default(),
+                    },
+                    None,
+                )
+            }
+            #[cfg(test)]
+            Self::TestDelay {
+                attachment_guid,
+                msg_guid,
+                delay,
+                file_name,
+            } => {
+                std::thread::sleep(delay);
+                (
+                    BridgeEvent::AttachmentDownloaded {
+                        msg_guid,
+                        attachment_guid,
+                        ok: true,
+                        file_name,
                     },
                     None,
                 )
@@ -2784,6 +2837,26 @@ impl BridgeSession {
         Ok(())
     }
 
+    /// Test-only helper to enqueue a synthetic slow attachment fetch that sleeps
+    /// off-lock in `AttachmentFetch::run` to verify non-blocking pump concurrency.
+    #[cfg(test)]
+    pub(crate) fn enqueue_test_slow_fetch(
+        &mut self,
+        msg_guid: &str,
+        attachment_guid: &str,
+        delay: Duration,
+        file_name: &str,
+    ) {
+        self.live_side
+            .fetches
+            .push_back(QueuedAttachmentFetch::TestDelay {
+                msg_guid: msg_guid.to_owned(),
+                attachment_guid: attachment_guid.to_owned(),
+                delay,
+                file_name: file_name.to_owned(),
+            });
+    }
+
     /// Pop the next runnable queued download.
     ///
     /// CloudKit `attachmentManateeZone` downloads run independently over HTTPS and do
@@ -2795,6 +2868,8 @@ impl BridgeSession {
         let pos = self.live_side.fetches.iter().position(|q| match q {
             QueuedAttachmentFetch::CloudKit { .. } => true,
             QueuedAttachmentFetch::V1 { .. } => v1_ready,
+            #[cfg(test)]
+            QueuedAttachmentFetch::TestDelay { .. } => true,
         })?;
         let queued = self.live_side.fetches.remove(pos)?;
         match queued {
@@ -2811,6 +2886,18 @@ impl BridgeSession {
                 state_dir,
                 locator,
             }),
+            #[cfg(test)]
+            QueuedAttachmentFetch::TestDelay {
+                msg_guid,
+                attachment_guid,
+                delay,
+                file_name,
+            } => Some(AttachmentFetch::TestDelay {
+                attachment_guid,
+                msg_guid,
+                delay,
+                file_name,
+            }),
             QueuedAttachmentFetch::V1 {
                 vault_key: key,
                 attachment_guid: guid,
@@ -2818,20 +2905,27 @@ impl BridgeSession {
                 let entry = self.live_side.vault.remove(&key)?;
                 self.live_side.vault_order.retain(|k| k != &key);
                 self.persist_attachment_vault();
-                let live = self.live.as_mut()?;
-                let ctx = live.context.as_ref()?;
                 let cfg = self.mmcs.config().clone();
-                let auth = live
-                    .messenger
-                    .request_attachment_download_auth(&entry.att.0, &cfg)
-                    .map_err(BridgeError::from);
+                let (state_dir, auth) = {
+                    let live = self.live.as_mut()?;
+                    let ctx = live.context.as_ref()?;
+                    let state_dir = ctx.state_dir.clone();
+                    let auth = live
+                        .messenger
+                        .request_attachment_download_auth(&entry.att.0, &cfg)
+                        .map_err(BridgeError::from);
+                    (state_dir, auth)
+                };
+                if auth.is_err() && !self.courier_usable() {
+                    self.note_live_disconnect();
+                }
                 Some(AttachmentFetch::V1 {
                     vault_key: key,
                     attachment_guid: guid,
                     msg_guid: entry.msg_guid,
                     index: entry.index,
                     name: entry.att.0.name.clone(),
-                    state_dir: ctx.state_dir.clone(),
+                    state_dir,
                     att: entry.att,
                     inserted_at_unix_s: entry.inserted_at_unix_s,
                     failed_attempts: entry.failed_attempts,
@@ -4761,7 +4855,9 @@ mod tests {
                 let loc = locator.expect("resolved locator from store.json");
                 assert_eq!(loc.record_name, "REC-MSG-ATT-1");
             }
-            AttachmentFetch::V1 { .. } => panic!("expected CloudKit fetch variant"),
+            AttachmentFetch::V1 { .. } | AttachmentFetch::TestDelay { .. } => {
+                panic!("expected CloudKit fetch variant")
+            }
         }
     }
 

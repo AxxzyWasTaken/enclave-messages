@@ -416,6 +416,7 @@ priv fn select_chat_interactive(mut app: UiAppState, chat_id: str) -> bool {
     app.selected_chat_id = .Some(chat_id.clone())
     app.selected_message_guid = .None
     app.timeline_scroll_y = 0.0
+    app.unread_below_count = 0
     app.compact_show_sidebar = false
     app.tapback_picker_guid = .None
     app.message_context_menu = .None
@@ -883,6 +884,7 @@ priv fn submit_composer_draft(mut app: UiAppState, now_unix_s: u64) -> HostActio
         draft.pending_attachment_path = .None
         app.drafts.insert(cid.clone(), move draft)
         app.timeline_scroll_y = 0.0
+        app.unread_below_count = 0
         return .SendLiveAttachment {
             guid
             chat_id: cid
@@ -917,6 +919,7 @@ priv fn submit_composer_draft(mut app: UiAppState, now_unix_s: u64) -> HostActio
     draft.reply_to_guid = .None
     app.drafts.insert(cid.clone(), move draft)
     app.timeline_scroll_y = 0.0
+    app.unread_below_count = 0
     .SendLiveMessage {
         guid
         chat_id: cid
@@ -1269,6 +1272,7 @@ priv fn apply_layout_event(
                 }
             }
             app.timeline_scroll_y = 0.0
+            app.unread_below_count = 0
             app.status_banner = ""
             .SendLiveAudio {
                 guid
@@ -1303,6 +1307,9 @@ priv fn apply_layout_event(
                 return if dismissed_menu { .Redraw } else { .None }
             }
             app.timeline_scroll_y = next
+            if next == 0.0 {
+                app.unread_below_count = 0
+            }
             .Redraw
         }
         .Click { x, y, button } => {
@@ -1592,6 +1599,7 @@ priv fn apply_layout_event(
 
             if app.timeline_scroll_y > 0.0 && jump_to_latest_rect(layout).contains_point(x, y) {
                 app.timeline_scroll_y = 0.0
+                app.unread_below_count = 0
                 return .Redraw
             }
 
@@ -1749,6 +1757,9 @@ priv fn apply_layout_event(
                 }
                 if target is .Some(t) {
                     app.timeline_scroll_y = clamp_timeline_scroll(app, t, now_unix_s)
+                    if app.timeline_scroll_y == 0.0 {
+                        app.unread_below_count = 0
+                    }
                     return .Redraw
                 }
                 if key == "Escape" && app.search_focused {
@@ -1905,9 +1916,38 @@ priv fn most_recent_chat(chats: [ChatSummary]) -> Option<str> {
     if best is .Some(b) { .Some(chats[b].id.clone()) } else { .None }
 }
 
+priv fn bsearch_str_sorted(sorted: [str], target: str) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match cmp_ipc_str_bytes(sorted[mid], target) {
+            .Equal => return true
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    false
+}
+
 /// Merge a fresh `get_snapshot` JSON payload from `enclave-imagent` into `app`,
 /// preserving UI chrome state (theme, style, viewport, scroll, drafts, active tab, filter).
 pub fn merge_live_snapshot(mut app: UiAppState, snapshot_json: str) fails { IpcError } {
+    let prev_cid = app.selected_chat_id.clone()
+    let prev_guids: Vec<str> = []
+    let prev_min_ts_ns: u64 = std.u64.MAX
+    if prev_cid is .Some(pc) {
+        for m in app.messages {
+            if m.chat_id == pc {
+                prev_guids.push(m.guid.clone())
+                if m.timestamp_ns < prev_min_ts_ns {
+                    prev_min_ts_ns = m.timestamp_ns
+                }
+            }
+        }
+        prev_guids.sort_by { a, b => cmp_ipc_str_bytes(a, b) }
+    }
+
     let fresh = hydrate_app_from_snapshot(snapshot_json, app.selected_chat_id)?
     app.chats = fresh.chats
     app.messages = fresh.messages
@@ -1932,6 +1972,33 @@ pub fn merge_live_snapshot(mut app: UiAppState, snapshot_json: str) fails { IpcE
     let keep_sel = if app.selected_chat_id is .Some(sc) { has_chat_id(app.chats, sc) } else { false }
     if !keep_sel {
         app.selected_chat_id = most_recent_chat(app.chats)
+    }
+
+    // Keep new messages visible when at/near bottom, or surface an unread-below badge
+    // if the user deliberately scrolled up (e.g. while watching a video).
+    if app.selected_chat_id != prev_cid {
+        app.timeline_scroll_y = 0.0
+        app.unread_below_count = 0
+    } else if prev_cid is .Some(pc) && !prev_guids.is_empty() {
+        let new_arrivals: u64 = 0
+        for m in app.messages {
+            if m.chat_id != pc || (m.unsend_state is .Unsent) {
+                continue
+            }
+            // Ignore older paginated history prepended above the previous window.
+            let is_older_page = prev_guids.len() >= LIVE_PAGE_MESSAGES && m.timestamp_ns < prev_min_ts_ns
+            if !is_older_page && !bsearch_str_sorted(prev_guids, m.guid) {
+                new_arrivals += 1
+            }
+        }
+        if new_arrivals > 0 {
+            if app.timeline_scroll_y <= SCROLL_STEP_PT {
+                app.timeline_scroll_y = 0.0
+                app.unread_below_count = 0
+            } else {
+                app.unread_below_count += new_arrivals
+            }
+        }
     }
 }
 
@@ -2357,7 +2424,14 @@ priv fn sync_live_view(mut app: UiAppState, mut feed: LiveFeed, poll: bool, now_
     match fetch_live_snapshot(feed, wanted, req_etag) {
         .Ok(snap) => {
             if (try merge_live_snapshot_unless_same(mut app, snap)) is .Err(e) {
+                app.snapshot_etag = ""
                 std.sys.Stdio.eprintln("host-stdio: snapshot refresh failed ($e)")
+            }
+            if app.timeline_scroll_y > 0.0 {
+                app.timeline_scroll_y = clamp_timeline_scroll(app, app.timeline_scroll_y, now_unix_s)
+            }
+            if app.timeline_scroll_y == 0.0 {
+                app.unread_below_count = 0
             }
             if app.status_banner == UNREACHABLE_BANNER {
                 app.status_banner = ""
@@ -2367,7 +2441,7 @@ priv fn sync_live_view(mut app: UiAppState, mut feed: LiveFeed, poll: bool, now_
             if grow && app.messages.len() <= before {
                 app.snapshot_truncated = false
             }
-            feed.chat_id = wanted
+            feed.chat_id = app.selected_chat_id.clone() ?? wanted
         }
         .Err(_) => app.status_banner = UNREACHABLE_BANNER
     }
@@ -2381,6 +2455,7 @@ priv fn open_started_chat(mut app: UiAppState, mut feed: LiveFeed, chat_id: str)
     match fetch_live_snapshot(feed, chat_id, "") {
         .Ok(snap) => {
             if (try merge_live_snapshot_unless_same(mut app, snap)) is .Err(e) {
+                app.snapshot_etag = ""
                 std.sys.Stdio.eprintln("host-stdio: snapshot refresh failed ($e)")
             }
             feed.chat_id = app.selected_chat_id.clone() ?? ""
@@ -2641,6 +2716,23 @@ pub fn parse_host_stdio_flags(args: [str], start_idx: u64) -> HostStdioOptions f
     opts
 }
 
+/// Collapse consecutive buffered `Tick` events so a stalled poll never replays a backlog
+/// of redundant `get_snapshot` RPCs, while preserving every non-tick event in exact order.
+priv fn coalesce_host_events(move raw: Vec<HostEvent>) -> Vec<HostEvent> {
+    raw.reverse()
+    let out: Vec<HostEvent> = []
+    let prev_tick = false
+    while (try raw.pop()).ok() is .Some(ev) {
+        let is_tick = ev is .Tick
+        if is_tick && prev_tick {
+            continue
+        }
+        prev_tick = is_tick
+        out.push(move ev)
+    }
+    out
+}
+
 /// Run the interactive `--host-stdio` event loop: reads JSON-line events on stdin
 /// and emits length-prefixed binary `ENCL` v1 scenes on stdout.
 pub fn run_host_stdio(
@@ -2697,7 +2789,9 @@ pub fn run_host_stdio(
     let running = true
 
     while running {
-        // Drain all complete lines already buffered before blocking on stdin.
+        // Drain all complete lines already buffered before blocking on stdin,
+        // coalescing consecutive `Tick` events to prevent poll backlogs.
+        let raw_events: Vec<HostEvent> = []
         loop {
             let line_opt: Option<str> = match try extract_host_line(mut rx_buf, mut rx_off) {
                 .Ok(o) => o
@@ -2710,13 +2804,17 @@ pub fn run_host_stdio(
             if line.trim().is_empty() {
                 continue
             }
-            let ev = match try parse_host_event(line) {
+            let parsed = match try parse_host_event(line) {
                 .Ok(e) => e
                 .Err(e) => {
                     std.sys.Stdio.eprintln("host-stdio: invalid event ($e)")
                     continue
                 }
             }
+            raw_events.push(move parsed)
+        }
+        let batch = coalesce_host_events(move raw_events)
+        for ev in batch {
             let wall_ns = std.sys.Clock.wall().ns
             let ev_now: u64 = if wall_ns < 0 { now_unix_s } else { (wall_ns / 1_000_000_000).to_u64() }
             let action_now = if opts.demo { now_unix_s } else { ev_now }

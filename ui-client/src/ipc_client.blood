@@ -2082,6 +2082,18 @@ pub fn hydrate_app_from_snapshot(
                 fail IpcError.InvalidFieldValue
             }
         }
+
+        // Enforce strict chronological order `(timestamp_ns ASC, guid ASC)` so out-of-order
+        // snapshots from offline APNs bursts always render in true conversation order.
+        app.messages.sort_by { a, b =>
+            if a.timestamp_ns < b.timestamp_ns {
+                .Less
+            } else if a.timestamp_ns > b.timestamp_ns {
+                .Greater
+            } else {
+                cmp_ipc_str_bytes(a.guid, b.guid)
+            }
+        }
     } catch {
         std.json.Bad { .. } => fail .InvalidJson
         _ => ?

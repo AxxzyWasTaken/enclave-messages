@@ -43,6 +43,8 @@ pub struct EnclaveGuiApp {
     metrics: Option<Arc<DisplayMetrics>>,
     tracker: ActivityTracker,
     heartbeat: Option<Heartbeat>,
+    /// True after clicking/scrubbing an inline video until the user clicks outside or types.
+    video_focused: bool,
 }
 
 impl EnclaveGuiApp {
@@ -69,6 +71,7 @@ impl EnclaveGuiApp {
             metrics: None,
             tracker: ActivityTracker::default(),
             heartbeat: None,
+            video_focused: false,
         }
     }
 
@@ -114,6 +117,7 @@ impl EnclaveGuiApp {
     /// Everything that must end before the window does.
     fn prepare_close(&mut self, ctx: &mut Context) {
         self.heartbeat = None;
+        self.video_focused = false;
         self.renderer.stop_video(Some(ctx));
         self.renderer.stop_audio();
         self.voice_recorder.cancel();
@@ -253,12 +257,15 @@ impl App for EnclaveGuiApp {
         let activity = self.tracker.frame(Instant::now(), ctx.input.focused, used);
         self.renderer.set_activity(activity);
 
-        // 2. Window controls, pointer clicks, waveform drag-scrubbing & scroll wheel
+        // 2. Window controls, pointer clicks, waveform/video drag-scrubbing & scroll wheel
         let scene = self.bridge.latest_scene();
         let captured = self.update_chrome(ctx, scene.as_deref(), lost_focus);
         if ctx.input.pressed && !captured {
             if let Some(p) = ctx.input.pointer {
-                if !self.renderer.handle_media_click(p.x, p.y, ctx) {
+                if self.renderer.handle_media_click(p.x, p.y, ctx) {
+                    self.video_focused = self.renderer.has_active_video();
+                } else {
+                    self.video_focused = false;
                     self.bridge.send_event(&HostEventMsg::Click {
                         x: f64::from(p.x),
                         y: f64::from(p.y),
@@ -268,6 +275,9 @@ impl App for EnclaveGuiApp {
             }
         }
         self.renderer.handle_media_pointer(ctx);
+        if !self.renderer.has_active_video() {
+            self.video_focused = false;
+        }
         if let Some(attachment_name) = self.renderer.take_audio_played() {
             self.bridge.send_event(&HostEventMsg::AudioPlayed { attachment_name });
         }
@@ -291,12 +301,27 @@ impl App for EnclaveGuiApp {
         }
 
         // 3. Keyboard shortcuts & editing keys
+        if !ctx.input.text.is_empty() || self.ime.composing() {
+            self.video_focused = false;
+        }
         let keys = ctx.input.keys.clone();
         let mut paste_image_triggered = false;
         for (key, mods) in &keys {
             let ctrl = mods.ctrl || mods.command;
             let alt = mods.alt;
             let shift = mods.shift;
+            if !ctrl
+                && !alt
+                && !self.ime.composing()
+                && matches!(key, Key::Left | Key::Right)
+                && self.renderer.has_active_video()
+                && (shift || self.video_focused)
+            {
+                let delta = if matches!(key, Key::Left) { -5.0 } else { 5.0 };
+                if self.renderer.seek_video_relative(delta, ctx) {
+                    continue;
+                }
+            }
             if ctrl && !alt && !shift && matches!(key, Key::Char('v' | 'V')) && ctx.input.text.is_empty() {
                 paste_image_triggered = true;
                 continue;
@@ -339,6 +364,7 @@ impl App for EnclaveGuiApp {
         for cmd in self.bridge.drain_control_cmds() {
             match cmd {
                 HostControlCmd::StartVoiceRecord => {
+                    self.video_focused = false;
                     self.renderer.stop_video(Some(ctx));
                     self.renderer.stop_audio();
                     match self.voice_recorder.start() {

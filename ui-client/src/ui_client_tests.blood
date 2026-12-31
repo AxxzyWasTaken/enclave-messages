@@ -2281,3 +2281,68 @@ priv fn drawn_in_corner(scene: RenderScene, w: f64, h: f64) -> str {
     }
     ""
 }
+
+test "out-of-order video + follow-up texts hydrate sorted, stay visible on micro-scroll, badge when scrolled up, and coalesce ticks" {
+    provide { std.sys.MemFs } {
+    let base_ns: u64 = DEMO_NOW_UNIX_S * 1_000_000_000
+    let snap_v1 = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"self_handle\":\"mailto:me@example.com\",\"connection\":\"connected\",\"pinned\":[],\"chats\":[{\"id\":\"tel:+15550101\",\"title\":\"Alex\",\"participants\":[\"tel:+15550101\"],\"service\":\"imessage\",\"encryption\":\"pq3\",\"last_message_ns\":${base_ns + 743_000_000},\"last_preview\":\"[Attachment]\",\"unread_count\":1,\"is_known_sender\":true}],\"loaded_chat_id\":\"tel:+15550101\",\"messages\":[{\"guid\":\"VID-743\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"\",\"timestamp_ns\":${base_ns + 743_000_000},\"delivery\":\"delivered\",\"attachments\":[{\"guid\":\"VID-743:0\",\"filename\":\"clip.mp4\",\"kind\":\"video\",\"size_bytes\":7500000,\"width_px\":1080,\"height_px\":1920,\"local_name\":\"VID-743_0_clip.mp4\"}]},{\"guid\":\"TXT-700\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"earlier before video\",\"timestamp_ns\":${base_ns + 700_000_000},\"delivery\":\"delivered\"}],\"truncated\":false,\"etag\":\"e1\"}"
+
+    // 1. Out-of-order snapshot (video .743Z before text .700Z) must hydrate strictly sorted.
+    let app = hydrate_app_from_snapshot(snap_v1, .None)?
+    assert app.messages.len() == 2
+    assert app.messages[0].guid == "TXT-700" && app.messages[1].guid == "VID-743"
+
+    // 2. Micro-scroll (`<= 28.0`) while watching a video snaps back to 0.0 when follow-up texts arrive
+    //    so incoming texts immediately render inside the visible timeline clip rect!
+    app.resize_viewport(1280.0, 800.0)
+    app.timeline_scroll_y = 20.0
+    let snap_v2 = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"self_handle\":\"mailto:me@example.com\",\"connection\":\"connected\",\"pinned\":[],\"chats\":[{\"id\":\"tel:+15550101\",\"title\":\"Alex\",\"participants\":[\"tel:+15550101\"],\"service\":\"imessage\",\"encryption\":\"pq3\",\"last_message_ns\":${base_ns + 900_000_000},\"last_preview\":\"second follow-up text\",\"unread_count\":3,\"is_known_sender\":true}],\"loaded_chat_id\":\"tel:+15550101\",\"messages\":[{\"guid\":\"VID-743\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"\",\"timestamp_ns\":${base_ns + 743_000_000},\"delivery\":\"delivered\",\"attachments\":[{\"guid\":\"VID-743:0\",\"filename\":\"clip.mp4\",\"kind\":\"video\",\"size_bytes\":7500000,\"width_px\":1080,\"height_px\":1920,\"local_name\":\"VID-743_0_clip.mp4\"}]},{\"guid\":\"TXT-900\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"second follow-up text\",\"timestamp_ns\":${base_ns + 900_000_000},\"delivery\":\"delivered\"},{\"guid\":\"TXT-700\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"earlier before video\",\"timestamp_ns\":${base_ns + 700_000_000},\"delivery\":\"delivered\"},{\"guid\":\"TXT-800\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"first follow-up text\",\"timestamp_ns\":${base_ns + 800_000_000},\"delivery\":\"delivered\"}],\"truncated\":false,\"etag\":\"e2\"}"
+    merge_live_snapshot(mut app, snap_v2)?
+    assert app.timeline_scroll_y == 0.0 && app.unread_below_count == 0
+    assert app.messages.len() == 4
+    assert app.messages[0].guid == "TXT-700"
+    assert app.messages[1].guid == "VID-743"
+    assert app.messages[2].guid == "TXT-800"
+    assert app.messages[3].guid == "TXT-900"
+
+    let scene = build_render_scene(app, DEMO_NOW_UNIX_S)
+    let layout = app.current_layout()
+    let clip = timeline_clip_rect(layout, theme_tokens(app.dark, app.visual_style))
+    let y_vid: f64 = -1.0
+    let y_t1: f64 = -1.0
+    let y_t2: f64 = -1.0
+    for cmd in scene.commands {
+        match cmd {
+            .FlatPanel { role, rect, .. } if role == "video_card" && rect.x >= clip.x => y_vid = rect.y
+            .StyledText { x, y, text, .. } if x >= clip.x && text.contains("first follow-up text") => y_t1 = y
+            .StyledText { x, y, text, .. } if x >= clip.x && text.contains("second follow-up text") => y_t2 = y
+            _ => {}
+        }
+    }
+    assert y_vid >= 0.0 && y_t1 > y_vid && y_t2 > y_t1
+    assert y_t2 < clip.max_y()
+
+    // 3. When deliberately scrolled up (`> 28.0`), new arrivals increment `unread_below_count`
+    //    and render the `jump_to_latest_badge`, which clears on clicking `jump_to_latest`.
+    app.timeline_scroll_y = 140.0
+    let snap_v3 = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"self_handle\":\"mailto:me@example.com\",\"connection\":\"connected\",\"pinned\":[],\"chats\":[{\"id\":\"tel:+15550101\",\"title\":\"Alex\",\"participants\":[\"tel:+15550101\"],\"service\":\"imessage\",\"encryption\":\"pq3\",\"last_message_ns\":${base_ns + 950_000_000},\"last_preview\":\"third follow-up text\",\"unread_count\":4,\"is_known_sender\":true}],\"loaded_chat_id\":\"tel:+15550101\",\"messages\":[{\"guid\":\"TXT-700\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"earlier before video\",\"timestamp_ns\":${base_ns + 700_000_000},\"delivery\":\"delivered\"},{\"guid\":\"VID-743\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"\",\"timestamp_ns\":${base_ns + 743_000_000},\"delivery\":\"delivered\",\"attachments\":[{\"guid\":\"VID-743:0\",\"filename\":\"clip.mp4\",\"kind\":\"video\",\"size_bytes\":7500000,\"width_px\":1080,\"height_px\":1920,\"local_name\":\"VID-743_0_clip.mp4\"}]},{\"guid\":\"TXT-800\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"first follow-up text\",\"timestamp_ns\":${base_ns + 800_000_000},\"delivery\":\"delivered\"},{\"guid\":\"TXT-900\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"second follow-up text\",\"timestamp_ns\":${base_ns + 900_000_000},\"delivery\":\"delivered\"},{\"guid\":\"TXT-950\",\"chat_id\":\"tel:+15550101\",\"sender\":\"tel:+15550101\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"third follow-up text\",\"timestamp_ns\":${base_ns + 950_000_000},\"delivery\":\"delivered\"}],\"truncated\":false,\"etag\":\"e3\"}"
+    merge_live_snapshot(mut app, snap_v3)?
+    assert app.timeline_scroll_y == 140.0 && app.unread_below_count == 1
+    let badged_scene = build_render_scene(app, DEMO_NOW_UNIX_S)
+    let has_badge = for cmd in badged_scene.commands {
+        if cmd is .FlatPanel { role, .. } && role == "jump_to_latest_badge" { break true }
+    } else {
+        false
+    }
+    assert has_badge
+    let jr = jump_to_latest_rect(app.current_layout())
+    assert apply_host_event(mut app, .Click { x: rect_center_x(jr), y: rect_center_y(jr), button: 0 }, DEMO_NOW_UNIX_S) is .Redraw
+    assert app.timeline_scroll_y == 0.0 && app.unread_below_count == 0
+
+    // 4. Consecutive buffered `Tick` events coalesce without dropping interleaved input events.
+    let raw: Vec<HostEvent> = [.Tick, .Tick, .Tick, .Focus { focused: true }, .Tick, .Tick]
+    let coalesced = coalesce_host_events(move raw)
+    assert coalesced.len() == 3
+    assert coalesced[0] is .Tick && (coalesced[1] is .Focus { .. }) && coalesced[2] is .Tick
+    }
+}

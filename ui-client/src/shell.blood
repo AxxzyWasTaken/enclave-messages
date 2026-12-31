@@ -232,6 +232,8 @@ pub struct UiAppState {
     // Interactive host-stdio scroll, focus, and live status state.
     // `timeline_scroll_y` is the distance scrolled up from the newest message (0 = latest visible).
     pub timeline_scroll_y: f64 = 0.0
+    /// Number of newly arrived messages below the viewport while scrolled up (`timeline_scroll_y > 0`).
+    pub unread_below_count: u64 = 0
     pub sidebar_scroll_y: f64 = 0.0
     pub filter_menu_open: bool = false
     /// Persistent explanation shown under the chat list (view-only mode), empty when none.
@@ -628,6 +630,7 @@ pub fn dispatch_shortcut(
             app.selected_message_guid = .None
             app.message_context_menu = .None
             app.timeline_scroll_y = 0.0
+            app.unread_below_count = 0
             app.compact_show_sidebar = false
             return .Handled { action: "jump_chat_$d" }
         }
@@ -887,6 +890,7 @@ priv fn cycle_selected_chat(
     app.selected_message_guid = .None
     app.message_context_menu = .None
     app.timeline_scroll_y = 0.0
+    app.unread_below_count = 0
     .Handled { action: if step_back { "prev_chat" } else { "next_chat" } }
 }
 

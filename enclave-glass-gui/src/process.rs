@@ -262,16 +262,47 @@ fn wake_window(waker: &Mutex<Option<Waker>>) {
     }
 }
 
+fn write_all_and_flush_retry_eintr<W: Write>(writer: &mut W, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        match writer.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole line to ui-client stdin",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    loop {
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn write_line_to_stdin(stdin: &Mutex<Option<BufWriter<ChildStdin>>>, line: &str) -> bool {
+    if let Ok(mut guard) = stdin.lock() {
+        if let Some(writer) = guard.as_mut() {
+            if let Err(err) = write_all_and_flush_retry_eintr(writer, line.as_bytes()) {
+                log::warn!("closing enclave-ui-client stdin after write/flush error: {err}");
+                *guard = None;
+                return false;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 fn send_event_to_stdin(stdin: &Mutex<Option<BufWriter<ChildStdin>>>, event: &HostEventMsg) {
     if let Ok(mut line) = serde_json::to_string(event) {
         line.push('\n');
-        if let Ok(mut guard) = stdin.lock() {
-            if let Some(writer) = guard.as_mut() {
-                if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
-                    *guard = None;
-                }
-            }
-        }
+        let _ = write_line_to_stdin(stdin, &line);
     }
 }
 
@@ -561,9 +592,15 @@ impl UiClientBridge {
     }
 
     /// Install the `rust-glass` window waker so incoming frames trigger immediate repaints.
+    /// If a scene already arrived before the waker was installed, wake immediately so the
+    /// initial frame cannot sit unrendered until the next heartbeat tick.
     pub fn set_waker(&self, waker: Option<Waker>) {
+        let installed = waker.is_some();
         if let Ok(mut guard) = self.waker.lock() {
             *guard = waker;
+        }
+        if installed && self.scene_count() > 0 {
+            wake_window(&self.waker);
         }
     }
 
@@ -675,13 +712,7 @@ impl UiClientBridge {
 
     fn send_line(&self, mut line: String) {
         line.push('\n');
-        if let Ok(mut guard) = self.stdin.lock() {
-            if let Some(writer) = guard.as_mut() {
-                if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
-                    *guard = None;
-                }
-            }
-        }
+        let _ = write_line_to_stdin(&self.stdin, &line);
     }
 
     /// Gracefully stop `enclave-ui-client`, join the reader thread, and stop `--live` daemons.
@@ -1113,5 +1144,61 @@ mod tests {
         );
         assert!(debug_cands.contains(&PathBuf::from("build/enclave-imagent")));
         assert!(debug_cands.contains(&PathBuf::from("../build/enclave-imagent")));
+    }
+
+    #[test]
+    fn write_all_and_flush_retries_eintr_and_surfaces_broken_pipe() {
+        struct FlakyWriter {
+            eintr_writes: usize,
+            eintr_flushes: usize,
+            fail_write: bool,
+            written: Vec<u8>,
+            flushed: bool,
+        }
+        impl Write for FlakyWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.eintr_writes > 0 {
+                    self.eintr_writes -= 1;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+                }
+                if self.fail_write {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "EPIPE"));
+                }
+                let take = buf.len().min(4);
+                self.written.extend_from_slice(&buf[..take]);
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.eintr_flushes > 0 {
+                    self.eintr_flushes -= 1;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+                }
+                self.flushed = true;
+                Ok(())
+            }
+        }
+
+        let mut ok_writer = FlakyWriter {
+            eintr_writes: 2,
+            eintr_flushes: 2,
+            fail_write: false,
+            written: Vec::new(),
+            flushed: false,
+        };
+        write_all_and_flush_retry_eintr(&mut ok_writer, b"{\"type\":\"tick\"}\n")
+            .expect("EINTR retries must succeed");
+        assert_eq!(ok_writer.written, b"{\"type\":\"tick\"}\n");
+        assert!(ok_writer.flushed);
+
+        let mut broken = FlakyWriter {
+            eintr_writes: 0,
+            eintr_flushes: 0,
+            fail_write: true,
+            written: Vec::new(),
+            flushed: false,
+        };
+        let err = write_all_and_flush_retry_eintr(&mut broken, b"{\"type\":\"tick\"}\n")
+            .expect_err("broken pipe must return error");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

@@ -1824,13 +1824,13 @@ impl PumpWaker {
 
 #[cfg(unix)]
 struct PumpContext<'a, 's> {
-    lock: &'a dyn Fn() -> Option<std::sync::MutexGuard<'a, &'s mut BridgeSession>>,
-    finished: &'a dyn Fn() -> bool,
-    has_clients: &'a dyn Fn() -> bool,
+    lock: &'a (dyn Fn() -> Option<std::sync::MutexGuard<'a, &'s mut BridgeSession>> + Sync),
+    finished: &'a (dyn Fn() -> bool + Sync),
+    has_clients: &'a (dyn Fn() -> bool + Sync),
     broadcast: &'a (dyn Fn(&[BridgeEvent]) + Sync),
     broadcast_facetime: &'a (dyn Fn(&[FaceTimeBridgeEvent]) + Sync),
-    set_ready: &'a dyn Fn(BridgeEvent),
-    set_facetime_ready: &'a dyn Fn(FaceTimeBridgeEvent),
+    set_ready: &'a (dyn Fn(BridgeEvent) + Sync),
+    set_facetime_ready: &'a (dyn Fn(FaceTimeBridgeEvent) + Sync),
     waker: &'a PumpWaker,
     shutdown: &'a ShutdownSignal,
 }
@@ -1844,6 +1844,24 @@ const PUMP_READ_SLICE: std::time::Duration = std::time::Duration::from_millis(40
 /// Slice used when the courier socket cannot be waited on directly.
 #[cfg(unix)]
 const PUMP_FALLBACK_SLICE: std::time::Duration = std::time::Duration::from_millis(200);
+/// Bounded number of concurrent off-pump HTTPS attachment download workers so
+/// large media transfers never stall APNs message reads, keepalives, or reconnects.
+#[cfg(unix)]
+const MAX_CONCURRENT_ATTACHMENT_FETCHES: usize = 3;
+
+#[cfg(unix)]
+fn publish_pump_events(
+    ctx: &PumpContext<'_, '_>,
+    guard: &mut BridgeSession,
+) -> (Vec<BridgeEvent>, Vec<FaceTimeBridgeEvent>) {
+    let events = guard.take_queued_events();
+    let ft_events = guard.take_facetime_events();
+    if !events.is_empty() || !ft_events.is_empty() {
+        (ctx.set_ready)(guard.engine_ready_event());
+        (ctx.set_facetime_ready)(guard.facetime_ready_event());
+    }
+    (events, ft_events)
+}
 
 /// Duplicate one of this process's own descriptors without `unsafe`.
 #[cfg(target_os = "linux")]
@@ -1864,177 +1882,266 @@ fn duplicate_own_fd(_fd: std::os::fd::RawFd) -> Option<rustix::fd::OwnedFd> {
 /// messages, whereas one read with nobody to store it would be lost.
 #[cfg(unix)]
 fn run_event_pump(ctx: PumpContext<'_, '_>) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    let mut socket: Option<(u64, rustix::fd::OwnedFd)> = None;
-    let mut wake_detector = crate::live_courier::SleepWakeDetector::new();
-    let mut attempt = 0u32;
-    let mut next_attempt = Instant::now();
-    let publish = |guard: &mut BridgeSession| {
-        let events = guard.take_queued_events();
-        let ft_events = guard.take_facetime_events();
-        if !events.is_empty() || !ft_events.is_empty() {
-            (ctx.set_ready)(guard.engine_ready_event());
-            (ctx.set_facetime_ready)(guard.facetime_ready_event());
-        }
-        (events, ft_events)
-    };
+    let active_fetches = AtomicUsize::new(0);
+    let active_registration = AtomicBool::new(false);
 
-    let run_one_fetch = |job: crate::session::live::AttachmentFetch| {
-        let (ev, retry_entry) = job.run();
-        if let Some((key, entry)) = retry_entry {
-            if let Some(mut guard) = (ctx.lock)() {
-                guard.restore_vault_entry(key, entry);
+    std::thread::scope(|pump_scope| {
+        let mut socket: Option<(u64, rustix::fd::OwnedFd)> = None;
+        let mut wake_detector = crate::live_courier::SleepWakeDetector::new();
+        let mut attempt = 0u32;
+        let mut next_attempt = Instant::now();
+
+        let ctx_ref = &ctx;
+        let active_fetches_ref = &active_fetches;
+        let active_reg_ref = &active_registration;
+
+        // Run blocking HTTPS attachment downloads (V1 MMCS + CloudKit fallback) off the
+        // APNs pump thread so incoming texts, keepalives, and reconnects are never stalled.
+        let spawn_fetch = |job: crate::session::live::AttachmentFetch| {
+            let (msg_guid, attachment_guid) = job.guids();
+            active_fetches_ref.fetch_add(1, Ordering::AcqRel);
+            let res = std::thread::Builder::new()
+                .name("encl-att-fetch".into())
+                .spawn_scoped(pump_scope, move || {
+                    let _done = CallOnDrop(|| {
+                        active_fetches_ref.fetch_sub(1, Ordering::AcqRel);
+                        ctx_ref.waker.wake();
+                    });
+                    let (ev, retry_entry) = job.run();
+                    if let Some((key, entry)) = retry_entry {
+                        if let Some(mut guard) = (ctx_ref.lock)() {
+                            guard.restore_vault_entry(key, entry);
+                        }
+                    }
+                    (ctx_ref.broadcast)(&[ev]);
+                });
+            if let Err(err) = res {
+                active_fetches_ref.fetch_sub(1, Ordering::AcqRel);
+                log::error!("failed to spawn attachment fetch worker: {err}");
+                (ctx_ref.broadcast)(&[BridgeEvent::AttachmentDownloaded {
+                    msg_guid,
+                    attachment_guid,
+                    ok: false,
+                    file_name: String::new(),
+                }]);
+                ctx_ref.waker.wake();
             }
-        }
-        (ctx.broadcast)(&[ev]);
-        ctx.waker.wake();
-    };
-
-    while !(ctx.finished)() {
-        if !(ctx.has_clients)() {
-            ctx.waker.wait(None, ctx.shutdown, PUMP_IDLE_WAIT);
-            continue;
-        }
-
-        // 1. Establish the connection if needed, without blocking requests.
-        let Some(mut guard) = (ctx.lock)() else {
-            return;
         };
-        if !guard.is_live_configured() {
-            let (events, ft_events) = publish(&mut guard);
-            let job = guard.next_attachment_fetch();
-            drop(guard);
-            (ctx.broadcast)(&events);
-            (ctx.broadcast_facetime)(&ft_events);
-            if let Some(job) = job {
-                run_one_fetch(job);
-            } else {
+
+        // Run blocking HTTPS IDS re-registration off the APNs pump thread as well.
+        let spawn_registration = |plan: crate::session::live::RegistrationPlan| {
+            if active_reg_ref
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let res = std::thread::Builder::new()
+                .name("encl-ids-rereg".into())
+                .spawn_scoped(pump_scope, move || {
+                    let _done = CallOnDrop(|| {
+                        active_reg_ref.store(false, Ordering::Release);
+                        ctx_ref.waker.wake();
+                    });
+                    let outcome = plan.run();
+                    if let Some(mut guard) = (ctx_ref.lock)() {
+                        guard.finish_registration(outcome);
+                        let (events, ft_events) = publish_pump_events(ctx_ref, &mut guard);
+                        drop(guard);
+                        (ctx_ref.broadcast)(&events);
+                        (ctx_ref.broadcast_facetime)(&ft_events);
+                    }
+                });
+            if let Err(err) = res {
+                active_reg_ref.store(false, Ordering::Release);
+                log::error!("failed to spawn IDS re-registration worker: {err}");
+            }
+        };
+
+        while !(ctx.finished)() {
+            if !(ctx.has_clients)() {
                 ctx.waker.wait(None, ctx.shutdown, PUMP_IDLE_WAIT);
+                continue;
             }
-            continue;
-        }
-        if wake_detector.check().is_some() {
-            // The old connection did not survive suspend; do not wait for a timeout.
-            guard.note_live_disconnect();
-            attempt = 0;
-            next_attempt = Instant::now();
-        }
-        if let Some(plan) = guard.live_connect_plan() {
-            let (events, ft_events) = publish(&mut guard);
-            let job = guard.next_attachment_fetch();
+
+            // 1. Establish the connection if needed, without blocking requests.
+            let Some(mut guard) = (ctx.lock)() else {
+                return;
+            };
+            if !guard.is_live_configured() {
+                let (events, ft_events) = publish_pump_events(&ctx, &mut guard);
+                let mut jobs = Vec::new();
+                while active_fetches.load(Ordering::Acquire) + jobs.len()
+                    < MAX_CONCURRENT_ATTACHMENT_FETCHES
+                {
+                    let Some(job) = guard.next_attachment_fetch() else {
+                        break;
+                    };
+                    jobs.push(job);
+                }
+                drop(guard);
+                (ctx.broadcast)(&events);
+                (ctx.broadcast_facetime)(&ft_events);
+                for job in jobs {
+                    spawn_fetch(job);
+                }
+                // Wait for new events, client requests, or worker completions (which wake `ctx.waker`).
+                ctx.waker.wait(None, ctx.shutdown, PUMP_IDLE_WAIT);
+                continue;
+            }
+            if wake_detector.check().is_some() {
+                // The old connection did not survive suspend; do not wait for a timeout.
+                guard.note_live_disconnect();
+                attempt = 0;
+                next_attempt = Instant::now();
+            }
+            if let Some(plan) = guard.live_connect_plan() {
+                let (events, ft_events) = publish_pump_events(&ctx, &mut guard);
+                let mut jobs = Vec::new();
+                while active_fetches.load(Ordering::Acquire) + jobs.len()
+                    < MAX_CONCURRENT_ATTACHMENT_FETCHES
+                {
+                    let Some(job) = guard.next_attachment_fetch() else {
+                        break;
+                    };
+                    jobs.push(job);
+                }
+                drop(guard);
+                (ctx.broadcast)(&events);
+                (ctx.broadcast_facetime)(&ft_events);
+                for job in jobs {
+                    spawn_fetch(job);
+                }
+                // Never stall APNs reconnection behind off-courier attachment downloads.
+                socket = None;
+                let now = Instant::now();
+                if now < next_attempt {
+                    let wait = (next_attempt - now).min(PUMP_IDLE_WAIT);
+                    ctx.waker.wait(None, ctx.shutdown, wait);
+                    continue;
+                }
+                let outcome = plan.run();
+                let Some(mut guard) = (ctx.lock)() else {
+                    return;
+                };
+                match outcome {
+                    Ok(done) => {
+                        guard.complete_live_connect(done);
+                        attempt = 0;
+                    }
+                    Err(err) => {
+                        guard.note_live_connect_failure(&err);
+                        next_attempt =
+                            Instant::now() + Duration::from_secs((2u64 << attempt.min(4)).min(30));
+                        attempt = attempt.saturating_add(1);
+                    }
+                }
+                let (events, ft_events) = publish_pump_events(&ctx, &mut guard);
+                drop(guard);
+                (ctx.broadcast)(&events);
+                (ctx.broadcast_facetime)(&ft_events);
+                continue;
+            }
+
+            // 2. Wait for data with the session unlocked, then read it in one burst.
+            let current = guard.live_socket();
+            let backlog = guard.has_pending_live_input();
+            drop(guard);
+            if let Some((generation, fd)) = current {
+                if socket.as_ref().map(|(g, _)| *g) != Some(generation) {
+                    socket = duplicate_own_fd(fd).map(|dup| (generation, dup));
+                }
+            }
+            let slice = match &socket {
+                _ if backlog => PUMP_READ_SLICE,
+                Some((_, fd)) => {
+                    if ctx.waker.wait(Some(fd), ctx.shutdown, PUMP_IDLE_WAIT) {
+                        PUMP_READ_SLICE
+                    } else {
+                        Duration::from_millis(1)
+                    }
+                }
+                None => {
+                    // Give waiting requests a chance to take the session.
+                    std::thread::sleep(Duration::from_millis(5));
+                    PUMP_FALLBACK_SLICE
+                }
+            };
+            if (ctx.finished)() {
+                return;
+            }
+            let Some(mut guard) = (ctx.lock)() else {
+                return;
+            };
+            if let Err(e) = guard.poll_live(slice) {
+                log::warn!(
+                    "reading from iMessage failed ({}): {}",
+                    e.code(),
+                    e.safe_message()
+                );
+            }
+            let (events, ft_events) = publish_pump_events(&ctx, &mut guard);
+            let followups = guard.has_live_followups();
+            let registration = if !active_registration.load(Ordering::Acquire) {
+                guard.take_registration_plan()
+            } else {
+                None
+            };
+            let fetch = guard.has_queued_fetches();
+            let pending_live = guard.has_pending_live_input();
             drop(guard);
             (ctx.broadcast)(&events);
             (ctx.broadcast_facetime)(&ft_events);
-            if let Some(job) = job {
-                run_one_fetch(job);
-                continue;
-            }
-            socket = None;
-            let now = Instant::now();
-            if now < next_attempt {
-                let wait = (next_attempt - now).min(PUMP_IDLE_WAIT);
-                ctx.waker.wait(None, ctx.shutdown, wait);
-                continue;
-            }
-            let outcome = plan.run();
-            let Some(mut guard) = (ctx.lock)() else {
-                return;
-            };
-            match outcome {
-                Ok(done) => {
-                    guard.complete_live_connect(done);
-                    attempt = 0;
-                }
-                Err(err) => {
-                    guard.note_live_connect_failure(&err);
-                    next_attempt =
-                        Instant::now() + Duration::from_secs((2u64 << attempt.min(4)).min(30));
-                    attempt = attempt.saturating_add(1);
-                }
-            }
-            let (events, ft_events) = publish(&mut guard);
-            drop(guard);
-            (ctx.broadcast)(&events);
-            (ctx.broadcast_facetime)(&ft_events);
-            continue;
-        }
 
-        // 2. Wait for data with the session unlocked, then read it in one burst.
-        let current = guard.live_socket();
-        let backlog = guard.has_pending_live_input();
-        drop(guard);
-        if let Some((generation, fd)) = current {
-            if socket.as_ref().map(|(g, _)| *g) != Some(generation) {
-                socket = duplicate_own_fd(fd).map(|dup| (generation, dup));
-            }
-        }
-        let slice = match &socket {
-            _ if backlog => PUMP_READ_SLICE,
-            Some((_, fd)) => {
-                if ctx.waker.wait(Some(fd), ctx.shutdown, PUMP_IDLE_WAIT) {
-                    PUMP_READ_SLICE
-                } else {
-                    Duration::from_millis(1)
+            // 3. Receipts, resends, registration, and downloads come after delivery.
+            if followups {
+                let Some(mut guard) = (ctx.lock)() else {
+                    return;
+                };
+                if let Err(e) = guard.run_live_followups() {
+                    log::warn!("follow-up traffic failed: {}", e.code());
+                }
+                if let Err(e) = guard.flush_live_state() {
+                    log::error!("ratchet state not saved: {}", e.code());
                 }
             }
-            None => {
-                // Give waiting requests a chance to take the session.
-                std::thread::sleep(Duration::from_millis(5));
-                PUMP_FALLBACK_SLICE
+            if let Some(plan) = registration {
+                spawn_registration(plan);
             }
-        };
-        if (ctx.finished)() {
-            return;
-        }
-        let Some(mut guard) = (ctx.lock)() else {
-            return;
-        };
-        if let Err(e) = guard.poll_live(slice) {
-            log::warn!(
-                "reading from iMessage failed ({}): {}",
-                e.code(),
-                e.safe_message()
-            );
-        }
-        let (events, ft_events) = publish(&mut guard);
-        let followups = guard.has_live_followups();
-        let registration = guard.take_registration_plan();
-        let fetch = guard.has_queued_fetches();
-        drop(guard);
-        (ctx.broadcast)(&events);
-        (ctx.broadcast_facetime)(&ft_events);
-
-        // 3. Receipts, resends, registration, and downloads come after delivery.
-        if followups {
-            let Some(mut guard) = (ctx.lock)() else {
-                return;
-            };
-            if let Err(e) = guard.run_live_followups() {
-                log::warn!("follow-up traffic failed: {}", e.code());
-            }
-            if let Err(e) = guard.flush_live_state() {
-                log::error!("ratchet state not saved: {}", e.code());
+            if fetch
+                && !pending_live
+                && active_fetches.load(Ordering::Acquire) < MAX_CONCURRENT_ATTACHMENT_FETCHES
+            {
+                let Some(mut guard) = (ctx.lock)() else {
+                    return;
+                };
+                if !guard.has_pending_live_input() {
+                    let job = guard.next_attachment_fetch();
+                    let (post_events, post_ft) = publish_pump_events(&ctx, &mut guard);
+                    let more_live = guard.has_pending_live_input();
+                    let more_fetches = guard.has_queued_fetches();
+                    drop(guard);
+                    (ctx.broadcast)(&post_events);
+                    (ctx.broadcast_facetime)(&post_ft);
+                    if let Some(job) = job {
+                        spawn_fetch(job);
+                        if more_live
+                            || (more_fetches
+                                && active_fetches.load(Ordering::Acquire)
+                                    < MAX_CONCURRENT_ATTACHMENT_FETCHES)
+                        {
+                            ctx.waker.wake();
+                        }
+                    }
+                }
+            } else if pending_live {
+                ctx.waker.wake();
             }
         }
-        if let Some(plan) = registration {
-            let res = plan.run();
-            let Some(mut guard) = (ctx.lock)() else {
-                return;
-            };
-            guard.finish_registration(res);
-        }
-        if fetch {
-            let Some(mut guard) = (ctx.lock)() else {
-                return;
-            };
-            let job = guard.next_attachment_fetch();
-            drop(guard);
-            if let Some(job) = job {
-                run_one_fetch(job);
-            }
-        }
-    }
+    });
 }
 
 /// Write a batch of outbound frames enforcing `BRIDGE_MAX_FRAME_BYTES`.
@@ -3545,4 +3652,140 @@ where
     drop(guard);
     waker_ref.wake();
     frames
+}
+
+#[cfg(all(test, unix))]
+mod pump_tests {
+    use super::*;
+    use crate::protocol::decode_core_bridge_event;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    static PUMP_TEST_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_sock_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "enclave-pump-{tag}-{}-{}",
+            std::process::id(),
+            PUMP_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn slow_video_downloads_run_concurrently_without_blocking_incoming_events_or_rpcs() {
+        let dir = temp_sock_dir("nonblocking-fetch");
+        let sock = dir.join("run/bridge.sock");
+        let stop = ShutdownSignal::manual().expect("shutdown signal");
+
+        let mut session =
+            BridgeSession::new_local_loopback("tel:+15550000001", None).expect("session");
+        // Queue TWO slow 450ms video downloads simultaneously (simulating a 2-video burst).
+        session.enqueue_test_slow_fetch(
+            "VID-1",
+            "VID-1:0",
+            Duration::from_millis(450),
+            "VID-1_0_clip1.mp4",
+        );
+        session.enqueue_test_slow_fetch(
+            "VID-2",
+            "VID-2:0",
+            Duration::from_millis(450),
+            "VID-2_0_clip2.mp4",
+        );
+        let mut worker = BridgeWorker::new(session, WorkerMode::Full);
+
+        let (server_sock, server_stop) = (sock.clone(), stop.clone());
+        let server = std::thread::spawn(move || {
+            worker.serve(
+                &server_sock,
+                ServerOptions {
+                    persistent: true,
+                    proactive_push: true,
+                    shutdown: Some(server_stop),
+                    ..ServerOptions::default()
+                },
+            )
+        });
+
+        while !sock.exists() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let stream = UnixStream::connect(&sock).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut w = stream.try_clone().expect("clone");
+        let mut r = BufReader::new(stream);
+
+        // 1. Receive initial EngineReady greeting; pump immediately spawns both 450ms fetches.
+        let mut line = String::new();
+        r.read_line(&mut line).expect("engine ready");
+        assert!(matches!(
+            decode_core_bridge_event(&line).expect("decode ready"),
+            BridgeEvent::EngineReady { .. }
+        ));
+
+        // 2. While BOTH 450ms downloads are actively in flight, send a live client RPC
+        //    (`session_keepalive`) and verify it answers immediately instead of stalling
+        //    behind the downloads (proving neither the pump nor session mutex is blocked).
+        std::thread::sleep(Duration::from_millis(30));
+        let rpc_start = Instant::now();
+        w.write_all(b"{\"v\":1,\"id\":42,\"kind\":\"session_keepalive\"}\n")
+            .expect("write rpc");
+        w.flush().expect("flush rpc");
+
+        let mut got_rpc_reply = false;
+        let mut downloaded = Vec::new();
+        let batch_start = Instant::now();
+        while !got_rpc_reply || downloaded.len() < 2 {
+            line.clear();
+            let n = r.read_line(&mut line).expect("read frame");
+            assert!(n > 0, "unexpected EOF before all events arrived");
+            if line.contains("\"id\":42") && line.contains("\"kind\":\"response\"") {
+                got_rpc_reply = true;
+                assert!(
+                    rpc_start.elapsed() < Duration::from_millis(200),
+                    "client RPC stalled behind video downloads: {:?}",
+                    rpc_start.elapsed()
+                );
+                assert!(
+                    downloaded.is_empty(),
+                    "RPC must complete BEFORE 450ms video downloads finish"
+                );
+            } else if let Ok(BridgeEvent::AttachmentDownloaded {
+                msg_guid,
+                ok,
+                file_name,
+                ..
+            }) = decode_core_bridge_event(&line)
+            {
+                assert!(ok, "synthetic download must succeed");
+                downloaded.push((msg_guid, file_name));
+            }
+        }
+        // Two 450ms fetches running in parallel must complete together well under 800ms
+        // (sequential execution would take >= 900ms).
+        assert!(
+            batch_start.elapsed() < Duration::from_millis(800),
+            "2 concurrent 450ms fetches serialized instead of running in parallel: {:?}",
+            batch_start.elapsed()
+        );
+        downloaded.sort();
+        assert_eq!(
+            downloaded,
+            vec![
+                ("VID-1".to_string(), "VID-1_0_clip1.mp4".to_string()),
+                ("VID-2".to_string(), "VID-2_0_clip2.mp4".to_string()),
+            ]
+        );
+
+        stop.trigger();
+        server.join().expect("join").expect("clean shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

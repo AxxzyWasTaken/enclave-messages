@@ -308,8 +308,9 @@ impl MpvIpc {
     }
 }
 
-/// Companion audio controller reused by `InlineVideoPlayer` so pausing a video
-/// cleanly pauses sandboxed `mpv` via JSON-IPC (or restarts `ffplay` on resume).
+/// Companion audio controller reused by `InlineVideoPlayer` so pausing or seeking a video
+/// cleanly pauses/seeks sandboxed `mpv` via JSON-IPC (or restarts `ffplay` at the seeked
+/// timestamp on resume/seek).
 pub(crate) struct CompanionAudio {
     path: PathBuf,
     backend: AudioBackendKind,
@@ -318,16 +319,30 @@ pub(crate) struct CompanionAudio {
     ipc: Option<MpvIpc>,
     paused: bool,
     ipc_paused_synced: bool,
+    pending_seek: Option<f64>,
     started_at: Instant,
     tried_ffplay_fallback: bool,
 }
 
+fn sanitize_seek_secs(secs: f64) -> f64 {
+    if secs.is_finite() && secs > 0.0 {
+        secs
+    } else {
+        0.0
+    }
+}
+
 impl CompanionAudio {
     pub(crate) fn spawn(path: &Path) -> Option<Self> {
-        Self::spawn_with(path, 0.0, false)
+        Self::spawn_at(path, 0.0)
+    }
+
+    pub(crate) fn spawn_at(path: &Path, start_secs: f64) -> Option<Self> {
+        Self::spawn_with(path, sanitize_seek_secs(start_secs), false)
     }
 
     fn spawn_with(path: &Path, start_secs: f64, ffplay_only: bool) -> Option<Self> {
+        let start_secs = sanitize_seek_secs(start_secs);
         let ipc_dir = (!ffplay_only).then(|| TempIpcDir::create("vid-ipc").ok()).flatten();
         let opts = AudioPlaybackOptions {
             is_video_container: true,
@@ -356,6 +371,7 @@ impl CompanionAudio {
                     ipc,
                     paused: false,
                     ipc_paused_synced: true,
+                    pending_seek: None,
                     started_at: Instant::now(),
                     tried_ffplay_fallback: ffplay_only || backend == AudioBackendKind::Ffplay,
                 });
@@ -364,11 +380,65 @@ impl CompanionAudio {
         None
     }
 
+    pub(crate) fn seek(&mut self, target_secs: f64) {
+        let target = sanitize_seek_secs(target_secs);
+        if self.paused {
+            if self.backend == AudioBackendKind::Mpv && self.child.is_some() {
+                if self
+                    .ipc
+                    .as_mut()
+                    .is_some_and(|ipc| ipc.seek_absolute(target))
+                {
+                    self.pending_seek = None;
+                } else {
+                    self.pending_seek = Some(target);
+                }
+            } else {
+                // Keep audio stopped while paused; resume will spawn at the seeked position.
+                self.pending_seek = Some(target);
+            }
+            return;
+        }
+        if self.backend == AudioBackendKind::Mpv && self.child.is_some() {
+            if self
+                .ipc
+                .as_mut()
+                .is_some_and(|ipc| ipc.seek_absolute(target))
+            {
+                self.pending_seek = None;
+            } else {
+                self.pending_seek = Some(target);
+            }
+            return;
+        }
+        let ffplay_only = self.backend == AudioBackendKind::Ffplay && self.tried_ffplay_fallback;
+        let path = self.path.clone();
+        self.terminate();
+        if let Some(restarted) = Self::spawn_with(&path, target, ffplay_only) {
+            *self = restarted;
+        }
+    }
+
     pub(crate) fn set_paused(&mut self, paused: bool, resume_at_secs: f64) {
+        let resume_at = sanitize_seek_secs(resume_at_secs);
         self.paused = paused;
         match self.backend {
             AudioBackendKind::Mpv => {
+                if !paused && self.child.is_none() {
+                    let path = self.path.clone();
+                    if let Some(restarted) = Self::spawn_with(&path, resume_at, false) {
+                        *self = restarted;
+                    }
+                    return;
+                }
                 if let Some(ipc) = self.ipc.as_mut() {
+                    if !paused {
+                        if let Some(pending) = self.pending_seek {
+                            if ipc.seek_absolute(pending) {
+                                self.pending_seek = None;
+                            }
+                        }
+                    }
                     self.ipc_paused_synced = ipc.set_pause(paused);
                 } else {
                     self.ipc_paused_synced = false;
@@ -376,12 +446,13 @@ impl CompanionAudio {
             }
             AudioBackendKind::Ffplay => {
                 if paused {
+                    self.pending_seek = None;
                     if let Some(mut c) = self.child.take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
+                        reap_child_quickly(&mut c);
                     }
                 } else if self.child.is_none() {
-                    if let Some(restarted) = Self::spawn_with(&self.path, resume_at_secs, true) {
+                    let path = self.path.clone();
+                    if let Some(restarted) = Self::spawn_with(&path, resume_at, true) {
                         *self = restarted;
                     }
                 }
@@ -414,9 +485,14 @@ impl CompanionAudio {
                 return;
             }
         }
-        if self.backend == AudioBackendKind::Mpv && !self.ipc_paused_synced {
+        if self.backend == AudioBackendKind::Mpv && self.child.is_some() {
             if let Some(ipc) = self.ipc.as_mut() {
-                if ipc.set_pause(self.paused) {
+                if let Some(pending) = self.pending_seek {
+                    if ipc.seek_absolute(pending) {
+                        self.pending_seek = None;
+                    }
+                }
+                if !self.ipc_paused_synced && ipc.set_pause(self.paused) {
                     self.ipc_paused_synced = true;
                 }
             }
@@ -432,6 +508,7 @@ impl CompanionAudio {
         }
         self.ipc = None;
         self.ipc_dir = None;
+        self.pending_seek = None;
     }
 }
 
@@ -1680,5 +1757,33 @@ mod tests {
         player.stop();
         assert!(player.active.is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn companion_audio_paused_seek_stays_silent_and_records_pending_seek() {
+        let mut comp = CompanionAudio {
+            path: PathBuf::from("/nonexistent/clip.mp4"),
+            backend: AudioBackendKind::Ffplay,
+            child: None,
+            ipc_dir: None,
+            ipc: None,
+            paused: true,
+            ipc_paused_synced: true,
+            pending_seek: None,
+            started_at: Instant::now(),
+            tried_ffplay_fallback: true,
+        };
+        comp.seek(7.5);
+        assert!(comp.paused);
+        assert!(comp.child.is_none(), "paused seek must not spawn audio");
+        assert_eq!(comp.pending_seek, Some(7.5));
+
+        // Negative / NaN clamp cleanly to 0.0.
+        comp.seek(-4.0);
+        assert_eq!(comp.pending_seek, Some(0.0));
+        comp.seek(f64::NAN);
+        assert_eq!(comp.pending_seek, Some(0.0));
+        comp.terminate();
+        assert_eq!(comp.pending_seek, None);
     }
 }

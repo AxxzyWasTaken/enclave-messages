@@ -840,8 +840,43 @@ priv fn map_insert_str_u64_bounded(mut m: Map<str, u64>, key: str, val: u64, cap
     m.insert(key.clone(), val)
 }
 
+priv fn cmp_str_bytes_order(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
+}
+
+priv fn cmp_app_message_order(a: enclave_blood.MessageItem, b: enclave_blood.MessageItem) -> Ordering {
+    if a.timestamp_ns < b.timestamp_ns {
+        .Less
+    } else if a.timestamp_ns > b.timestamp_ns {
+        .Greater
+    } else {
+        cmp_str_bytes_order(a.guid, b.guid)
+    }
+}
+
+priv fn ensure_app_messages_tail_sorted(mut app: enclave_blood.AppStore) {
+    let n = app.messages.len()
+    if n >= 2 && (cmp_app_message_order(app.messages[n - 1], app.messages[n - 2]) is .Less) {
+        app.messages.sort_by { a, b => cmp_app_message_order(a, b) }
+    }
+}
+
 priv fn push_app_message_bounded(mut app: enclave_blood.AppStore, move msg: enclave_blood.MessageItem) {
     if app.messages.len() >= MAX_APP_MESSAGES_IN_RAM {
+        // Older than the oldest message held in RAM (already committed in SQLite):
+        // do not evict a chronologically newer message from the live window.
+        if !app.messages.is_empty() && (cmp_app_message_order(msg, app.messages[0]) is .Less) {
+            return
+        }
         let _ = app.messages.remove(0) catch {
             NotFound {} => enclave_blood.MessageItem {
                 guid: "",
@@ -854,7 +889,12 @@ priv fn push_app_message_bounded(mut app: enclave_blood.AppStore, move msg: encl
             }
         }
     }
+    let out_of_order = !app.messages.is_empty()
+        && (cmp_app_message_order(msg, app.messages[app.messages.len() - 1]) is .Less)
     app.messages.push(move msg)
+    if out_of_order {
+        app.messages.sort_by { a, b => cmp_app_message_order(a, b) }
+    }
 }
 
 /// Bounded RAM chat cache with LRU eviction of the oldest non-pinned chat (L-3).
@@ -984,6 +1024,7 @@ priv fn make_daemon(
     } catch {
         e => fail map_store_err(e)
     }
+    app.messages.sort_by { a, b => cmp_app_message_order(a, b) }
     let focus_map = try {
         store.load_active_focus_statuses(now_unix_s)?
     } catch {
@@ -4676,8 +4717,14 @@ priv fn pump_bridge_events_bounded(
     now_unix_s: u64,
     max_events: u64,
 ) -> u64 needs { std.sys.Fs, enclave_blood.BridgeTransport, enclave_blastdoor.BlastDoor } fails { DaemonError } {
+    defer clear_live_bridge_deadline(daemon)
     let processed: u64 = 0
     while max_events == 0 || processed < max_events {
+        // Reset before EVERY poll: `handle_bridge_event` may emit async follow-up
+        // bridge commands (`FetchAttachment`, `SendDeliveredReceipt`, `FlushStorageAck`)
+        // whose `send_frame` sets a 500ms `reply_deadline_ns`. Without resetting here,
+        // the next non-blocking poll blocks the entire daemon event loop for 500ms.
+        clear_live_bridge_deadline(daemon)
         let next = try {
             enclave_blood.poll_bridge_event()?
         } catch {
@@ -5744,6 +5791,14 @@ priv fn encode_snapshot_json(daemon: ImAgentDaemon, scope: SnapshotScope, now_un
     (try out.to_str()).ok() ?? err_response("get_snapshot", "encode_failed")
 }
 
+priv fn bridge_has_buffered_line(daemon: ImAgentDaemon) -> bool {
+    if daemon.live_bridge_state is .Some(st) {
+        st.with_mutex { s => s.connected && client_has_buffered_newline(s.rx_buf, s.rx_offset) }
+    } else {
+        false
+    }
+}
+
 priv fn clear_live_bridge_deadline(daemon: ImAgentDaemon) {
     if daemon.live_bridge_state is .Some(st) {
         st.with_mutex { mut s =>
@@ -6187,6 +6242,7 @@ priv fn handle_client_rpc_inner(
                 }
                 return err_response("send_message", err_str)
             }
+            ensure_app_messages_tail_sorted(mut daemon.app)
             if is_live(daemon) {
                 // Answering somebody makes them a known sender.
                 let stranger = for c in daemon.app.chats {
@@ -6350,6 +6406,7 @@ priv fn handle_client_rpc_inner(
                 }
                 return err_response("send_attachment", err_str)
             }
+            ensure_app_messages_tail_sorted(mut daemon.app)
             if is_live(daemon) {
                 let stranger = for c in daemon.app.chats {
                     if c.id == chat_id {
@@ -6695,6 +6752,7 @@ priv fn handle_client_rpc_inner(
             )) is .Err(e) {
                 return err_response("schedule_send_later", "$e")
             }
+            ensure_app_messages_tail_sorted(mut daemon.app)
             emit_event(mut daemon, EventDraft {
                 kind: "send_later_scheduled",
                 chat_id,
@@ -7068,12 +7126,14 @@ priv fn handle_client_rpc_inner(
                 _ => .None
             }
             let req_id = next_request_id(mut daemon)
+            map_insert_bounded(mut daemon.pending_bridge_ops, req_id, "fetch_attachment")
             if (try enclave_blood.send_bridge_command(.FetchAttachment {
                 request_id: req_id,
                 msg_guid: msg_guid.clone(),
                 attachment_guid: attachment_guid.clone(),
                 sender: sender_opt,
             })) is .Err(e) {
+                let _ = daemon.pending_bridge_ops.remove(req_id)
                 return err_response("fetch_attachment", "$e")
             }
             daemon.pump_bridge_request(req_id, now_unix_s)
@@ -8961,7 +9021,7 @@ pub fn run_unix_daemon_live(
             break
         }
 
-        let wait_ns: u64 = if !daemon.shutdown_requested && any_client_has_buffered_line(active) {
+        let wait_ns: u64 = if !daemon.shutdown_requested && (any_client_has_buffered_line(active) || (bridge_registered && bridge_has_buffered_line(daemon))) {
             0
         } else if daemon.shutdown_requested {
             25_000_000
@@ -9199,6 +9259,33 @@ pub fn run_unix_daemon_live(
                     }
                     Vec.push_linear(mut active, move client)
                 }
+            }
+        }
+
+        // Drain any complete bridge frames still buffered inside `UnixBridgeState.rx_buf`
+        // (e.g. left behind after a 64-event cap or a synchronous `pump_bridge_request`
+        // return — those bytes were already read from the kernel fd, so `Poll.wait` would
+        // not re-fire until the 5s maintenance tick).
+        if !daemon.shutdown_requested && bridge_registered && bridge_has_buffered_line(daemon) {
+            if (try pump_bridge_events_bounded(mut daemon, now_s, 64)) is .Err(be) {
+                emit_event(mut daemon, EventDraft {
+                    kind: "bridge_pump_error",
+                    detail: "$be",
+                })
+            }
+            if !enclave_blood.BridgeTransport.is_connected() {
+                if daemon.live_bridge_state is .Some(st) {
+                    st.with_mutex { mut s => s.connected = false }
+                }
+                if bridge_fd is .Some(bfd) {
+                    if (try std.sys.Poll.deregister_fd(mut poller, bfd)) is .Err(de) {
+                        emit_event(mut daemon, EventDraft {
+                            kind: "poll_deregister_error",
+                            detail: "bridge_buf,$de",
+                        })
+                    }
+                }
+                bridge_registered = false
             }
         }
 

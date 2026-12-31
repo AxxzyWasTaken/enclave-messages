@@ -1219,16 +1219,28 @@ pub fn ffprobe_video_meta_command(input: &Path) -> io::Result<Command> {
     Ok(cmd)
 }
 
-/// Build a sandboxed `ffmpeg` command that decodes raw RGBA video frames to stdout.
-pub fn ffmpeg_video_decode_spec(
+fn sanitize_start_secs(start_secs: f64) -> f64 {
+    if start_secs.is_finite() && start_secs > 0.0 {
+        start_secs
+    } else {
+        0.0
+    }
+}
+
+/// Build a sandboxed `ffmpeg` command that decodes raw RGBA video frames to stdout,
+/// optionally seeking to `start_secs` and/or capping output to `max_frames`.
+fn ffmpeg_video_decode_spec_opts(
     bwrap_bin: &Path,
     input: &Path,
     width: u32,
     height: u32,
+    start_secs: f64,
+    max_frames: Option<u32>,
 ) -> io::Result<SandboxedCommandSpec> {
     let fmt = validate_video_file(input)?;
     let demuxer = fmt.ffmpeg_demuxer();
     let scale_filter = format!("scale={width}:{height}:flags=bilinear");
+    let clamped_start = sanitize_start_secs(start_secs);
     build_bwrap_spec(
         bwrap_bin,
         SandboxProfile::DecoderOnly,
@@ -1237,7 +1249,7 @@ pub fn ffmpeg_video_decode_spec(
         None,
         "ffmpeg",
         |sandbox_in| {
-            vec![
+            let mut tool_args: Vec<OsString> = vec![
                 "-nostdin".into(),
                 "-loglevel".into(),
                 "error".into(),
@@ -1245,11 +1257,23 @@ pub fn ffmpeg_video_decode_spec(
                 "file".into(),
                 "-f".into(),
                 demuxer.into(),
+            ];
+            if clamped_start >= 0.0005 {
+                tool_args.push("-ss".into());
+                tool_args.push(format!("{clamped_start:.3}").into());
+            }
+            tool_args.extend([
                 "-i".into(),
                 sandbox_in.into(),
                 "-an".into(),
                 "-sn".into(),
                 "-dn".into(),
+            ]);
+            if let Some(frames) = max_frames.filter(|n| *n > 0) {
+                tool_args.push("-frames:v".into());
+                tool_args.push(frames.to_string().into());
+            }
+            tool_args.extend([
                 "-vf".into(),
                 scale_filter.into(),
                 "-pix_fmt".into(),
@@ -1257,9 +1281,61 @@ pub fn ffmpeg_video_decode_spec(
                 "-f".into(),
                 "rawvideo".into(),
                 "pipe:1".into(),
-            ]
+            ]);
+            tool_args
         },
     )
+}
+
+/// Build a sandboxed `ffmpeg` command that decodes raw RGBA video frames to stdout
+/// starting at `start_secs` (fast & frame-accurate `-ss` before `-i`).
+pub fn ffmpeg_video_decode_spec_at(
+    bwrap_bin: &Path,
+    input: &Path,
+    width: u32,
+    height: u32,
+    start_secs: f64,
+) -> io::Result<SandboxedCommandSpec> {
+    ffmpeg_video_decode_spec_opts(bwrap_bin, input, width, height, start_secs, None)
+}
+
+/// Build a sandboxed `ffmpeg` command that decodes raw RGBA video frames to stdout.
+pub fn ffmpeg_video_decode_spec(
+    bwrap_bin: &Path,
+    input: &Path,
+    width: u32,
+    height: u32,
+) -> io::Result<SandboxedCommandSpec> {
+    ffmpeg_video_decode_spec_at(bwrap_bin, input, width, height, 0.0)
+}
+
+pub fn ffmpeg_video_decode_command_at(
+    input: &Path,
+    width: u32,
+    height: u32,
+    start_secs: f64,
+) -> io::Result<Command> {
+    let bwrap = require_bwrap("video ffmpeg decode")?;
+    let mut cmd = ffmpeg_video_decode_spec_at(&bwrap, input, width, height, start_secs)?.into_command();
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(cmd)
+}
+
+pub fn ffmpeg_video_single_frame_command_at(
+    input: &Path,
+    width: u32,
+    height: u32,
+    start_secs: f64,
+) -> io::Result<Command> {
+    let bwrap = require_bwrap("video ffmpeg seek frame")?;
+    let mut cmd = ffmpeg_video_decode_spec_opts(&bwrap, input, width, height, start_secs, Some(1))?
+        .into_command();
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(cmd)
 }
 
 pub fn ffmpeg_video_decode_command(input: &Path, width: u32, height: u32) -> io::Result<Command> {
@@ -2177,6 +2253,109 @@ mod tests {
         let spoof_mp4 = dir.join("spoof.mp4");
         fs::write(&spoof_mp4, b"#EXTM3U\nhttps://attacker.example/ssrf\n").expect("write");
         assert!(ffmpeg_video_thumb_command(&spoof_mp4, &out_dir, "bad.png").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffmpeg_video_decode_at_clamps_start_secs_and_places_ss_before_input() {
+        let dir = temp_sandbox_dir("video-decode-at");
+        let mp4 = dir.join("clip.mp4");
+        fs::write(&mp4, b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00isomiso2").expect("write mp4");
+        let bwrap = Path::new("/usr/bin/bwrap");
+
+        // 0.0, negative, NaN, and infinities clamp to 0.0 (no `-ss` emitted).
+        for zero_case in [0.0, -5.0, -0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let spec = ffmpeg_video_decode_spec_at(bwrap, &mp4, 320, 180, zero_case)
+                .expect("zero/clamped spec");
+            let argv = args_as_strings(&spec);
+            assert!(
+                !argv.iter().any(|a| a == "-ss"),
+                "start_secs={zero_case:?} must not emit -ss: {argv:?}"
+            );
+            assert!(argv.iter().any(|a| a == "--unshare-net"));
+            assert!(argv.iter().any(|a| a == "-i"));
+        }
+
+        // Positive timestamp places `-ss <secs:.3>` strictly BEFORE `-i`.
+        let spec = ffmpeg_video_decode_spec_at(bwrap, &mp4, 320, 180, 12.3456)
+            .expect("positive spec");
+        let argv = args_as_strings(&spec);
+        let ss_idx = argv.iter().position(|a| a == "-ss").expect("missing -ss");
+        let input_idx = argv.iter().position(|a| a == "-i").expect("missing -i");
+        assert!(
+            ss_idx < input_idx,
+            "-ss must appear before -i for fast accurate seek: {argv:?}"
+        );
+        assert_eq!(argv.get(ss_idx + 1).map(String::as_str), Some("12.346"));
+        assert!(argv.iter().any(|a| a == "--unshare-net"));
+        assert!(argv.iter().any(|a| a == "scale=320:180:flags=bilinear"));
+
+        // Single-frame spec adds `-frames:v 1` alongside `-ss` before `-i`.
+        let single = ffmpeg_video_decode_spec_opts(bwrap, &mp4, 320, 180, 3.5, Some(1))
+            .expect("single-frame spec");
+        let single_argv = args_as_strings(&single);
+        let s_ss = single_argv.iter().position(|a| a == "-ss").expect("-ss");
+        let s_i = single_argv.iter().position(|a| a == "-i").expect("-i");
+        assert!(s_ss < s_i);
+        assert_eq!(single_argv.get(s_ss + 1).map(String::as_str), Some("3.500"));
+        assert!(
+            single_argv.windows(2).any(|w| w[0] == "-frames:v" && w[1] == "1"),
+            "missing -frames:v 1: {single_argv:?}"
+        );
+
+        // Live command verification when bwrap + ffmpeg are available.
+        if find_bwrap().is_some() && find_host_binary("ffmpeg").is_some() {
+            let live_mp4 = dir.join("live.mp4");
+            let gen = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=red:s=32x32:d=1.0",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=blue:s=32x32:d=1.0",
+                    "-filter_complex",
+                    "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                    "-map",
+                    "[v]",
+                    "-r",
+                    "10",
+                    "-c:v",
+                    "mpeg4",
+                ])
+                .arg(&live_mp4)
+                .status()
+                .expect("generate 2s mp4");
+            assert!(gen.success());
+
+            let out = ffmpeg_video_single_frame_command_at(&live_mp4, 32, 32, 1.5)
+                .expect("single frame cmd")
+                .output()
+                .expect("run single frame decode");
+            assert!(out.status.success(), "sandboxed seek decode failed");
+            assert_eq!(out.stdout.len(), 32 * 32 * 4);
+            // Second half (t=1.5s) is blue: B > 180 and R < 60.
+            let center = (16 * 32 + 16) * 4;
+            let px = &out.stdout[center..center + 4];
+            assert!(px[2] > 180 && px[0] < 60, "expected blue frame at 1.5s, got {px:?}");
+
+            // Continuous command at 0.0 and at 1.5 also succeeds.
+            let out_zero = ffmpeg_video_decode_command_at(&live_mp4, 32, 32, 0.0)
+                .expect("cmd at 0.0")
+                .output()
+                .expect("run decode at 0.0");
+            assert!(out_zero.status.success());
+            assert!(out_zero.stdout.len() >= 32 * 32 * 4 * 15);
+            let px0 = &out_zero.stdout[center..center + 4];
+            assert!(px0[0] > 180 && px0[2] < 60, "expected red frame at 0.0s, got {px0:?}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

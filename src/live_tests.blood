@@ -654,3 +654,167 @@ test "stage-2 security: M-1 unknown-sender gating, M-4 participant cap, M-6 no s
         assert daemon.store.get_conversation("tel:+15557772024")?.is_none()
     }
 }
+
+test "out-of-order video + texts stay chronologically sorted, non-blocking pump clears deadline, buffered bridge lines detected, and fetch_attachment tracks pending_bridge_ops" {
+    let bus = Shared.new_mutex(enclave_blood.MemoryBridgeBus.new())
+    defer Shared.release_mutex(move bus)
+    let bridge_state = Shared.new_mutex(UnixBridgeState.new())
+    defer Shared.release_mutex(move bridge_state)
+    let layer_bus = bus.share()
+    provide {
+        std.sys.MemFs,
+        enclave_blood.BridgeTransport.Memory(move layer_bus),
+        enclave_blastdoor.BlastDoor.InProcess,
+    } {
+        let daemon = ImAgentDaemon.open_memory("mailto:me@example.com", NOW)?
+        defer ImAgentDaemon.close(move daemon)
+        daemon.attach_live_bridge_state(bridge_state.share())
+        daemon.connect_worker(.None)?
+        bus.with_mutex { mut b =>
+            b.push_incoming("{\"v\":1,\"kind\":\"engine_ready\",\"self_handle\":\"mailto:me@example.com\",\"pq3_active\":true,\"sep_baa_active\":false,\"sms_relay_available\":false,\"connection\":\"connected\"}\n")
+        }
+        let _ = daemon.pump_bridge_events(NOW)?
+        let ann = "tel:+15551230001"
+        daemon.upsert_conversation(enclave_blood.ChatSummary {
+            id: ann.clone(),
+            display_title: "Ann",
+            participants: [ann.clone()],
+            is_group: false,
+            is_known_sender: true,
+        }, 0)?
+
+        // 1. Deliver an out-of-order burst matching the observed M4 Max incident:
+        //    video at .743Z arrives BEFORE text at .700Z, followed by two later texts.
+        let base_ns: u64 = NOW * 1_000_000_000
+        let vid_payload = wire_text("", "VID-743:0")?
+        let txt_earlier = wire_text("sent before video", "")?
+        let txt_after_1 = wire_text("text right after video 1", "")?
+        let txt_after_2 = wire_text("text right after video 2", "")?
+
+        let ev_vid = enclave_blood.encode_bridge_event(.IncomingWire {
+            guid: "VID-743",
+            chat_id: ann.clone(),
+            sender: ann.clone(),
+            is_from_me: false,
+            service: .IMessage,
+            timestamp_ns: base_ns + 743_000_000,
+            encryption: .Pq3Tetra,
+            signature_verified: true,
+            replay_sender_key: "imessage:$ann",
+            replay_counter: 1,
+            payload_json: vid_payload,
+            participants: [ann.clone()],
+            wants_delivered: true,
+        })?
+        let ev_early_txt = enclave_blood.encode_bridge_event(.IncomingWire {
+            guid: "TXT-700",
+            chat_id: ann.clone(),
+            sender: ann.clone(),
+            is_from_me: false,
+            service: .IMessage,
+            timestamp_ns: base_ns + 700_000_000,
+            encryption: .Pq3Tetra,
+            signature_verified: true,
+            replay_sender_key: "imessage:$ann",
+            replay_counter: 2,
+            payload_json: txt_earlier,
+            participants: [ann.clone()],
+            wants_delivered: true,
+        })?
+        let ev_after_1 = enclave_blood.encode_bridge_event(.IncomingWire {
+            guid: "TXT-800",
+            chat_id: ann.clone(),
+            sender: ann.clone(),
+            is_from_me: false,
+            service: .IMessage,
+            timestamp_ns: base_ns + 800_000_000,
+            encryption: .Pq3Tetra,
+            signature_verified: true,
+            replay_sender_key: "imessage:$ann",
+            replay_counter: 3,
+            payload_json: txt_after_1,
+            participants: [ann.clone()],
+            wants_delivered: false,
+        })?
+        let ev_after_2 = enclave_blood.encode_bridge_event(.IncomingWire {
+            guid: "TXT-900",
+            chat_id: ann.clone(),
+            sender: ann.clone(),
+            is_from_me: false,
+            service: .IMessage,
+            timestamp_ns: base_ns + 900_000_000,
+            encryption: .Pq3Tetra,
+            signature_verified: true,
+            replay_sender_key: "imessage:$ann",
+            replay_counter: 4,
+            payload_json: txt_after_2,
+            participants: [ann.clone()],
+            wants_delivered: false,
+        })?
+
+        // Simulate a stale 500ms reply deadline on `UnixBridgeState` before pumping
+        // (as happens when `send_frame` runs inside `handle_bridge_event`).
+        bridge_state.with_mutex { mut s => s.reply_deadline_ns = 999_999_999 }
+        bus.with_mutex { mut b =>
+            b.push_incoming(ev_vid)
+            b.push_incoming(ev_early_txt)
+            b.push_incoming(ev_after_1)
+            b.push_incoming(ev_after_2)
+        }
+        let pumped = pump_bridge_events_bounded(mut daemon, NOW + 1, 64)?
+        assert pumped == 4
+        // `pump_bridge_events_bounded` must leave `reply_deadline_ns == 0` (non-blocking).
+        let deadline_after = bridge_state.with_mutex { s => s.reply_deadline_ns }
+        assert deadline_after == 0
+
+        // 2. Verify `get_snapshot` returns strict chronological order:
+        //    TXT-700 (.700Z) < VID-743 (.743Z) < TXT-800 (.800Z) < TXT-900 (.900Z).
+        let snap = daemon.handle_client_rpc(
+            "{\"op\":\"get_snapshot\",\"chat_id\":\"$ann\",\"limit\":10}",
+            1000,
+            1,
+            NOW + 1,
+        )
+        let p700 = snap.find("\"guid\":\"TXT-700\"") ?? 999_999
+        let p743 = snap.find("\"guid\":\"VID-743\"") ?? 999_999
+        let p800 = snap.find("\"guid\":\"TXT-800\"") ?? 999_999
+        let p900 = snap.find("\"guid\":\"TXT-900\"") ?? 999_999
+        assert p700 < p743 && p743 < p800 && p800 < p900
+
+        // Tail slicing (`limit: 2`) must keep the 2 chronologically newest texts, never dropping them.
+        let snap_tail = daemon.handle_client_rpc(
+            "{\"op\":\"get_snapshot\",\"chat_id\":\"$ann\",\"limit\":2}",
+            1000,
+            1,
+            NOW + 1,
+        )
+        assert snap_tail.contains("\"guid\":\"TXT-800\"") && snap_tail.contains("\"guid\":\"TXT-900\"")
+        assert !snap_tail.contains("\"guid\":\"TXT-700\"") && !snap_tail.contains("\"guid\":\"VID-743\"")
+
+        // 3. Verify `bridge_has_buffered_line` detects leftover complete frames in `rx_buf`.
+        assert !bridge_has_buffered_line(daemon)
+        bridge_state.with_mutex { mut s =>
+            s.rx_buf.push_str("{\"v\":1,\"kind\":\"peer_typing\"}\n")
+        }
+        assert bridge_has_buffered_line(daemon)
+        bridge_state.with_mutex { mut s =>
+            s.rx_buf.clear()
+            s.rx_offset = 0
+        }
+        assert !bridge_has_buffered_line(daemon)
+
+        // 4. Verify `fetch_attachment` RPC registers `pending_bridge_ops` and surfaces bridge errors.
+        let next_id = daemon.next_req_id
+        bus.with_mutex { mut b =>
+            b.push_incoming("{\"v\":1,\"id\":$next_id,\"kind\":\"error\",\"code\":\"mmcs_error\",\"message\":\"attachment expired\"}\n")
+        }
+        let fetch_rep = daemon.handle_client_rpc(
+            "{\"op\":\"fetch_attachment\",\"msg_guid\":\"VID-743\",\"attachment_guid\":\"VID-743:0\"}",
+            1000,
+            1,
+            NOW + 2,
+        )
+        assert fetch_rep.contains("\"ok\":false") && fetch_rep.contains("attachment expired")
+        assert !daemon.pending_bridge_ops.contains(next_id)
+    }
+}

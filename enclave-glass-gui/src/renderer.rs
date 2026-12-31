@@ -303,6 +303,54 @@ fn icon_sprite_px(raw: f32) -> u32 {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VideoScrubLayout {
+    /// Full interactive hit strip at the bottom of the video card (~30 pt tall).
+    pub hit_rect: Rect,
+    /// Visual bottom scrim backdrop covering the scrub controls.
+    pub scrim_rect: Rect,
+    /// Horizontal progress track bar mapping pointer x -> fraction in `[0.0, 1.0]`.
+    pub track_rect: Rect,
+    /// Center y coordinate of the track bar and circular scrub knob.
+    pub track_center_y: f32,
+}
+
+/// Compute the interactive bottom scrub bar geometry for a video card rectangle.
+pub(crate) fn compute_video_scrub_layout(card_rect: Rect) -> VideoScrubLayout {
+    let pad_x = 12.0_f32.min(card_rect.width() * 0.12).max(4.0);
+    let hit_h = 30.0_f32.min((card_rect.height() * 0.38).max(16.0));
+    let hit_rect = Rect::from_min_size(
+        vec2(card_rect.min.x, card_rect.max.y - hit_h),
+        vec2(card_rect.width(), hit_h),
+    );
+    let scrim_h = (hit_h + 22.0).min(card_rect.height() * 0.58);
+    let scrim_rect = Rect::from_min_size(
+        vec2(card_rect.min.x, card_rect.max.y - scrim_h),
+        vec2(card_rect.width(), scrim_h),
+    );
+    let track_h = 4.0;
+    let track_center_y = (card_rect.max.y - 12.0).clamp(hit_rect.min.y + 6.0, card_rect.max.y - 4.0);
+    let track_w = (card_rect.width() - pad_x * 2.0).max(8.0);
+    let track_rect = Rect::from_min_size(
+        vec2(card_rect.min.x + pad_x, track_center_y - track_h * 0.5),
+        vec2(track_w, track_h),
+    );
+    VideoScrubLayout {
+        hit_rect,
+        scrim_rect,
+        track_rect,
+        track_center_y,
+    }
+}
+
+/// Map a pointer X coordinate to a clamped scrub fraction in `0.0..=1.0`.
+pub(crate) fn scrub_fraction_for_x(x: f32, track_rect: Rect) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    ((x - track_rect.min.x) / track_rect.width().max(1.0)).clamp(0.0, 1.0)
+}
+
 #[derive(Clone)]
 struct MediaHit {
     source: EnclImageSource,
@@ -310,6 +358,8 @@ struct MediaHit {
     rect: Rect,
     is_video: bool,
     decoded: bool,
+    scrub_rect: Option<Rect>,
+    track_rect: Option<Rect>,
 }
 
 #[derive(Clone)]
@@ -332,6 +382,15 @@ struct AudioScrubState {
     last_seek_sent: Instant,
 }
 
+struct VideoScrubState {
+    name: String,
+    path: PathBuf,
+    track_rect: Rect,
+    frac: f32,
+    last_seek_sent: Instant,
+    dirty_since_last_seek: bool,
+}
+
 #[derive(Clone)]
 struct ActiveVideoRender {
     name: String,
@@ -342,6 +401,7 @@ struct ActiveVideoRender {
 }
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(380);
+const VIDEO_SCRUB_THROTTLE: Duration = Duration::from_millis(100);
 
 /// Renders display lists and keeps the sprites they use.
 #[derive(Default)]
@@ -358,6 +418,7 @@ pub struct SceneRenderer {
     audio_hits: Vec<AudioHit>,
     audio_cards: Vec<(Rect, u32)>,
     scrubbing_audio: Option<AudioScrubState>,
+    scrubbing_video: Option<VideoScrubState>,
     overlay_rects: Vec<Rect>,
     last_media_click: Option<(String, Instant)>,
     playing_video_rect: Option<Rect>,
@@ -384,7 +445,21 @@ impl SceneRenderer {
     }
 
     pub fn stop_video(&mut self, ctx: Option<&mut Context>) {
+        self.scrubbing_video = None;
         self.video_player.stop(ctx);
+    }
+
+    pub fn has_active_video(&self) -> bool {
+        self.video_player.is_active()
+    }
+
+    pub fn seek_video_relative(&mut self, delta_secs: f64, ctx: &mut Context) -> bool {
+        if self.video_player.seek_relative(delta_secs, Some(ctx)) {
+            ctx.request_repaint();
+            true
+        } else {
+            false
+        }
     }
 
     /// Slow down or stop the timers of playing media.
@@ -437,7 +512,7 @@ impl SceneRenderer {
                 if ahit.wave_rect.contains(pt) && !ahit.play_rect.contains(pt) {
                     let frac = ((x - ahit.wave_rect.min.x) / ahit.wave_rect.width().max(1.0))
                         .clamp(0.0, 1.0);
-                    self.video_player.stop(Some(ctx));
+                    self.stop_video(Some(ctx));
                     self.audio_player
                         .seek_fraction(&ahit.name, &path, ahit.duration_ms, frac);
                     self.scrubbing_audio = Some(AudioScrubState {
@@ -451,7 +526,7 @@ impl SceneRenderer {
                     ctx.request_repaint();
                     return true;
                 }
-                self.video_player.stop(Some(ctx));
+                self.stop_video(Some(ctx));
                 self.audio_player
                     .toggle_play_pause(&ahit.name, &path, ahit.duration_ms);
                 ctx.request_repaint();
@@ -465,6 +540,28 @@ impl SceneRenderer {
         let Some(path) = self.media.as_ref().and_then(|m| m.attachment_path(hit.source, &hit.name)) else {
             return false;
         };
+        // Interactive bottom video scrub bar: seeks immediately and starts drag-scrubbing
+        // without triggering play/pause or double-click external mpv.
+        if hit.decoded && hit.is_video {
+            if let (Some(scrub_rect), Some(track_rect)) = (hit.scrub_rect, hit.track_rect) {
+                if scrub_rect.contains(pt) {
+                    let frac = scrub_fraction_for_x(x, track_rect);
+                    self.last_media_click = None;
+                    self.stop_audio();
+                    self.video_player.seek_fraction(&hit.name, &path, frac, Some(ctx));
+                    self.scrubbing_video = Some(VideoScrubState {
+                        name: hit.name,
+                        path,
+                        track_rect,
+                        frac,
+                        last_seek_sent: Instant::now(),
+                        dirty_since_last_seek: false,
+                    });
+                    ctx.request_repaint();
+                    return true;
+                }
+            }
+        }
         let now = Instant::now();
         let is_double = self
             .last_media_click
@@ -475,8 +572,8 @@ impl SceneRenderer {
             if !hit.decoded {
                 show_in_folder(&path);
             } else if hit.is_video {
-                self.audio_player.stop();
-                self.video_player.stop(Some(ctx));
+                self.stop_audio();
+                self.stop_video(Some(ctx));
                 open_video_externally(&path);
             } else {
                 open_file_externally(&path);
@@ -485,7 +582,7 @@ impl SceneRenderer {
         }
         self.last_media_click = Some((hit.name.clone(), now));
         if hit.decoded && hit.is_video {
-            self.audio_player.stop();
+            self.stop_audio();
             self.video_player.toggle_play_pause(&hit.name, &path, Some(ctx));
             ctx.request_repaint();
             return true;
@@ -493,8 +590,13 @@ impl SceneRenderer {
         false
     }
 
-    /// Forward ongoing pointer drag / release for waveform scrubbing on an audio bubble.
+    /// Forward ongoing pointer drag / release for audio waveform and video scrub-bar scrubbing.
     pub fn handle_media_pointer(&mut self, ctx: &mut Context) {
+        self.handle_audio_scrub_pointer(ctx);
+        self.handle_video_scrub_pointer(ctx);
+    }
+
+    fn handle_audio_scrub_pointer(&mut self, ctx: &mut Context) {
         let Some(scrub) = self.scrubbing_audio.as_mut() else {
             return;
         };
@@ -523,6 +625,41 @@ impl SceneRenderer {
                     done.duration_ms,
                     done.frac,
                 );
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn handle_video_scrub_pointer(&mut self, ctx: &mut Context) {
+        if self.scrubbing_video.is_none() {
+            return;
+        }
+        let mut throttled_seek: Option<(String, PathBuf, f32)> = None;
+        if let Some(scrub) = self.scrubbing_video.as_mut() {
+            if let Some(p) = ctx.input.pointer {
+                let frac = scrub_fraction_for_x(p.x, scrub.track_rect);
+                if (frac - scrub.frac).abs() > 0.002 {
+                    scrub.frac = frac;
+                    scrub.dirty_since_last_seek = true;
+                    ctx.request_repaint();
+                }
+                if scrub.dirty_since_last_seek && scrub.last_seek_sent.elapsed() >= VIDEO_SCRUB_THROTTLE {
+                    scrub.last_seek_sent = Instant::now();
+                    scrub.dirty_since_last_seek = false;
+                    throttled_seek = Some((scrub.name.clone(), scrub.path.clone(), scrub.frac));
+                }
+            }
+        }
+        if let Some((name, path, frac)) = throttled_seek {
+            self.video_player.seek_fraction(&name, &path, frac, Some(ctx));
+            ctx.request_repaint();
+        }
+        if ctx.input.released || !ctx.input.down {
+            if let Some(done) = self.scrubbing_video.take() {
+                if done.dirty_since_last_seek {
+                    self.video_player
+                        .seek_fraction(&done.name, &done.path, done.frac, Some(ctx));
+                }
                 ctx.request_repaint();
             }
         }
@@ -669,7 +806,7 @@ impl SceneRenderer {
         }
         if let Some(active_name) = self.video_player.active_name().map(str::to_owned) {
             if !self.media_hits.iter().any(|h| h.is_video && h.name == active_name) {
-                self.video_player.stop(Some(ctx));
+                self.stop_video(Some(ctx));
             }
         }
         // Keep playing voice messages alive while scrolling the timeline off-screen;
@@ -802,6 +939,8 @@ impl SceneRenderer {
                 }
                 let vis = r.intersect(clip.rect);
                 if let Some(active) = active_video.filter(|a| a.name == name.as_str()) {
+                    let scrub_layout = compute_video_scrub_layout(r);
+                    let scrub_hit = scrub_layout.hit_rect.intersect(clip.rect);
                     if matches!(source, EnclImageSource::Attachments) && vis.is_positive() {
                         self.media_hits.push(MediaHit {
                             source: *source,
@@ -809,46 +948,109 @@ impl SceneRenderer {
                             rect: vis,
                             is_video: true,
                             decoded: true,
+                            scrub_rect: scrub_hit.is_positive().then_some(scrub_hit),
+                            track_rect: Some(scrub_layout.track_rect),
                         });
                     }
                     let corner = Corner::Circular(corner_radius.min(r.width() * 0.5).min(r.height() * 0.5));
                     if !active.paused {
                         self.playing_video_rect = Some(r);
                     }
-                    let time_str = match active.duration_secs {
-                        Some(dur) => format!("{} / {}", format_video_time(active.elapsed_secs), format_video_time(dur)),
-                        None => format_video_time(active.elapsed_secs),
+                    let active_scrub = self
+                        .scrubbing_video
+                        .as_ref()
+                        .filter(|s| s.name == name.as_str())
+                        .map(|s| s.frac);
+                    let is_scrubbing = active_scrub.is_some();
+                    let is_hovered = ctx
+                        .input
+                        .pointer
+                        .is_some_and(|p| scrub_hit.contains(p));
+                    let dur_opt = active.duration_secs.filter(|d| d.is_finite() && *d > 0.01);
+                    let display_elapsed = active_scrub
+                        .and_then(|f| dur_opt.map(|d| f64::from(f) * d))
+                        .unwrap_or(active.elapsed_secs);
+                    let display_frac = active_scrub.unwrap_or_else(|| {
+                        dur_opt
+                            .map(|d| (display_elapsed / d).clamp(0.0, 1.0) as f32)
+                            .unwrap_or(0.0)
+                    });
+                    let time_str = match dur_opt {
+                        Some(dur) => format!(
+                            "{} / {}",
+                            format_video_time(display_elapsed),
+                            format_video_time(dur)
+                        ),
+                        None => format_video_time(display_elapsed),
                     };
-                    let time_layout = ctx.text.layout(&time_str, &TextStyle::new(10.5).weight(Weight::Semibold));
+                    let time_layout = ctx
+                        .text
+                        .layout(&time_str, &TextStyle::new(10.5).weight(Weight::Semibold));
+                    let emphasized = is_scrubbing || is_hovered;
+                    let bar_h = if emphasized { 5.0 } else { 4.0 };
+                    let track_rect = Rect::from_min_size(
+                        vec2(
+                            scrub_layout.track_rect.min.x,
+                            scrub_layout.track_center_y - bar_h * 0.5,
+                        ),
+                        vec2(scrub_layout.track_rect.width(), bar_h),
+                    );
+                    let knob_d = if emphasized { 13.0 } else { 10.0 };
                     ctx.painter(layer, clip.rect).with_mask(clip.mask, |p| {
                         p.image(r, corner, active.image, FULL_UV, Color::WHITE);
-                        // Bottom progress bar and elapsed time overlay.
-                        let bar_h = 3.0;
-                        let bar_rect = Rect::from_min_size(
-                            vec2(r.min.x + 10.0, r.max.y - 10.0),
-                            vec2((r.width() - 20.0).max(4.0), bar_h),
-                        );
-                        p.fill(bar_rect, Corner::Capsule, Color::rgba(1.0, 1.0, 1.0, 0.28));
-                        if let Some(dur) = active.duration_secs.filter(|d| *d > 0.01) {
-                            let frac = (active.elapsed_secs / dur).clamp(0.0, 1.0) as f32;
-                            let fill_w = (bar_rect.width() * frac).max(3.0);
-                            p.fill(
-                                Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_h)),
-                                Corner::Capsule,
-                                Color::rgba(1.0, 1.0, 1.0, 0.94),
+                        // Clip bottom scrim & scrub controls to the video card's rounded corners.
+                        let card_mask =
+                            p.add_mask(r, corner, false, rust_glass::paint::Feather::default());
+                        p.with_mask(card_mask, |p| {
+                            // Semi-transparent bottom scrim gradient for crisp control legibility.
+                            p.gradient(
+                                scrub_layout.scrim_rect,
+                                Corner::Radius(0.0),
+                                Color::rgba(0.0, 0.0, 0.0, 0.0),
+                                Color::rgba(0.0, 0.0, 0.0, 0.68),
+                                vec2(0.0, 1.0),
                             );
-                        }
-                        let pill_w = time_layout.size.x + 12.0;
-                        let pill = Rect::from_min_size(
-                            vec2(r.min.x + 10.0, r.max.y - 34.0),
-                            vec2(pill_w, 19.0),
-                        );
-                        p.fill(pill, Corner::Capsule, Color::rgba(0.0, 0.0, 0.0, 0.62));
-                        p.text(
-                            vec2(pill.min.x + 6.0, pill.min.y + 3.0),
-                            &time_layout,
-                            Color::WHITE,
-                        );
+                            // Track background.
+                            p.fill(track_rect, Corner::Capsule, Color::rgba(1.0, 1.0, 1.0, 0.32));
+                            // Filled progress bar.
+                            let fill_w = (track_rect.width() * display_frac).clamp(0.0, track_rect.width());
+                            if fill_w > 0.5 {
+                                p.fill(
+                                    Rect::from_min_size(track_rect.min, vec2(fill_w.max(bar_h), bar_h)),
+                                    Corner::Capsule,
+                                    Color::rgba(1.0, 1.0, 1.0, 0.96),
+                                );
+                            }
+                            // Circular scrub handle / knob.
+                            let knob_x = (track_rect.min.x + track_rect.width() * display_frac)
+                                .clamp(track_rect.min.x, track_rect.max.x);
+                            let knob = Rect::from_center_size(
+                                vec2(knob_x, scrub_layout.track_center_y),
+                                vec2(knob_d, knob_d),
+                            );
+                            p.shadow(
+                                knob.translate(vec2(0.0, 1.0)),
+                                Corner::Capsule,
+                                4.0,
+                                Color::rgba(0.0, 0.0, 0.0, 0.45),
+                            );
+                            p.fill(knob, Corner::Capsule, Color::WHITE);
+                            // Readable elapsed / total timestamp pill.
+                            let pill_w = time_layout.size.x + 12.0;
+                            let pill_h = 18.0;
+                            let pill_y = (scrub_layout.track_center_y - bar_h * 0.5 - pill_h - 6.0)
+                                .max(r.min.y + 6.0);
+                            let pill = Rect::from_min_size(
+                                vec2(track_rect.min.x, pill_y),
+                                vec2(pill_w, pill_h),
+                            );
+                            p.fill(pill, Corner::Capsule, Color::rgba(0.0, 0.0, 0.0, 0.56));
+                            p.text(
+                                vec2(pill.min.x + 6.0, pill.center().y - time_layout.size.y * 0.5),
+                                &time_layout,
+                                Color::WHITE,
+                            );
+                        });
                     });
                     return;
                 }
@@ -867,6 +1069,8 @@ impl SceneRenderer {
                             rect: vis,
                             is_video: false,
                             decoded: false,
+                            scrub_rect: None,
+                            track_rect: None,
                         });
                     }
                     return;
@@ -878,6 +1082,8 @@ impl SceneRenderer {
                         rect: vis,
                         is_video: is_video_name(name),
                         decoded: true,
+                        scrub_rect: None,
+                        track_rect: None,
                     });
                 }
                 // A turned picture already has its corners.
@@ -1654,5 +1860,116 @@ mod tests {
         app.scene.commands.push(plain_text(false));
         headless.step(&mut app, 1.0 / 60.0, &[]);
         assert_eq!(app.renderer.caret_rect(), None);
+    }
+
+    #[test]
+    fn video_scrub_bar_hit_testing_drag_throttle_and_release_work_cleanly() {
+        let card = Rect::from_min_size(vec2(100.0, 50.0), vec2(260.0, 180.0));
+        let layout = compute_video_scrub_layout(card);
+        assert!(layout.hit_rect.height() >= 28.0 && layout.hit_rect.height() <= 32.0);
+        assert!(layout.hit_rect.max.y <= card.max.y + 0.01);
+        assert!(layout.track_rect.min.x > card.min.x);
+        assert!(layout.track_rect.max.x < card.max.x);
+        assert!(layout.hit_rect.contains(vec2(layout.track_rect.center().x, layout.track_center_y)));
+
+        // Fraction mapping clamps cleanly at track ends and handles NaN.
+        assert_eq!(scrub_fraction_for_x(layout.track_rect.min.x - 20.0, layout.track_rect), 0.0);
+        assert!((scrub_fraction_for_x(layout.track_rect.center().x, layout.track_rect) - 0.5).abs() < 1e-4);
+        assert_eq!(scrub_fraction_for_x(layout.track_rect.max.x + 20.0, layout.track_rect), 1.0);
+        assert_eq!(scrub_fraction_for_x(f32::NAN, layout.track_rect), 0.0);
+
+        // Set up a temporary real video attachment so handle_media_click & handle_media_pointer
+        // can be exercised end-to-end without touching external mpv.
+        let state = std::env::temp_dir().join(format!("encl-video-scrub-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(state.join("attachments")).expect("dir");
+        let mp4 = state.join("attachments/clip.mp4");
+        if crate::media_sandbox::find_bwrap().is_none()
+            || crate::media_sandbox::find_host_binary("ffmpeg").is_none()
+        {
+            let _ = std::fs::remove_dir_all(&state);
+            return;
+        }
+        let gen = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:d=4.0",
+                "-r",
+                "10",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&mp4)
+            .status()
+            .expect("gen mp4");
+        assert!(gen.success());
+
+        let media = MediaLibrary::new(MediaDirs::in_state_dir(&state)).expect("media");
+        let mut headless = GpuTest::new(500, 300, 1.0);
+        let mut renderer = SceneRenderer::with_media(Some(media));
+        renderer.video_player.suppress_audio = true;
+
+        // Seed an active paused video hit (simulating an active video card with bottom scrub bar).
+        renderer.video_player.seek_to("clip.mp4", &mp4, 0.5, Some(&mut headless.ctx));
+        assert!(renderer.has_active_video());
+        assert!(!renderer.video_player.is_playing());
+        renderer.media_hits.push(MediaHit {
+            source: EnclImageSource::Attachments,
+            name: "clip.mp4".into(),
+            rect: card,
+            is_video: true,
+            decoded: true,
+            scrub_rect: Some(layout.hit_rect),
+            track_rect: Some(layout.track_rect),
+        });
+
+        // 1. Clicking inside the bottom scrub bar starts scrubbing and does NOT toggle play/pause
+        //    or set last_media_click (preventing accidental double-click mpv launch).
+        let mid_x = layout.track_rect.min.x + layout.track_rect.width() * 0.5;
+        let scrub_y = layout.track_center_y;
+        assert!(renderer.handle_media_click(mid_x, scrub_y, &mut headless.ctx));
+        assert!(renderer.scrubbing_video.is_some());
+        assert!(renderer.last_media_click.is_none());
+        assert!(!renderer.video_player.is_playing(), "scrub click must not unpause");
+        let scrub_initial = renderer.scrubbing_video.as_ref().expect("scrub");
+        assert!((scrub_initial.frac - 0.5).abs() < 0.01);
+        assert!(!scrub_initial.dirty_since_last_seek);
+        let sent_at_click = scrub_initial.last_seek_sent;
+
+        // 2. Immediate drag within throttle window updates visual frac & marks dirty WITHOUT
+        //    respawning ffmpeg right away.
+        let drag_x = layout.track_rect.min.x + layout.track_rect.width() * 0.75;
+        headless.ctx.input.down = true;
+        headless.ctx.input.released = false;
+        headless.ctx.input.pointer = Some(vec2(drag_x, scrub_y - 40.0)); // drifted above scrub bar
+        renderer.handle_media_pointer(&mut headless.ctx);
+        let scrub_mid = renderer.scrubbing_video.as_ref().expect("still scrubbing");
+        assert!((scrub_mid.frac - 0.75).abs() < 0.01);
+        assert!(scrub_mid.dirty_since_last_seek, "must throttle rapid drag seeks");
+        assert_eq!(scrub_mid.last_seek_sent, sent_at_click);
+
+        // 3. Releasing pointer outside the scrub bar finishes scrubbing and sends final seek.
+        headless.ctx.input.down = false;
+        headless.ctx.input.released = true;
+        headless.ctx.input.pointer = Some(vec2(drag_x, 10.0)); // completely outside card
+        renderer.handle_media_pointer(&mut headless.ctx);
+        assert!(renderer.scrubbing_video.is_none(), "release must end scrubbing");
+        assert!(!renderer.video_player.is_playing(), "paused scrub stays paused on release");
+
+        // 4. Clicking the video body ABOVE the scrub bar toggles play/pause.
+        let body_y = card.min.y + 40.0;
+        assert!(!layout.hit_rect.contains(vec2(mid_x, body_y)));
+        assert!(renderer.handle_media_click(mid_x, body_y, &mut headless.ctx));
+        assert!(renderer.scrubbing_video.is_none());
+        assert!(renderer.video_player.is_playing(), "body click must start playing");
+
+        renderer.stop_video(Some(&mut headless.ctx));
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

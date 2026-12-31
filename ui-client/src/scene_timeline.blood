@@ -185,7 +185,7 @@ priv fn emit_timeline(
     }
     cmds.push(.PopClip)
     if app.timeline_scroll_y > 0.0 {
-        emit_jump_to_latest(mut cmds, layout, tokens)
+        emit_jump_to_latest(mut cmds, layout, tokens, app.unread_below_count)
     }
 }
 
@@ -353,7 +353,7 @@ priv fn jump_to_latest_rect(layout: SplitLayout) -> Rect {
     Rect { x: layout.stage_rect.max_x() - 54.0, y: layout.composer_rect.y - 48.0, w: 34.0, h: 34.0 }
 }
 
-priv fn emit_jump_to_latest(mut cmds: Vec<DrawCmd>, layout: SplitLayout, tokens: ThemeTokens) {
+priv fn emit_jump_to_latest(mut cmds: Vec<DrawCmd>, layout: SplitLayout, tokens: ThemeTokens, unread_below: u64) {
     let r = jump_to_latest_rect(layout)
     let fill = if tokens.dark { Color.hex(0x343438) } else { Color.hex(0xFFFFFF) }
     push_panel(
@@ -369,6 +369,27 @@ priv fn emit_jump_to_latest(mut cmds: Vec<DrawCmd>, layout: SplitLayout, tokens:
     let cy = rect_center_y(r)
     cmds.push(.DividerLine { kind: "chevron", x0: cx - 6.0, y0: cy - 2.5, x1: cx, y1: cy + 3.5, thickness: 2.0, color_rgba8: c })
     cmds.push(.DividerLine { kind: "chevron", x0: cx, y0: cy + 3.5, x1: cx + 6.0, y1: cy - 2.5, thickness: 2.0, color_rgba8: c })
+    if unread_below > 0 {
+        let label = if unread_below > 99 { "99+" } else { "$unread_below" }
+        let bw = max_f64(18.0, measure_text(label, 10.5, .Bold) + 8.0)
+        let br = Rect { x: r.max_x() - bw * 0.72, y: r.y - 6.0, w: bw, h: 18.0 }
+        push_panel(
+            mut cmds,
+            "jump_to_latest_badge",
+            br,
+            9.0,
+            PanelPaint { fill: tokens.imessage_blue_solid },
+            8,
+        )
+        push_text(
+            mut cmds,
+            br.x,
+            br.y + 2.0,
+            br.w,
+            TextSpec { pt: 10.5, weight: .Bold, align: .Center, color: Color.hex(0xFFFFFF), ellipsis: false },
+            label,
+        )
+    }
 }
 
 priv fn emit_empty_stage(mut cmds: Vec<DrawCmd>, layout: SplitLayout, tokens: ThemeTokens, label: str) {
