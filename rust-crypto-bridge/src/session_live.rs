@@ -223,7 +223,11 @@ impl AttachmentFetch {
         let retry_entry = match &saved {
             Ok(_) => None,
             Err(e) => {
-                log::warn!("attachment download failed: {}", e.code());
+                log::warn!(
+                    "attachment download failed ({}): {}",
+                    e.code(),
+                    e.safe_message()
+                );
                 let next_attempts = failed_attempts.saturating_add(1);
                 let is_permanent = matches!(e, BridgeError::SecurityViolation(_))
                     || matches!(e, BridgeError::Mmcs(msg) if msg.contains("exceeds maximum allowed size"));
