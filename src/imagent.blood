@@ -1404,9 +1404,8 @@ priv fn apply_sanitized_wire_payload(
     replay_counter: u64,
     move payload: enclave_wire.WirePayload,
 ) -> WireApplyOutcome needs { std.sys.Fs } fails { DaemonError } {
-    // H-2: Block self-handle spoofing whenever an unauthenticated/remote peer claims our own handle.
-    let norm_self = normalize_handle(daemon.self_handle)
-    if !is_from_me && !norm_self.is_empty() && normalize_handle(sender) == norm_self {
+    // H-2: Block self-handle spoofing whenever an unauthenticated/remote peer claims our own handle or alias.
+    if !is_from_me && is_own_handle(daemon, sender) {
         daemon.total_blastdoor_rejected += 1
         emit_event(mut daemon, EventDraft {
             kind: "blastdoor_rejected",
@@ -2466,10 +2465,9 @@ priv fn extract_cloudkit_meta_post_blastdoor(
         .Ok(.None) => ""
         .Err(_) => fail .InvalidRequest { message: "cloudkit_invalid_sender_field" }
     }
-    let norm_self = normalize_handle(daemon.self_handle)
     let sender = if is_self_zone {
         daemon.self_handle.clone()
-    } else if !raw_sender.trim().is_empty() && normalize_handle(raw_sender) != norm_self {
+    } else if !raw_sender.trim().is_empty() && !is_own_handle(daemon, raw_sender) {
         raw_sender
     } else {
         "cloudkit:$zone"
@@ -2821,6 +2819,27 @@ priv fn generate_daemon_uuid_v4(mut daemon: ImAgentDaemon, now_unix_s: u64) -> s
     format_uuid_bytes(bytes.view_of())
 }
 
+/// Return true if `handle` matches `self_handle` or any confirmed secondary handle in `auth_handles`.
+priv fn is_own_handle_list(handle: str, self_handle: str, auth_handles: Vec<str>) -> bool {
+    if handle.trim().is_empty() {
+        return false
+    }
+    if handles_match(handle, self_handle) {
+        return true
+    }
+    for h in auth_handles {
+        if !h.trim().is_empty() && handles_match(handle, h) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return true if `handle` matches `daemon.self_handle` or any confirmed `daemon.auth_handles` alias.
+priv fn is_own_handle(daemon: ImAgentDaemon, handle: str) -> bool {
+    is_own_handle_list(handle, daemon.self_handle, daemon.auth_handles)
+}
+
 /// Cap participants at `MAX_CHAT_PARTICIPANTS` (64), deduplicate in O(n), and guarantee
 /// the authenticated non-own `sender` is placed first (M-4).
 priv fn sanitize_live_participants(
@@ -2828,12 +2847,13 @@ priv fn sanitize_live_participants(
     sender: str,
     is_from_me: bool,
     self_handle: str,
+    auth_handles: Vec<str>,
 ) -> Vec<str> {
     let seen: Set<str> = Set.new()
     let out: Vec<str> = []
     if !is_from_me {
         let sk = handle_key(sender)
-        if !sk.is_empty() && !handles_match(sender, self_handle) {
+        if !sk.is_empty() && !is_own_handle_list(sender, self_handle, auth_handles) {
             let _ = seen.insert(sk)
             out.push(sender.trim().clone())
         }
@@ -2844,7 +2864,7 @@ priv fn sanitize_live_participants(
         }
         let trimmed = p.trim()
         let k = handle_key(trimmed)
-        if k.is_empty() || handles_match(trimmed, self_handle) {
+        if k.is_empty() || is_own_handle_list(trimmed, self_handle, auth_handles) {
             continue
         }
         if seen.insert(k) {
@@ -2969,7 +2989,7 @@ priv fn sender_authorized_for_chat(
     sender: str,
     is_from_me: bool,
 ) -> bool {
-    if is_from_me || handles_match(sender, daemon.self_handle) {
+    if is_from_me || is_own_handle(daemon, sender) {
         return true
     }
     if sender.trim().is_empty() {
@@ -3090,7 +3110,7 @@ priv fn compute_sender_known(
     is_from_me: bool,
     is_group: bool,
 ) -> bool needs { std.sys.Fs } {
-    if is_from_me || handles_match(sender, daemon.self_handle) {
+    if is_from_me || is_own_handle(daemon, sender) {
         return true
     }
     if existing_chat is .Some(c) {
@@ -3802,7 +3822,7 @@ pub fn ImAgentDaemon.handle_bridge_event(
                 } else {
                     participants
                 }
-                clean_people = sanitize_live_participants(raw_people, eff_sender, is_from_me, daemon.self_handle)
+                clean_people = sanitize_live_participants(raw_people, eff_sender, is_from_me, daemon.self_handle, daemon.auth_handles)
                 is_group = clean_people.len() > 1
                 norm_chat_id = normalize_incoming_live_chat_id(chat_id, clean_people, is_group)
                 existing_opt = find_live_chat(mut daemon, norm_chat_id, clean_people, clean_group_name, is_group)
@@ -4294,7 +4314,7 @@ pub fn ImAgentDaemon.handle_bridge_event(
                 chat_id = target_chat
                 if !from_me {
                     // Read on another of this account's devices.
-                    if status_tag == "read" && handles_match(raw_chat_id, daemon.self_handle) {
+                    if status_tag == "read" && is_own_handle(daemon, raw_chat_id) {
                         clear_unread_through(mut daemon, chat_id, guid)?
                     }
                     return

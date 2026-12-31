@@ -2346,3 +2346,46 @@ test "out-of-order video + follow-up texts hydrate sorted, stay visible on micro
     assert coalesced[0] is .Tick && (coalesced[1] is .Focus { .. }) && coalesced[2] is .Tick
     }
 }
+
+test "live poll merges newly arrived iPhone self-sent (is_from_me) message and updates ENCL scene" {
+    provide { std.sys.MemFs } {
+    let base_ns: u64 = DEMO_NOW_UNIX_S * 1_000_000_000
+    let snap_v1 = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"self_handle\":\"mailto:me@example.com\",\"connection\":\"connected\",\"pinned\":[],\"chats\":[{\"id\":\"tel:+15550199\",\"title\":\"Sam\",\"participants\":[\"tel:+15550199\"],\"service\":\"imessage\",\"encryption\":\"pq3\",\"last_message_ns\":${base_ns + 100_000_000},\"last_preview\":\"initial incoming\",\"unread_count\":0,\"is_known_sender\":true}],\"loaded_chat_id\":\"tel:+15550199\",\"messages\":[{\"guid\":\"MSG-IN-1\",\"chat_id\":\"tel:+15550199\",\"sender\":\"tel:+15550199\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"initial incoming\",\"timestamp_ns\":${base_ns + 100_000_000},\"delivery\":\"delivered\"}],\"truncated\":false,\"etag\":\"etag-v1\"}"
+
+    let app = hydrate_app_from_snapshot(snap_v1, .None)?
+    app.resize_viewport(1280.0, 800.0)
+    assert app.snapshot_etag == "etag-v1"
+    assert app.messages.len() == 1
+    let frame_v1 = encode_framed_scene(build_render_scene(app, DEMO_NOW_UNIX_S))?
+
+    // Unchanged poll keeps current state and etag untouched.
+    let unchanged = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"unchanged\":true}"
+    merge_live_snapshot_unless_same(mut app, unchanged)?
+    assert app.snapshot_etag == "etag-v1"
+    assert app.messages.len() == 1
+
+    // Newly arrived iPhone self-sent message (is_from_me=true) arrives with a new etag.
+    app.timeline_scroll_y = 16.0
+    let snap_v2 = "{\"v\":1,\"ok\":true,\"op\":\"get_snapshot\",\"self_handle\":\"mailto:me@example.com\",\"connection\":\"connected\",\"pinned\":[],\"chats\":[{\"id\":\"tel:+15550199\",\"title\":\"Sam\",\"participants\":[\"tel:+15550199\"],\"service\":\"imessage\",\"encryption\":\"pq3\",\"last_message_ns\":${base_ns + 200_000_000},\"last_preview\":\"sent from phone\",\"unread_count\":0,\"is_known_sender\":true}],\"loaded_chat_id\":\"tel:+15550199\",\"messages\":[{\"guid\":\"MSG-IN-1\",\"chat_id\":\"tel:+15550199\",\"sender\":\"tel:+15550199\",\"is_from_me\":false,\"service\":\"imessage\",\"text\":\"initial incoming\",\"timestamp_ns\":${base_ns + 100_000_000},\"delivery\":\"delivered\"},{\"guid\":\"MSG-PHONE-2\",\"chat_id\":\"tel:+15550199\",\"sender\":\"mailto:me@example.com\",\"is_from_me\":true,\"service\":\"imessage\",\"text\":\"sent from phone\",\"timestamp_ns\":${base_ns + 200_000_000},\"delivery\":\"sent\"}],\"truncated\":false,\"etag\":\"etag-v2\"}"
+    merge_live_snapshot_unless_same(mut app, snap_v2)?
+    assert app.snapshot_etag == "etag-v2"
+    assert app.messages.len() == 2
+    assert app.messages[1].guid == "MSG-PHONE-2" && app.messages[1].is_from_me
+    assert app.timeline_scroll_y == 0.0 && app.unread_below_count == 0
+
+    let scene_v2 = build_render_scene(app, DEMO_NOW_UNIX_S)
+    let frame_v2 = encode_framed_scene(scene_v2)?
+    assert frame_v2.len() != frame_v1.len() || frame_v2[0] != frame_v1[0]
+
+    let layout = app.current_layout()
+    let clip = timeline_clip_rect(layout, theme_tokens(app.dark, app.visual_style))
+    let saw_self_msg = for cmd in scene_v2.commands {
+        if cmd is .StyledText { x, y, text, .. } && x >= clip.x && y >= clip.y && y < clip.max_y() && text.contains("sent from phone") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert saw_self_msg
+    }
+}

@@ -341,16 +341,25 @@ fn is_running(pid: Pid) -> bool {
     stat.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X']))
 }
 
+fn serves_socket(pid: Pid, program: &str, socket: &Path) -> bool {
+    let args = process_args(pid.as_raw_nonzero().get());
+    runs_program(&args, program) && args.iter().any(|a| a == socket.as_os_str().as_encoded_bytes())
+}
+
+fn bridge_running_for_socket(socket: &Path) -> bool {
+    let running = fs::read_dir("/proc").into_iter().flatten().flatten();
+    running
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter_map(Pid::from_raw)
+        .any(|pid| is_running(pid) && serves_socket(pid, "enclave-crypto-bridge", socket))
+}
+
 /// Free `socket`: a daemon that outlived a killed supervisor still serves it, and would keep the
 /// session and the store busy.
 fn retire_leftover(program: &str, socket: &Path) {
-    let serves = |pid: Pid| {
-        let args = process_args(pid.as_raw_nonzero().get());
-        runs_program(&args, program) && args.iter().any(|a| a == socket.as_os_str().as_encoded_bytes())
-    };
     let running = fs::read_dir("/proc").into_iter().flatten().flatten();
     for pid in running.filter_map(|e| e.file_name().to_str()?.parse().ok()).filter_map(Pid::from_raw) {
-        if !serves(pid) {
+        if !serves_socket(pid, program, socket) {
             continue;
         }
         let _ = kill_process(pid, Signal::TERM);
@@ -367,10 +376,17 @@ fn retire_leftover(program: &str, socket: &Path) {
 }
 
 /// Why a session has no connection, should the daemon report none.
+/// Empty when our own bridge already holds `session.lock`.
 fn offline_notice(state_dir: &Path) -> &'static str {
-    match session_lock_holder(state_dir) {
-        Some(pid) if !runs_program(&process_args(pid), "enclave-crypto-bridge") => NOTICE_STAGE1_RUNNING,
-        _ => NOTICE_NOT_CONNECTED,
+    let holder = session_lock_holder(state_dir).map(process_args);
+    offline_notice_for_holder(holder.as_deref())
+}
+
+fn offline_notice_for_holder(holder_args: Option<&[Vec<u8>]>) -> &'static str {
+    match holder_args {
+        Some(args) if runs_program(args, "enclave-crypto-bridge") => "",
+        Some(_) => NOTICE_STAGE1_RUNNING,
+        None => NOTICE_NOT_CONNECTED,
     }
 }
 
@@ -428,8 +444,14 @@ pub fn start_live(bin_dir: Option<&Path>, state_dir: Option<&Path>) -> Result<Li
 fn open_session(base: &Path, bin_dir: Option<&Path>, state_dir: PathBuf) -> Result<LiveSession, String> {
     let shared = base.join(RUNTIME_DIR);
     open_runtime_dir(&shared)?;
-    let notice = offline_notice(&state_dir);
-    let attached = |socket: PathBuf| LiveSession { socket, daemons: None, notice, state_dir: state_dir.clone() };
+    let attached = |socket: PathBuf| {
+        let notice = if bridge_running_for_socket(&shared.join("bridge.sock")) {
+            ""
+        } else {
+            offline_notice(&state_dir)
+        };
+        LiveSession { socket, daemons: None, notice, state_dir: state_dir.clone() }
+    };
 
     let socket = shared.join("imagent.sock");
     let runtime = if serves_state_dir(&shared, &state_dir) && UnixStream::connect(&socket).is_ok() {
@@ -476,7 +498,10 @@ fn open_session(base: &Path, bin_dir: Option<&Path>, state_dir: PathBuf) -> Resu
         .map_err(|e| format!("cannot start the supervisor: {e}"))?;
     let result = started.recv().unwrap_or_else(|_| Err("the supervisor stopped".into()));
     let daemons = LiveDaemons { control, thread: Some(handle), window_open };
-    result.map(|()| LiveSession { socket, daemons: Some(daemons), notice, state_dir })
+    result.map(|bridge_started| {
+        let notice = if bridge_started { "" } else { offline_notice(&state_dir) };
+        LiveSession { socket, daemons: Some(daemons), notice, state_dir }
+    })
 }
 
 /// `--daemon`: run the daemons and the notifications until SIGTERM or SIGINT.
@@ -500,7 +525,7 @@ pub fn run_daemon(bin_dir: Option<&Path>, state_dir: Option<&Path>) -> Result<()
         }
     };
     let mut outcome = Ok(());
-    Supervisor::new(bin_dir, state_dir, runtime).run(&control, |result| outcome = result);
+    Supervisor::new(bin_dir, state_dir, runtime).run(&control, |result| outcome = result.map(|_| ()));
     outcome
 }
 
@@ -677,19 +702,20 @@ impl Supervisor {
         }
     }
 
-    fn run(mut self, control: &Arc<Control>, ready: impl FnOnce(Result<(), String>)) {
+    fn run(mut self, control: &Arc<Control>, ready: impl FnOnce(Result<bool, String>)) {
         if let Err(e) = self.first_start() {
             self.log.line(&e);
             self.stop_all();
             ready(Err(e));
             return;
         }
-        self.log.line(if self.bridge.is_some() { "live session started" } else { "history session started" });
+        let bridge_started = self.bridge.is_some();
+        self.log.line(if bridge_started { "live session started" } else { "history session started" });
         let notifier = notify::spawn(&self.runtime.dir, Arc::clone(control));
         if let Err(e) = &notifier {
             self.log.line(e);
         }
-        ready(Ok(()));
+        ready(Ok(bridge_started));
         loop {
             let wake = [self.link_retry, self.imagent_retry].into_iter().flatten().min();
             if control.wait(wake.map(|t| t.saturating_duration_since(Instant::now()))) {
@@ -843,6 +869,21 @@ mod tests {
     }
 
     #[test]
+    fn offline_notice_reflects_session_lock_holder() {
+        let bridge = [
+            b"/opt/enclave-stage2/bin/enclave-crypto-bridge".to_vec(),
+            b"--socket".to_vec(),
+            b"/run/user/1000/enclave/bridge.sock".to_vec(),
+        ];
+        assert_eq!(offline_notice_for_holder(Some(&bridge)), "");
+
+        let stage1 = [b"/usr/local/bin/aurora-imsg".to_vec(), b"daemon".to_vec()];
+        assert_eq!(offline_notice_for_holder(Some(&stage1)), NOTICE_STAGE1_RUNNING);
+
+        assert_eq!(offline_notice_for_holder(None), NOTICE_NOT_CONNECTED);
+    }
+
+    #[test]
     fn a_second_window_attaches_at_once_and_starts_nothing() {
         let base = std::env::temp_dir().join(format!("encl-attach-{}", std::process::id()));
         let state = base.join("state");
@@ -853,6 +894,7 @@ mod tests {
 
         let mut first = open();
         assert!(first.daemons.is_some());
+        assert_eq!(first.notice, "");
         let sockets = ["imagent.sock", "bridge.sock"].map(|s| base.join(RUNTIME_DIR).join(s));
         let running = || {
             let ours = |pid: &i32| {
@@ -868,6 +910,7 @@ mod tests {
         let second = open();
         let took = begin.elapsed();
         assert!(second.daemons.is_none());
+        assert_eq!(second.notice, "");
         assert_eq!(second.socket, first.socket);
         assert!(took < Duration::from_millis(100), "attached after {took:?}");
         assert_eq!(running(), pids);

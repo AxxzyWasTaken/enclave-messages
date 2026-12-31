@@ -818,3 +818,93 @@ test "out-of-order video + texts stay chronologically sorted, non-blocking pump 
         assert !daemon.pending_bridge_ops.contains(next_id)
     }
 }
+
+test "live: secondary auth_handles alias stays 1:1 and blocks spoofed non-from_me sender" {
+    provide { std.sys.MemFs } {
+        let bus = Shared.new(Mutex.new(enclave_blood.MemoryBridgeBus.new()))
+        defer Shared.release_mutex(move bus)
+        let bus_layer = bus.share()
+        provide {
+            enclave_blood.BridgeTransport.Memory(move bus_layer),
+            enclave_blastdoor.BlastDoor.InProcess,
+        } {
+            let daemon = ImAgentDaemon.open_memory("tel:+15550100000", NOW)?
+            defer ImAgentDaemon.close(move daemon)
+            daemon.auth_handles = ["tel:+15550100000", "mailto:alt@example.com"]
+            daemon.connection = "connected"
+
+            let peer = "tel:+15550199999"
+            // 1. iPhone self-sync copy whose participant list includes our secondary mailto alias
+            // MUST remain a 1:1 chat with `peer`, NOT split into a group chat.
+            let from_me_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "SELF-ALIAS-1",
+                chat_id: peer.clone(),
+                sender: "tel:+15550100000",
+                is_from_me: true,
+                service: .IMessage,
+                timestamp_ns: (NOW + 1) * 1_000_000_000,
+                encryption: .NgmEc,
+                signature_verified: true,
+                replay_sender_key: "imessage:tel:+15550100000",
+                replay_counter: 1,
+                payload_json: wire_text("Sent from iPhone via alias", "")?,
+                participants: [peer.clone(), "mailto:alt@example.com"],
+            })?
+            // 2. Peer reply listing our secondary alias MUST route into the same 1:1 chat.
+            let peer_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "PEER-ALIAS-2",
+                chat_id: peer.clone(),
+                sender: peer.clone(),
+                is_from_me: false,
+                service: .IMessage,
+                timestamp_ns: (NOW + 2) * 1_000_000_000,
+                encryption: .NgmEc,
+                signature_verified: true,
+                replay_sender_key: "imessage:$peer",
+                replay_counter: 1,
+                payload_json: wire_text("Reply back", "")?,
+                participants: [peer.clone(), "mailto:alt@example.com"],
+            })?
+            // 3. Spoofed non-from_me message claiming our secondary alias MUST be rejected.
+            let spoof_ev = enclave_blood.encode_bridge_event(.IncomingWire {
+                guid: "SPOOF-ALIAS-3",
+                chat_id: peer.clone(),
+                sender: "mailto:alt@example.com",
+                is_from_me: false,
+                service: .IMessage,
+                timestamp_ns: (NOW + 3) * 1_000_000_000,
+                encryption: .NgmEc,
+                signature_verified: true,
+                replay_sender_key: "imessage:mailto:alt@example.com",
+                replay_counter: 1,
+                payload_json: wire_text("Spoofed alias", "")?,
+                participants: [peer.clone()],
+            })?
+
+            bus.with_mutex { mut b =>
+                b.push_incoming(from_me_ev)
+                b.push_incoming(peer_ev)
+                b.push_incoming(spoof_ev)
+            }
+            let pumped = daemon.pump_bridge_events(NOW + 4)?
+            assert pumped == 3
+
+            assert daemon.app.chats.len() == 1
+            assert daemon.app.chats[0].id == peer
+            assert !daemon.app.chats[0].is_group
+            assert daemon.app.chats[0].participants.len() == 1
+            assert daemon.app.chats[0].participants[0] == peer
+            assert daemon.total_blastdoor_rejected == 1
+
+            let snap = daemon.handle_client_rpc(
+                "{\"op\":\"get_snapshot\",\"chat_id\":\"$peer\",\"limit\":10}",
+                1000,
+                1,
+                NOW + 4,
+            )
+            assert snap.contains("\"guid\":\"SELF-ALIAS-1\"")
+            assert snap.contains("\"guid\":\"PEER-ALIAS-2\"")
+            assert !snap.contains("\"guid\":\"SPOOF-ALIAS-3\"")
+        }
+    }
+}

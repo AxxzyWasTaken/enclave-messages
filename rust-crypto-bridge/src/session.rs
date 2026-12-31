@@ -5080,43 +5080,14 @@ impl BridgeSession {
                     }
                 }
                 ReceivedEvent::SmsRelay(SmsRelayEvent::IncomingMessage(sms)) => {
-                    let sig_verified = sms.verified == Some(true) && !sms.sender.trim().is_empty();
-                    let (replay_sender_key, replay_counter) = if sig_verified {
-                        let rk = format!("sms:{}", sms.sender.trim().to_ascii_lowercase());
-                        let rc = self.next_inbound_replay_counter(&rk);
-                        (rk, rc)
+                    if self.ingest_sms_relay_message(sms, false, ts) {
+                        message_count = message_count.saturating_add(1);
                     } else {
-                        (String::new(), 0)
-                    };
-                    let mut payload_obj = json!({
-                        "v": 1,
-                        "kind": "text",
-                        "body": { "text": sms.text },
-                        "participants": sms.participants,
-                        "parts_count": sms.parts.len(),
-                        "signature_verified": sig_verified,
-                    });
-                    if let Some(ref subj) = sms.subject {
-                        payload_obj["subject"] = json!(subj);
+                        batch_incomplete = true;
                     }
-                    let payload_json = payload_obj.to_string();
-                    let wire_ev = BridgeEvent::IncomingWire {
-                        guid: sms.guid,
-                        chat_id: sms.sender.clone(),
-                        sender: sms.sender,
-                        is_from_me: false,
-                        service: ServiceKind::Sms,
-                        timestamp_ns: ts,
-                        encryption: EncryptionTier::UnencryptedSms,
-                        signature_verified: sig_verified,
-                        replay_sender_key,
-                        replay_counter,
-                        payload_json,
-                        participants: Vec::new(),
-                        group_name: None,
-                        wants_delivered: false,
-                    };
-                    if self.try_queue_incoming_wire(wire_ev).is_ok() {
+                }
+                ReceivedEvent::SmsRelay(SmsRelayEvent::OutgoingMessage(sms)) => {
+                    if self.ingest_sms_relay_message(sms, true, ts) {
                         message_count = message_count.saturating_add(1);
                     } else {
                         batch_incomplete = true;
@@ -5188,8 +5159,12 @@ impl BridgeSession {
                         detail: "sms relay read receipt omitted guid".into(),
                     });
                 }
-                ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown { command, .. }) => {
+                ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown { command, raw }) => {
                     batch_incomplete = true;
+                    log::warn!(
+                        "dropping unknown SMS relay command={command} key_count={}",
+                        raw.len(),
+                    );
                     self.push_event(BridgeEvent::SessionLifecycle {
                         state: "sms_relay_unknown_command".into(),
                         token_rotated: false,

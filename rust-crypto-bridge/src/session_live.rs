@@ -21,19 +21,23 @@ use crate::protocol::{
 use crate::sync_commands::ReadSyncPayload;
 use base64::Engine as _;
 use imsg::apns::{Courier, CourierLifecycle, RsaPrivateKey};
+use imsg::balloons::parse_url_preview_with_fallback;
 use imsg::cloud_records::{
     decrypt_record_fields_with_context, parse_service_private_keys, unwrap_zone_context,
     DecryptedRecord, UnencryptedFieldValue, ATTACHMENT_MANATEE_ZONE,
 };
 use imsg::ids::MultiHandleRegistration;
-use imsg::message_ops::{AttachmentXml, MessageEffect, Reaction, TypingPayload};
+use imsg::message_ops::{
+    AttachmentXml, BalloonPayload, ExtensionApp, MessageEffect, Reaction, TypingPayload,
+};
 use imsg::messages::{
-    finish_attachment_download, parse_uuid_bytes, random_uuid, DeviceTarget, EventMeta, IMMessage,
-    IdSigningKey, MmcsDownloadAuth, ReceivedEvent,
+    finish_attachment_download, merge_device_target, parse_uuid_bytes, random_uuid, DeviceTarget,
+    EventMeta, IMMessage, IdSigningKey, MmcsDownloadAuth, ReceivedEvent,
 };
 use imsg::mmcs::{download_record_asset_with_keys, mmcs_agent};
-use imsg::mmcs_upload::{parse_image_dimensions, prepare_attachment, upload_attachment, MmcsConfig};
+use imsg::mmcs_upload::{parse_image_dimensions, prepare_attachment, MmcsConfig};
 use imsg::msgtext::decode_attachment_record;
+use imsg::sms_reg::IncomingSmsMessage;
 use imsg::IMessageError;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -437,10 +441,10 @@ impl AttachmentFetch {
 }
 
 /// Conversation an inbound event belongs to.
-struct Route {
-    chat_id: String,
+pub(super) struct Route {
+    pub(super) chat_id: String,
     /// Everyone in the conversation except this account.
-    others: Vec<String>,
+    pub(super) others: Vec<String>,
 }
 
 fn is_transport_error(err: &IMessageError) -> bool {
@@ -820,10 +824,19 @@ impl BridgeSession {
                 messenger
                     .courier
                     .set_idle_keepalive_interval(Some(Duration::from_secs(120)));
-                let known: HashMap<Vec<u8>, DeviceTarget> = warm_targets
-                    .iter()
-                    .map(|t| (t.push_token.clone(), t.clone()))
-                    .collect();
+                let mut known: HashMap<Vec<u8>, DeviceTarget> =
+                    HashMap::with_capacity(warm_targets.len());
+                for t in &warm_targets {
+                    match known.entry(t.push_token.clone()) {
+                        std::collections::hash_map::Entry::Occupied(mut occ) => {
+                            let merged = merge_device_target(occ.get(), t);
+                            occ.insert(merged);
+                        }
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            vac.insert(t.clone());
+                        }
+                    }
+                }
                 // A zero timeout only seeds the peer cache; nothing is read.
                 let _ = messenger.poll_messages_with_signer(Duration::ZERO, &known, None);
                 self.attach_live_messenger(messenger, lifecycle, warm_targets);
@@ -1201,8 +1214,7 @@ impl BridgeSession {
             let Some(ctx) = &mut live.context else {
                 return failed("not connected to iMessage".into(), false);
             };
-            match upload_attachment(
-                &mut live.messenger.courier,
+            match live.messenger.upload_attachment_v1(
                 &agent,
                 &mmcs_cfg,
                 &prepared,
@@ -1456,8 +1468,7 @@ impl BridgeSession {
                 return failed("not connected to iMessage".into(), false);
             };
             let mmcs_cfg = messenger_mmcs_config(&ctx.state_dir);
-            let res = upload_attachment(
-                &mut live.messenger.courier,
+            let res = live.messenger.upload_attachment_v1(
                 &agent,
                 &mmcs_cfg,
                 &prepared,
@@ -1950,13 +1961,168 @@ impl BridgeSession {
         self.persist_attachment_vault();
     }
 
+    pub(super) fn ingest_sms_relay_message(
+        &mut self,
+        sms: IncomingSmsMessage,
+        explicit_outgoing: bool,
+        fallback_ts: u64,
+    ) -> bool {
+        let raw_sender = sms.sender.trim();
+        let norm_sender = if raw_sender.is_empty() {
+            String::new()
+        } else {
+            normalize_handle(raw_sender)
+        };
+        let is_from_me =
+            explicit_outgoing || (!norm_sender.is_empty() && self.is_own_handle(&norm_sender));
+        let sig_verified = sms.verified == Some(true) && (is_from_me || !norm_sender.is_empty());
+        if !sig_verified {
+            log::warn!(
+                "sms relay message missing verification or sender: explicit_outgoing={} verified={:?} sender_empty={}",
+                explicit_outgoing,
+                sms.verified,
+                norm_sender.is_empty(),
+            );
+        }
+        let eff_sender = if is_from_me {
+            self.self_handle.clone()
+        } else {
+            norm_sender.clone()
+        };
+
+        let mut others: Vec<String> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut push_remote = |raw: &str| {
+            if others.len() >= MAX_PARTICIPANTS {
+                return;
+            }
+            let n = normalize_handle(raw);
+            if n.is_empty() || self.is_own_handle(&n) {
+                return;
+            }
+            let dedup_key = {
+                let k = handle_key(&n);
+                if k.is_empty() {
+                    n.to_ascii_lowercase()
+                } else {
+                    k
+                }
+            };
+            if seen_keys.insert(dedup_key) {
+                others.push(n);
+            }
+        };
+        if !is_from_me && !norm_sender.is_empty() {
+            push_remote(&norm_sender);
+        }
+        for p in &sms.participants {
+            push_remote(p);
+        }
+        if let Some(ref recv) = sms.receiver {
+            push_remote(recv);
+        }
+        if others.is_empty() {
+            others.push(self.self_handle.clone());
+        }
+        let chat_id = if others.len() > 1 {
+            format!(
+                "group:{}",
+                derived_group_id(&self.live_participants(&others))
+            )
+        } else {
+            others[0].clone()
+        };
+
+        let guid = {
+            let trimmed = sms.guid.trim();
+            if trimmed.is_empty() {
+                random_uuid().1
+            } else {
+                trimmed.to_ascii_uppercase()
+            }
+        };
+        let (replay_sender_key, replay_counter) = if sig_verified {
+            let rk = format!("sms:{}", eff_sender.to_ascii_lowercase());
+            let rc = self.next_inbound_replay_counter(&rk);
+            (rk, rc)
+        } else {
+            (String::new(), 0)
+        };
+        let has_subject = sms.subject.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let display_text = if sms.text.trim().is_empty() && !has_subject && !sms.parts.is_empty() {
+            if sms.parts.len() == 1 {
+                "[MMS attachment]".to_owned()
+            } else {
+                format!("[MMS: {} attachments]", sms.parts.len())
+            }
+        } else {
+            sms.text.clone()
+        };
+        let mut payload_obj = json!({
+            "v": 1,
+            "kind": "text",
+            "body": { "text": display_text },
+            "participants": others,
+            "parts_count": sms.parts.len(),
+            "signature_verified": sig_verified,
+        });
+        if let Some(ref subj) = sms.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            payload_obj["subject"] = json!(subj);
+        }
+        let wire_ev = BridgeEvent::IncomingWire {
+            guid,
+            chat_id,
+            sender: eff_sender,
+            is_from_me,
+            service: ServiceKind::Sms,
+            timestamp_ns: sms.timestamp_ns.unwrap_or(fallback_ts),
+            encryption: EncryptionTier::UnencryptedSms,
+            signature_verified: sig_verified,
+            replay_sender_key,
+            replay_counter,
+            payload_json: payload_obj.to_string(),
+            participants: others,
+            group_name: None,
+            wants_delivered: false,
+        };
+        let queued = self.try_queue_incoming_wire(wire_ev).is_ok();
+        if !queued {
+            log::warn!(
+                "sms relay message could not be queued: is_from_me={} is_mms={}",
+                is_from_me,
+                sms.is_mms,
+            );
+        }
+        queued
+    }
+
     fn message_payload(
         &mut self,
         msg: &mut IMMessage,
         guid: &str,
         authenticated_sender: &str,
     ) -> Option<Value> {
-        let text = visible_text(&msg.text);
+        let mut text = visible_text(&msg.text);
+        if text.is_empty() && !msg.rich_text.is_empty() {
+            let rich_concat: String = msg.rich_text.iter().map(|r| r.text.as_str()).collect();
+            text = visible_text(&rich_concat);
+        }
+        let balloon_bid = msg
+            .balloon_bundle_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut rich_link_json: Option<Value> = None;
+        if let Some(ref bid) = balloon_bid {
+            let (b_text, b_link) =
+                extract_balloon_text_and_link(bid, &text, msg.balloon_payload.as_deref());
+            if text.is_empty() && !b_text.is_empty() {
+                text = b_text;
+            }
+            rich_link_json = b_link;
+        }
+
         let mut atts = Vec::new();
         let mut has_audio_att = false;
         let mut audio_mime = String::new();
@@ -1990,8 +2156,19 @@ impl BridgeSession {
             self.vault_attachment(authenticated_sender, guid, i, att);
         }
         let is_audio = msg.is_audio_message || has_audio_att;
-        if text.is_empty() && atts.is_empty() && !is_audio {
+        let has_subject = msg.subject.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if text.is_empty()
+            && atts.is_empty()
+            && !is_audio
+            && !has_subject
+            && balloon_bid.is_none()
+            && rich_link_json.is_none()
+        {
             return None;
+        }
+        if text.is_empty() && atts.is_empty() && !is_audio && !has_subject && balloon_bid.is_some()
+        {
+            text = "Sent from an iMessage app".into();
         }
         let mut payload = json!({ "v": 1, "kind": "text", "body": { "text": text } });
         if is_audio {
@@ -2032,6 +2209,14 @@ impl BridgeSession {
         }
         if let Some(tag) = msg.effect.as_deref().and_then(effect_tag) {
             payload["effect"] = json!(tag);
+        }
+        if let Some(rl) = rich_link_json {
+            payload["rich_link"] = rl;
+        }
+        if let Some(ref bid) = balloon_bid {
+            if bid != URL_BALLOON_BUNDLE_ID {
+                payload["plugin_bundle_id"] = json!(bid);
+            }
         }
         Some(payload)
     }
@@ -2189,6 +2374,13 @@ impl BridgeSession {
                 } => {
                     let guid = msg.id.trim().to_ascii_uppercase();
                     if guid.is_empty() || verified != Some(true) || sender.trim().is_empty() {
+                        log::warn!(
+                            "dropping inbound c=100 message: guid_empty={} verified={:?} sender_empty={} is_from_me={}",
+                            guid.is_empty(),
+                            verified,
+                            sender.trim().is_empty(),
+                            !sender.trim().is_empty() && self.is_own_handle(&sender),
+                        );
                         continue;
                     }
                     let meta = EventMeta {
@@ -2232,19 +2424,32 @@ impl BridgeSession {
                                 }
                             }
                         } else {
-                            log::warn!("inbound message could not be queued");
+                            log::warn!(
+                                "inbound c=100 message could not be queued: is_from_me={}",
+                                self.is_own_handle(&sender),
+                            );
                             continue;
                         }
+                    } else {
+                        log::warn!(
+                            "dropping inbound c=100 message with empty payload: is_from_me={} has_xml={} has_ati={} has_subject={} has_balloon={}",
+                            self.is_own_handle(&sender),
+                            msg.xml.is_some(),
+                            msg.ati_blob.is_some(),
+                            msg.subject.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                            msg.balloon_bundle_id.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                        );
                     }
                 }
                 ReceivedEvent::Reaction { payload, meta } => {
                     let guard = ZeroizeReactionGuard(payload);
                     let p = &guard.0;
-                    let guid = event_guid(&meta, p.sender_guid.as_deref());
+                    // `p.sender_guid` carries bplist `"gid"` (group UUID), NOT an event GUID.
+                    let guid = event_guid(&meta, None);
                     let route = self.route(
                         &p.participants,
                         meta.sender.as_deref().unwrap_or_default(),
-                        "",
+                        p.sender_guid.as_deref().unwrap_or(""),
                         None,
                     );
                     let mut body = json!({
@@ -2266,7 +2471,15 @@ impl BridgeSession {
                         }
                         _ => {}
                     }
-                    queued += u64::from(self.queue_live_wire(guid, route, &meta, None, &body, false));
+                    if self.queue_live_wire(guid, route, &meta, None, &body, false) {
+                        queued += 1;
+                    } else {
+                        log::warn!(
+                            "dropping inbound reaction: verified={:?} sender_empty={}",
+                            meta.verified,
+                            meta.sender.as_deref().is_none_or(|s| s.trim().is_empty()),
+                        );
+                    }
                 }
                 ReceivedEvent::Edit { payload, meta } => {
                     let guid = event_guid(&meta, None);
@@ -2280,7 +2493,15 @@ impl BridgeSession {
                         "new_body": { "text": visible_text(&payload.new_text) },
                         "edited_at_ns": meta.timestamp_ns.unwrap_or_else(now_unix_ns),
                     });
-                    queued += u64::from(self.queue_live_wire(guid, route, &meta, None, &body, false));
+                    if self.queue_live_wire(guid, route, &meta, None, &body, false) {
+                        queued += 1;
+                    } else {
+                        log::warn!(
+                            "dropping inbound edit: verified={:?} sender_empty={}",
+                            meta.verified,
+                            meta.sender.as_deref().is_none_or(|s| s.trim().is_empty()),
+                        );
+                    }
                 }
                 ReceivedEvent::Unsend { payload, meta } => {
                     let guid = event_guid(&meta, None);
@@ -2293,26 +2514,51 @@ impl BridgeSession {
                         "part_index": payload.part_index,
                         "retracted_at_ns": meta.timestamp_ns.unwrap_or_else(now_unix_ns),
                     });
-                    queued += u64::from(self.queue_live_wire(guid, route, &meta, None, &body, false));
+                    if self.queue_live_wire(guid, route, &meta, None, &body, false) {
+                        queued += 1;
+                    } else {
+                        log::warn!(
+                            "dropping inbound unsend: verified={:?} sender_empty={}",
+                            meta.verified,
+                            meta.sender.as_deref().is_none_or(|s| s.trim().is_empty()),
+                        );
+                    }
                 }
                 ReceivedEvent::Balloon { payload, meta } => {
-                    let guid = event_guid(&meta, payload.sender_guid.as_deref());
+                    // `payload.sender_guid` carries bplist `"gid"` (group UUID), NOT an event GUID.
+                    let guid = event_guid(&meta, None);
                     let route = self.route(
                         &payload.participants,
                         meta.sender.as_deref().unwrap_or_default(),
-                        "",
+                        payload.sender_guid.as_deref().unwrap_or(""),
                         None,
                     );
-                    let mut text = visible_text(&payload.text);
+                    let (mut text, rich_link) = extract_balloon_text_and_link(
+                        &payload.app.bundle_id,
+                        &payload.text,
+                        payload.balloon_part.as_deref(),
+                    );
                     if text.is_empty() {
                         text = "Sent from an iMessage app".into();
                     }
                     let mut body = json!({ "v": 1, "kind": "text", "body": { "text": text } });
+                    if let Some(rl) = rich_link {
+                        body["rich_link"] = rl;
+                    }
                     if payload.app.bundle_id != URL_BALLOON_BUNDLE_ID {
                         body["plugin_bundle_id"] = json!(payload.app.bundle_id);
                     }
                     let name = payload.group_name.filter(|n| !n.trim().is_empty());
-                    queued += u64::from(self.queue_live_wire(guid, route, &meta, name, &body, false));
+                    if self.queue_live_wire(guid, route, &meta, name, &body, false) {
+                        queued += 1;
+                    } else {
+                        log::warn!(
+                            "dropping inbound balloon: verified={:?} sender_empty={} is_url={}",
+                            meta.verified,
+                            meta.sender.as_deref().is_none_or(|s| s.trim().is_empty()),
+                            payload.app.bundle_id == URL_BALLOON_BUNDLE_ID,
+                        );
+                    }
                 }
                 ReceivedEvent::Delivered {
                     uuid,
@@ -2422,7 +2668,12 @@ impl BridgeSession {
                         crate::facetime_bridge::FaceTimeBridgeEvent::from_imsg(ft),
                     );
                 }
-                ReceivedEvent::Unknown { .. } => {}
+                ReceivedEvent::Unknown { command, raw } => {
+                    log::warn!(
+                        "dropping unknown inbound courier event: command={command} key_count={}",
+                        raw.len(),
+                    );
+                }
             }
         }
         if !rest.is_empty() {
@@ -2945,6 +3196,95 @@ fn event_guid(meta: &EventMeta, fallback: Option<&str>) -> String {
         .filter(|g| !g.is_empty())
         .map(str::to_ascii_uppercase)
         .unwrap_or_else(|| random_uuid().1)
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTP://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(host)
+}
+
+fn extract_balloon_text_and_link(
+    bundle_id: &str,
+    raw_text: &str,
+    balloon_part: Option<&[u8]>,
+) -> (String, Option<Value>) {
+    let mut text = visible_text(raw_text);
+    if bundle_id != URL_BALLOON_BUNDLE_ID {
+        return (text, None);
+    }
+    let probe = BalloonPayload {
+        app: ExtensionApp {
+            name: "URL".into(),
+            adam_id: None,
+            bundle_id: bundle_id.to_owned(),
+        },
+        text: raw_text.to_owned(),
+        xml: None,
+        participants: Vec::new(),
+        sender_guid: None,
+        group_name: None,
+        balloon_part: balloon_part.map(<[u8]>::to_vec),
+    };
+    let preview = parse_url_preview_with_fallback(&probe);
+    let url = preview.url.trim();
+    let title_opt = preview
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let site_opt = preview
+        .site_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let summary_opt = preview
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if text.is_empty() {
+        if !url.is_empty() {
+            text = url.to_owned();
+        } else if let Some(t) = title_opt {
+            text = t.to_owned();
+        }
+    }
+    let rich_link = extract_url_host(url).map(|host| {
+        let title = title_opt
+            .or(site_opt)
+            .unwrap_or(host.as_str())
+            .to_owned();
+        let mut obj = json!({
+            "url": url,
+            "domain": host,
+            "title": title,
+            "has_hero_image": preview.image_data.as_ref().is_some_and(|b| !b.is_empty()),
+        });
+        if let Some(summary) = summary_opt {
+            obj["summary"] = json!(summary);
+        }
+        if let Some(site_name) = site_opt {
+            obj["site_name"] = json!(site_name);
+        }
+        obj
+    });
+    (text, rich_link)
 }
 
 fn messenger_mmcs_config(state_dir: &Path) -> MmcsConfig {
@@ -4959,5 +5299,321 @@ mod tests {
             ev,
             BridgeEvent::AttachmentDownloaded { ok: false, ref file_name, .. } if file_name.is_empty()
         ));
+    }
+
+    #[test]
+    fn iphone_rich_text_subject_only_and_url_balloon_never_drop() {
+        use imsg::message_ops::{build_url_preview, RichTextRun, UrlPreviewPayload};
+
+        let mut s = BridgeSession::new_local_loopback("tel:+15550000001", None).unwrap();
+        s.set_self_aliases(vec!["mailto:alt@example.com".into()]);
+
+        // 1. iPhone self-sync rich-text-only c=100 (empty `t`, populated `rich_text`) from secondary alias.
+        let msg_rich = IMMessage {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            text: "\u{fffc}".into(),
+            participants: vec![
+                "tel:+15550000001".into(),
+                "mailto:alt@example.com".into(),
+                "tel:+15550002222".into(),
+            ],
+            sender: "mailto:alt@example.com".into(),
+            rich_text: vec![RichTextRun {
+                text: "Formatted from iPhone".into(),
+                bold: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // 2. Subject-only c=100 message.
+        let msg_subj = IMMessage {
+            id: "22222222-2222-4222-8222-222222222222".into(),
+            text: String::new(),
+            subject: Some("Quick heads-up".into()),
+            participants: vec!["tel:+15550000001".into(), "tel:+15550002222".into()],
+            sender: "tel:+15550000001".into(),
+            ..Default::default()
+        };
+
+        // 3. URLBalloonProvider balloon with empty `text` and group `gid` in `sender_guid`.
+        let group_uuid = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+        let built_url_raw = build_url_preview(&UrlPreviewPayload {
+            url: "https://example.org/post".into(),
+            original_url: None,
+            title: Some("Example Post".into()),
+            summary: Some("Short summary".into()),
+            site_name: Some("Example".into()),
+            image_data: None,
+            participants: vec![
+                "tel:+15550000001".into(),
+                "tel:+15550002222".into(),
+                "tel:+15550003333".into(),
+            ],
+            group_id: Some(group_uuid.into()),
+            group_name: Some("Weekend".into()),
+        })
+        .unwrap();
+        let built_url_plist = if built_url_raw.starts_with(&[0x1f, 0x8b]) {
+            imsg::messages::gzip_decompress(&built_url_raw).unwrap()
+        } else {
+            built_url_raw
+        };
+        let built_dict = plist::from_bytes::<plist::Value>(&built_url_plist)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let bp_bytes = built_dict
+            .get("bp")
+            .and_then(plist::Value::as_data)
+            .unwrap()
+            .to_vec();
+        // Simulate an iPhone balloon where `t` is only U+FFFC while URL lives in `bp`.
+        let balloon = BalloonPayload {
+            app: ExtensionApp {
+                name: "URL".into(),
+                adam_id: None,
+                bundle_id: URL_BALLOON_BUNDLE_ID.into(),
+            },
+            text: "\u{fffc}".into(),
+            xml: None,
+            participants: vec![
+                "tel:+15550000001".into(),
+                "tel:+15550002222".into(),
+                "tel:+15550003333".into(),
+            ],
+            sender_guid: Some(group_uuid.into()),
+            group_name: Some("Weekend".into()),
+            balloon_part: Some(bp_bytes),
+        };
+
+        // 4. Group reaction with `sender_guid = Some(group_uuid)` and `meta.uuid = None`.
+        let reaction = imsg::message_ops::ReactionPayload {
+            reaction: Reaction::Heart,
+            enable: true,
+            target_guid: "11111111-1111-4111-8111-111111111111".into(),
+            target_part: Some(0),
+            target_text: "Formatted from iPhone".into(),
+            participants: vec![
+                "tel:+15550000001".into(),
+                "tel:+15550002222".into(),
+                "tel:+15550003333".into(),
+            ],
+            sender_guid: Some(group_uuid.into()),
+            after_guid: None,
+            group_name: None,
+            sticker_attachment: None,
+        };
+
+        s.ingest_live_events(vec![
+            ReceivedEvent::Message {
+                msg: msg_rich,
+                sender: "mailto:alt@example.com".into(),
+                verified: Some(true),
+                wants_delivered: true,
+                timestamp_ns: Some(1_000),
+                target_uri: Some("tel:+15550000001".into()),
+            },
+            ReceivedEvent::Message {
+                msg: msg_subj,
+                sender: "tel:+15550000001".into(),
+                verified: Some(true),
+                wants_delivered: false,
+                timestamp_ns: Some(2_000),
+                target_uri: Some("tel:+15550000001".into()),
+            },
+            ReceivedEvent::Balloon {
+                payload: balloon,
+                meta: EventMeta {
+                    sender: Some("tel:+15550000001".into()),
+                    uuid: None,
+                    timestamp_ns: Some(3_000),
+                    verified: Some(true),
+                },
+            },
+            ReceivedEvent::Reaction {
+                payload: reaction,
+                meta: EventMeta {
+                    sender: Some("tel:+15550000001".into()),
+                    uuid: None,
+                    timestamp_ns: Some(4_000),
+                    verified: Some(true),
+                },
+            },
+        ]);
+
+        let wires: Vec<_> = s
+            .take_queued_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                BridgeEvent::IncomingWire {
+                    guid,
+                    chat_id,
+                    sender,
+                    is_from_me,
+                    payload_json,
+                    ..
+                } => Some((guid, chat_id, sender, is_from_me, payload_json)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(wires.len(), 4, "all 4 iPhone events must be queued");
+
+        // 1. Rich-text self-copy from secondary alias routes 1:1 to remote peer as from_me.
+        assert_eq!(wires[0].0, "11111111-1111-4111-8111-111111111111");
+        assert_eq!(wires[0].1, "tel:+15550002222");
+        assert_eq!(wires[0].2, "tel:+15550000001");
+        assert!(wires[0].3);
+        let p0: Value = serde_json::from_str(&wires[0].4).unwrap();
+        assert_eq!(p0["body"]["text"], "Formatted from iPhone");
+
+        // 2. Subject-only message preserved.
+        assert_eq!(wires[1].0, "22222222-2222-4222-8222-222222222222");
+        let p1: Value = serde_json::from_str(&wires[1].4).unwrap();
+        assert_eq!(p1["subject"], "Quick heads-up");
+
+        // 3. Balloon uses group UUID for chat_id, never reuses group UUID as event guid,
+        // and extracts URL + rich_link metadata from `bp`.
+        assert_ne!(wires[2].0, group_uuid);
+        assert_eq!(wires[2].1, format!("group:{group_uuid}"));
+        assert!(wires[2].3);
+        let p2: Value = serde_json::from_str(&wires[2].4).unwrap();
+        assert_eq!(p2["body"]["text"], "https://example.org/post");
+        assert_eq!(p2["rich_link"]["url"], "https://example.org/post");
+        assert_eq!(p2["rich_link"]["domain"], "example.org");
+        assert_eq!(p2["rich_link"]["title"], "Example Post");
+
+        // 4. Reaction routes into the real group UUID and gets its own distinct event GUID.
+        assert_ne!(wires[3].0, group_uuid);
+        assert_eq!(wires[3].1, format!("group:{group_uuid}"));
+        assert!(wires[3].3);
+    }
+
+    #[test]
+    fn sms_relay_outgoing_and_incoming_route_correctly_without_self_spoof() {
+        use imsg::sms_reg::{SmsRelayContentPart, SmsRelayEvent};
+
+        let mut s = BridgeSession::new_local_loopback("tel:+15550000001", None).unwrap();
+        s.set_self_aliases(vec!["mailto:alt@example.com".into()]);
+
+        // 1. Outgoing 1:1 SMS carbon copy from iPhone (c=143).
+        let out_sms = IncomingSmsMessage {
+            guid: "SMS-OUT-1".into(),
+            sender: "+15550000001".into(),
+            receiver: Some("+15550009999".into()),
+            participants: vec!["+15550009999".into()],
+            text: "Sent as green bubble".into(),
+            subject: None,
+            parts: vec![],
+            is_mms: false,
+            timestamp_ns: Some(10_000),
+            service: "SMS".into(),
+            verified: Some(true),
+        };
+        // 2. Outgoing group MMS (c=144) with media part and empty text.
+        let out_mms = IncomingSmsMessage {
+            guid: "MMS-OUT-2".into(),
+            sender: "+15550000001".into(),
+            receiver: Some("+15550009999".into()),
+            participants: vec!["+15550009999".into(), "+15550008888".into()],
+            text: String::new(),
+            subject: None,
+            parts: vec![SmsRelayContentPart {
+                mime_type: "image/jpeg".into(),
+                filename: Some("pic.jpg".into()),
+                data: vec![1, 2, 3],
+            }],
+            is_mms: true,
+            timestamp_ns: Some(20_000),
+            service: "MMS".into(),
+            verified: Some(true),
+        };
+        // 3. Incoming SMS (c=140) where sender == own handle (iPhone carbon copy on c=140).
+        let in_self_sms = IncomingSmsMessage {
+            guid: "SMS-SELF-3".into(),
+            sender: "+15550000001".into(),
+            receiver: Some("+15550007777".into()),
+            participants: vec!["+15550007777".into()],
+            text: "Echoed via c=140".into(),
+            subject: None,
+            parts: vec![],
+            is_mms: false,
+            timestamp_ns: Some(30_000),
+            service: "SMS".into(),
+            verified: Some(true),
+        };
+        // 4. Incoming SMS from alphanumeric carrier ID.
+        let in_alpha_sms = IncomingSmsMessage {
+            guid: "SMS-ALPHA-4".into(),
+            sender: "BankAlert".into(),
+            receiver: Some("+15550000001".into()),
+            participants: vec![],
+            text: "Code 123456".into(),
+            subject: None,
+            parts: vec![],
+            is_mms: false,
+            timestamp_ns: Some(40_000),
+            service: "SMS".into(),
+            verified: Some(true),
+        };
+
+        s.ingest_live_events(vec![
+            ReceivedEvent::SmsRelay(SmsRelayEvent::OutgoingMessage(out_sms)),
+            ReceivedEvent::SmsRelay(SmsRelayEvent::OutgoingMessage(out_mms)),
+            ReceivedEvent::SmsRelay(SmsRelayEvent::IncomingMessage(in_self_sms)),
+            ReceivedEvent::SmsRelay(SmsRelayEvent::IncomingMessage(in_alpha_sms)),
+        ]);
+
+        let wires: Vec<_> = s
+            .take_queued_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                BridgeEvent::IncomingWire {
+                    guid,
+                    chat_id,
+                    sender,
+                    is_from_me,
+                    service,
+                    timestamp_ns,
+                    payload_json,
+                    participants,
+                    ..
+                } => Some((
+                    guid,
+                    chat_id,
+                    sender,
+                    is_from_me,
+                    service,
+                    timestamp_ns,
+                    payload_json,
+                    participants,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(wires.len(), 4);
+
+        assert_eq!(wires[0].0, "SMS-OUT-1");
+        assert_eq!(wires[0].1, "tel:+15550009999");
+        assert_eq!(wires[0].2, "tel:+15550000001");
+        assert!(wires[0].3);
+        assert_eq!(wires[0].4, ServiceKind::Sms);
+        assert_eq!(wires[0].5, 10_000);
+
+        assert_eq!(wires[1].0, "MMS-OUT-2");
+        assert!(wires[1].1.starts_with("group:"));
+        assert!(wires[1].3);
+        assert_eq!(wires[1].7.len(), 2);
+        let mms_p: Value = serde_json::from_str(&wires[1].6).unwrap();
+        assert_eq!(mms_p["body"]["text"], "[MMS attachment]");
+
+        assert_eq!(wires[2].0, "SMS-SELF-3");
+        assert_eq!(wires[2].1, "tel:+15550007777");
+        assert!(wires[2].3, "c=140 with own sender must mark is_from_me=true");
+
+        assert_eq!(wires[3].0, "SMS-ALPHA-4");
+        assert_eq!(wires[3].1, "BankAlert");
+        assert_eq!(wires[3].2, "BankAlert");
+        assert!(!wires[3].3);
     }
 }

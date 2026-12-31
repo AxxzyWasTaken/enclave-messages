@@ -720,15 +720,25 @@ impl PeerTargetsCache {
     }
 
     pub fn all_fresh_targets(&self, now_s: u64) -> Vec<DeviceTarget> {
-        self.by_uri
-            .values()
-            .filter(|e| Self::is_fresh(e, now_s))
-            .flat_map(|e| {
-                e.devices
-                    .iter()
-                    .filter_map(PersistedDeviceTarget::to_target)
-            })
-            .collect()
+        let mut by_token: HashMap<Vec<u8>, DeviceTarget> = HashMap::new();
+        for entry in self.by_uri.values().filter(|e| Self::is_fresh(e, now_s)) {
+            for target in entry
+                .devices
+                .iter()
+                .filter_map(PersistedDeviceTarget::to_target)
+            {
+                match by_token.entry(target.push_token.clone()) {
+                    std::collections::hash_map::Entry::Occupied(mut occ) => {
+                        let merged = imsg::messages::merge_device_target(occ.get(), &target);
+                        occ.insert(merged);
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        vac.insert(target);
+                    }
+                }
+            }
+        }
+        by_token.into_values().collect()
     }
 
     /// Drop a stale device and/or everything cached for `sender`.
@@ -2141,5 +2151,38 @@ pub(crate) mod tests {
             "duplicate Tetra message signature"
         ));
         assert!(!is_peer_key_verification_error("plist: bad"));
+    }
+
+    #[test]
+    fn peer_targets_cache_all_fresh_targets_merges_linked_uris_by_token() {
+        use imsg::messages::{IdsMessageIdentity, PeerCapabilities};
+
+        let id = IdsMessageIdentity::generate().unwrap();
+        let tok = vec![0x9A; 32];
+        let dev_tel = DeviceTarget {
+            participant: "tel:+15550001111".into(),
+            push_token: tok.clone(),
+            session_token: vec![1, 2],
+            identity: id.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let dev_mail = DeviceTarget {
+            participant: "mailto:alias@example.com".into(),
+            ..dev_tel.clone()
+        };
+        let mut cache = PeerTargetsCache::default();
+        cache.upsert(&[dev_tel], 1_000);
+        cache.upsert(&[dev_mail], 1_000);
+
+        let merged = cache.all_fresh_targets(1_010);
+        assert_eq!(merged.len(), 1);
+        let all_uris: Vec<String> = std::iter::once(merged[0].participant.clone())
+            .chain(merged[0].linked_uris.iter().cloned())
+            .collect();
+        assert!(all_uris.iter().any(|u| u == "tel:+15550001111"));
+        assert!(all_uris.iter().any(|u| u == "mailto:alias@example.com"));
     }
 }

@@ -289,7 +289,7 @@ fn write_line_to_stdin(stdin: &Mutex<Option<BufWriter<ChildStdin>>>, line: &str)
     if let Ok(mut guard) = stdin.lock() {
         if let Some(writer) = guard.as_mut() {
             if let Err(err) = write_all_and_flush_retry_eintr(writer, line.as_bytes()) {
-                log::warn!("closing enclave-ui-client stdin after write/flush error: {err}");
+                eprintln!("enclave-glass-gui: closing enclave-ui-client stdin after write/flush error: {err}");
                 *guard = None;
                 return false;
             }
@@ -926,7 +926,7 @@ fn read_scene_loop<R: Read>(
                         wake_window(&waker);
                     }
                     Err(err) => {
-                        log::warn!("dropping invalid ENCL frame from ui-client: {err}");
+                        eprintln!("enclave-glass-gui: dropping invalid ENCL frame from ui-client: {err}");
                         if let Ok(mut guard) = slot.0.lock() {
                             guard.last_error = Some(err.to_string());
                         }
