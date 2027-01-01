@@ -18,7 +18,7 @@ use crate::live_courier::{
 use crate::protocol::{
     BridgeEvent, DeliveryStatusTag, EncryptionTier, PeerReachability, ServiceKind,
 };
-use crate::sync_commands::ReadSyncPayload;
+use crate::sync_commands::{ReadSyncPayload, CMD_STORAGE_FLUSH_ACK};
 use base64::Engine as _;
 use imsg::apns::{Courier, CourierLifecycle, RsaPrivateKey};
 use imsg::balloons::parse_url_preview_with_fallback;
@@ -31,8 +31,9 @@ use imsg::message_ops::{
     AttachmentXml, BalloonPayload, ExtensionApp, MessageEffect, Reaction, TypingPayload,
 };
 use imsg::messages::{
-    finish_attachment_download, merge_device_target, parse_uuid_bytes, random_uuid, DeviceTarget,
-    EventMeta, IMMessage, IdSigningKey, MmcsDownloadAuth, ReceivedEvent,
+    finish_attachment_download, merge_device_target, parse_uuid_bytes, random_uuid, write_bplist,
+    BValue, DeviceTarget, EventMeta, IMMessage, IdSigningKey, MmcsDownloadAuth, ReceivedEvent,
+    TOPIC_MADRID,
 };
 use imsg::mmcs::{download_record_asset_with_keys, mmcs_agent};
 use imsg::mmcs_upload::{parse_image_dimensions, prepare_attachment, MmcsConfig};
@@ -161,6 +162,43 @@ struct LiveBootstrap {
     lock: Arc<SessionLock>,
 }
 
+/// A Madrid queue indication can arrive before there is a batch for the daemon
+/// to commit. Only handle that control-only case here, once per courier.
+#[derive(Default, PartialEq, Eq)]
+enum StorageReplay {
+    #[default]
+    Waiting,
+    Pending,
+    Closed,
+}
+
+impl StorageReplay {
+    // imsg dispatches only Madrid payloads as ReceivedEvent::Unknown.
+    // Never treat forwarded peer envelopes or the richer flush ACK as a signal.
+    fn is_signal(raw: &plist::Dictionary) -> bool {
+        raw.get("c").and_then(plist::Value::as_unsigned_integer) == Some(CMD_STORAGE_FLUSH_ACK)
+            && raw.iter().all(|(key, value)| match key.as_str() {
+                "c" => true,
+                "e" | "v" | "i" => value.as_unsigned_integer().is_some(),
+                "U" => value.as_data().is_some_and(|id| id.len() == 16),
+                _ => false,
+            })
+    }
+
+    /// Called after an empty poll. A zero-time poll only drains imsg's buffer.
+    fn take_request(&mut self, slice: Duration, buffered: usize) -> Option<Vec<u8>> {
+        if *self != Self::Pending || slice.is_zero() || buffered != 0 {
+            return None;
+        }
+        // Consume before I/O: a failed write can have reached the server.
+        *self = Self::Closed;
+        Some(write_bplist(&BValue::Dict(vec![(
+            "c".into(),
+            BValue::UInt(CMD_STORAGE_FLUSH_ACK),
+        )])))
+    }
+}
+
 /// Live bookkeeping that outlives individual courier connections.
 #[derive(Default)]
 pub(crate) struct LiveSide {
@@ -175,6 +213,7 @@ pub(crate) struct LiveSide {
     needs_registration: bool,
     /// Bumped whenever the courier socket is replaced.
     generation: u64,
+    storage_replay: StorageReplay,
     vault_loaded: bool,
     vault: HashMap<VaultKey, VaultedAttachment>,
     vault_order: VecDeque<VaultKey>,
@@ -184,6 +223,19 @@ pub(crate) struct LiveSide {
     /// Ratchet snapshot to save in place of a messenger's (tests have no courier).
     #[cfg(test)]
     unsaved_test_state: Option<crate::live_courier::PersistedMessengerState>,
+}
+
+impl LiveSide {
+    pub(super) fn courier_replaced(&mut self, buffered: usize) {
+        self.generation = self.generation.wrapping_add(1);
+        // imsg retains transport-ACKed notifications across reconnects. They
+        // must still be ingested, but cannot authorize a new socket's request.
+        self.storage_replay = if buffered == 0 {
+            StorageReplay::Waiting
+        } else {
+            StorageReplay::Closed
+        };
+    }
 }
 
 /// Work needed to (re)establish the courier. Runs without the session mutex.
@@ -747,11 +799,14 @@ impl BridgeSession {
         Some((self.live_side.generation, fd))
     }
 
-    /// Notifications read during a request that still need to be dispatched.
+    /// Buffered notifications or a pending signal that needs a quiet read
+    /// before the pump goes back to waiting on the socket.
     pub(crate) fn has_pending_live_input(&self) -> bool {
-        self.live
-            .as_ref()
-            .is_some_and(|l| l.messenger.pending_notification_count() > 0)
+        self.live_side.storage_replay == StorageReplay::Pending
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|l| l.messenger.pending_notification_count() > 0)
     }
 
     pub(crate) fn take_queued_events(&mut self) -> Vec<BridgeEvent> {
@@ -840,6 +895,7 @@ impl BridgeSession {
                 // A zero timeout only seeds the peer cache; nothing is read.
                 let _ = messenger.poll_messages_with_signer(Duration::ZERO, &known, None);
                 self.attach_live_messenger(messenger, lifecycle, warm_targets);
+                self.live_side.courier_replaced(0);
                 if let Some(live) = &mut self.live {
                     live.context = Some(Box::new(context));
                 }
@@ -862,6 +918,8 @@ impl BridgeSession {
                 if let Some(live) = &mut self.live {
                     live.messenger.courier = *courier;
                     live.lifecycle = *lifecycle;
+                    self.live_side
+                        .courier_replaced(live.messenger.pending_notification_count());
                     if let Some(ctx) = &live.context {
                         persist_push_token(&ctx.state_dir, live.messenger.courier.token());
                     }
@@ -872,7 +930,6 @@ impl BridgeSession {
                 rotated
             }
         };
-        self.live_side.generation = self.live_side.generation.wrapping_add(1);
         self.token_rotated_last_reconnect = rotated;
         self.last_keepalive_unix_s = now_unix_s();
         self.live_side.status = LiveStatus::Connected;
@@ -1086,7 +1143,8 @@ impl BridgeSession {
                         return failed("the connection to iMessage was lost".into(), false);
                     }
                     persist_push_token(&ctx.state_dir, live.messenger.courier.token());
-                    self.live_side.generation = self.live_side.generation.wrapping_add(1);
+                    self.live_side
+                        .courier_replaced(live.messenger.pending_notification_count());
                 }
                 Err(err) => {
                     if is_transport_error(&err) {
@@ -1228,7 +1286,8 @@ impl BridgeSession {
                         return failed("the connection to iMessage was lost".into(), false);
                     }
                     persist_push_token(&ctx.state_dir, live.messenger.courier.token());
-                    self.live_side.generation = self.live_side.generation.wrapping_add(1);
+                    self.live_side
+                        .courier_replaced(live.messenger.pending_notification_count());
                 }
                 Err(err) => {
                     if is_transport_error(&err) {
@@ -1333,7 +1392,8 @@ impl BridgeSession {
                         return failed("the connection to iMessage was lost".into(), false);
                     }
                     persist_push_token(&ctx.state_dir, live.messenger.courier.token());
-                    self.live_side.generation = self.live_side.generation.wrapping_add(1);
+                    self.live_side
+                        .courier_replaced(live.messenger.pending_notification_count());
                 }
                 Err(err) => {
                     if is_transport_error(&err) {
@@ -1483,7 +1543,8 @@ impl BridgeSession {
                         return failed("the connection to iMessage was lost".into(), false);
                     }
                     persist_push_token(&ctx.state_dir, live.messenger.courier.token());
-                    self.live_side.generation = self.live_side.generation.wrapping_add(1);
+                    self.live_side
+                        .courier_replaced(live.messenger.pending_notification_count());
                 }
                 Err(err) => {
                     if is_transport_error(&err) {
@@ -1573,7 +1634,8 @@ impl BridgeSession {
                         return failed("the connection to iMessage was lost".into(), false);
                     }
                     persist_push_token(&ctx.state_dir, live.messenger.courier.token());
-                    self.live_side.generation = self.live_side.generation.wrapping_add(1);
+                    self.live_side
+                        .courier_replaced(live.messenger.pending_notification_count());
                 }
                 Err(err) => {
                     if is_transport_error(&err) {
@@ -1773,12 +1835,33 @@ impl BridgeSession {
         let polled = live
             .messenger
             .poll_messages_with_signer(slice, &known, Some(&signer));
+        if polled.as_ref().is_ok_and(Vec::is_empty) {
+            if self.connected && !live.messenger.courier.is_poisoned() {
+                if let Some(request) = self
+                    .live_side
+                    .storage_replay
+                    .take_request(slice, live.messenger.pending_notification_count())
+                {
+                    // A synchronous operation may have advanced keys since the signal.
+                    ctx.persist_ratchets(&live.messenger)?;
+                    if let Err(err) = live
+                        .messenger
+                        .courier
+                        .send_message_auto(TOPIC_MADRID, &request)
+                    {
+                        self.note_live_disconnect();
+                        return Err(BridgeError::from(err));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         // Save consumed keys before anything can act on the messages.
-        let saved = if polled.as_ref().is_ok_and(Vec::is_empty) {
-            Ok(false)
-        } else {
-            ctx.persist_ratchets(&live.messenger)
-        };
+        let saved = ctx.persist_ratchets(&live.messenger);
+        if saved.is_err() {
+            self.live_side.storage_replay = StorageReplay::Closed;
+        }
         match polled {
             Ok(received) => {
                 self.ingest_live_events(received);
@@ -2363,6 +2446,23 @@ impl BridgeSession {
         let mut queued = 0u64;
         let mut rest = Vec::new();
         for item in received {
+            // Once content arrives (even if rejected), leave storage handling
+            // to the normal daemon commit path. Check before any early drops.
+            if matches!(
+                item,
+                ReceivedEvent::Message { .. }
+                    | ReceivedEvent::Reaction { .. }
+                    | ReceivedEvent::Edit { .. }
+                    | ReceivedEvent::Unsend { .. }
+                    | ReceivedEvent::Balloon { .. }
+                    | ReceivedEvent::Rename { .. }
+                    | ReceivedEvent::Participants { .. }
+                    | ReceivedEvent::GroupPhoto { .. }
+                    | ReceivedEvent::SmsRelay(_)
+                    | ReceivedEvent::DecodeError { .. }
+            ) {
+                self.live_side.storage_replay = StorageReplay::Closed;
+            }
             match item {
                 ReceivedEvent::Message {
                     mut msg,
@@ -2667,6 +2767,11 @@ impl BridgeSession {
                     self.push_facetime_event(
                         crate::facetime_bridge::FaceTimeBridgeEvent::from_imsg(ft),
                     );
+                }
+                ReceivedEvent::Unknown { command: 160, raw } if StorageReplay::is_signal(&raw) => {
+                    if self.live_side.storage_replay == StorageReplay::Waiting {
+                        self.live_side.storage_replay = StorageReplay::Pending;
+                    }
                 }
                 ReceivedEvent::Unknown { command, raw } => {
                     log::warn!(
@@ -4315,6 +4420,115 @@ mod tests {
             timestamp_ns: Some(7),
             target_uri: None,
         }
+    }
+
+    fn storage_signal() -> ReceivedEvent {
+        let mut raw = plist::Dictionary::new();
+        raw.insert("c".into(), 160.into());
+        ReceivedEvent::Unknown { command: 160, raw }
+    }
+
+    #[test]
+    fn storage_replay_needs_a_signal_and_quiet_poll_and_sends_only_the_command() {
+        let mut s = session();
+        let slice = Duration::from_millis(40);
+        assert!(s.live_side.storage_replay.take_request(slice, 0).is_none());
+        s.ingest_live_events(vec![storage_signal(), storage_signal()]);
+        assert!(s.has_pending_live_input());
+        assert!(s.queued_events.is_empty()); // no synthetic StorageBatchComplete
+        let replay = &mut s.live_side.storage_replay;
+        assert!(replay.take_request(Duration::ZERO, 0).is_none());
+        assert!(replay.take_request(slice, 1).is_none());
+        let request = replay.take_request(slice, 0).unwrap();
+        assert!(request.starts_with(b"bplist00"));
+        let dict: plist::Dictionary = plist::from_bytes(&request).unwrap();
+        assert_eq!(dict.len(), 1);
+        assert_eq!(dict["c"].as_unsigned_integer(), Some(160));
+
+        s.ingest_live_events(vec![storage_signal()]);
+        assert!(!s.has_pending_live_input());
+        assert!(s.live_side.storage_replay.take_request(slice, 0).is_none());
+    }
+
+    #[test]
+    fn storage_replay_rejects_peer_fields_and_malformed_controls() {
+        for (key, value) in [
+            ("sP", plist::Value::from("mailto:peer@example.com")),
+            ("P", plist::Value::Data(vec![0])),
+            ("U", plist::Value::Data(vec![0; 15])),
+            ("v", plist::Value::from("8")),
+            ("ua", plist::Value::from("client")),
+            ("c", plist::Value::from(100)),
+        ] {
+            let mut s = session();
+            let mut event = storage_signal();
+            if let ReceivedEvent::Unknown { raw, .. } = &mut event {
+                raw.insert(key.into(), value);
+            }
+            s.ingest_live_events(vec![event]);
+            assert!(!s.has_pending_live_input(), "accepted {key}");
+        }
+    }
+
+    #[test]
+    fn storage_replay_does_not_bypass_commit_or_rejected_messages() {
+        let msg = || {
+            message(
+                "tel:+15551230001",
+                &["tel:+15551230001", "mailto:me@example.com"],
+                "hi",
+            )
+        };
+        let mut s = session();
+        s.ingest_live_events(vec![storage_signal(), msg()]);
+        assert!(!s.has_pending_live_input());
+        assert!(matches!(
+            s.queued_events.back(),
+            Some(BridgeEvent::StorageBatchComplete {
+                message_count: 1,
+                ..
+            })
+        ));
+
+        let mut rejected = msg();
+        if let ReceivedEvent::Message { verified, .. } = &mut rejected {
+            *verified = Some(false);
+        }
+        for bad in [
+            rejected,
+            ReceivedEvent::DecodeError {
+                command: 100,
+                error: "bad message".into(),
+                outer_keys: vec![],
+            },
+        ] {
+            let mut s = session();
+            s.ingest_live_events(vec![bad]);
+            s.ingest_live_events(vec![storage_signal()]);
+            assert!(!s.has_pending_live_input());
+            assert!(s.queued_events.is_empty());
+        }
+    }
+
+    #[test]
+    fn storage_replay_requires_a_fresh_signal_after_courier_replacement() {
+        let mut s = session();
+        s.ingest_live_events(vec![storage_signal()]);
+        s.live_side.courier_replaced(1);
+        s.ingest_live_events(vec![storage_signal()]); // buffered on the old socket
+        assert!(!s.has_pending_live_input());
+
+        s.live_side.courier_replaced(0);
+        assert!(!s.has_pending_live_input());
+        let mut fresh = storage_signal();
+        if let ReceivedEvent::Unknown { raw, .. } = &mut fresh {
+            raw.insert("U".into(), plist::Value::Data(vec![1; 16]));
+            raw.insert("e".into(), 1.into());
+            raw.insert("v".into(), 8.into());
+            raw.insert("i".into(), 42.into());
+        }
+        s.ingest_live_events(vec![fresh]);
+        assert!(s.has_pending_live_input());
     }
 
     #[test]

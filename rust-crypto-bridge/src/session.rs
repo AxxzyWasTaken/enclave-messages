@@ -1298,6 +1298,8 @@ impl BridgeSession {
         let why = reason.unwrap_or("explicit_reconnect");
         let rotated = if let Some(live) = &mut self.live {
             let rot = live.messenger.reconnect(&mut live.lifecycle)?;
+            self.live_side
+                .courier_replaced(live.messenger.pending_notification_count());
             if let Some(ctx) = &live.context {
                 crate::live_courier::persist_push_token(
                     &ctx.state_dir,
