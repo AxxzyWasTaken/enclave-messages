@@ -38,7 +38,7 @@ use imsg::messages::{
 use imsg::mmcs::{download_record_asset_with_keys, mmcs_agent};
 use imsg::mmcs_upload::{parse_image_dimensions, prepare_attachment, MmcsConfig};
 use imsg::msgtext::decode_attachment_record;
-use imsg::sms_reg::IncomingSmsMessage;
+use imsg::sms_reg::{IncomingSmsMessage, SmsRelayEvent};
 use imsg::IMessageError;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -172,19 +172,20 @@ enum StorageReplay {
     Closed,
 }
 
-impl StorageReplay {
-    // imsg dispatches only Madrid payloads as ReceivedEvent::Unknown.
-    // Never treat forwarded peer envelopes or the richer flush ACK as a signal.
-    fn is_signal(raw: &plist::Dictionary) -> bool {
-        raw.get("c").and_then(plist::Value::as_unsigned_integer) == Some(CMD_STORAGE_FLUSH_ACK)
-            && raw.iter().all(|(key, value)| match key.as_str() {
-                "c" => true,
-                "e" | "v" | "i" => value.as_unsigned_integer().is_some(),
-                "U" => value.as_data().is_some_and(|id| id.len() == 16),
-                _ => false,
-            })
-    }
+/// Whether `raw` is a control-only `c=160` server storage-check signal
+/// (e.g. `{"c": 160, "e": <uint>}`). Rejects forwarded peer envelopes and the
+/// richer flush-ACK form.
+pub(super) fn is_storage_replay_signal(raw: &plist::Dictionary) -> bool {
+    raw.get("c").and_then(plist::Value::as_unsigned_integer) == Some(CMD_STORAGE_FLUSH_ACK)
+        && raw.iter().all(|(key, value)| match key.as_str() {
+            "c" => true,
+            "e" | "v" | "i" => value.as_unsigned_integer().is_some(),
+            "U" => value.as_data().is_some_and(|id| id.len() == 16),
+            _ => false,
+        })
+}
 
+impl StorageReplay {
     /// Called after an empty poll. A zero-time poll only drains imsg's buffer.
     fn take_request(&mut self, slice: Duration, buffered: usize) -> Option<Vec<u8>> {
         if *self != Self::Pending || slice.is_zero() || buffered != 0 {
@@ -2446,8 +2447,10 @@ impl BridgeSession {
         let mut queued = 0u64;
         let mut rest = Vec::new();
         for item in received {
-            // Once content arrives (even if rejected), leave storage handling
-            // to the normal daemon commit path. Check before any early drops.
+            // Once Madrid content arrives (even if rejected), leave storage
+            // handling to the normal daemon commit path. Check before any early
+            // drops. Unrelated SMS-relay topic traffic must not close Madrid's
+            // replay gate (Apple sends c=160 on alloy.sms before madrid).
             if matches!(
                 item,
                 ReceivedEvent::Message { .. }
@@ -2458,7 +2461,6 @@ impl BridgeSession {
                     | ReceivedEvent::Rename { .. }
                     | ReceivedEvent::Participants { .. }
                     | ReceivedEvent::GroupPhoto { .. }
-                    | ReceivedEvent::SmsRelay(_)
                     | ReceivedEvent::DecodeError { .. }
             ) {
                 self.live_side.storage_replay = StorageReplay::Closed;
@@ -2761,14 +2763,16 @@ impl BridgeSession {
                 }
                 other @ (ReceivedEvent::Rename { .. }
                 | ReceivedEvent::Participants { .. }
-                | ReceivedEvent::GroupPhoto { .. }
-                | ReceivedEvent::SmsRelay(_)) => rest.push(other),
+                | ReceivedEvent::GroupPhoto { .. }) => rest.push(other),
+                ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown { command: 160, raw })
+                    if is_storage_replay_signal(&raw) => {}
+                other @ ReceivedEvent::SmsRelay(_) => rest.push(other),
                 ReceivedEvent::FaceTime(ft) => {
                     self.push_facetime_event(
                         crate::facetime_bridge::FaceTimeBridgeEvent::from_imsg(ft),
                     );
                 }
-                ReceivedEvent::Unknown { command: 160, raw } if StorageReplay::is_signal(&raw) => {
+                ReceivedEvent::Unknown { command: 160, raw } if is_storage_replay_signal(&raw) => {
                     if self.live_side.storage_replay == StorageReplay::Waiting {
                         self.live_side.storage_replay = StorageReplay::Pending;
                     }
@@ -4529,6 +4533,76 @@ mod tests {
         }
         s.ingest_live_events(vec![fresh]);
         assert!(s.has_pending_live_input());
+    }
+
+    #[test]
+    fn sms_relay_storage_signal_does_not_degrade_or_block_madrid_replay() {
+        let mut sms_raw = plist::Dictionary::new();
+        sms_raw.insert("c".into(), 160.into());
+        sms_raw.insert("e".into(), 1_700_000_000u64.into());
+        let madrid_raw = sms_raw.clone();
+
+        let mut s = session();
+        // Stage 2 subscribes to alloy.sms before madrid, so Apple delivers the
+        // SMS-relay c=160 signal first and Madrid's c=160 immediately after.
+        s.ingest_live_events(vec![ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown {
+            command: 160,
+            raw: sms_raw.clone(),
+        })]);
+        assert!(
+            s.queued_events.is_empty(),
+            "valid SMS-relay c=160 must not emit sms_relay_unknown_command or degraded"
+        );
+        assert!(!s.has_pending_live_input());
+
+        s.ingest_live_events(vec![ReceivedEvent::Unknown {
+            command: 160,
+            raw: madrid_raw.clone(),
+        }]);
+        assert!(s.has_pending_live_input());
+        assert!(s
+            .live_side
+            .storage_replay
+            .take_request(Duration::from_millis(40), 0)
+            .is_some());
+
+        // Malformed SMS-relay c=160 (e.g. peer fields) still fails closed.
+        let mut bad_sms = sms_raw.clone();
+        bad_sms.insert("sP".into(), "mailto:peer@example.com".into());
+        let mut s2 = session();
+        s2.ingest_live_events(vec![ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown {
+            command: 160,
+            raw: bad_sms,
+        })]);
+        assert!(s2.queued_events.iter().any(|ev| matches!(
+            ev,
+            BridgeEvent::SessionLifecycle { state, .. } if state == "degraded"
+        )));
+
+        // Direct ingest_received_events also accepts valid c=160 signals without
+        // withholding StorageBatchComplete on adjacent messages.
+        let mut s3 = session();
+        let (count, batch_complete) = s3.ingest_received_events(vec![
+            message(
+                "tel:+15551230001",
+                &["tel:+15551230001", "mailto:me@example.com"],
+                "hi",
+            ),
+            ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown {
+                command: 160,
+                raw: sms_raw,
+            }),
+            ReceivedEvent::Unknown {
+                command: 160,
+                raw: madrid_raw,
+            },
+        ]);
+        assert_eq!(count, 1);
+        assert!(batch_complete);
+        assert!(!s3.queued_events.iter().any(|ev| matches!(
+            ev,
+            BridgeEvent::SessionLifecycle { state, .. } if state == "degraded"
+        )));
     }
 
     #[test]

@@ -5161,6 +5161,8 @@ impl BridgeSession {
                         detail: "sms relay read receipt omitted guid".into(),
                     });
                 }
+                ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown { command: 160, raw })
+                    if live::is_storage_replay_signal(&raw) => {}
                 ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown { command, raw }) => {
                     batch_incomplete = true;
                     log::warn!(
@@ -5174,6 +5176,8 @@ impl BridgeSession {
                         detail: format!("command={command}"),
                     });
                 }
+                ReceivedEvent::Unknown { command: 160, raw }
+                    if live::is_storage_replay_signal(&raw) => {}
                 ReceivedEvent::Unknown { command, .. } => {
                     if (100..=199).contains(&command) {
                         batch_incomplete = true;
