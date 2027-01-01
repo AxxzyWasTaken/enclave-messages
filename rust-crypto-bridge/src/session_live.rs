@@ -207,10 +207,10 @@ impl StorageReplay {
         }
         // Consume before I/O: a failed write can have reached the server.
         *self = Self::Closed;
-        Some(write_bplist(&BValue::Dict(vec![(
-            "c".into(),
-            BValue::UInt(CMD_STORAGE_FLUSH_ACK),
-        )])))
+        Some(write_bplist(&BValue::Dict(vec![
+            ("c".into(), BValue::UInt(CMD_STORAGE_FLUSH_ACK)),
+            ("e".into(), BValue::UInt(now_unix_ns())),
+        ])))
     }
 }
 
@@ -4447,7 +4447,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_replay_needs_a_signal_and_quiet_poll_and_sends_only_the_command() {
+    fn storage_replay_needs_a_signal_and_quiet_poll_and_sends_flush_payload() {
         let mut s = session();
         let slice = Duration::from_millis(40);
         assert!(s.live_side.storage_replay.take_request(slice, 0).is_none());
@@ -4457,11 +4457,15 @@ mod tests {
         let replay = &mut s.live_side.storage_replay;
         assert!(replay.take_request(Duration::ZERO, 0).is_none());
         assert!(replay.take_request(slice, 1).is_none());
+        let before_ns = now_unix_ns();
         let request = replay.take_request(slice, 0).unwrap();
+        let after_ns = now_unix_ns();
         assert!(request.starts_with(b"bplist00"));
         let dict: plist::Dictionary = plist::from_bytes(&request).unwrap();
-        assert_eq!(dict.len(), 1);
+        assert_eq!(dict.len(), 2);
         assert_eq!(dict["c"].as_unsigned_integer(), Some(160));
+        let sent_e = dict["e"].as_unsigned_integer().expect("e uint timestamp");
+        assert!(sent_e >= before_ns && sent_e <= after_ns);
 
         s.ingest_live_events(vec![storage_signal()]);
         assert!(!s.has_pending_live_input());
