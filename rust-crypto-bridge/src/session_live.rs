@@ -172,16 +172,30 @@ enum StorageReplay {
     Closed,
 }
 
-/// Whether `raw` is a control-only `c=160` server storage-check signal
-/// (e.g. `{"c": 160, "e": <uint>}`). Rejects forwarded peer envelopes and the
-/// richer flush-ACK form.
+/// Whether `raw` is a server-sent `c=160` storage-check signal
+/// (e.g. `{"c": 160, "e": <uint>}`). Ignores unknown server metadata keys
+/// (matching `rustpush` and `beeper/imessage`) while still rejecting
+/// peer-forwarded, content-bearing, MMCS-offload, or client flush-ACK envelopes.
 pub(super) fn is_storage_replay_signal(raw: &plist::Dictionary) -> bool {
     raw.get("c").and_then(plist::Value::as_unsigned_integer) == Some(CMD_STORAGE_FLUSH_ACK)
-        && raw.iter().all(|(key, value)| match key.as_str() {
-            "c" => true,
-            "e" | "v" | "i" => value.as_unsigned_integer().is_some(),
-            "U" => value.as_data().is_some_and(|id| id.len() == 16),
-            _ => false,
+        && !raw.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "sP" | "tP"
+                    | "t"
+                    | "sT"
+                    | "P"
+                    | "p"
+                    | "E"
+                    | "dtl"
+                    | "mR"
+                    | "mO"
+                    | "mS"
+                    | "mA"
+                    | "mU"
+                    | "ua"
+                    | "sc"
+            )
         })
 }
 
@@ -4455,13 +4469,19 @@ mod tests {
     }
 
     #[test]
-    fn storage_replay_rejects_peer_fields_and_malformed_controls() {
+    fn storage_replay_rejects_peer_fields_and_allows_server_metadata() {
         for (key, value) in [
             ("sP", plist::Value::from("mailto:peer@example.com")),
+            ("tP", plist::Value::from("mailto:me@example.com")),
+            ("t", plist::Value::Data(vec![1; 32])),
+            ("sT", plist::Value::Data(vec![2; 32])),
             ("P", plist::Value::Data(vec![0])),
-            ("U", plist::Value::Data(vec![0; 15])),
-            ("v", plist::Value::from("8")),
+            ("p", plist::Value::Data(vec![0])),
+            ("E", plist::Value::from("pair")),
+            ("dtl", plist::Value::Array(vec![])),
+            ("mR", plist::Value::from("https://example.invalid")),
             ("ua", plist::Value::from("client")),
+            ("sc", plist::Value::from(1)),
             ("c", plist::Value::from(100)),
         ] {
             let mut s = session();
@@ -4472,6 +4492,16 @@ mod tests {
             s.ingest_live_events(vec![event]);
             assert!(!s.has_pending_live_input(), "accepted {key}");
         }
+
+        // Unknown non-peer server metadata keys are ignored (matching rustpush/beeper).
+        let mut s = session();
+        let mut event = storage_signal();
+        if let ReceivedEvent::Unknown { raw, .. } = &mut event {
+            raw.insert("e".into(), 1_700_000_000u64.into());
+            raw.insert("s".into(), 0u64.into());
+        }
+        s.ingest_live_events(vec![event]);
+        assert!(s.has_pending_live_input());
     }
 
     #[test]
@@ -4543,11 +4573,14 @@ mod tests {
         let madrid_raw = sms_raw.clone();
 
         let mut s = session();
-        // Stage 2 subscribes to alloy.sms before madrid, so Apple delivers the
-        // SMS-relay c=160 signal first and Madrid's c=160 immediately after.
+        // Stage 2 subscribes to both alloy.sms and madrid, and live connects
+        // can receive SMS-relay c=160 (including undocumented server metadata
+        // keys) before Madrid's c=160.
+        let mut sms_extra = sms_raw.clone();
+        sms_extra.insert("k".into(), 1u64.into());
         s.ingest_live_events(vec![ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown {
             command: 160,
-            raw: sms_raw.clone(),
+            raw: sms_extra,
         })]);
         assert!(
             s.queued_events.is_empty(),
