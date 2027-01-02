@@ -1298,6 +1298,8 @@ impl BridgeSession {
         let why = reason.unwrap_or("explicit_reconnect");
         let rotated = if let Some(live) = &mut self.live {
             let rot = live.messenger.reconnect(&mut live.lifecycle)?;
+            self.live_side
+                .courier_replaced(live.messenger.pending_notification_count());
             if let Some(ctx) = &live.context {
                 crate::live_courier::persist_push_token(
                     &ctx.state_dir,
@@ -5159,6 +5161,8 @@ impl BridgeSession {
                         detail: "sms relay read receipt omitted guid".into(),
                     });
                 }
+                ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown { command: 160, raw })
+                    if live::is_storage_replay_signal(&raw) => {}
                 ReceivedEvent::SmsRelay(SmsRelayEvent::Unknown { command, raw }) => {
                     batch_incomplete = true;
                     log::warn!(
@@ -5172,6 +5176,8 @@ impl BridgeSession {
                         detail: format!("command={command}"),
                     });
                 }
+                ReceivedEvent::Unknown { command: 160, raw }
+                    if live::is_storage_replay_signal(&raw) => {}
                 ReceivedEvent::Unknown { command, .. } => {
                     if (100..=199).contains(&command) {
                         batch_incomplete = true;
